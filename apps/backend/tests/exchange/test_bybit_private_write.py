@@ -698,7 +698,14 @@ async def test_idempotent_writes_are_repeated_by_the_limiter_after_a_rate_limit(
         _raw("Not Found", status=404),
         _raw("<html>maintenance</html>"),
         _raw({"retCode": 0, "retMsg": "OK", "time": 1}),
-        _raw({"retCode": 0, "retMsg": "OK", "result": {"orderId": "ex-9", "orderLinkId": VALID_CLIENT_ORDER_ID}}),
+        _raw(
+            {
+                "retCode": 0,
+                "retMsg": "OK",
+                "result": {"orderId": "ex-9", "orderLinkId": VALID_CLIENT_ORDER_ID},
+                "time": "1794430984459",
+            }
+        ),
         _raw({"retMsg": "no code"}),
     ],
 )

@@ -6,8 +6,7 @@
 (live / demo / testnet — один код), `FakeExchangeAdapter` з ін'єкцією збоїв для тестів, централізований rate limiter.
 Прямі виклики CCXT поза цим пакетом заборонені (AGENTS.md інваріант 4).
 
-> Заплановано: T3.2 — прогін contract-набору на Testnet (`test_bybit_testnet_contract.py`), коли власник додасть ключ
-> Testnet у `.env`; T3.5 — приватний WebSocket.
+> Заплановано: T3.5 — приватний WebSocket; T3.7 — contract-набір на Demo і решта `TODO(verify-bybit)`.
 > Зараз є контракт, доменні типи, винятки, `FakeExchangeAdapter` (T1.1), rate limiter (T1.2),
 > публічні REST-методи Bybit і `fetch_time` (`bybit.py`, T1.3), моделі БД (T0.4), кеш `instruments`
 > і округлення (T1.7), приватний REST Bybit — читання, запис і перевірка акаунта (`bybit_private.py`,
@@ -134,7 +133,8 @@ ExchangeError
 **TODO(verify-bybit)** (T3.2/T3.7, і kline — лишається з T1.3): вікно унікальності `orderLinkId`; reduceOnly-ордер більший
 за позицію; чи діє `minNotional` на reduceOnly; яку `qty` мають TP/SL позиції в режимі `Full` і чи видно їх у списку
 відкритих ордерів; Demo зберігає ордери 7 днів; код «not modified» для
-`trading-stop`; чи вистачає запасу остаточності kline на mainnet; чи MARKET уже `Filled` одразу після відповіді на Testnet.
+`trading-stop`; чи вистачає запасу остаточності kline на mainnet; чи MARKET уже `Filled` одразу після відповіді на Demo
+(на Testnet — так, 2026-11-11).
 
 ## Публічний Bybit (`bybit.py`, T1.3)
 
@@ -288,10 +288,20 @@ fill; `Funding` — пропуск (funding — `ledger`, T3.4); інший — 
 
 **TODO(verify-bybit)** → T3.7: формула доступної маржі; чи бачить `order/realtime` умовні ордери без `orderFilter`;
 скільки закритий ордер видно в realtime; `endTime` у `execution/list` включний і `settleCoin` без символу;
-`feeCurrency` linear (порожнє → `USDT`); ліміт `ACCOUNT_INFO`; `110072` саме для `create`; статус акаунта Testnet
-(`unifiedMarginStatus`); `10002` — чи міг запит дійти; код «not modified» для `trading-stop` (`34040` у v5 не
+`feeCurrency` linear (порожнє → `USDT`); ліміт `ACCOUNT_INFO`; чи `110072` діє й для вже закритого ордера (для
+активного — так, Testnet); `10002` — чи міг запит дійти; код «not modified» для `trading-stop` (`34040` у v5 не
 задокументовано) і чи `trading-stop` з тими самими цінами змінює тип тригера; коди «вже встановлено» для
 `set-margin-mode`.
+
+**Перевірено на Bybit Testnet** (2026-11-11, `test_bybit_testnet_contract.py`, два прогони — 14 пройдено, приватний
+потік — очікувана відмова до T3.5): підпис і автентифікація; акаунт UTA 2.0 (`unifiedMarginStatus` 5), перемикання
+`REGULAR_MARGIN` → `ISOLATED_MARGIN` через `set-margin-mode` і повтор без запису; one-way (`positionIdx` 0, нульова
+позиція — `side=""`, `size="0"`); гаманець має всі поля формули доступної маржі, `availableToWithdraw` — порожній;
+`/v5/account/info` відповідає **без** `time` і `retExtInfo` (тому `time` у приватних відповідях необов'язковий);
+далекий LIMIT і скасування за обома id; дубль `orderLinkId` активного ордера — `110072` → `DuplicateClientOrderId`;
+невідомий `orderLinkId` — `None` після realtime і history; MARKET-вхід з SL/TP `Full` — `Filled` одразу, SL/TP на
+позиції; `trading-stop` підтягує SL, повтор — без запису; те саме плече — успіх; reduceOnly-вихід; обидва виконання в
+`execution/list` (останнє вікно лише зі `startTime`). Після набору — 0 ордерів і 0 позицій.
 
 ## Публічний потік ліквідацій (`liquidations.py`, T1.10)
 
@@ -497,6 +507,6 @@ handshake), `test_bybit_private.py` (записані відповіді при�
 | T1.3 | `[x]` | `bybit.py`: `fetch_time`, свічки, інструменти, funding; `category=linear`; група `MARKET` |
 | T1.7 | `[x]` | кеш `instruments`, округлення qty/ціни, пауза `INSTRUMENT_NOT_TRADING`, початок скану свічок від `launchTime` |
 | T1.10 | `[~]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора ще відкритий |
-| T3.2 | `[~]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір на Testnet — далі |
+| T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |
 | T3.5 | `[ ]` | Приватний WebSocket і реконект |
 | T3.8 | `[ ]` | Черга лімітера на акаунт: UID окремо, IP спільний |

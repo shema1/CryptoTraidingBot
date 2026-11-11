@@ -724,3 +724,40 @@ async def test_signature_echo_with_the_key_never_reaches_the_exception(fake_cloc
             await adapter.fetch_balance(priority=RequestPriority.RECONCILE)
     assert "TESTKEY" not in str(rejected.value)
     assert "origin_string[***]" in rejected.value.reason
+
+
+# Відповідь `/v5/account/info` з Bybit Testnet (2026-11-11): без `time` і `retExtInfo`, на відміну від інших ендпоінтів.
+_TESTNET_ACCOUNT_INFO: dict[str, object] = {
+    "retCode": 0,
+    "retMsg": "OK",
+    "result": {
+        "marginMode": "REGULAR_MARGIN",
+        "updatedTime": "1784445644000",
+        "unifiedMarginStatus": 5,
+        "dcpStatus": "OFF",
+        "timeWindow": 0,
+        "smpGroup": 0,
+        "isMasterTrader": False,
+        "spotHedgingStatus": "OFF",
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_private_answer_without_envelope_time_is_accepted(fake_clock: FakeClock) -> None:
+    def handler(path: str, _params: Params) -> BybitRawResponse:
+        if path == PATH_ACCOUNT_INFO:
+            return _raw(_TESTNET_ACCOUNT_INFO)
+        return _raw(_list([_position_row(size="0", side="", stopLoss="", takeProfit="")]))
+
+    async with _open(fake_clock, handler) as (adapter, _limiter, _private):
+        with pytest.raises(AdapterConfigError, match="ISOLATED_MARGIN"):
+            await adapter.verify_account_config(["BTC/USDT:USDT"])
+
+
+@pytest.mark.asyncio
+async def test_envelope_time_that_is_not_milliseconds_is_malformed(fake_clock: FakeClock) -> None:
+    body = {**_account(), "time": "1794430984459"}
+    async with _open(fake_clock, lambda _p, _q: _raw(body)) as (adapter, _limiter, _private):
+        with pytest.raises(MalformedResponse, match="time"):
+            await adapter.verify_account_config(["BTC/USDT:USDT"])

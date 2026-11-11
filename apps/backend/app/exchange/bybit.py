@@ -995,8 +995,8 @@ class BybitAdapter:
 
         Обмеження (документація v5): кеш закритих у realtime очищається після рестарту сервісу Bybit, а history
         «може запізнюватися». Тож `None` одразу після відправки — ще не доказ відсутності: розв'язання
-        `SUBMISSION_UNKNOWN` (T3.3) перевіряє кілька разів із паузами. TODO(verify-bybit), T3.7: MARKET-ордер — пошук
-        одразу після відповіді.
+        `SUBMISSION_UNKNOWN` (T3.3) перевіряє кілька разів із паузами. Testnet 2026-11-11: MARKET-ордер знайдено
+        `Filled` у realtime одразу після відповіді; Demo — T3.7.
         """
         exchange_id = _canonical_symbol(symbol)
         if type(client_order_id) is not str or not 0 < len(client_order_id) <= CLIENT_ORDER_ID_LEN:
@@ -1025,7 +1025,8 @@ class BybitAdapter:
         Дубль `execId` у різних вікнах — один fill; той самий `execId` з іншим змістом — `MalformedResponse`.
         `end_ms=None` — до «зараз» біржі: локальний годинник може відставати (до `CLOCK_DRIFT_LIMIT_MS`, ТЗ §4.3), тож
         межа — локальне «зараз» плюс `_EXECUTION_CLOCK_SLACK_MS`, а останнє вікно йде без `endTime` (біржа сама бере
-        `startTime + 7 діб`). TODO(verify-bybit): `endTime` включний; `settleCoin` без символу; «лише `startTime`».
+        `startTime + 7 діб`; Testnet 2026-11-11 — свіжі виконання повертаються). TODO(verify-bybit): `endTime`
+        включний; `settleCoin` без символу.
         """
         start = _require_ms("start_ms", start_ms)
         open_ended = end_ms is None
@@ -1430,7 +1431,10 @@ class BybitAdapter:
             if error is None:
                 return None
             raise error
-        _envelope_time(response.body)
+        # `time` у приватних відповідях необов'язковий: Testnet 2026-11-11 — `/v5/account/info` без `time` і
+        # `retExtInfo` (решта — з ними). Приватні методи час конверта не використовують; якщо він є — має бути мс.
+        if "time" in response.body:
+            _envelope_time(response.body)
         return response.body
 
     def _notify_recv_window(self) -> None:

@@ -297,7 +297,7 @@ class ExchangeAdapterContract:
         try:
             entered = True  # до виклику: вхід міг виконатися, навіть якщо відповідь втрачено
             await adapter.place_order(entry, priority=RequestPriority.RECONCILE)
-            # TODO(verify-bybit): на Testnet MARKET може бути ще не FILLED одразу після відповіді (T3.2).
+            # Testnet 2026-11-11 (два прогони): MARKET уже `Filled` одразу після відповіді. Demo — T3.7.
             filled = await adapter.fetch_order_by_client_id(
                 symbol=symbol, client_order_id=entry.client_order_id, priority=RequestPriority.RECONCILE
             )

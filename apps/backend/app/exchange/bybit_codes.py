@@ -231,7 +231,7 @@ def margin_mode(raw: str) -> MarginMode:
 
 
 # `unifiedMarginStatus`: 5 / 6 — UTA 2.0 (pro). Інші (класичний акаунт, UTA 1.0) мають іншу семантику маржі й
-# ордерів (`switch-isolated`, `openOnly`), тож адаптер їх не підтримує. TODO(verify-bybit): статус акаунта Testnet.
+# ордерів (`switch-isolated`, `openOnly`), тож адаптер їх не підтримує. Акаунт Bybit Testnet (2026-11-11) — 5.
 SUPPORTED_UNIFIED_STATUSES: Final = frozenset({5, 6})
 
 
