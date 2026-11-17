@@ -165,6 +165,7 @@ async def test_request_params_windows_and_parsed_signs(fake_clock: FakeClock) ->
     ]
     trade, funding, transfer, closing = found
     assert trade.transaction_id == "TRADE:592324_BTCUSDT_1:e-1"
+    assert trade.cash_balance == Decimal("9999.67")  # гаманець після запису — для перевірки «журнал наздогнав баланс»
     assert (trade.fee, trade.cash_flow, trade.funding, trade.change, trade.exec_id) == (
         Decimal("0.33"),
         Decimal(0),
@@ -226,6 +227,7 @@ async def test_pages_follow_the_cursor_and_duplicates_collapse(fake_clock: FakeC
         ([_tx(symbol="BTCPERP")], "символ"),
         ([_tx(transactionTime="soon")], "transactionTime"),
         ([_tx(id="")], "id"),
+        ([_tx(cashBalance="")], "cashBalance"),
     ],
 )
 @pytest.mark.asyncio
@@ -239,7 +241,9 @@ async def test_unparseable_entries_fail_the_whole_response(
 
 
 @pytest.mark.asyncio
-async def test_rows_outside_the_range_are_dropped_and_open_end_has_no_end_time(fake_clock: FakeClock) -> None:
+async def test_rows_outside_the_range_are_dropped_and_open_end_still_sends_end_time(fake_clock: FakeClock) -> None:
+    """Лише зі `startTime` журнал Bybit віддає 24 год (документація v5): відкритий кінець — теж з `endTime`
+    («локальне зараз + 5 с»), інакше записи пізніше за 24 год від початку мовчки випали б (рев'ю T3.4)."""
     seen: list[Params] = []
 
     def handler(_path: str, params: Params) -> BybitRawResponse:
@@ -249,7 +253,7 @@ async def test_rows_outside_the_range_are_dropped_and_open_end_has_no_end_time(f
     async with _open(fake_clock, handler) as (adapter, _limiter, _private):
         found = await adapter.fetch_transactions(priority=RequestPriority.RECONCILE, start_ms=START)
     assert [t.ts_ms for t in found] == [FAKE_NOW_MS + 900]
-    assert "endTime" not in seen[0]
+    assert [params["endTime"] for params in seen] == [str(FAKE_NOW_MS + 5_000 - 1)]
 
 
 @pytest.mark.asyncio
@@ -288,6 +292,7 @@ def test_domain_transaction_invariants() -> None:
         "funding": Decimal(0),
         "fee": Decimal("0.1"),
         "change": Decimal("-0.1"),
+        "cash_balance": Decimal("99.9"),
         "exec_id": "e",
         "ts_ms": 1,
     }

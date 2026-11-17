@@ -246,6 +246,11 @@ class ExchangeAdapterContract:
         assert [t.ts_ms for t in journal] == sorted(t.ts_ms for t in journal)
         assert len({t.transaction_id for t in journal}) == len(journal)
         assert all(type(t) is AccountTransaction and t.currency == "USDT" for t in journal)
+        # Відкритий кінець з початком, старшим за 24 год, бачить те саме (без `endTime` Bybit віддав би 24 год).
+        open_ended = await adapter.fetch_transactions(
+            start_ms=end - 7 * 24 * 3_600_000, priority=RequestPriority.RECONCILE
+        )
+        assert {t.transaction_id for t in journal} <= {t.transaction_id for t in open_ended}
 
     @pytest.mark.asyncio
     async def test_set_margin_mode_isolated_is_idempotent(
@@ -305,6 +310,8 @@ class ExchangeAdapterContract:
         assert await adapter.fetch_positions(symbols=[symbol], priority=RequestPriority.RECONCILE) == [], (
             "передумова: позиції за символом немає"
         )
+        # Облік капіталу (T3.4): гаманець до циклу — щоб звірити приріст із сумою `change` журналу.
+        wallet_before = (await adapter.fetch_balance(priority=RequestPriority.RECONCILE)).wallet_balance
         entered = False
         try:
             entered = True  # до виклику: вхід міг виконатися, навіть якщо відповідь втрачено
@@ -355,7 +362,17 @@ class ExchangeAdapterContract:
             trades = {t.exec_id: t for t in journal if t.kind is TransactionKind.TRADE}
             for fill in ours:
                 assert fill.exec_id in trades, f"виконання {fill.exec_id} немає в журналі транзакцій"
-                assert (trades[fill.exec_id].fee, trades[fill.exec_id].symbol) == (fill.fee, symbol)
+                logged = trades[fill.exec_id]
+                assert (logged.fee, logged.symbol) == (fill.fee, symbol)
+                assert logged.change == logged.cash_flow + logged.funding - logged.fee
+            # Облік капіталу (T3.4): гаманець = `cash_balance` останнього запису журналу, коли журнал наздогнав баланс,
+            # і приріст гаманця за цикл = сума `change` записів цього циклу — **точно** (знімок капіталу звіряє саме цю
+            # рівність без допуску; передумова: інших рухів гаманця за цикл немає — funding Bybit о 00/08/16 UTC).
+            wallet = (await adapter.fetch_balance(priority=RequestPriority.RECONCILE)).wallet_balance
+            last_ts = max(t.ts_ms for t in journal)
+            assert wallet in {t.cash_balance for t in journal if t.ts_ms == last_ts}
+            cycle = [t for t in journal if t.exec_id in {f.exec_id for f in ours}]
+            assert wallet - wallet_before == sum((t.change for t in cycle), Decimal(0))
         finally:
             if entered:
                 await _close_own_long_quietly(adapter, contract_market, qty)

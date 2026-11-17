@@ -90,6 +90,12 @@ async def _rows(url: URL, sql: str) -> list[tuple[object, ...]]:
         await engine.dispose()
 
 
+LEDGER_CURSOR_SQL = (
+    "SELECT conname FROM pg_constraint WHERE conname IN"
+    " ('fk_equity_snapshots_ledger_cursor', 'uq_ledger_id_account_id') ORDER BY conname"
+)
+
+
 async def _public_tables(url: URL) -> set[str]:
     rows = await _scalars(url, "SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
     return {str(r) for r in rows} - {"alembic_version"}
@@ -122,6 +128,22 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0007 (T3.4): курсор журналу в знімку капіталу. Відкат прибирає колонку, складений FK і `UNIQUE (id, account_id)`.
+    assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == [
+        "fk_equity_snapshots_ledger_cursor",
+        "uq_ledger_id_account_id",
+    ]
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0006"]
+    assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == []
+    cursor_columns = await _scalars(
+        migrated_db,
+        "SELECT column_name FROM information_schema.columns WHERE (table_name, column_name) IN"
+        " (('equity_snapshots', 'ledger_cursor_id'), ('ledger', 'cash_balance'))",
+    )
+    assert cursor_columns == []
+    assert await _public_tables(migrated_db) == expected
 
     # 0006 (T2.6): позначки недійсних спроб. Відкат прибирає таблицю і ціль 'trial' у перевірці підтвердження.
     await run_alembic(migrated_db, "downgrade", "-1")
@@ -191,7 +213,11 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
 
     await run_alembic(migrated_db, "upgrade", "head")
     assert await _public_tables(migrated_db) == expected
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0006"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0007"]
+    assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == [
+        "fk_equity_snapshots_ledger_cursor",
+        "uq_ledger_id_account_id",
+    ]
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
 

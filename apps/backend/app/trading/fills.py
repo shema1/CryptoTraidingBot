@@ -18,8 +18,10 @@ T3.4).
 `PARTIALLY_FILLED`/`FILLED`, `SUBMISSION_UNKNOWN`/`OPEN`/`PENDING_CANCEL` → `PARTIALLY_FILLED`/`FILLED`,
 `PARTIALLY_FILLED` → `FILLED`. Застарілий fill (ордер уже далі) — без переходу. Fill ордера в `REJECTED` чи
 `CREATED` пишеться (PnL і позиція рахуються лише з fills, T0.4), але це CRITICAL: ордер, який вважали не відправленим,
-виконався. Позицію й рядок `bots` обробник не чіпає (T0.4: інакше — взаємні блокування з ботом); позиції —
-Position Protection Manager і звірка (T4.3, T4.4).
+виконався (`FillResult.contradicts_order_state` — викликач переводить акаунт у звірку). Позицію обробник не чіпає й
+рядок `bots` не оновлює (T0.4); імпорт ордера біржі з `bot_id` лише бере `FOR SHARE` на бота через тригер
+`ctb_bot_children_guard()` (коротко, у межах транзакції fill; взаємне блокування — повтор `40P01`). Позиції — Position
+Protection Manager і звірка (T4.3, T4.4).
 
 `ingest_fill` — окрема транзакція на fill з повтором при взаємному блокуванні (SQLSTATE `40P01`) і гонці імпорту
 ордера біржі (`23505`); `backfill_fills` — дозавантаження через REST. Сума, середня ціна, комісії й PnL — лише з
@@ -47,6 +49,7 @@ from app.exchange.types import ExecType
 from app.exchange.types import Fill as ExchangeFill
 from app.trading.models import Bot, Fill, Order, Position
 from app.trading.order_state import (
+    EXCHANGE_ID_EDGES,
     ExchangeOrderImport,
     FilledQty,
     OrderRef,
@@ -74,12 +77,18 @@ class FillOutcome(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class FillResult:
-    """Результат запису fill. `order_id`/`order_state` — `None` лише для `UNKNOWN_ORDER`."""
+    """Результат запису fill. `order_id`/`order_state` — `None` лише для `UNKNOWN_ORDER`.
+
+    `contradicts_order_state` — fill записано, але він суперечить стану ордера (ордер у `CREATED`/`REJECTED` або сума
+    fills `CANCELED`/`EXPIRED` ордера дорівнює `qty`): позиція могла відкритися поза відомим ботові станом — викликач
+    переводить акаунт у звірку, як і для `FillMismatch`/`UNKNOWN_ORDER` (рев'ю T3.4).
+    """
 
     outcome: FillOutcome
     exec_id: str
     order_id: uuid.UUID | None
     order_state: str | None
+    contradicts_order_state: bool = False
 
 
 class FillMismatch(Exception):
@@ -184,7 +193,7 @@ async def record_fill(session: AsyncSession, *, account_id: uuid.UUID, fill: Exc
             _LOG.debug("fill_duplicate", exec_id=fill.exec_id, order_id=str(order_id), source=source)
             return FillResult(outcome=FillOutcome.DUPLICATE, exec_id=fill.exec_id, order_id=order_id, order_state=state)
         cache = await sync_filled_qty(session, order_id)
-        state = await _advance(session, cache, fill=fill, source=source)
+        state, contradiction = await _advance(session, cache, fill=fill, source=source)
     _LOG.info(
         "fill_recorded",
         exec_id=fill.exec_id,
@@ -198,7 +207,13 @@ async def record_fill(session: AsyncSession, *, account_id: uuid.UUID, fill: Exc
         order_state=state,
         source=source,
     )
-    return FillResult(outcome=FillOutcome.RECORDED, exec_id=fill.exec_id, order_id=order_id, order_state=state)
+    return FillResult(
+        outcome=FillOutcome.RECORDED,
+        exec_id=fill.exec_id,
+        order_id=order_id,
+        order_state=state,
+        contradicts_order_state=contradiction,
+    )
 
 
 async def ingest_fill(
@@ -404,23 +419,42 @@ async def _check_duplicate(
         _mismatch("той самий exec_id з іншим змістом", fill=fill, account_id=account_id, order_id=order_id)
 
 
-async def _advance(session: AsyncSession, cache: FilledQty, *, fill: ExchangeFill, source: str) -> str:
-    """Стан ордера за кешем fills; застарілий fill — без переходу. Повертає стан після запису."""
+async def _advance(session: AsyncSession, cache: FilledQty, *, fill: ExchangeFill, source: str) -> tuple[str, bool]:
+    """Стан ордера за кешем fills; застарілий fill — без переходу. Повертає стан після запису і чи fill суперечить
+    стану ордера (тоді — CRITICAL і звірка у викликача)."""
     ref: OrderRef = cache.ref
     target = "FILLED" if cache.filled_qty >= cache.qty else "PARTIALLY_FILLED"
-    # Id біржі — на першому факті біржі, якщо ще не записаний (`EXCHANGE_ID_EDGES`).
-    exchange_id = None if cache.exchange_order_id is not None else fill.exchange_order_id
     payload = {"exec_id": fill.exec_id, "filled_qty": cache.filled_qty}
+
+    def exchange_id(from_state: str, to_state: str) -> str | None:
+        # Перший факт біржі (`EXCHANGE_ID_EDGES`) вимагає id завжди — навіть якщо його вже записав
+        # `record_exchange_order_id` (рев'ю T3.4): той самий id тригер дозволяє, збіг перевірив `_match_order`.
+        # На інших ребрах — лише якщо ще не записаний.
+        if (from_state, to_state) in EXCHANGE_ID_EDGES or cache.exchange_order_id is None:
+            return fill.exchange_order_id
+        return None
+
     if ref.state == "SUBMITTING":
         ref = await transition_order(
-            session, ref, "OPEN", source=source, reason="fill", payload=payload, exchange_order_id=exchange_id
+            session,
+            ref,
+            "OPEN",
+            source=source,
+            reason="fill",
+            payload=payload,
+            exchange_order_id=exchange_id("SUBMITTING", "OPEN"),
         )
-        exchange_id = None
     if ref.state in ("SUBMISSION_UNKNOWN", "OPEN", "PENDING_CANCEL") or (
         ref.state == "PARTIALLY_FILLED" and target == "FILLED"
     ):
         ref = await transition_order(
-            session, ref, target, source=source, reason="fill", payload=payload, exchange_order_id=exchange_id
+            session,
+            ref,
+            target,
+            source=source,
+            reason="fill",
+            payload=payload,
+            exchange_order_id=exchange_id(ref.state, target),
         )
     elif ref.state in ("CREATED", "REJECTED") or (ref.state in ("CANCELED", "EXPIRED") and target == "FILLED"):
         # Ордер, який вважали не відправленим / не виконаним, виконався: fill записано, рішення — за звіркою.
@@ -433,7 +467,8 @@ async def _advance(session: AsyncSession, cache: FilledQty, *, fill: ExchangeFil
             filled_qty=str(cache.filled_qty),
             qty=str(cache.qty),
         )
-    return ref.state
+        return ref.state, True
+    return ref.state, False
 
 
 def _mismatch(problem: str, *, fill: ExchangeFill, account_id: uuid.UUID, order_id: uuid.UUID) -> None:

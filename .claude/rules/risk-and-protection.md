@@ -16,7 +16,7 @@ paths:
 - `sizing_equity = min(wallet_balance, total_equity)`; для денного ліміту та просадки — `total_equity`. Значення з `fetch_balance` біржі, не з кешу.
 - Якщо після округлення `qty < minOrderQty` або нижче мінімального номіналу — входу немає. **Ніколи не округлювати вгору заради мінімального лота.**
 - Перевірка ліквідаційної відстані `min_liq_distance_sl_multiple` перед відправкою.
-- Поповнення/виведення з `ledger` коригують `peak_equity` та `day_start_equity`.
+- Поповнення/виведення з `ledger` коригують `peak_equity` та `day_start_equity` (`app/risk/equity.py`: `next_anchors` через `adjust_equity_anchors`, курсор `equity_snapshots.ledger_cursor_id`, рішення 0029). `ledger` — лише з журналу біржі (`app/risk/ledger.py`), невідомий тип запису — зупинка знімків, а не пропуск.
 - Значення за замовчуванням (ТЗ §8.2) — консервативні. Не змінюй їх у бік більшого ризику. Послаблення конфігу — нова версія `risk_config` + підтвердження в UI + `audit_log`.
 - `HALTED` автоматично запускає Emergency Stop; вихід лише вручну.
 

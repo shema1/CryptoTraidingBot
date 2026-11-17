@@ -1075,11 +1075,12 @@ class BybitAdapter:
         Мапінг типів — `bybit_codes.transaction_kind` (невідомий — `MalformedResponse`); `TRADE`/`SETTLEMENT` не
         лінійних контрактів — `TRANSFER` (рух USDT поза перпетуалами бота). Ключ — `type:id:tradeId`: у документації
         той самий `id` трапляється в записів різних типів. Дубль ключа — один запис, той самий ключ з іншим змістом —
-        `MalformedResponse`. Межі й `end_ms=None` — як у `fetch_executions`. TODO(verify-bybit): унікальність ключа,
-        `tradeId` = `execId`, `endTime` включний, затримка журналу (T3.7).
+        `MalformedResponse`. `endTime` передається **завжди**: лише зі `startTime` журнал віддає 24 год, а не вікно
+        (документація v5; рев'ю T3.4) — інакше записи пізніше за 24 год від початку мовчки випали б. `end_ms=None` —
+        «локальне зараз + 5 с» (годинник може відставати від біржі). TODO(verify-bybit): унікальність ключа,
+        `endTime` включний, затримка журналу (T3.7). Testnet 2026-11-17: `tradeId` = `execId`.
         """
         start = _require_ms("start_ms", start_ms)
-        open_ended = end_ms is None
         end = now_ms() + _EXECUTION_CLOCK_SLACK_MS if end_ms is None else _require_ms("end_ms", end_ms)
         if end <= start:
             raise ValueError("end_ms має бути більшим за start_ms")
@@ -1091,10 +1092,9 @@ class BybitAdapter:
                 "accountType": "UNIFIED",
                 "currency": SETTLE_COIN,
                 "startTime": str(window_start),
+                "endTime": str(window_end - 1),
                 "limit": str(TRANSACTION_PAGE),
             }
-            if not (open_ended and window_end == end):
-                params["endTime"] = str(window_end - 1)
             rows = await self._paged(
                 path=PATH_TRANSACTION_LOG,
                 params=params,
@@ -2664,6 +2664,7 @@ def _parse_transaction(row: dict[str, object]) -> AccountTransaction:
             funding=_decimal_or_zero(row, "funding"),
             fee=_decimal_or_zero(row, "fee"),
             change=_decimal_or_zero(row, "change"),
+            cash_balance=_decimal(_optional_text(row, "cashBalance"), what="cashBalance"),
             exec_id=(trade_id or None) if kind is TransactionKind.TRADE else None,
             ts_ms=_ms(row.get("transactionTime"), what="transactionTime"),
         )

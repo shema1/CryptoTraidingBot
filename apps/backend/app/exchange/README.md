@@ -74,7 +74,7 @@
 - `AccountTransaction` (T3.4) — запис журналу транзакцій акаунта: `kind` (`TransactionKind`: `TRADE` — виконання з
   комісією й реалізованим PnL, `FUNDING`, `TRANSFER` — потік поза торгівлею контрактами, `FEE_REFUND`), сирий
   `exchange_type`, `cash_flow` / `funding` / `fee` / `change` зі знаками руху гаманця (`fee` «+» — витрата, `funding`
-  «+» — отримано, `change` — повна зміна гаманця), `exec_id` (лише `TRADE`, дорівнює `Fill.exec_id`), `transaction_id`
+  «+» — отримано, `change` — повна зміна гаманця, `cash_balance` — гаманець після запису), `exec_id` (лише `TRADE`, дорівнює `Fill.exec_id`), `transaction_id`
   — ключ дедуплікації. Символ — рівно в `TRADE` і `FUNDING`.
 
 ## Винятки (`errors.py`)
@@ -281,7 +281,7 @@ fill; `Funding` — пропуск (funding — з журналу транзак
 | `fetch_open_orders` | `order/realtime` (`openOnly=0`, `limit=50`) → `ORDER_REALTIME` | символ або `settleCoin`, курсор |
 | `fetch_order_by_client_id` | `order/realtime` → `ORDER_REALTIME`, потім `order/history` → `ORDER_HISTORY` | за `orderLinkId` realtime ігнорує `openOnly` і бачить активні та останні 500 закритих; `None` лише коли обидва відповіли без збігу; два рядки з одним `orderLinkId` — `MalformedResponse`. Кеш закритих очищається після рестарту сервісу Bybit, а history «може запізнюватися», тож `None` одразу після відправки — не доказ (T3.3) |
 | `fetch_executions` | `execution/list` (`limit=100`) → `EXECUTION_LIST` | вікна ≤ 7 діб (`endTime` = кінець вікна − 1), курсор; дубль `execId` — один fill, той самий `execId` з іншим змістом — `MalformedResponse`; за зростанням. `end_ms=None` — межа «локальне зараз + 5 с» (годинник може відставати від біржі), останнє вікно без `endTime` |
-| `fetch_transactions` | `account/transaction-log` (`accountType=UNIFIED`, `currency=USDT`, без `category`, `limit=50`) → `TRANSACTION_LOG` | вікна й межі — як у `fetch_executions`; без `category`, бо перекази й бонуси не `linear`; `TRADE`/`SETTLEMENT` не лінійних контрактів → `TRANSFER` без символу (рух USDT поза перпетуалами бота); ключ `type:id:tradeId` (у документації той самий `id` у записів різних типів); валюта не USDT, невідомий тип, нерозбірне число — `MalformedResponse`; той самий ключ з іншим змістом — `MalformedResponse` |
+| `fetch_transactions` | `account/transaction-log` (`accountType=UNIFIED`, `currency=USDT`, без `category`, `limit=50`) → `TRANSACTION_LOG` | вікна ≤ 7 діб, `endTime` — **завжди** (лише зі `startTime` журнал віддає 24 год; відкритий кінець — «локальне зараз + 5 с»); без `category`, бо перекази й бонуси не `linear`; `TRADE`/`SETTLEMENT` не лінійних контрактів → `TRANSFER` без символу (рух USDT поза перпетуалами бота); ключ `type:id:tradeId` (у документації той самий `id` у записів різних типів); валюта не USDT, невідомий тип, нерозбірне число — `MalformedResponse`; той самий ключ з іншим змістом — `MalformedResponse` |
 | `verify_account_config(symbols)` | `account/info`, `position/list` (пріоритет `RECONCILE`) | `unifiedMarginStatus` 5 або 6 (UTA 2.0), `marginMode = ISOLATED_MARGIN`, `positionIdx = 0` у кожному рядку символу; інакше `AdapterConfigError`; нічого не перемикає |
 
 | Метод запису | Ендпоінт → група, повтор лімітером | Поведінка |
@@ -320,7 +320,10 @@ fill; `Funding` — пропуск (funding — з журналу транзак
 2026-11-17 (T3.4, `-k "round_trip or fetch_transactions"`, 2 пройдено): `account/transaction-log` з
 `accountType=UNIFIED&currency=USDT` без `category` відповідає без `category` у `result`; кожне виконання циклу позиції
 має запис `TRADE` з `tradeId` = `execId` і тією самою комісією; за 7 діб — лише відомі типи, ключі `type:id:tradeId`
-унікальні.
+унікальні. Другий прогін того ж дня (після рев'ю): `change` = `cashFlow + funding − fee` у записах виконань; одразу
+після циклу позиції `walletBalance` = `cashBalance` останнього запису журналу; `endTime` «зараз + 5 с» приймається, а
+відкритий кінець з початком 7 діб тому бачить усі записи явного діапазону. Повний набір (15 пройдено, приватний потік
+— `xfail` до T3.5): приріст `walletBalance` за цикл позиції **точно** дорівнює сумі `change` записів циклу.
 
 ## Публічний потік ліквідацій (`liquidations.py`, T1.10)
 
@@ -410,7 +413,8 @@ fill; `Funding` — пропуск (funding — з журналу транзак
   One-way неттінг: середня ціна, реалізований PnL і комісії в wallet balance.
 - Журнал транзакцій (`fetch_transactions`): кожен fill — `TRADE` (комісія, реалізований PnL, `exec_id` fill);
   `transfer(amount)` — переказ на рахунок (> 0) чи з рахунку (< 0), `settle_funding(symbol, amount)` — funding
-  («+» отримано); обидва змінюють гаманець. Сума `change` журналу = зміна гаманця.
+  («+» отримано); обидва змінюють гаманець. Сума `change` журналу = зміна гаманця, `cash_balance` — гаманець після
+  запису. `hold_journal()` / `release_journal()` — журнал відстає від балансу (записи видно лише після release).
 - Нативні SL/TP вхідного ордера переходять на позицію; спрацювання SL/TP закриває позицію біржовим ордером
   (`client_order_id=None`, `StopOrderType`), обидва одразу — SL.
 - Збої: `fail_next(method, Fault.timeout(applied=True), times=n)` тощо — `applied=True` означає «виконано, але

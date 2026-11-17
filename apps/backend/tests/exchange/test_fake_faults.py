@@ -719,6 +719,12 @@ async def test_transaction_journal_mirrors_wallet_moves(fake: FakeExchangeAdapte
     )
     end_wallet = (await fake.fetch_balance(priority=RequestPriority.RECONCILE)).wallet_balance
     assert end_wallet - start_wallet == sum((t.change for t in journal), D(0))
+    # `cash_balance` — гаманець після кожного запису: накопичена сума `change`, останній — поточний гаманець.
+    running = start_wallet
+    for t in journal:
+        running += t.change
+        assert t.cash_balance == running
+    assert journal[-1].cash_balance == end_wallet
     assert len({t.transaction_id for t in journal}) == len(journal)
     assert [
         t.transaction_id
@@ -726,6 +732,20 @@ async def test_transaction_journal_mirrors_wallet_moves(fake: FakeExchangeAdapte
             start_ms=deposit.ts_ms, end_ms=funding.ts_ms + 1, priority=RequestPriority.RECONCILE
         )
     ] == [deposit.transaction_id, funding.transaction_id]
+
+
+@pytest.mark.asyncio
+async def test_held_journal_lags_the_balance_until_released(fake: FakeExchangeAdapter, fake_clock: FakeClock) -> None:
+    """Журнал біржі відстає від балансу: гаманець уже з депозитом, а запису в журналі ще немає (T3.4, рев'ю)."""
+    fake.hold_journal()
+    deposit = fake.transfer(D("500"))
+    balance = await fake.fetch_balance(priority=RequestPriority.RECONCILE)
+    assert balance.wallet_balance == D("10500")
+    assert await fake.fetch_transactions(start_ms=0, priority=RequestPriority.RECONCILE) == []
+    fake_clock.advance(5_000)
+    fake.release_journal()
+    assert await fake.fetch_transactions(start_ms=0, priority=RequestPriority.RECONCILE) == [deposit]
+    assert deposit.ts_ms == FAKE_NOW_MS  # запис з'явився пізніше, але зі своїм часом
 
 
 def test_transfer_and_funding_validate_their_input(fake: FakeExchangeAdapter) -> None:

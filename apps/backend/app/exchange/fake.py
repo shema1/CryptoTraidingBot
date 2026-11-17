@@ -24,6 +24,7 @@
 - `liq_price` позицій — `None` (біржа не розраховується);
 - журнал транзакцій (`fetch_transactions`): кожен fill дає `TRADE` (комісія і реалізований PnL), тестові дії
   `transfer()` (переказ на рахунок / з рахунку) і `settle_funding()` змінюють гаманець і пишуть `TRANSFER` / `FUNDING`;
+  `hold_journal()` / `release_journal()` — журнал відстає від балансу (записи видно лише після release);
 - свічки — лише закриті за часом біржі (`now_ms() + server_time_offset_ms`);
 - напрям руху SL не перевіряється (як і в реальному адаптері — це робота Position Protection Manager, T4.3);
   повтор тих самих SL/TP — успіх.
@@ -355,6 +356,9 @@ class FakeExchangeAdapter:
         self._positions: dict[str, _PositionState] = {}
         self._fills: list[Fill] = []
         self._transactions: list[AccountTransaction] = []
+        # Затримка журналу: записи під `hold_journal()` не видно в `fetch_transactions` до `release_journal()`.
+        self._journal_held = False
+        self._hidden_transactions: set[str] = set()
         self._order_seq = 0
         self._exec_seq = 0
         self._transaction_seq = 0
@@ -499,6 +503,15 @@ class FakeExchangeAdapter:
         )
         self._emit(BalanceUpdate(balance=self._balance_snapshot()))
         return transaction
+
+    def hold_journal(self) -> None:
+        """Журнал біржі відстає від балансу (T3.4): нових записів не видно в `fetch_transactions`, гаманець змінено."""
+        self._journal_held = True
+
+    def release_journal(self) -> None:
+        """Журнал наздогнав баланс: приховані записи стають видимими (з їхнім первинним `ts_ms`)."""
+        self._journal_held = False
+        self._hidden_transactions.clear()
 
     def settle_funding(self, symbol: str, amount: Decimal) -> AccountTransaction:
         """Розрахунок funding за символом: `amount > 0` — отримано, `< 0` — сплачено (у журналі — `FUNDING`)."""
@@ -806,7 +819,9 @@ class FakeExchangeAdapter:
             found = [
                 item
                 for item in self._transactions
-                if item.ts_ms >= start_ms and (end_ms is None or item.ts_ms < end_ms)
+                if item.ts_ms >= start_ms
+                and (end_ms is None or item.ts_ms < end_ms)
+                and item.transaction_id not in self._hidden_transactions
             ]
             return sorted(found, key=lambda item: (item.ts_ms, item.transaction_id))
 
@@ -1119,10 +1134,13 @@ class FakeExchangeAdapter:
             funding=funding,
             fee=fee,
             change=change,
+            cash_balance=self._wallet,
             exec_id=exec_id,
             ts_ms=self._exchange_now() if ts_ms is None else ts_ms,
         )
         self._transactions.append(transaction)
+        if self._journal_held:
+            self._hidden_transactions.add(transaction.transaction_id)
         return transaction
 
     def _apply_to_position(self, order: _OrderState, qty: Decimal, price: Decimal, ts: int) -> Decimal:

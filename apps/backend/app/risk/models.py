@@ -196,13 +196,24 @@ class SystemState(Base):
 
 
 class EquitySnapshot(Base):
-    """Знімок капіталу акаунта з біржі (ТЗ §15): раз на хвилину і після кожного fill. Значення в USDT."""
+    """Знімок капіталу акаунта з біржі (ТЗ §15): раз на хвилину і після кожного fill. Значення в USDT.
+
+    `ledger_cursor_id` — останній рядок `ledger` (будь-якого виду), врахований у знімку (T3.4, `app/risk/equity.py`):
+    наступний знімок пишеться, лише коли приріст гаманця = сума рядків з більшим id, і застосовує депозити/виведення
+    серед них — кожен рівно раз, хоч би коли й у якому порядку журнал їх віддав. `NULL` — журнал був порожній.
+    """
 
     __tablename__ = "equity_snapshots"
     __table_args__ = (
         CheckConstraint("peak_equity >= equity", name="peak_ge_equity"),
         CheckConstraint("peak_equity >= 0 AND day_start_equity >= 0", name="base_non_negative"),
         UniqueConstraint("account_id", "ts_ms"),
+        # Курсор — запис журналу того самого акаунта.
+        ForeignKeyConstraint(
+            ["ledger_cursor_id", "account_id"],
+            ["ledger.id", "ledger.account_id"],
+            name="fk_equity_snapshots_ledger_cursor",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
@@ -213,10 +224,15 @@ class EquitySnapshot(Base):
     unrealized_pnl: Mapped[Money]
     peak_equity: Mapped[Money]
     day_start_equity: Mapped[Money]
+    ledger_cursor_id: Mapped[int | None]
 
 
 class LedgerEntry(Base):
-    """Транзакція біржі (ТЗ §15), append-only. `amount` зі знаком: «+» — надходження на рахунок, «−» — списання."""
+    """Транзакція біржі (ТЗ §15), append-only. `amount` зі знаком: «+» — надходження на рахунок, «−» — списання.
+
+    `cash_balance` — гаманець одразу після запису журналу біржі (T3.4): знімок капіталу пишеться, лише коли гаманець
+    біржі дорівнює `cash_balance` останнього запису (журнал наздогнав баланс, `app/risk/equity.py`).
+    """
 
     __tablename__ = "ledger"
     __table_args__ = (
@@ -226,6 +242,8 @@ class LedgerEntry(Base):
         CheckConstraint("kind <> 'WITHDRAWAL' OR amount < 0", name="withdrawal_negative"),
         CheckConstraint(f"symbol IS NULL OR symbol ~ '{SYMBOL_RE}'", name="symbol_format"),
         UniqueConstraint("account_id", "event_id", "kind"),
+        # Ціль складеного FK курсора `equity_snapshots`: запис того самого акаунта.
+        UniqueConstraint("id", "account_id"),
         Index("ix_ledger_account_id_ts_ms", "account_id", "ts_ms"),
     )
 
@@ -236,6 +254,7 @@ class LedgerEntry(Base):
     symbol: Mapped[str | None] = mapped_column(Text)
     amount: Mapped[Decimal]
     currency: Mapped[str] = mapped_column(Text)
+    cash_balance: Mapped[Decimal | None]
     details: Mapped[dict[str, Any] | None]
     ts_ms: Mapped[TimeMs]
     created_at_ms: Mapped[CreatedMs]

@@ -4,7 +4,7 @@
 
 `costs.py`, `sizing.py` (`calc_position_size()`), `limits.py` (чисті функції лімітів) — спільні з бектестом; `RiskGate` з veto-правом на будь-який ордер, що збільшує експозицію; статуси Risk Engine окремо для кожного акаунта.
 
-Чисті функції `costs.py`, `sizing.py` і `limits.py` уже є (T2.2). `RiskGate`, запис у `risk_events` і статуси рахунку — T4.1, T4.2.
+Чисті функції `costs.py`, `sizing.py` і `limits.py` уже є (T2.2). Облік капіталу акаунта — журнал біржі в `ledger` (`ledger.py`) і знімки `equity_snapshots` з корекцією піку й початку дня на депозити/виведення (`equity.py`) — T3.4. `RiskGate`, запис у `risk_events` і статуси рахунку — T4.1, T4.2.
 
 > Заплановано: T4.1, T4.2.
 
@@ -12,6 +12,7 @@
 
 - ТЗ §5.2.2 — модель витрат
 - ТЗ §8 — Risk Engine
+- ТЗ §15 — облік капіталу (`equity_snapshots`, `ledger`)
 
 ## Публічний інтерфейс
 
@@ -22,6 +23,8 @@
 | `CostModel`, `PriceExecution`, `FundingEvent`, `funding_payment`, `funding_over_hold`, `entry_is_stale` | `costs.py` | комісії, slippage, funding, вік сигналу |
 | `calc_position_size`, `assess_entry`, `PositionSize`, `EntryDecision`, `sizing_equity`, `isolated_liq_price` | `sizing.py` | розмір входу і оцінка ліквідації |
 | `RiskLimits`, `check_entry_limits`, `check_time_stop`, `next_peak_equity`, `adjust_equity_anchors`, `apply_cashflows` | `limits.py` | ліміти, пік і корекція якорів капіталу |
+| `ledger_rows`, `record_transactions`, `sync_ledger`, `ledger_start_ms`, `account_lock`, `LedgerRow`, `LedgerSyncResult`, `LedgerMismatch`, `LEDGER_OVERLAP_MS`, `CASHFLOW_KINDS` | `ledger.py` | журнал транзакцій біржі (`fetch_transactions`, пріоритет `RECONCILE`) → `ledger` (T3.4). Мапінг: `TRADE` і `FUNDING` → кожен ненульовий компонент — `FEE` (−комісія), `REALIZED_PNL`, `FUNDING` (сума ≠ `change` запису — `LedgerMismatch`, CRITICAL `ledger_change_mismatch`); `TRANSFER` → `DEPOSIT`/`WITHDRAWAL` за знаком `change`; `FEE_REFUND` → `FEE`; нульова сума — без рядка; `event_id` — `transaction_id` адаптера, `cash_balance` — гаманець після запису. Запис — під `account_lock` (той самий advisory-ключ, що в знімка). Дедуплікація — `ON CONFLICT DO NOTHING` за `(account_id, event_id, kind)`; той самий ключ з іншим змістом — `LedgerMismatch` (CRITICAL `ledger_mismatch`). Дозавантаження — від найбільшого `ts_ms` акаунта (порожній — від останнього знімка або «зараз») мінус `LEDGER_OVERLAP_MS` = 1 год (журнал біржі може запізнюватися); мережа — поза транзакцією, запис — однією транзакцією |
+| `next_anchors`, `PreviousSnapshot`, `record_equity_snapshot`, `SnapshotResult`, `SnapshotOutcome`, `EquityRecorder`, `utc_day_start_ms`, `EQUITY_SNAPSHOT_INTERVAL_MS`, `EQUITY_STALL_ESCALATION_MS`, `JOURNAL_RETRY_MS`, `JOURNAL_FAST_RETRIES` | `equity.py` | знімки капіталу (ТЗ §15, T3.4) — див. «Облік капіталу» нижче |
 | `RiskReason` | `reasons.py` | коди відмови; запис у журнал — T4.1 |
 | `RiskConfig`, `RiskEvent`, `SystemState`, `EmergencyRun`, `EmergencyStep`, `EquitySnapshot`, `LedgerEntry` | `models.py` | таблиці ризику, Emergency Stop і обліку капіталу |
 | `RISK_STATUSES`, `EMERGENCY_TRIGGERS`, `EMERGENCY_RUN_STATUSES`, `LEDGER_KINDS` | `models.py` | набори значень |
@@ -74,6 +77,46 @@ Funding за утримання (`funding_over_hold`) — події з `opened_
 
 Зіпсовані входи (від'ємний капітал, капітал до потоку ≤ 0, початок дня ≤ 0, `now` раніше за відкриття, позицій бота більше, ніж акаунта) — `ValueError`. T4.1 і T4.2 трактують виняток як fail-closed: нового входу немає.
 
+## Облік капіталу (`ledger.py`, `equity.py`, T3.4)
+
+ТЗ §15: знімок «раз на хвилину та після кожного fill; equity береться з біржі»; «поповнення та виведення з `ledger`
+коригують `peak_equity` і `day_start_equity`». `EquityRecorder(sessions, adapter, account_id=...)` на кожен знімок:
+`sync_ledger` → `fetch_balance` (`RECONCILE`) → `record_equity_snapshot`; `run()` — цикл з інтервалом
+`EQUITY_SNAPSHOT_INTERVAL_MS` = 60 000 мс, `request()` — позачерговий знімок після fill (кілька запитів — один знімок).
+Збій будь-якого кроку — CRITICAL `equity_snapshot_failed`, знімок пропущено, цикл триває; застарілий знімок блокує
+лише нові входи (T4.1), захист і закриття — ні.
+
+**Знімок — лише коли журнал узгоджений з балансом** (рев'ю T3.4). Курсор знімка `ledger_cursor_id` — останній рядок
+`ledger` будь-якого виду, врахований у знімку. Наступний знімок пишеться, лише коли приріст гаманця біржі
+(`wallet_balance`) з попереднього знімка дорівнює сумі нових рядків журналу (id > курсора) — незалежно від `ts_ms` і
+порядку, в якому біржа віддала записи (запис не по порядку, кілька записів в одну мс, funding з меншим
+`transactionTime` після виконання). Перший знімок акаунта — гаманець = `cash_balance` останнього запису журналу
+(порожній журнал — без перевірки). Інакше `JOURNAL_BEHIND`: знімок не пишеться, лог `equity_journal_behind`, повтор
+через `JOURNAL_RETRY_MS` = 5 000 мс (запис `TRADE` з'являється за секунди після fill), після `JOURNAL_FAST_RETRIES` = 6
+поспіль — повний інтервал; без знімка довше `EQUITY_STALL_ESCALATION_MS` = 300 000 мс від старту чи останнього знімка —
+CRITICAL `equity_snapshots_stalled`, не частіше ніж раз на цей проміжок. Без
+цієї перевірки депозит, який баланс уже показує, а журнал ще ні, спершу був би «прибутком» (пік із депозитом), а
+потім масштабував би пік ще раз — хибна просадка 50% і `HALTED`; виведення — хибний збиток. Testnet 2026-11-17: одразу
+після циклу позиції гаманець = `cashBalance` останнього запису, а приріст гаманця за цикл точно дорівнює сумі
+`change` записів циклу.
+
+`next_anchors` (чиста, контекст `fixed_context`):
+- перший знімок акаунта — пік і початок дня = equity; його курсор — останній рядок журналу (усе до нього вже в equity);
+- потоки — рядки `DEPOSIT`/`WITHDRAWAL` серед нових (id > курсора попереднього знімка) — одним чистим
+  потоком через `adjust_equity_anchors`, у двох порядках: «PnL до потоку» (`equity_after = equity`) і «потік до PnL»
+  (`equity_after = попередній equity + потік`); береться **вищий** пік і **вищий** початок дня (жоден порядок не
+  занижує просадку чи денний збиток: 1000 → виведення 500 → збиток 50 → 450 дає просадку 10%, а не 5%). Варіант з
+  від'ємним капіталом відкидається, з нульовим — якір скидається на equity. Ціна — пік може бути трохи завищеним
+  (депозит, після якого стався збиток, рахується так, ніби збиток був до депозиту; 1000 + 1000, потім −100 — просадка
+  10% замість 5%): безпечний бік, але довгий інтервал між знімками її збільшує;
+- пік — не нижчий за equity; початок дня 0 — equity;
+- нова доба UTC — початок дня = більше з equity першого знімка доби і попереднього знімка, зсунутого на потоки
+  (капітал на 00:00 між ними невідомий; збиток за час простою рахується денним — fail-closed для входів).
+
+Курсор, а не час потоку: потік застосовується рівно один раз. `record_equity_snapshot` і `record_transactions` — під
+одним `pg_advisory_xact_lock` акаунта (`account_lock`); знімок не пізніший за останній — `STALE` без запису; баланс
+не в USDT — `ValueError`. Рішення `docs/decisions/0029-ledger-and-equity-snapshots.md`.
+
 ## Значення за замовчуванням
 
 Частки — часткою від 1 (`0.005` = 0,5%), плече — множником. З ТЗ §8.2 і `cost_model` §5.4, у бік більшого ризику не зрушені:
@@ -121,12 +164,14 @@ Funding за утримання (`funding_over_hold`) — події з `opened_
 - `emergency_steps` — `UNIQUE (run_id, step_no, attempt)`, `status` `STARTED`/`SUCCEEDED`/`FAILED`,
   `finished_at_ms` заданий ⇔ не `STARTED`.
 - `equity_snapshots` — `UNIQUE (account_id, ts_ms)`; `equity`, `wallet_balance`, `unrealized_pnl`, `peak_equity`
-  (≥ `equity`), `day_start_equity` (USDT, з біржі).
+  (≥ `equity`), `day_start_equity` (USDT, з біржі); `ledger_cursor_id` (міграція 0007) — останній врахований рядок
+  журналу, складений FK `(ledger_cursor_id, account_id) → ledger (id, account_id)` (лише свій акаунт).
 - `ledger` — **append-only**; `UNIQUE (account_id, event_id, kind)`, `kind` `FEE`/`FUNDING`/`REALIZED_PNL`/
   `DEPOSIT`/`WITHDRAWAL`, `amount` зі знаком (`DEPOSIT > 0`, `WITHDRAWAL < 0`), `currency`, `symbol` (канонічний
-  або NULL), `ts_ms`.
+  або NULL), `ts_ms`; `cash_balance` — гаманець після запису журналу (0007, перевірка «журнал наздогнав баланс»);
+  `UNIQUE (id, account_id)` — ціль курсора знімка (0007).
 
-Схема створюється міграцією `migrations/versions/0001_initial_schema.py`; обмеження й тригери перевіряють `tests/db/test_constraints.py`, `tests/db/test_guards.py` і `tests/db/test_migrations.py`.
+Схема створюється міграціями `migrations/versions/0001_initial_schema.py` і `0007_equity_ledger_cursor.py`; обмеження й тригери перевіряють `tests/db/test_constraints.py`, `tests/db/test_guards.py` і `tests/db/test_migrations.py`.
 
 
 ## Стан реалізації
@@ -135,5 +180,6 @@ Funding за утримання (`funding_over_hold`) — події з `opened_
 | --- | --- | --- |
 | T0.4 | `[x]` | таблиці ризику, Emergency Stop, `equity_snapshots`, `ledger` |
 | T2.2 | `[x]` | модель витрат, `calc_position_size()`, чисті ліміти |
+| T3.4 | `[x]` | `ledger` з журналу біржі, `equity_snapshots` з корекцією піку й початку дня (`EquityRecorder`) |
 | T4.1 | `[ ]` | `RiskGate` і pre-trade перевірки |
 | T4.2 | `[ ]` | Ліміти рахунку та статуси Risk Engine |

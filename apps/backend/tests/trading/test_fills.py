@@ -42,6 +42,7 @@ from app.trading.order_state import (
     OrderRef,
     begin_submission,
     create_order,
+    record_exchange_order_id,
     transition_order,
 )
 from app.trading.pnl import fills_pnl
@@ -252,6 +253,7 @@ async def test_late_fill_of_a_canceled_partial_keeps_the_terminal_state(world: W
         result = await ingest_fill(world.sessions, account_id=world.account, fill=_fill(ref), source="REST")
     row = await _row(world, ref.id)
     assert (result.outcome, row.state, row.filled_qty) == (FillOutcome.RECORDED, "CANCELED", D("0.010"))
+    assert result.contradicts_order_state is False
     assert not any(log["log_level"] == "critical" for log in logs)
 
 
@@ -270,6 +272,31 @@ async def test_fill_of_a_rejected_order_is_recorded_and_critical(world: World) -
         D("0.010"),
     )
     assert [log["order_state"] for log in logs if log["event"] == "fill_contradicts_order_state"] == ["REJECTED"]
+    assert result.contradicts_order_state is True
+
+
+async def test_fill_after_seen_on_exchange_resolves_submission_unknown(world: World) -> None:
+    """Рев'ю T3.4 (блокер): розв'язання вже записало id біржі (`record_exchange_order_id`), ордер лишився в
+    `SUBMISSION_UNKNOWN` (статус невідомий / ескалація / гонка з WS). Fill цього ордера записується і переводить його
+    в `FILLED` — раніше перехід падав на «exchange_order_id обов'язковий», і fill губився."""
+    ref = await _order(world, path=("SUBMISSION_UNKNOWN",))
+    async with world.sessions() as session:
+        ref = await record_exchange_order_id(session, ref, f"ex-{ref.id.hex}")
+        await session.commit()
+    result = await ingest_fill(world.sessions, account_id=world.account, fill=_fill(ref), source="WS")
+    row = await _row(world, ref.id)
+    assert (result.outcome, result.contradicts_order_state) == (FillOutcome.RECORDED, False)
+    assert (row.state, row.filled_qty, row.exchange_order_id) == ("FILLED", D("0.010"), f"ex-{ref.id.hex}")
+    assert (await _events(world, ref.id))[-1] == ("FILLED", "WS")
+
+
+async def test_fill_that_completes_a_canceled_order_is_a_contradiction(world: World) -> None:
+    """Біржа сказала «скасовано», а fills дають повну кількість: стан не змінюється, але це CRITICAL і звірка."""
+    ref = await _order(world, path=("OPEN", "CANCELED"))
+    with capture_logs() as logs:
+        result = await ingest_fill(world.sessions, account_id=world.account, fill=_fill(ref), source="REST")
+    assert (result.order_state, result.contradicts_order_state) == ("CANCELED", True)
+    assert [log["order_state"] for log in logs if log["event"] == "fill_contradicts_order_state"] == ["CANCELED"]
 
 
 async def test_fills_beyond_order_qty_are_refused_and_nothing_is_written(world: World) -> None:
@@ -434,6 +461,43 @@ class _FlakySessions:
             session.execute = execute  # type: ignore[method-assign]
             _ = original
         return session
+
+
+async def test_concurrent_import_of_one_exchange_order_retries_on_unique_violation(world: World) -> None:
+    """Два fills нового ордера біржі (без `clientOrderId`) одночасно з WS і REST: обидва не бачать ордера, обидва
+    імпортують; другий чекає на унікальному індексі `(account_id, exchange_order_id)`, після коміту першого отримує
+    23505, повторює транзакцію і пише свій fill у вже імпортований ордер — один ордер, два fills, кеш — сума."""
+    sl_order = f"ex-sl-{uuid.uuid4().hex}"
+    first_fill = _fill(None, exchange_order_id=sl_order, side=Side.SELL, qty=D("0.006"))
+    second_fill = _fill(None, exchange_order_id=sl_order, side=Side.SELL, qty=D("0.004"), ts_ms=FAKE_NOW_MS + 1)
+    async with world.sessions() as first, world.engine.connect() as observer:
+        await record_fill(first, account_id=world.account, fill=first_fill, source="WS")
+        task = asyncio.create_task(
+            ingest_fill(world.sessions, account_id=world.account, fill=second_fill, source="REST")
+        )
+        for _ in range(2_000):
+            await observer.execute(text("SELECT pg_stat_clear_snapshot()"))
+            waiting = await observer.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
+                    " AND datname = current_database() AND pid <> pg_backend_pid()"
+                )
+            )
+            if waiting:
+                break
+        else:
+            pytest.fail("друга транзакція так і не стала чекати на унікальному індексі")
+        with capture_logs() as logs:
+            await first.commit()
+            result = await task
+    assert result.outcome is FillOutcome.RECORDED
+    assert [log["sqlstate"] for log in logs if log["event"] == "fill_ingest_retry"] == ["23505"]
+    async with world.engine.connect() as conn:
+        orders = (
+            await conn.execute(select(Order.id, Order.qty, Order.filled_qty).where(Order.exchange_order_id == sl_order))
+        ).all()
+    assert [(row.qty, row.filled_qty) for row in orders] == [(D("0.010"), D("0.010"))]
+    assert await _fill_count(world, order_id=orders[0].id) == 2
 
 
 async def test_deadlock_is_retried_then_succeeds(world: World) -> None:

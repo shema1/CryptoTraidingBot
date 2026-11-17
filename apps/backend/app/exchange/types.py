@@ -357,7 +357,9 @@ class AccountTransaction(_Model):
 
     - `cash_flow` — реалізований PnL (`TRADE`) або сума переказу, без комісії й funding;
     - `funding` — «+» отримано, «−» сплачено; `fee` — «+» витрата, «−» rebate;
-    - `change` — повна зміна гаманця записом (біржа: `cash_flow + funding − fee`; адаптер не перераховує).
+    - `change` — повна зміна гаманця записом (біржа: `cash_flow + funding − fee`; адаптер не перераховує);
+    - `cash_balance` — гаманець (wallet balance) одразу після запису: за ним облік капіталу перевіряє, що журнал
+      наздогнав баланс (`app/risk/equity.py`).
 
     `transaction_id` — стабільний ключ дедуплікації, який складає адаптер (у Bybit `id` сам по собі не унікальний:
     документація показує той самий `id` у записів різних типів). `exchange_type` — сирий тип біржі для аудиту.
@@ -373,6 +375,7 @@ class AccountTransaction(_Model):
     funding: Decimal
     fee: Decimal
     change: Decimal
+    cash_balance: Decimal
     exec_id: NonEmptyStr | None
     ts_ms: TimestampMs
 
