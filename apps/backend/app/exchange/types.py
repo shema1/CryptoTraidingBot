@@ -132,7 +132,8 @@ class StopOrderType(StrEnum):
 
 
 class ExecType(StrEnum):
-    """Тип виконання. Funding — не виконання ордера: він іде в `ledger` (T3.4), а не в `fills`."""
+    """Тип виконання. Funding — не виконання ордера: він приходить з журналу транзакцій (`fetch_transactions`) і йде
+    в `ledger` (T3.4), а не в `fills`."""
 
     TRADE = "TRADE"
     ADL_TRADE = "ADL_TRADE"
@@ -332,6 +333,57 @@ class Fill(_Model):
     is_maker: bool
     exec_type: ExecType
     ts_ms: TimestampMs
+
+
+class TransactionKind(StrEnum):
+    """Вид запису журналу транзакцій акаунта (ТЗ §15, таблиця `ledger`; T3.4). Мапінг типів біржі — в адаптері.
+
+    - `TRADE` — виконання лінійного контракту (звичайне, ліквідація, ADL): комісія `fee` і реалізований PnL
+      `cash_flow`; `exec_id` — id виконання, як `Fill.exec_id`;
+    - `FUNDING` — розрахунок funding за позицією (`funding`: «+» отримано, «−» сплачено);
+    - `TRANSFER` — потік, зовнішній для торгівлі контрактами: переказ на рахунок чи з нього, бонус, airdrop, операції
+      не з лінійними контрактами. Сума — `change`; для обліку капіталу це депозит (> 0) або виведення (< 0);
+    - `FEE_REFUND` — повернення комісії біржею (`change`).
+    """
+
+    TRADE = "TRADE"
+    FUNDING = "FUNDING"
+    TRANSFER = "TRANSFER"
+    FEE_REFUND = "FEE_REFUND"
+
+
+class AccountTransaction(_Model):
+    """Запис журналу транзакцій акаунта у валюті розрахунку (USDT). Знаки — як рух гаманця:
+
+    - `cash_flow` — реалізований PnL (`TRADE`) або сума переказу, без комісії й funding;
+    - `funding` — «+» отримано, «−» сплачено; `fee` — «+» витрата, «−» rebate;
+    - `change` — повна зміна гаманця записом (біржа: `cash_flow + funding − fee`; адаптер не перераховує).
+
+    `transaction_id` — стабільний ключ дедуплікації, який складає адаптер (у Bybit `id` сам по собі не унікальний:
+    документація показує той самий `id` у записів різних типів). `exchange_type` — сирий тип біржі для аудиту.
+    `TRADE` і `FUNDING` завжди мають символ, решта — ні.
+    """
+
+    transaction_id: NonEmptyStr
+    kind: TransactionKind
+    exchange_type: NonEmptyStr
+    symbol: Symbol | None
+    currency: NonEmptyStr
+    cash_flow: Decimal
+    funding: Decimal
+    fee: Decimal
+    change: Decimal
+    exec_id: NonEmptyStr | None
+    ts_ms: TimestampMs
+
+    @model_validator(mode="after")
+    def _consistent(self) -> AccountTransaction:
+        with_symbol = self.kind in (TransactionKind.TRADE, TransactionKind.FUNDING)
+        if with_symbol != (self.symbol is not None):
+            raise ValueError("символ має бути рівно в TRADE і FUNDING")
+        if self.exec_id is not None and self.kind is not TransactionKind.TRADE:
+            raise ValueError("exec_id — лише в TRADE")
+        return self
 
 
 class Position(_Model):

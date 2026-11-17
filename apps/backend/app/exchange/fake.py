@@ -22,6 +22,8 @@
 - TP/SL позиції зберігаються як поля позиції й **не** показуються окремими ордерами в `fetch_open_orders`
   (TODO(verify-bybit): чи показує їх Bybit умовними ордерами, T3.7);
 - `liq_price` позицій — `None` (біржа не розраховується);
+- журнал транзакцій (`fetch_transactions`): кожен fill дає `TRADE` (комісія і реалізований PnL), тестові дії
+  `transfer()` (переказ на рахунок / з рахунку) і `settle_funding()` змінюють гаманець і пишуть `TRANSFER` / `FUNDING`;
 - свічки — лише закриті за часом біржі (`now_ms() + server_time_offset_ms`);
 - напрям руху SL не перевіряється (як і в реальному адаптері — це робота Position Protection Manager, T4.3);
   повтор тих самих SL/TP — успіх.
@@ -68,6 +70,7 @@ from app.exchange.errors import (
 )
 from app.exchange.rate_limit import FIXED_METHOD_PRIORITY, RequestPriority
 from app.exchange.types import (
+    AccountTransaction,
     Balance,
     BalanceUpdate,
     Candle,
@@ -93,6 +96,7 @@ from app.exchange.types import (
     StreamConnected,
     Timeframe,
     TimeInForce,
+    TransactionKind,
     TriggerBy,
 )
 
@@ -111,6 +115,7 @@ FakeMethod = Literal[
     "set_margin_mode",
     "fetch_balance",
     "fetch_executions",
+    "fetch_transactions",
     "subscribe_private_stream",
 ]
 _FAKE_METHODS: frozenset[str] = frozenset(get_args(FakeMethod))
@@ -349,8 +354,10 @@ class FakeExchangeAdapter:
         self._by_client_id: dict[str, str] = {}
         self._positions: dict[str, _PositionState] = {}
         self._fills: list[Fill] = []
+        self._transactions: list[AccountTransaction] = []
         self._order_seq = 0
         self._exec_seq = 0
+        self._transaction_seq = 0
 
         self._faults: dict[str, deque[Fault]] = {}
         self._fill_plan: tuple[Decimal, ...] | None = None
@@ -476,6 +483,35 @@ class FakeExchangeAdapter:
         return [queue.qsize() for queue in self._subscribers]
 
     # ------------------------------------------------------------------ дії поза ботом (вручну, інший комп'ютер)
+    def transfer(self, amount: Decimal) -> AccountTransaction:
+        """Переказ на рахунок (`amount > 0`) чи з рахунку (`< 0`): гаманець змінюється, у журналі — `TRANSFER`."""
+        if type(amount) is not Decimal or not amount.is_finite() or amount == 0:
+            raise ValueError("amount має бути ненульовий скінченний Decimal")
+        if self._wallet + amount < 0:
+            raise ValueError("виведення більше за гаманець")
+        self._wallet += amount
+        transaction = self._record_transaction(
+            kind=TransactionKind.TRANSFER,
+            exchange_type="TRANSFER_IN" if amount > 0 else "TRANSFER_OUT",
+            symbol=None,
+            cash_flow=amount,
+            change=amount,
+        )
+        self._emit(BalanceUpdate(balance=self._balance_snapshot()))
+        return transaction
+
+    def settle_funding(self, symbol: str, amount: Decimal) -> AccountTransaction:
+        """Розрахунок funding за символом: `amount > 0` — отримано, `< 0` — сплачено (у журналі — `FUNDING`)."""
+        self._known_symbol(symbol)
+        if type(amount) is not Decimal or not amount.is_finite():
+            raise ValueError("amount має бути скінченний Decimal")
+        self._wallet += amount
+        transaction = self._record_transaction(
+            kind=TransactionKind.FUNDING, exchange_type="SETTLEMENT", symbol=symbol, funding=amount, change=amount
+        )
+        self._emit(BalanceUpdate(balance=self._balance_snapshot()))
+        return transaction
+
     def place_external_order(
         self,
         *,
@@ -761,6 +797,21 @@ class FakeExchangeAdapter:
             priority=priority,
         )
 
+    async def fetch_transactions(
+        self, *, priority: RequestPriority, start_ms: int, end_ms: int | None = None
+    ) -> list[AccountTransaction]:
+        _check_range(start_ms, end_ms)
+
+        def action() -> list[AccountTransaction]:
+            found = [
+                item
+                for item in self._transactions
+                if item.ts_ms >= start_ms and (end_ms is None or item.ts_ms < end_ms)
+            ]
+            return sorted(found, key=lambda item: (item.ts_ms, item.transaction_id))
+
+        return self._run("fetch_transactions", {"start_ms": start_ms, "end_ms": end_ms}, action, priority=priority)
+
     async def subscribe_private_stream(self) -> AsyncGenerator[PrivateStreamEvent, None]:
         connected_at_ms = self._run("subscribe_private_stream", {}, self._exchange_now, priority=None)
         queue: asyncio.Queue[PrivateStreamEvent | _Disconnect] = asyncio.Queue()
@@ -1028,11 +1079,51 @@ class FakeExchangeAdapter:
         order.updated_at_ms = ts
         realized = self._apply_to_position(order, qty, price, ts)
         self._wallet += realized - fee
+        self._record_transaction(
+            kind=TransactionKind.TRADE,
+            exchange_type="TRADE",
+            symbol=order.symbol,
+            cash_flow=realized,
+            fee=fee,
+            change=realized - fee,
+            exec_id=fill.exec_id,
+            ts_ms=ts,
+        )
         self._emit(FillUpdate(fill=fill))
         self._emit(OrderUpdate(order=order.snapshot()))
         self._emit_position(order.symbol)
         self._emit(BalanceUpdate(balance=self._balance_snapshot()))
         return fill
+
+    def _record_transaction(
+        self,
+        *,
+        kind: TransactionKind,
+        exchange_type: str,
+        symbol: str | None,
+        change: Decimal,
+        cash_flow: Decimal = _ZERO,
+        funding: Decimal = _ZERO,
+        fee: Decimal = _ZERO,
+        exec_id: str | None = None,
+        ts_ms: int | None = None,
+    ) -> AccountTransaction:
+        self._transaction_seq += 1
+        transaction = AccountTransaction(
+            transaction_id=f"fake-tx-{self._transaction_seq:08d}",
+            kind=kind,
+            exchange_type=exchange_type,
+            symbol=symbol,
+            currency=self._coin,
+            cash_flow=cash_flow,
+            funding=funding,
+            fee=fee,
+            change=change,
+            exec_id=exec_id,
+            ts_ms=self._exchange_now() if ts_ms is None else ts_ms,
+        )
+        self._transactions.append(transaction)
+        return transaction
 
     def _apply_to_position(self, order: _OrderState, qty: Decimal, price: Decimal, ts: int) -> Decimal:
         """Неттінг one-way: доливання — нова середня; зменшення — реалізований PnL; надлишок — розворот."""

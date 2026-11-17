@@ -37,6 +37,7 @@ from app.exchange.types import (
     Side,
     StopOrderType,
     TimeInForce,
+    TransactionKind,
     TriggerBy,
 )
 
@@ -52,6 +53,7 @@ PATH_ACCOUNT_INFO: Final = "v5/account/info"
 PATH_SET_LEVERAGE: Final = "v5/position/set-leverage"
 PATH_TRADING_STOP: Final = "v5/position/trading-stop"
 PATH_SET_MARGIN_MODE: Final = "v5/account/set-margin-mode"
+PATH_TRANSACTION_LOG: Final = "v5/account/transaction-log"
 
 HttpMethod = Literal["GET", "POST"]
 
@@ -69,6 +71,7 @@ PRIVATE_ROUTES: Final[Mapping[str, tuple[HttpMethod, str]]] = MappingProxyType(
         PATH_SET_LEVERAGE: ("POST", "privatePostV5PositionSetLeverage"),
         PATH_TRADING_STOP: ("POST", "privatePostV5PositionTradingStop"),
         PATH_SET_MARGIN_MODE: ("POST", "privatePostV5AccountSetMarginMode"),
+        PATH_TRANSACTION_LOG: ("GET", "privateGetV5AccountTransactionLog"),
     }
 )
 
@@ -196,7 +199,7 @@ _EXEC_TYPE: Final[Mapping[str, ExecType | None]] = MappingProxyType(
         "AdlTrade": ExecType.ADL_TRADE,
         "BustTrade": ExecType.BUST_TRADE,
         "Delivery": ExecType.DELIVERY,
-        "Funding": None,  # funding — у `ledger` (T3.4), не fill
+        "Funding": None,  # funding — з журналу транзакцій у `ledger` (T3.4), не fill
     }
 )
 
@@ -207,6 +210,38 @@ def exec_type(raw: str) -> ExecType | None:
     if raw not in _EXEC_TYPE:
         raise MalformedResponse(f"bybit: невідомий execType {raw[:40]!r}")
     return _EXEC_TYPE[raw]
+
+
+# `/v5/account/transaction-log` `type` (UTA, enum `type(uta-translog)` документації v5, context7 2026-11-17) → вид
+# запису. Лише явно перелічені типи: невідомий — `MalformedResponse` для всієї відповіді (рух гаманця не губиться
+# мовчки, T0.4). `LIQUIDATION` і `ADL` — виконання позиції: ті самі поля `fee` / `cashFlow`, що й `TRADE`
+# (TODO(verify-bybit), T3.7). Бонуси й airdrop — зовнішні для торгівлі потоки: чи входять вони в `equity` гаманця і
+# в `change` — TODO(verify-bybit), T3.7. `DELIVERY`, `INTEREST`, `BORROW`, конвертації тощо в акаунті бота (лише
+# USDT-перпетуали, ТЗ §0) бути не мають — вони не в переліку.
+_TRANSACTION_KIND: Final[Mapping[str, TransactionKind]] = MappingProxyType(
+    {
+        "TRADE": TransactionKind.TRADE,
+        "LIQUIDATION": TransactionKind.TRADE,
+        "ADL": TransactionKind.TRADE,
+        "SETTLEMENT": TransactionKind.FUNDING,
+        "TRANSFER_IN": TransactionKind.TRANSFER,
+        "TRANSFER_OUT": TransactionKind.TRANSFER,
+        "BONUS": TransactionKind.TRANSFER,
+        "BONUS_RECOLLECT": TransactionKind.TRANSFER,
+        "BONUS_TRANSFER_IN": TransactionKind.TRANSFER,
+        "BONUS_TRANSFER_OUT": TransactionKind.TRANSFER,
+        "AIRDROP": TransactionKind.TRANSFER,
+        "FEE_REFUND": TransactionKind.FEE_REFUND,
+    }
+)
+
+
+def transaction_kind(raw: str) -> TransactionKind:
+    """`type` журналу транзакцій → вид запису. Невідомий тип — `MalformedResponse` (allowlist)."""
+    kind = _TRANSACTION_KIND.get(raw)
+    if kind is None:
+        raise MalformedResponse(f"bybit: невідомий тип журналу транзакцій {raw[:40]!r}")
+    return kind
 
 
 # `/v5/account/info` `marginMode` (UTA — на рівні акаунта). Портфельна маржа — крос за суттю.

@@ -33,6 +33,7 @@ from app.exchange.adapter import ExchangeAdapter
 from app.exchange.errors import DuplicateClientOrderId, ExchangeError, OrderNotActive
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import (
+    AccountTransaction,
     Balance,
     ExchangeOrderStatus,
     Instrument,
@@ -45,6 +46,7 @@ from app.exchange.types import (
     Side,
     StreamConnected,
     Timeframe,
+    TransactionKind,
     new_client_order_id,
 )
 
@@ -236,6 +238,16 @@ class ExchangeAdapterContract:
             assert value.is_finite() is True
 
     @pytest.mark.asyncio
+    async def test_fetch_transactions_ascending_unique_typed(self, adapter: ExchangeAdapter) -> None:
+        end = now_ms()
+        journal = await adapter.fetch_transactions(
+            start_ms=end - 7 * 24 * 3_600_000, end_ms=end, priority=RequestPriority.RECONCILE
+        )
+        assert [t.ts_ms for t in journal] == sorted(t.ts_ms for t in journal)
+        assert len({t.transaction_id for t in journal}) == len(journal)
+        assert all(type(t) is AccountTransaction and t.currency == "USDT" for t in journal)
+
+    @pytest.mark.asyncio
     async def test_set_margin_mode_isolated_is_idempotent(
         self, adapter: ExchangeAdapter, contract_market: ContractMarket
     ) -> None:
@@ -337,6 +349,13 @@ class ExchangeAdapterContract:
             }
             assert by_order == {entry.client_order_id: qty, exit_.client_order_id: qty}
             assert [f.ts_ms for f in executions] == sorted(f.ts_ms for f in executions)
+
+            # Журнал транзакцій (T3.4): кожне наше виконання — запис `TRADE` з тим самим id виконання й комісією.
+            journal = await adapter.fetch_transactions(start_ms=started_ms, priority=RequestPriority.RECONCILE)
+            trades = {t.exec_id: t for t in journal if t.kind is TransactionKind.TRADE}
+            for fill in ours:
+                assert fill.exec_id in trades, f"виконання {fill.exec_id} немає в журналі транзакцій"
+                assert (trades[fill.exec_id].fee, trades[fill.exec_id].symbol) == (fill.fee, symbol)
         finally:
             if entered:
                 await _close_own_long_quietly(adapter, contract_market, qty)

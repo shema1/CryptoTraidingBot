@@ -25,7 +25,8 @@ Bybit `BybitAdapter.verify_account_config(symbols)` (UTA 2.0, `ISOLATED_MARGIN`,
 
 Пріоритет rate limiter (ТЗ §6.5) задає викликач там, де той самий метод буває і захистом, і звіркою, і даними
 (`place_order`, `cancel_order`, `fetch_order_by_client_id`, `fetch_open_orders`, `fetch_positions`, `fetch_balance`,
-`fetch_executions`, `set_leverage`, `set_margin_mode`) — аргумент `priority` обов'язковий. Решта REST-методів має
+`fetch_executions`, `fetch_transactions`, `set_leverage`, `set_margin_mode`) — аргумент `priority` обов'язковий.
+Решта REST-методів має
 фіксований клас у `FIXED_METHOD_PRIORITY` (`set_position_protection` — завжди `PROTECTION`, свічки й funding —
 `DATA`, `fetch_time` — `RECONCILE`). Приватний потік — не REST, пріоритету немає. Рекомендація для торгового циклу:
 закриття й SL — `PROTECTION`; звірка й розв'язання `SUBMISSION_UNKNOWN` — `RECONCILE`; нові входи, свічки й історія —
@@ -40,6 +41,7 @@ from typing import Protocol
 
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import (
+    AccountTransaction,
     Balance,
     Candle,
     Fill,
@@ -202,7 +204,20 @@ class ExchangeAdapter(Protocol):
         self, *, priority: RequestPriority, start_ms: int, end_ms: int | None = None, symbol: str | None = None
     ) -> list[Fill]:
         """Торгові виконання з `ts_ms` у `[start_ms, end_ms)`, за зростанням часу (дозавантаження пропущених fills,
-        ТЗ §11.2). Без funding (він — у `ledger`, T3.4). Адаптер сам ділить діапазон і пагінує."""
+        ТЗ §11.2). Без funding (він — у `fetch_transactions`). Адаптер сам ділить діапазон і пагінує."""
+        ...
+
+    async def fetch_transactions(
+        self, *, priority: RequestPriority, start_ms: int, end_ms: int | None = None
+    ) -> list[AccountTransaction]:
+        """Журнал транзакцій акаунта у валюті розрахунку з `ts_ms` у `[start_ms, end_ms)`, за зростанням часу (ТЗ §15,
+        `ledger`; T3.4): комісії й реалізований PnL виконань, funding, перекази, бонуси.
+
+        Тип запису біржі, якого немає в явному мапінгу адаптера, робить нерозбірною всю відповідь
+        (`MalformedResponse`): невідомий рух гаманця не може тихо зникнути з обліку капіталу. Дубль
+        `transaction_id` — один запис. Записи журналу біржа може віддавати з затримкою: викликач читає з перекриттям
+        і дедуплікує за `transaction_id`. `priority`: облік капіталу — `RECONCILE`.
+        """
         ...
 
     def subscribe_private_stream(self) -> AsyncGenerator[PrivateStreamEvent, None]:

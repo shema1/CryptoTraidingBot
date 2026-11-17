@@ -68,6 +68,7 @@ from app.exchange.bybit_codes import (
     PATH_SET_LEVERAGE,
     PATH_SET_MARGIN_MODE,
     PATH_TRADING_STOP,
+    PATH_TRANSACTION_LOG,
     PATH_WALLET_BALANCE,
     RECV_WINDOW_CODE,
     SUPPORTED_UNIFIED_STATUSES,
@@ -100,6 +101,7 @@ from app.exchange.rate_limit import (
 )
 from app.exchange.types import (
     CLIENT_ORDER_ID_LEN,
+    AccountTransaction,
     Balance,
     Candle,
     DerivativePriceType,
@@ -122,6 +124,7 @@ from app.exchange.types import (
     Side,
     Timeframe,
     TimeInForce,
+    TransactionKind,
     TriggerBy,
 )
 
@@ -161,6 +164,8 @@ POSITION_PAGE: Final = 200
 ORDER_PAGE: Final = 50
 EXECUTION_PAGE: Final = 100
 EXECUTION_WINDOW_MS: Final = 7 * 24 * 3_600_000
+# account/transaction-log ≤ 50 на сторінку, вікно startTime…endTime ≤ 7 діб (документація v5).
+TRANSACTION_PAGE: Final = 50
 # `fetch_executions(end_ms=None)`: запас над локальним «зараз», більший за допустимий зсув годинника (1 с, ТЗ §4.3),
 # щоб fill, який біржа вже записала «у своєму зараз», не випав за межу.
 _EXECUTION_CLOCK_SLACK_MS: Final = 5_000
@@ -1060,6 +1065,54 @@ class BybitAdapter:
             window_start = window_end
         return sorted(found.values(), key=lambda fill: (fill.ts_ms, fill.exec_id))
 
+    async def fetch_transactions(
+        self, *, priority: RequestPriority, start_ms: int, end_ms: int | None = None
+    ) -> list[AccountTransaction]:
+        """Журнал транзакцій USDT акаунта UTA з `ts_ms` у `[start_ms, end_ms)` (`/v5/account/transaction-log`).
+
+        Запит — `accountType=UNIFIED`, `currency=USDT`, без `category`: перекази й бонуси не належать до `linear`, а
+        саме вони коригують пік і початок дня (ТЗ §15). Вікна ≤ 7 діб (обмеження Bybit), кожне — курсором по 50.
+        Мапінг типів — `bybit_codes.transaction_kind` (невідомий — `MalformedResponse`); `TRADE`/`SETTLEMENT` не
+        лінійних контрактів — `TRANSFER` (рух USDT поза перпетуалами бота). Ключ — `type:id:tradeId`: у документації
+        той самий `id` трапляється в записів різних типів. Дубль ключа — один запис, той самий ключ з іншим змістом —
+        `MalformedResponse`. Межі й `end_ms=None` — як у `fetch_executions`. TODO(verify-bybit): унікальність ключа,
+        `tradeId` = `execId`, `endTime` включний, затримка журналу (T3.7).
+        """
+        start = _require_ms("start_ms", start_ms)
+        open_ended = end_ms is None
+        end = now_ms() + _EXECUTION_CLOCK_SLACK_MS if end_ms is None else _require_ms("end_ms", end_ms)
+        if end <= start:
+            raise ValueError("end_ms має бути більшим за start_ms")
+        found: dict[str, AccountTransaction] = {}
+        window_start = start
+        while window_start < end:
+            window_end = min(end, window_start + EXECUTION_WINDOW_MS)
+            params = {
+                "accountType": "UNIFIED",
+                "currency": SETTLE_COIN,
+                "startTime": str(window_start),
+                "limit": str(TRANSACTION_PAGE),
+            }
+            if not (open_ended and window_end == end):
+                params["endTime"] = str(window_end - 1)
+            rows = await self._paged(
+                path=PATH_TRANSACTION_LOG,
+                params=params,
+                priority=priority,
+                group=EndpointGroup.TRANSACTION_LOG,
+                linear=False,
+            )
+            for row in rows:
+                transaction = _parse_transaction(row)
+                if not start <= transaction.ts_ms < end:
+                    continue
+                known = found.get(transaction.transaction_id)
+                if known is not None and known != transaction:
+                    raise MalformedResponse("bybit: той самий запис журналу транзакцій з різним змістом")
+                found[transaction.transaction_id] = transaction
+            window_start = window_end
+        return sorted(found.values(), key=lambda item: (item.ts_ms, item.transaction_id))
+
     async def verify_account_config(self, symbols: Collection[str]) -> None:
         """Стартова перевірка акаунта (ТЗ §3, §9.1, §11.1 п. 3): UTA 2.0, режим маржі `ISOLATED_MARGIN` (UTA — на
         весь акаунт), one-way (`positionIdx = 0`) для кожного символу. Інакше — `AdapterConfigError`; адаптер нічого
@@ -1290,10 +1343,16 @@ class BybitAdapter:
         return rows
 
     async def _paged(
-        self, *, path: str, params: Mapping[str, str], priority: RequestPriority, group: EndpointGroup
+        self,
+        *,
+        path: str,
+        params: Mapping[str, str],
+        priority: RequestPriority,
+        group: EndpointGroup,
+        linear: bool = True,
     ) -> list[dict[str, object]]:
         """Усі сторінки списку з курсором. Курсор повертається біржі рівно як отримано (`_next_cursor` декодує,
-        клієнт кодує один раз)."""
+        клієнт кодує один раз). `linear=False` — список акаунта без `category` у відповіді (журнал транзакцій)."""
         rows: list[dict[str, object]] = []
         cursor: str | None = None
         for _page in range(_PRIVATE_PAGE_CAP):
@@ -1301,7 +1360,8 @@ class BybitAdapter:
             if cursor is not None:
                 query["cursor"] = cursor
             result = _result(await self._private_read(path=path, params=query, priority=priority, group=group))
-            _require_linear(result)
+            if linear:
+                _require_linear(result)
             rows.extend(_object_rows(result, what=path))
             cursor = _next_cursor(result)
             if cursor is None:
@@ -2574,5 +2634,37 @@ def _parse_fill(row: dict[str, object]) -> Fill | None:
             is_maker=_flag(row, "isMaker"),
             exec_type=kind,
             ts_ms=_ms(row.get("execTime"), what="execTime"),
+        )
+    )
+
+
+def _parse_transaction(row: dict[str, object]) -> AccountTransaction:
+    """Рядок `account/transaction-log` → `AccountTransaction` (документація v5, context7 2026-11-17).
+
+    Знаки біржі збігаються з доменом: `funding` «+» — отримано, `fee` «+» — витрата, `cashFlow` — без комісії й
+    funding, `change` — повна зміна гаманця. Порожнє число — нуль. Валюта — лише USDT (запит фільтрує за нею).
+    """
+    raw_type = _optional_text(row, "type")
+    kind = bybit_codes.transaction_kind(raw_type)
+    if kind in (TransactionKind.TRADE, TransactionKind.FUNDING) and _optional_text(row, "category") != LINEAR_CATEGORY:
+        kind = TransactionKind.TRANSFER
+    currency = _text(row, "currency")
+    if currency != SETTLE_COIN:
+        raise MalformedResponse(f"bybit: валюта журналу транзакцій {currency[:20]!r}, а не {SETTLE_COIN}")
+    trade_id = _optional_text(row, "tradeId")
+    with_symbol = kind in (TransactionKind.TRADE, TransactionKind.FUNDING)
+    return _build(
+        lambda: AccountTransaction(
+            transaction_id=f"{raw_type}:{_text(row, 'id')}:{trade_id}",
+            kind=kind,
+            exchange_type=raw_type,
+            symbol=_symbol_from_exchange(_text(row, "symbol")) if with_symbol else None,
+            currency=currency,
+            cash_flow=_decimal_or_zero(row, "cashFlow"),
+            funding=_decimal_or_zero(row, "funding"),
+            fee=_decimal_or_zero(row, "fee"),
+            change=_decimal_or_zero(row, "change"),
+            exec_id=(trade_id or None) if kind is TransactionKind.TRADE else None,
+            ts_ms=_ms(row.get("transactionTime"), what="transactionTime"),
         )
     )

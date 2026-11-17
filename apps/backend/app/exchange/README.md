@@ -71,6 +71,11 @@
   SL < TP, для LIMIT ще SL < price < TP; SELL — навпаки). `PositionProtection.stop_loss` обов'язковий і > 0 — зняти SL
   доменним запитом неможливо; `take_profit=None` — TP не змінюється; `position_side` перевіряє орієнтацію.
 - `Position` — лише ненульова one-way позиція; `stop_loss`/`take_profit` = `None`, коли не задано.
+- `AccountTransaction` (T3.4) — запис журналу транзакцій акаунта: `kind` (`TransactionKind`: `TRADE` — виконання з
+  комісією й реалізованим PnL, `FUNDING`, `TRANSFER` — потік поза торгівлею контрактами, `FEE_REFUND`), сирий
+  `exchange_type`, `cash_flow` / `funding` / `fee` / `change` зі знаками руху гаманця (`fee` «+» — витрата, `funding`
+  «+» — отримано, `change` — повна зміна гаманця), `exec_id` (лише `TRADE`, дорівнює `Fill.exec_id`), `transaction_id`
+  — ключ дедуплікації. Символ — рівно в `TRADE` і `FUNDING`.
 
 ## Винятки (`errors.py`)
 
@@ -115,6 +120,9 @@ ExchangeError
   лише з `fetch_positions`/WS (ТЗ §9.2), не з типу винятку.
 - `set_leverage`, `set_margin_mode` — ідемпотентні.
 - `fetch_executions` — лише торгові виконання, адаптер пагінує сам.
+- `fetch_transactions` — журнал транзакцій акаунта (комісії й PnL виконань, funding, перекази, бонуси) за зростанням;
+  невідомий тип запису — `MalformedResponse` для всієї відповіді (рух гаманця не губиться мовчки); дубль ключа — один
+  запис. Записи біржа може віддавати із затримкою — викликач читає з перекриттям (T3.4, `app/risk/ledger.py`).
 - `subscribe_private_stream` — async-генератор (закривається `aclose()`); перша подія `StreamConnected`; події можуть
   дублюватися, губитися й іти не по порядку; втрата → `PrivateStreamLost`, реконект — новий виклик, пропущене — через
   REST.
@@ -261,7 +269,10 @@ testnet — `api-testnet.bybit.com` (`set_sandbox_mode`), demo — `api-demo.byb
 запиту. Статуси ордера: `New` і `Created` → `NEW`; `PartiallyFilled`, `Untriggered`, `Triggered`, `Filled`,
 `Rejected`, `Deactivated` — однойменні; `Cancelled` і `PartiallyFilledCanceled` → `CANCELED` (у деривативах
 `Cancelled` буває з `cumExecQty > 0`); інший → `UNKNOWN`. `execType`: `Trade`, `AdlTrade`, `BustTrade`, `Delivery` —
-fill; `Funding` — пропуск (funding — `ledger`, T3.4); інший — `MalformedResponse` для всієї відповіді.
+fill; `Funding` — пропуск (funding — з журналу транзакцій у `ledger`, T3.4); інший — `MalformedResponse` для всієї
+відповіді. Тип журналу транзакцій (`bybit_codes.transaction_kind`, allowlist): `TRADE`, `LIQUIDATION`, `ADL` →
+`TRADE`; `SETTLEMENT` → `FUNDING`; `TRANSFER_IN`/`_OUT`, `BONUS`, `BONUS_RECOLLECT`, `BONUS_TRANSFER_IN`/`_OUT`,
+`AIRDROP` → `TRANSFER`; `FEE_REFUND` → `FEE_REFUND`; інший (`DELIVERY`, `INTEREST`, конвертації…) — `MalformedResponse`.
 
 | Метод | Ендпоінти → група лімітера | Поведінка |
 | --- | --- | --- |
@@ -270,6 +281,7 @@ fill; `Funding` — пропуск (funding — `ledger`, T3.4); інший — 
 | `fetch_open_orders` | `order/realtime` (`openOnly=0`, `limit=50`) → `ORDER_REALTIME` | символ або `settleCoin`, курсор |
 | `fetch_order_by_client_id` | `order/realtime` → `ORDER_REALTIME`, потім `order/history` → `ORDER_HISTORY` | за `orderLinkId` realtime ігнорує `openOnly` і бачить активні та останні 500 закритих; `None` лише коли обидва відповіли без збігу; два рядки з одним `orderLinkId` — `MalformedResponse`. Кеш закритих очищається після рестарту сервісу Bybit, а history «може запізнюватися», тож `None` одразу після відправки — не доказ (T3.3) |
 | `fetch_executions` | `execution/list` (`limit=100`) → `EXECUTION_LIST` | вікна ≤ 7 діб (`endTime` = кінець вікна − 1), курсор; дубль `execId` — один fill, той самий `execId` з іншим змістом — `MalformedResponse`; за зростанням. `end_ms=None` — межа «локальне зараз + 5 с» (годинник може відставати від біржі), останнє вікно без `endTime` |
+| `fetch_transactions` | `account/transaction-log` (`accountType=UNIFIED`, `currency=USDT`, без `category`, `limit=50`) → `TRANSACTION_LOG` | вікна й межі — як у `fetch_executions`; без `category`, бо перекази й бонуси не `linear`; `TRADE`/`SETTLEMENT` не лінійних контрактів → `TRANSFER` без символу (рух USDT поза перпетуалами бота); ключ `type:id:tradeId` (у документації той самий `id` у записів різних типів); валюта не USDT, невідомий тип, нерозбірне число — `MalformedResponse`; той самий ключ з іншим змістом — `MalformedResponse` |
 | `verify_account_config(symbols)` | `account/info`, `position/list` (пріоритет `RECONCILE`) | `unifiedMarginStatus` 5 або 6 (UTA 2.0), `marginMode = ISOLATED_MARGIN`, `positionIdx = 0` у кожному рядку символу; інакше `AdapterConfigError`; нічого не перемикає |
 
 | Метод запису | Ендпоінт → група, повтор лімітером | Поведінка |
@@ -284,14 +296,17 @@ fill; `Funding` — пропуск (funding — `ledger`, T3.4); інший — 
 ліміту. Тип тригера SL у `position/list` не видно, тож ідемпотентність `set_position_protection` порівнює лише ціни.
 
 Курсор пагінації — не більше `_PRIVATE_PAGE_CAP` (200) сторінок, далі `MalformedResponse`. Групу `ACCOUNT_INFO`
-(5/s) додано консервативно: ліміту `/v5/account/info` у таблиці Bybit не знайдено.
+(5/s) додано консервативно: ліміту `/v5/account/info` у таблиці Bybit не знайдено. Так само `TRANSACTION_LOG`
+(10/s; CCXT 4.5.91 рахує 30/s).
 
 **TODO(verify-bybit)** → T3.7: формула доступної маржі; чи бачить `order/realtime` умовні ордери без `orderFilter`;
 скільки закритий ордер видно в realtime; `endTime` у `execution/list` включний і `settleCoin` без символу;
 `feeCurrency` linear (порожнє → `USDT`); ліміт `ACCOUNT_INFO`; чи `110072` діє й для вже закритого ордера (для
 активного — так, Testnet); `10002` — чи міг запит дійти; код «not modified» для `trading-stop` (`34040` у v5 не
 задокументовано) і чи `trading-stop` з тими самими цінами змінює тип тригера; коди «вже встановлено» для
-`set-margin-mode`.
+`set-margin-mode`. Журнал транзакцій: унікальність ключа `type:id:tradeId`, `endTime` включний, затримка журналу;
+`LIQUIDATION`/`ADL` мають ті самі поля, що `TRADE`; чи входять бонуси в `equity` гаманця і в `change`; ліміт
+`TRANSACTION_LOG`.
 
 **Перевірено на Bybit Testnet** (2026-11-11, `test_bybit_testnet_contract.py`, два прогони — 14 пройдено, приватний
 потік — очікувана відмова до T3.5): підпис і автентифікація; акаунт UTA 2.0 (`unifiedMarginStatus` 5), перемикання
@@ -302,6 +317,10 @@ fill; `Funding` — пропуск (funding — `ledger`, T3.4); інший — 
 невідомий `orderLinkId` — `None` після realtime і history; MARKET-вхід з SL/TP `Full` — `Filled` одразу, SL/TP на
 позиції; `trading-stop` підтягує SL, повтор — без запису; те саме плече — успіх; reduceOnly-вихід; обидва виконання в
 `execution/list` (останнє вікно лише зі `startTime`). Після набору — 0 ордерів і 0 позицій.
+2026-11-17 (T3.4, `-k "round_trip or fetch_transactions"`, 2 пройдено): `account/transaction-log` з
+`accountType=UNIFIED&currency=USDT` без `category` відповідає без `category` у `result`; кожне виконання циклу позиції
+має запис `TRADE` з `tradeId` = `execId` і тією самою комісією; за 7 діб — лише відомі типи, ключі `type:id:tradeId`
+унікальні.
 
 ## Публічний потік ліквідацій (`liquidations.py`, T1.10)
 
@@ -389,6 +408,9 @@ fill; `Funding` — пропуск (funding — `ledger`, T3.4); інший — 
   біржі (`now_ms() + server_time_offset_ms`). Фільтри інструмента, SL/TP відносно ціни, спрощена маржа → `OrderRejected`/`InsufficientMargin`;
   дубль id → `DuplicateClientOrderId`; reduceOnly без позиції → відмова, більший за позицію — обрізається.
   One-way неттінг: середня ціна, реалізований PnL і комісії в wallet balance.
+- Журнал транзакцій (`fetch_transactions`): кожен fill — `TRADE` (комісія, реалізований PnL, `exec_id` fill);
+  `transfer(amount)` — переказ на рахунок (> 0) чи з рахунку (< 0), `settle_funding(symbol, amount)` — funding
+  («+» отримано); обидва змінюють гаманець. Сума `change` журналу = зміна гаманця.
 - Нативні SL/TP вхідного ордера переходять на позицію; спрацювання SL/TP закриває позицію біржовим ордером
   (`client_order_id=None`, `StopOrderType`), обидва одразу — SL.
 - Збої: `fail_next(method, Fault.timeout(applied=True), times=n)` тощо — `applied=True` означає «виконано, але
@@ -490,6 +512,8 @@ handshake), `test_bybit_private.py` (записані відповіді при�
 `logging` і текстів помилок), `test_bybit_private_write.py` (запис: тіла `order/create` з SL/TP `Full` і без,
 `cancel`, плече, режим маржі через читання акаунта й відмова `CROSS`, захист з ідемпотентністю читанням, жоден запис
 не повторюється після збою, групи й `retry` лімітера, відмова приватного потоку, статична перевірка протоколу),
+`test_bybit_transactions.py` (журнал транзакцій: параметри без `category`, вікна, курсор, таблиця типів літералом,
+знаки, спот → `TRANSFER`, той самий `id` різних типів, нерозбірне → `MalformedResponse`, збій — не «порожньо»),
 `test_bybit_codes.py` (таблиця кодів записана літералом: кожен відомий код ×
 кожна операція, лише відмова з переліку — `is_definite_rejection`; статуси, `stopOrderType`, `execType`, режим
 маржі), `test_bybit_testnet_contract.py` (`-m testnet`, ключ `BYBIT_TESTNET_API_KEY` / `_SECRET` з `.env` через
@@ -508,5 +532,6 @@ handshake), `test_bybit_private.py` (записані відповіді при�
 | T1.7 | `[x]` | кеш `instruments`, округлення qty/ціни, пауза `INSTRUMENT_NOT_TRADING`, початок скану свічок від `launchTime` |
 | T1.10 | `[~]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора ще відкритий |
 | T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |
+| T3.4 | `[x]` | `fetch_transactions` (журнал транзакцій акаунта для `ledger`): тип, Bybit, фейк, contract-набір (Testnet) |
 | T3.5 | `[ ]` | Приватний WebSocket і реконект |
 | T3.8 | `[ ]` | Черга лімітера на акаунт: UID окремо, IP спільний |

@@ -54,6 +54,7 @@ from app.exchange.types import (
     StopOrderType,
     StreamConnected,
     TimeInForce,
+    TransactionKind,
     TriggerBy,
     client_order_host_id,
     new_client_order_id,
@@ -283,6 +284,7 @@ READS: dict[FakeMethod, ReadCall] = {
     "fetch_open_orders": lambda f: f.fetch_open_orders(priority=RequestPriority.RECONCILE),
     "fetch_balance": lambda f: f.fetch_balance(priority=RequestPriority.RECONCILE),
     "fetch_executions": lambda f: f.fetch_executions(start_ms=0, priority=RequestPriority.RECONCILE),
+    "fetch_transactions": lambda f: f.fetch_transactions(start_ms=0, priority=RequestPriority.RECONCILE),
 }
 
 READ_FAULTS: list[tuple[Fault, type[ExchangeError]]] = [
@@ -676,6 +678,63 @@ async def test_fetch_executions_range_and_symbol(fake: FakeExchangeAdapter, fake
     ] == [first.client_order_id]
     both = await fake.fetch_executions(start_ms=0, priority=RequestPriority.RECONCILE)
     assert [f.ts_ms for f in both] == [FAKE_NOW_MS, t2]
+
+
+@pytest.mark.asyncio
+async def test_transaction_journal_mirrors_wallet_moves(fake: FakeExchangeAdapter, fake_clock: FakeClock) -> None:
+    """Журнал транзакцій (T3.4): кожен fill — `TRADE` з комісією й реалізованим PnL; переказ і funding — окремі
+    записи; сума `change` усіх записів дорівнює зміні гаманця."""
+    start_wallet = (await fake.fetch_balance(priority=RequestPriority.RECONCILE)).wallet_balance
+    await fake.place_order(market(Side.BUY, "0.1"), priority=RequestPriority.RECONCILE)
+    fake_clock.advance(1_000)
+    deposit = fake.transfer(D("250"))
+    fake_clock.advance(1_000)
+    funding = fake.settle_funding(SYMBOL, D("-1.5"))
+    fake_clock.advance(1_000)
+    fake.set_price(SYMBOL, last=D("61000"), mark=D("61000"))
+    close = market(Side.SELL, "0.1")
+    close = close.model_copy(update={"reduce_only": True})
+    await fake.place_order(close, priority=RequestPriority.RECONCILE)
+    fake_clock.advance(1_000)
+    withdrawal = fake.transfer(D("-100"))
+
+    journal = await fake.fetch_transactions(start_ms=0, priority=RequestPriority.RECONCILE)
+    fills = await fake.fetch_executions(start_ms=0, priority=RequestPriority.RECONCILE)
+    assert [t.kind for t in journal] == [
+        TransactionKind.TRADE,
+        TransactionKind.TRANSFER,
+        TransactionKind.FUNDING,
+        TransactionKind.TRADE,
+        TransactionKind.TRANSFER,
+    ]
+    entry_tx, _, _, exit_tx, _ = journal
+    assert [entry_tx.exec_id, exit_tx.exec_id] == [f.exec_id for f in fills]
+    assert (entry_tx.fee, entry_tx.cash_flow) == (fills[0].fee, D(0))
+    assert (exit_tx.fee, exit_tx.cash_flow) == (fills[1].fee, D("100.0"))  # (61000 − 60000) × 0.1
+    assert (deposit.change, deposit.exchange_type, funding.funding, withdrawal.exchange_type) == (
+        D("250"),
+        "TRANSFER_IN",
+        D("-1.5"),
+        "TRANSFER_OUT",
+    )
+    end_wallet = (await fake.fetch_balance(priority=RequestPriority.RECONCILE)).wallet_balance
+    assert end_wallet - start_wallet == sum((t.change for t in journal), D(0))
+    assert len({t.transaction_id for t in journal}) == len(journal)
+    assert [
+        t.transaction_id
+        for t in await fake.fetch_transactions(
+            start_ms=deposit.ts_ms, end_ms=funding.ts_ms + 1, priority=RequestPriority.RECONCILE
+        )
+    ] == [deposit.transaction_id, funding.transaction_id]
+
+
+def test_transfer_and_funding_validate_their_input(fake: FakeExchangeAdapter) -> None:
+    with pytest.raises(ValueError, match="ненульовий"):
+        fake.transfer(D(0))
+    with pytest.raises(ValueError, match="більше за гаманець"):
+        fake.transfer(D("-1000000"))
+    with pytest.raises(ValueError, match="скінченний"):
+        fake.settle_funding(SYMBOL, D("NaN"))
 
 
 # ================================================================ фільтри інструмента

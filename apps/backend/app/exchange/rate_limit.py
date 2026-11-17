@@ -136,6 +136,8 @@ class EndpointGroup(StrEnum):
     WALLET_BALANCE = "WALLET_BALANCE"  # GET /v5/account/wallet-balance — 50/s
     SET_MARGIN_MODE = "SET_MARGIN_MODE"  # POST /v5/account/set-margin-mode — 5/s
     ACCOUNT_INFO = "ACCOUNT_INFO"  # GET /v5/account/info — TODO(verify-bybit): ліміт; консервативно 5/s
+    # GET /v5/account/transaction-log — TODO(verify-bybit): ліміт (CCXT 4.5.91 рахує 30/s); консервативно 10/s
+    TRANSACTION_LOG = "TRANSACTION_LOG"
 
 
 class RateLimiterError(RuntimeError):
@@ -190,6 +192,7 @@ def default_group_limits() -> Mapping[EndpointGroup, GroupLimit]:
             EndpointGroup.WALLET_BALANCE: GroupLimit(50, per_second),
             EndpointGroup.SET_MARGIN_MODE: GroupLimit(5, per_second),
             EndpointGroup.ACCOUNT_INFO: GroupLimit(5, per_second),
+            EndpointGroup.TRANSACTION_LOG: GroupLimit(10, per_second),
         }
     )
 
