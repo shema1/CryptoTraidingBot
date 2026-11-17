@@ -27,8 +27,10 @@ ANY = frozenset(EVENT_SOURCES)
 # факти біржі — лише WS/REST, рішення бота — лише LOCAL (інваріант 1: біржа — джерело істини для фактів).
 # `SUBMISSION_UNKNOWN → REJECTED` — і те, і те: «не знайдено» вирішує бот, «знайдено відхиленим» каже біржа.
 # `OPEN → EXPIRED` — лише факт біржі: тайм-аут входу бот оформлює скасуванням через PENDING_CANCEL (рев'ю T3.1).
+# `CREATED → REJECTED` — лише локально: ордер не відправлено (рішення 0028), біржа про нього не знає.
 SPEC: dict[tuple[str, str], frozenset[str]] = {
     ("CREATED", "SUBMITTING"): LOCAL,
+    ("CREATED", "REJECTED"): LOCAL,  # «не відправлено»: вхід заблоковано до write-ahead (рішення 0028)
     ("SUBMITTING", "OPEN"): EXCHANGE,
     ("SUBMITTING", "REJECTED"): EXCHANGE,
     ("SUBMITTING", "SUBMISSION_UNKNOWN"): LOCAL,

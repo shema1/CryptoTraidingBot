@@ -78,6 +78,11 @@ BACKFILL_INTERVAL_MAX_S: Final = 86_400
 DEFAULT_RECV_WINDOW_MS: Final = 5_000
 RECV_WINDOW_MIN_MS: Final = 2 * CLOCK_DRIFT_LIMIT_MS
 RECV_WINDOW_MAX_MS: Final = 10_000
+# Ескалація невизначеного ордера (ТЗ §7.2 крок 6: за замовчуванням 60 с). Нижня межа — щоб три перевірки по 2–3 с
+# і вікно `recv_window + 1 с` вкладались до ескалації; верхня — щоб невизначеність не тягнулась десять хвилин.
+DEFAULT_UNKNOWN_ESCALATION_S: Final = 60
+UNKNOWN_ESCALATION_MIN_S: Final = 30
+UNKNOWN_ESCALATION_MAX_S: Final = 600
 _SYMBOL: Final = re.compile(SYMBOL_RE)
 
 
@@ -157,6 +162,13 @@ class Settings(BaseSettings):
     # --- Час (ТЗ §4.3, T1.6) ---
     # recvWindow приватних запитів Bybit, мс (2000 … 10000): `BybitAdapter(recv_window_ms=...)` → CCXT (T3.2).
     recv_window_ms: Annotated[int, Field(ge=RECV_WINDOW_MIN_MS, le=RECV_WINDOW_MAX_MS)] = DEFAULT_RECV_WINDOW_MS
+
+    # --- Розв'язання `SUBMISSION_UNKNOWN` (ТЗ §7.2, рішення 0028, T3.3) ---
+    # Скільки секунд від моменту, коли ордер став невизначеним, біржа може бути недоступною до `ERROR` + CRITICAL
+    # (30 … 600).
+    unknown_escalation_s: Annotated[int, Field(ge=UNKNOWN_ESCALATION_MIN_S, le=UNKNOWN_ESCALATION_MAX_S)] = (
+        DEFAULT_UNKNOWN_ESCALATION_S
+    )
 
     # --- Ключ Bybit Testnet (ТЗ §14): лише право торгівлі, без права виводу ---
     # Поки читає лише contract-набір `-m testnet` (T3.2); набори ключів усіх режимів і перевірка дозволів — T3.6.

@@ -13,7 +13,10 @@
 (алгоритм — T3.3).
 
 Write-ahead (ТЗ §7.2) — `begin_submission`: `CREATED → SUBMITTING` у власній транзакції, яка комітиться до
-повернення. Мережевий виклик `place_order` іде лише після нього і поза будь-якою транзакцією.
+повернення. Мережевий виклик `place_order` іде лише після нього і поза будь-якою транзакцією. Новий **вхід** бота
+не починається, поки в бота є інший ордер у `SUBMITTING` / `SUBMISSION_UNKNOWN` (`SubmissionBlocked`, ТЗ §7.2
+крок 1, рішення 0028): виходи `reduceOnly` не блокуються (AGENTS.md, інваріант 6). Відправка й розв'язання
+невизначеного — `app/trading/submission.py` (T3.3).
 
 `exchange_target` — у який стан веде статус ордера біржі (`ExchangeOrderStatus`). Як застосувати статус, що
 «перестрибує» стан (напр. `SUBMITTING` + `FILLED` — через `OPEN`) або застарів, вирішує той, хто обробляє події
@@ -30,13 +33,14 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.types import ExchangeOrderStatus, new_client_order_id
-from app.trading.models import EVENT_SOURCES, ORDER_STATES, ORDER_TERMINAL_STATES, Order, OrderEvent
+from app.trading.models import EVENT_SOURCES, ORDER_STATES, ORDER_TERMINAL_STATES, Bot, Order, OrderEvent
 
 _LOG = get_logger("app.trading.order_state")
 
@@ -44,10 +48,12 @@ _EXCHANGE: Final = frozenset({"WS", "REST"})
 _LOCAL: Final = frozenset({"LOCAL"})
 _ANY: Final = frozenset(EVENT_SOURCES)
 
-# Ребро → дозволені джерела події. Єдине місце графа (ТЗ §7.1 + рішення 0027).
+# Ребро → дозволені джерела події. Єдине місце графа (ТЗ §7.1 + рішення 0027, 0028).
 TRANSITION_SOURCES: Final[Mapping[tuple[str, str], frozenset[str]]] = MappingProxyType(
     {
         ("CREATED", "SUBMITTING"): _LOCAL,  # write-ahead перед мережевим викликом
+        # Не відправлено: вхід заблоковано (невизначений ордер бота, бот не RUNNING) — рішення 0028. На біржу не йшов.
+        ("CREATED", "REJECTED"): _LOCAL,
         ("SUBMITTING", "OPEN"): _EXCHANGE,  # біржа підтвердила прийняття
         ("SUBMITTING", "REJECTED"): _EXCHANGE,  # біржа відхилила (код зберігається)
         ("SUBMITTING", "SUBMISSION_UNKNOWN"): _LOCAL,  # таймаут, обрив, 5xx
@@ -121,6 +127,12 @@ def _check_graph() -> None:
 
 _check_graph()
 
+# Відправку почато, а результат біржі ще невідомий: поки в бота є такий ордер, новий вхід не відправляється.
+UNRESOLVED_SUBMISSION_STATES: Final = ("SUBMITTING", "SUBMISSION_UNKNOWN")
+# Скільки старт входу чекає на блокування рядка бота (мс); довше — вхід не починається (`bot_locked`).
+ENTRY_LOCK_TIMEOUT_MS: Final = 5_000
+_LOCK_NOT_AVAILABLE: Final = "55P03"
+
 
 class InvariantViolation(Exception):
     """Перехід чи джерело події поза графом ТЗ §7.1. Помилка інваріанта: бот не має робити вигляд, що все гаразд."""
@@ -130,6 +142,24 @@ class InvariantViolation(Exception):
         self.from_state = from_state
         self.to_state = to_state
         self.source = source
+
+
+class SubmissionBlocked(Exception):
+    """Новий вхід бота не відправляється (рішення 0028): бот не `RUNNING` (`reason="bot_not_running"`), інший
+    його ордер ще в `SUBMITTING` / `SUBMISSION_UNKNOWN` (`"unresolved_order"`, `blocking`) або рядок бота заблоковано
+    довше `ENTRY_LOCK_TIMEOUT_MS` (`"bot_locked"`).
+
+    Стан ордера лишається `CREATED`, `place_order` викликати не можна. Виходи (`reduceOnly`) цим не блокуються.
+    """
+
+    def __init__(
+        self, order_id: uuid.UUID | None, *, bot_id: uuid.UUID, blocking: tuple[uuid.UUID, ...], reason: str
+    ) -> None:
+        super().__init__(f"вхід {order_id} бота {bot_id} заблоковано: {reason}")
+        self.order_id = order_id
+        self.bot_id = bot_id
+        self.blocking = blocking
+        self.reason = reason
 
 
 class OrderConflict(Exception):
@@ -443,6 +473,96 @@ async def _refuse_stale(session: AsyncSession, ref: OrderRef, *, to_state: str, 
     raise OrderConflict(ref.id, state=current.state, version=current.version)
 
 
+async def check_entry_allowed(session: AsyncSession, bot_id: uuid.UUID, *, order_id: uuid.UUID | None = None) -> None:
+    """Чи можна починати новий вхід бота (ТЗ §6.1, §7.2 крок 1, рішення 0028); ні — `SubmissionBlocked`.
+
+    Рядок бота береться `FOR NO KEY UPDATE` у транзакції викликача: два старти входу одного бота йдуть по черзі, а
+    вставки, що лише посилаються на бота (сигнали, журнал), не чекають. Очікування блокування обмежене
+    `ENTRY_LOCK_TIMEOUT_MS` (у savepoint, транзакція викликача не обривається): довше — вхід не починається
+    (`reason="bot_locked"`), бо застарілий вхід небезпечніший за пропущений. Вхід дозволено, лише коли бот `RUNNING` і
+    в нього немає інших ордерів у `SUBMITTING` / `SUBMISSION_UNKNOWN`. Викликач (цикл бота, T5.2) робить цю перевірку
+    до `create_order` входу; `begin_submission` повторює її як другий рубіж.
+    """
+    try:
+        async with session.begin_nested():
+            previous = (await session.execute(text("SELECT current_setting('lock_timeout')"))).scalar_one()
+            await session.execute(text(f"SET LOCAL lock_timeout = {ENTRY_LOCK_TIMEOUT_MS}"))
+            status = (
+                await session.execute(select(Bot.status).where(Bot.id == bot_id).with_for_update(key_share=True))
+            ).scalar_one_or_none()
+            # Налаштування транзакції викликача (цикл бота, T5.2) — як було.
+            await session.execute(text("SELECT set_config('lock_timeout', :value, true)"), {"value": previous})
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
+            raise
+        _LOG.warning(
+            "entry_blocked",
+            order_id=None if order_id is None else str(order_id),
+            bot_id=str(bot_id),
+            reason="bot_locked",
+        )
+        raise SubmissionBlocked(order_id, bot_id=bot_id, blocking=(), reason="bot_locked") from None
+    if status is None:
+        raise LookupError(f"бота {bot_id} немає")
+    query = select(Order.id).where(Order.bot_id == bot_id, Order.state.in_(UNRESOLVED_SUBMISSION_STATES))
+    if order_id is not None:
+        query = query.where(Order.id != order_id)
+    blocking = tuple((await session.execute(query)).scalars().all())
+    if status == "RUNNING" and not blocking:
+        return
+    reason = "bot_not_running" if status != "RUNNING" else "unresolved_order"
+    _LOG.warning(
+        "entry_blocked",
+        order_id=None if order_id is None else str(order_id),
+        bot_id=str(bot_id),
+        bot_status=status,
+        blocking=[str(item) for item in blocking],
+        reason=reason,
+    )
+    raise SubmissionBlocked(order_id, bot_id=bot_id, blocking=blocking, reason=reason)
+
+
+async def record_exchange_order_id(session: AsyncSession, ref: OrderRef, exchange_order_id: str) -> OrderRef:
+    """Записати id ордера біржі, побаченого під час розв'язання `SUBMISSION_UNKNOWN`, без зміни стану (рішення 0028).
+
+    Факт «ордер бачили на біржі» має пережити виклик і рестарт: такий ордер уже ніколи не стає «не знайдено →
+    `REJECTED`» (history Bybit запізнюється, кеш realtime очищається). Лише для `SUBMISSION_UNKNOWN` і лише коли id
+    ще не записаний; OCC за `version`/`state`/`clientOrderId` (програна гонка — `OrderConflict`). Подія в
+    `order_events` не пишеться — це не перехід; лог `order_seen_on_exchange`. Коміт — за викликачем.
+    """
+    if type(ref) is not OrderRef or ref.state != "SUBMISSION_UNKNOWN":
+        raise ValueError("id біржі без переходу записується лише для SUBMISSION_UNKNOWN")
+    if not isinstance(exchange_order_id, str) or exchange_order_id == "":
+        raise ValueError("exchange_order_id має бути непорожнім рядком")
+    async with session.begin_nested():
+        row = (
+            await session.execute(
+                update(Order)
+                .where(
+                    Order.id == ref.id,
+                    Order.version == ref.version,
+                    Order.state == ref.state,
+                    Order.client_order_id.is_not_distinct_from(ref.client_order_id),
+                    Order.exchange_order_id.is_(None),
+                )
+                .values(exchange_order_id=exchange_order_id, version=Order.version + 1, updated_at_ms=now_ms())
+                .returning(Order.version, Order.bot_id, Order.symbol)
+                .execution_options(synchronize_session=False)
+            )
+        ).one_or_none()
+        if row is None:
+            await _refuse_stale(session, ref, to_state=ref.state, source="REST")
+    _LOG.info(
+        "order_seen_on_exchange",
+        order_id=str(ref.id),
+        client_order_id=ref.client_order_id,
+        bot_id=None if row.bot_id is None else str(row.bot_id),
+        symbol=row.symbol,
+        exchange_order_id=exchange_order_id,
+    )
+    return OrderRef(id=ref.id, client_order_id=ref.client_order_id, state=ref.state, version=int(row.version))
+
+
 async def begin_submission(sessions: async_sessionmaker[AsyncSession], ref: OrderRef) -> OrderRef:
     """Write-ahead (ТЗ §7.2): `CREATED → SUBMITTING` у власній транзакції, закомічений до повернення.
 
@@ -454,8 +574,16 @@ async def begin_submission(sessions: async_sessionmaker[AsyncSession], ref: Orde
     цього ордера, виклик чекатиме на блокування без кінця (PostgreSQL не бачить циклу): такого не робити.
     Ізоляція — READ COMMITTED (як у проєкті): програна гонка — `OrderConflict`; під REPEATABLE READ / SERIALIZABLE
     вона прийшла б як помилка серіалізації 40001.
+
+    Вхід (`reduce_only = False`) бота — `check_entry_allowed` у тій самій транзакції: бот не `RUNNING` або в нього є
+    інший ордер у `SUBMITTING` / `SUBMISSION_UNKNOWN` — `SubmissionBlocked`, стан лишається `CREATED` (викликач
+    закриває його `CREATED → REJECTED`, `NOT_SENT`; рішення 0028). Вихід не блокується: `reduceOnly` не відкриває
+    позицію.
     """
     if type(ref) is not OrderRef or ref.client_order_id is None:
         raise ValueError("відправляється лише ордер бота з clientOrderId")
     async with sessions() as session, session.begin():
+        order = (await session.execute(select(Order.bot_id, Order.reduce_only).where(Order.id == ref.id))).one_or_none()
+        if order is not None and order.bot_id is not None and not order.reduce_only:
+            await check_entry_allowed(session, order.bot_id, order_id=ref.id)
         return await transition_order(session, ref, "SUBMITTING", source="LOCAL", reason="write_ahead")

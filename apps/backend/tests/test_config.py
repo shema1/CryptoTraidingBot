@@ -433,3 +433,15 @@ def test_recv_window_boundaries_are_accepted(value: int) -> None:
 def test_empty_recv_window_variable_means_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RECV_WINDOW_MS", "")
     assert _settings().recv_window_ms == 5_000
+
+
+def test_unknown_escalation_default_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ТЗ §7.2 крок 6: 60 с за замовчуванням; межі 30 … 600 (рішення 0028)."""
+    assert _settings().unknown_escalation_s == 60
+    for value in (30, 600):
+        assert _settings(unknown_escalation_s=value).unknown_escalation_s == value
+    for value in (29, 601, 0, -60):
+        with pytest.raises(ValidationError):
+            _settings(unknown_escalation_s=value)
+    monkeypatch.setenv("UNKNOWN_ESCALATION_S", "")
+    assert _settings().unknown_escalation_s == 60
