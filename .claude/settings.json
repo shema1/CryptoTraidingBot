@@ -23,6 +23,7 @@
       "Bash(docker compose ps*)",
       "Bash(docker compose logs*)",
       "Bash(python3 scripts/sync_ai_rules.py*)",
+      "Bash(python3 scripts/split_task_notes.py*)",
       "mcp__context7"
     ],
     "ask": [
@@ -52,6 +53,14 @@
     ]
   },
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|clear|compact",
+        "hooks": [
+          { "type": "command", "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/session_context.py\"", "timeout": 10 }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash",

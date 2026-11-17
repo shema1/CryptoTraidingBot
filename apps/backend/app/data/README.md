@@ -272,7 +272,7 @@ WSL2 — T5.10 (ТЗ §12.1 вимикає сон).
 Authentication). `recvWindow` — `Settings.recv_window_ms` (`RECV_WINDOW_MS`, 5000 мс, `app/core/config.py`, діє з
 T3.2); правило біржі `server_time − recv_window ≤ timestamp < server_time + 1000`: відставання годинника терпиться до
 вікна мінус час передачі, а годинник, що випереджає біржу приблизно на 1 с і більше, ламає **всі** приватні запити,
-включно з SL і закриттям (відкрите питання до ТЗ §4.3 — `docs/ai/TASKS.md`, T1.6).
+включно з SL і закриттям (відкрите питання до ТЗ §4.3 — `docs/ai/tasks/T1.6.md`).
 
 > Заплановано: T5.1 — `ClockGuard` у торговому процесі (один на процес, `BybitAdapter` будь-якого режиму — `fetch_time`
 > публічний), `on_jump` → усі боти в `RECONCILING`, вихід — після звірки акаунта й `confirm_reconciled`, вихід з `run`
