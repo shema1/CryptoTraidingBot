@@ -18,6 +18,10 @@ Write-ahead (ТЗ §7.2) — `begin_submission`: `CREATED → SUBMITTING` у в�
 крок 1, рішення 0028): виходи `reduceOnly` не блокуються (AGENTS.md, інваріант 6). Відправка й розв'язання
 невизначеного — `app/trading/submission.py` (T3.3).
 
+Fills (T3.4, `app/trading/fills.py`): ордер, створений самою біржею (спрацювання TP/SL позиції, ліквідація, ADL) і
+відомий лише з виконання, — `import_exchange_order` (`origin = 'EXCHANGE'`, одразу `FILLED`); кеш `filled_qty`
+(і `qty` ордера біржі, що лише зростає) — `sync_filled_qty`. Обидва пишуть лише тут.
+
 `exchange_target` — у який стан веде статус ордера біржі (`ExchangeOrderStatus`). Як застосувати статус, що
 «перестрибує» стан (напр. `SUBMITTING` + `FILLED` — через `OPEN`) або застарів, вирішує той, хто обробляє події
 біржі (T3.3, T3.4).
@@ -33,14 +37,14 @@ from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
-from sqlalchemy import insert, select, text, update
+from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.types import ExchangeOrderStatus, new_client_order_id
-from app.trading.models import EVENT_SOURCES, ORDER_STATES, ORDER_TERMINAL_STATES, Bot, Order, OrderEvent
+from app.trading.models import EVENT_SOURCES, ORDER_STATES, ORDER_TERMINAL_STATES, Bot, Fill, Order, OrderEvent
 
 _LOG = get_logger("app.trading.order_state")
 
@@ -561,6 +565,166 @@ async def record_exchange_order_id(session: AsyncSession, ref: OrderRef, exchang
         exchange_order_id=exchange_order_id,
     )
     return OrderRef(id=ref.id, client_order_id=ref.client_order_id, state=ref.state, version=int(row.version))
+
+
+@dataclass(frozen=True, slots=True)
+class ExchangeOrderImport:
+    """Ордер, створений біржею без нашого `clientOrderId` і відомий лише з першого fill (T0.4, ТЗ §15).
+
+    `qty` — виконана кількість першого fill (далі лише зростає, `sync_filled_qty`); `bot_id` — активний бот акаунта на
+    символі або `None`; `price` — лише для `LIMIT` (CHECK `limit_has_price`).
+    """
+
+    account_id: uuid.UUID
+    mode: str
+    bot_id: uuid.UUID | None
+    position_id: uuid.UUID | None
+    symbol: str
+    side: str
+    order_type: str
+    reduce_only: bool
+    qty: Decimal
+    exchange_order_id: str
+    price: Decimal | None = None
+
+
+async def import_exchange_order(
+    session: AsyncSession,
+    order: ExchangeOrderImport,
+    *,
+    source: str,
+    reason: str,
+    payload: Mapping[str, Any] | None = None,
+) -> OrderRef:
+    """Записати ордер біржі (`origin = 'EXCHANGE'`, без `clientOrderId`) одразу в `FILLED` з подією `None → FILLED`.
+
+    Біржа вже його виконала (хоча б частково): машина станів ним не керує, на біржу він не відправляється (CHECK
+    `imported_not_submittable`), а `qty` — кількість, відома з fills. Джерело — лише біржа (`WS`/`REST`). Сесія й
+    коміт — викликача; ордер і подія — в одному savepoint.
+    """
+    if type(order) is not ExchangeOrderImport:
+        raise ValueError("order має бути ExchangeOrderImport")
+    if source not in _EXCHANGE:
+        raise ValueError("ордер біржі імпортується лише з подією біржі (WS/REST)")
+    _require_decimal("qty", order.qty, optional=False)
+    _require_decimal("price", order.price, optional=True)
+    if not isinstance(order.exchange_order_id, str) or order.exchange_order_id == "":
+        raise ValueError("exchange_order_id має бути непорожнім рядком")
+    event_payload = _payload(payload)
+    now = now_ms()
+    async with session.begin_nested():
+        order_id: uuid.UUID = (
+            await session.execute(
+                insert(Order)
+                .values(
+                    account_id=order.account_id,
+                    mode=order.mode,
+                    bot_id=order.bot_id,
+                    origin="EXCHANGE",
+                    position_id=order.position_id,
+                    client_order_id=None,
+                    exchange_order_id=order.exchange_order_id,
+                    symbol=order.symbol,
+                    side=order.side,
+                    order_type=order.order_type,
+                    reduce_only=order.reduce_only,
+                    qty=order.qty,
+                    price=order.price,
+                    state="FILLED",
+                    version=1,
+                    created_at_ms=now,
+                    updated_at_ms=now,
+                )
+                .returning(Order.id)
+            )
+        ).scalar_one()
+        await _insert_event(
+            session,
+            order_id=order_id,
+            from_state=None,
+            to_state="FILLED",
+            source=source,
+            reason=reason,
+            payload=event_payload,
+            ts_ms=now,
+        )
+    _LOG.warning(
+        "exchange_order_imported",
+        order_id=str(order_id),
+        exchange_order_id=order.exchange_order_id,
+        bot_id=None if order.bot_id is None else str(order.bot_id),
+        symbol=order.symbol,
+        side=order.side,
+        reduce_only=order.reduce_only,
+        source=source,
+        reason=reason,
+    )
+    return OrderRef(id=order_id, client_order_id=None, state="FILLED", version=1)
+
+
+class FillOverflow(Exception):
+    """Сума fills ордера бота більша за його `qty`: дані біржі суперечать ордеру. Кеш не пишеться (CRITICAL)."""
+
+    def __init__(self, order_id: uuid.UUID, *, qty: Decimal, filled: Decimal) -> None:
+        super().__init__(f"fills ордера {order_id} ({filled}) більші за qty ({qty})")
+        self.order_id = order_id
+        self.qty = qty
+        self.filled = filled
+
+
+@dataclass(frozen=True, slots=True)
+class FilledQty:
+    """Кеш після `sync_filled_qty`: стан і версія (для переходу від fill), `qty`, `filled_qty`."""
+
+    ref: OrderRef
+    qty: Decimal
+    filled_qty: Decimal
+    origin: str
+    exchange_order_id: str | None
+
+
+async def sync_filled_qty(session: AsyncSession, order_id: uuid.UUID) -> FilledQty:
+    """Перерахувати кеш `filled_qty` = сума `fills.qty` ордера (ТЗ §7.2: усе — лише з fills); для `EXCHANGE` — ще й
+    `qty = max(qty, filled_qty)` (кількість ордера біржі відома лише з виконань і лише зростає, тригер
+    `ctb_orders_guard()`).
+
+    Це кеш, а не перехід: стан і `version` не змінюються, подія не пишеться (OCC переходів не ламається від пізнього
+    fill). Сума fills ордера бота, більша за його `qty`, — `FillOverflow` до запису (CRITICAL у викликача).
+    Викликач тримає рядок ордера заблокованим (`FOR UPDATE`) від вставки fill: тоді сума в цьому запиті бачить усі
+    закомічені fills конкурентних транзакцій (READ COMMITTED — новий знімок на кожен запит).
+    """
+    total = (
+        await session.execute(select(func.coalesce(func.sum(Fill.qty), 0)).where(Fill.order_id == order_id))
+    ).scalar_one()
+    filled = Decimal(total)
+    row = (
+        await session.execute(
+            select(Order.qty, Order.origin, Order.state, Order.version, Order.client_order_id).where(
+                Order.id == order_id
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        raise LookupError(f"ордера {order_id} немає")
+    qty = max(row.qty, filled) if row.origin == "EXCHANGE" else row.qty
+    if filled > qty:
+        _LOG.critical("fill_overflow", order_id=str(order_id), qty=str(row.qty), filled_qty=str(filled))
+        raise FillOverflow(order_id, qty=row.qty, filled=filled)
+    updated = (
+        await session.execute(
+            update(Order)
+            .where(Order.id == order_id)
+            .values(filled_qty=filled, qty=qty, updated_at_ms=now_ms())
+            .returning(Order.state, Order.version, Order.client_order_id, Order.exchange_order_id)
+            .execution_options(synchronize_session=False)
+        )
+    ).one()
+    ref = OrderRef(
+        id=order_id, client_order_id=updated.client_order_id, state=updated.state, version=int(updated.version)
+    )
+    return FilledQty(
+        ref=ref, qty=qty, filled_qty=filled, origin=row.origin, exchange_order_id=updated.exchange_order_id
+    )
 
 
 async def begin_submission(sessions: async_sessionmaker[AsyncSession], ref: OrderRef) -> OrderRef:

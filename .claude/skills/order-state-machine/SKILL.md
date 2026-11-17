@@ -43,8 +43,8 @@ paths:
    - таймаут/обрив/5xx → `SUBMISSION_UNKNOWN`, не `REJECTED`;
    - з термінальних станів переходів немає; після «не знайдено → REJECTED» **вхідний ордер не повторюється** (сигнал → `EXPIRED_UNEXECUTED`), а вихід `reduceOnly` повторюється **новим** ордером з новим `clientOrderId`, якщо позиція ще відкрита (ТЗ §7.2);
    - `clientOrderId = "tb" + HOST_ID + uuid4().hex` (36 символів, без дефісів; `HOST_ID` — 2 символи з `.env`);
-   - fills дедуплікуються за `exec_id` (UNIQUE у БД + `ON CONFLICT DO NOTHING`); подія з WS і REST — одна й та сама;
-   - `filled_qty`, середня ціна, комісії — лише з `fills`.
+   - fills дедуплікуються за `exec_id` (UNIQUE у БД + `ON CONFLICT DO NOTHING`); подія з WS і REST — одна й та сама; пише в `fills` лише `app/trading/fills.py` (`record_fill`/`ingest_fill`), рядок ордера — `FOR UPDATE` до вставки fill;
+   - `filled_qty` — кеш (`order_state.sync_filled_qty`, без зміни `version`); стан від fill — лише `transition_order` з `WS`/`REST`; ордер біржі без `clientOrderId` — `order_state.import_exchange_order` (`EXCHANGE`, `FILLED`); середня ціна, комісії, PnL — лише з `fills` (`app/trading/pnl.py`).
 5. Алгоритм `SUBMISSION_UNKNOWN` (ТЗ §7.2, рішення 0028, `app/trading/submission.py`): блок нових **входів** бота (виходи — ні) → `fetch_order_by_client_id` + WS → до 3 перевірок з інтервалом 2–3 с + звірка позиції → знайдено: відповідний стан / не знайдено: REJECTED (вхід — без повтору, вихід — новий ордер) → ескалація через `unknown_escalation_s` (бот `ERROR`, CRITICAL у Telegram). Покрий тестами кожну гілку з `FakeExchangeAdapter`.
 6. Запусти `uv run pytest -q tests/trading && uv run mypy app/trading`.
 7. Запусти skill `safety-check` (або субагента `trading-safety-reviewer`).
