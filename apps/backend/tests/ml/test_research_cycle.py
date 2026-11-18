@@ -842,6 +842,7 @@ async def test_restoring_iteration_one_refuses_another_target_or_costs_or_split(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_restoring_iteration_one_refuses_two_runs_of_the_same_variant(conn: AsyncConnection) -> None:
     """Двічі прогнана ітерація 1 на тих самих фолдах — неоднозначно: який прогін брати, вирішує людина."""
     from app.ml.research_cycle import iteration_one_from_journal

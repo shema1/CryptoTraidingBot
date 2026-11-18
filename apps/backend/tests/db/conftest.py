@@ -24,7 +24,15 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.core.config import TEST_DB_SUFFIX, Settings
-from tests.db.dbutil import make_engine, run_alembic
+from tests.db.dbutil import (
+    CREATED_WORKER_DBS,
+    current_worker,
+    ensure_test_database,
+    is_test_database_name,
+    make_engine,
+    run_alembic,
+    worker_test_db_name,
+)
 
 
 def _require_db() -> bool:
@@ -42,6 +50,10 @@ def test_db_url() -> URL:
     # Тести роблять downgrade до base — лише на тестовій БД.
     assert url.database is not None
     assert url.database.endswith(TEST_DB_SUFFIX), f"integration-тести лише на *{TEST_DB_SUFFIX}: {url.database}"
+    # Під pytest-xdist кожен воркер має власну БД `<db>_test_gw<N>` (T0.11): advisory lock-и й журнал — у межах БД.
+    worker_db = worker_test_db_name(url.database, current_worker())
+    assert is_test_database_name(worker_db), f"не тестова БД: {worker_db}"
+    url = url.set(database=worker_db)
 
     async def _ping() -> None:
         engine = make_engine(url)
@@ -52,6 +64,11 @@ def test_db_url() -> URL:
             await engine.dispose()
 
     try:
+        if worker_db != Settings().postgres_test_db:
+            # БД воркера створюється на льоту; після прогону її прибирає `tests/conftest.py` (навіть якщо вона
+            # лишилась від перерваного прогону).
+            asyncio.run(ensure_test_database(url))
+            CREATED_WORKER_DBS[worker_db] = url
         asyncio.run(_ping())
     except (OSError, ConnectionError) as exc:
         if _require_db():

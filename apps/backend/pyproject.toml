@@ -42,6 +42,7 @@ dev = [
     "pyyaml>=6.0", # scripts/sync_ai_rules.py у pre-commit
     "types-pyyaml>=6.0",
     "pytest-asyncio>=0.24", # async integration-тести з БД (tests/db, T0.4)
+    "pytest-xdist>=3.6", # паралельний запуск тестів, БД на воркер (T0.11)
     "httpx>=0.28,<1", # TestClient / ASGITransport для тестів API (tests/api, T0.7)
 ]
 

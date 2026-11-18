@@ -228,6 +228,8 @@ async def test_order_signal_must_belong_to_same_bot(conn: AsyncConnection) -> No
         "tbAA" + uuid.uuid4().hex,  # HOST_ID лише [a-z0-9]
         "tbaa" + str(uuid.uuid4()),  # з дефісами
     ],
+    # Значення випадкові в кожному процесі: стабільні id потрібні для xdist і порівняння прогонів (T0.11).
+    ids=["too-short", "too-long", "foreign-prefix", "uppercase-host-id", "with-dashes"],
 )
 async def test_client_order_id_format(conn: AsyncConnection, client_order_id: str) -> None:
     account = await make_account(conn)

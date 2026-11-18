@@ -305,6 +305,7 @@ async def _stored_admission(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.slow
 async def test_direct_model_reaches_candidate_only_through_its_holdout_and_never_trades_before_t5(
     conn: AsyncConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

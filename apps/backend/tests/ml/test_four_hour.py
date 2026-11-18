@@ -417,6 +417,7 @@ def _scaled(hourly: list[SimCandle], hours: range | list[int]) -> list[SimCandle
     return changed
 
 
+@pytest.mark.slow
 def test_hours_inside_the_four_hour_candle_t_never_change_the_direct_decision_at_t() -> None:
     """Рев'ю T2.20, наскрізно через `direct`: години [T, T+4h) не змінюють жодного рядка з часом ≤ T, а T−1h — змінює.
 

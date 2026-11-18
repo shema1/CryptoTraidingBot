@@ -21,8 +21,9 @@ Python 3.11+ (керується `uv`). Три процеси з одного к
 
 ```bash
 uv sync                                           # залежності (створює/оновлює uv.lock — комітиться)
-uv run pytest -q                                  # тести без мережевих (testnet/demo вимкнені за замовчуванням)
-uv run pytest -q -m "not slow"                    # швидкі тести
+uv run pytest -q -n auto -m "not slow"            # швидкий набір для роботи (~3 хв на M1 Pro)
+uv run pytest -q -n auto                          # повний набір зі slow, паралельно (~6 хв): перед комітом R2/R3
+uv run pytest -q                                  # послідовний еталон (~20 хв; testnet/demo вимкнені за замовчуванням)
 uv run pytest -q -m testnet                       # лише Testnet; публічні дані T1.3 ключів не потребують (приватні виклики — T3.x, ключі в .env); тест остаточності kline — ще й slow (до ~85 с), без нього: -m "testnet and not slow"
 uv run pytest -q -m integration                   # схема БД, міграції, lock на ctb_test (потрібна docker compose БД)
 uv run python -m app                              # торговий процес: lock + локальний API на 127.0.0.1:API_PORT
@@ -46,7 +47,16 @@ uv run mypy                                       # app/, tests/, migrations/env
   (S105/S106) — лише в `tests/test_logging.py` і `tests/test_config.py`; у `migrations/versions/` дозволено довгі рядки (E501: SQL-тексти CHECK з моделей).
 - **mypy:** `disallow_untyped_defs` для всього коду; повний набір прапорців `--strict` для торгового ядра, `core` і `api` (межа безпеки).
 - **pytest:** маркери `unit` (ставиться автоматично), `integration`, `testnet`, `demo`, `slow`, `chaos`; `--strict-markers`.
-  `testnet` і `demo` вимкнені через `addopts` і вмикаються лише явним `-m`.
+  `testnet` і `demo` вимкнені через `addopts` і вмикаються лише явним `-m`. `slow` — тести від ~20 с (ML-допуск hold-out,
+  дослідницький цикл, `direct` на 4h); їх немає у швидкому наборі, але вони обов'язкові перед комітом R2/R3.
+- **Паралельний запуск (T0.11):** `pytest-xdist`, `-n auto`. Кожен воркер працює зі своєю БД
+  `<POSTGRES_DB>_test_gw<N>` (створюється на льоту з `timescaledb`, міграції й блокування T0.8 — на ній; після прогону
+  видаляється `tests/conftest.py::pytest_sessionfinish`; БД від перерваного прогону перевикористовується). Без `-n`
+  тести йдуть на спільній `<POSTGRES_DB>_test`, тож послідовний і паралельний прогони не заважають одне одному.
+  Імена тестів мають бути однаковими в усіх процесах: параметри з випадковими значеннями задають явні `ids=` (інакше
+  xdist падає з «Different tests were collected»). Перевірка, що паралельність не змінює результатів:
+  `python3 scripts/compare_test_runs.py seq.xml par.xml` (JUnit-звіти `--junitxml`; потестове порівняння набору й
+  результатів, код виходу 1 при розбіжності).
 - **hypothesis** — для property-based тестів (округлення, sizing, машина станів).
 
 ## Торговий процес (`python -m app`)
@@ -191,7 +201,7 @@ uv run python -m app.data.collector               # публічний WS лік
   не стартує, `kill -9` звільняє lock, SIGTERM — код 0, зокрема під час очікування зайнятого lock).
 - Integration-тести (`tests/db/`, маркер `integration`) працюють лише з `<POSTGRES_DB>_test`: на старті сесії
   `downgrade base` → `upgrade head` під міжпроцесним блокуванням файла `ctb-test-db-<БД>.lock` у тимчасовій теці ОС
-  (другий одночасний прогін pytest чекає, а не зносить схему першому, T0.8), кожен тест — у транзакції з rollback;
+  (другий одночасний прогін pytest чекає, а не зносить схему першому, T0.8; під xdist — на БД свого воркера, T0.11), кожен тест — у транзакції з rollback;
   фабрики рядків — `tests/db/factories.py`. Без БД — skip з причиною,
   `CTB_REQUIRE_DB=1` перетворює skip на помилку. Async-тести — `pytest-asyncio` (strict, `@pytest.mark.asyncio`).
 

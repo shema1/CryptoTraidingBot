@@ -198,6 +198,18 @@ def test_request_without_token_is_unauthorized(client: TestClient) -> None:
         f"Bearer {API_TOKEN} extra",
         f"Token {API_TOKEN}",
     ],
+    # `API_TOKEN` випадковий у кожному процесі: без явних id ім'я тесту різне на воркерах xdist (T0.11).
+    ids=[
+        "wrong-token",
+        "token-plus-x",
+        "token-minus-last-char",
+        "basic-scheme",
+        "no-scheme",
+        "bearer-only",
+        "bearer-space-only",
+        "token-with-extra-part",
+        "token-scheme",
+    ],
 )
 def test_invalid_token_is_unauthorized(client: TestClient, authorization: str) -> None:
     response = client.get("/system/health", headers={"Authorization": authorization})

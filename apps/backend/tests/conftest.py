@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 from collections.abc import Iterator
 
 import pytest
 
 from app.core.clock import FakeClock, use_clock
+from tests.db.dbutil import CREATED_WORKER_DBS, drop_test_database
 
 # Маркери, що описують «тип» тесту. Тест без жодного з них вважається unit-тестом.
 _CATEGORY_MARKERS = frozenset({"unit", "integration", "testnet", "demo", "chaos"})
@@ -20,6 +23,16 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     for item in items:
         if not _CATEGORY_MARKERS.intersection(m.name for m in item.iter_markers()):
             item.add_marker(pytest.mark.unit)
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    """Прибирає БД воркера xdist, створену цим процесом (T0.11). Спільну `<db>_test` не чіпає."""
+    for url in list(CREATED_WORKER_DBS.values()):
+        try:
+            asyncio.run(drop_test_database(url))
+        except Exception as exc:  # noqa: BLE001 — прибирання не має валити прогін; БД перевикористає наступний
+            sys.stderr.write(f"\nНе вдалося видалити тестову БД {url.database}: {exc}\n")
+        CREATED_WORKER_DBS.pop(url.database or "", None)
 
 
 @pytest.fixture(autouse=True)

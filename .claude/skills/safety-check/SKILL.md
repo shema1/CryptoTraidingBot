@@ -11,7 +11,7 @@ disable-model-invocation: true
    ```bash
    uv run ruff check . && uv run ruff format --check .
    uv run mypy app
-   uv run pytest -q -m "not testnet"
+   uv run pytest -q -n auto -m "not testnet and not demo"   # повний набір зі slow, паралельно (~6 хв); не заміняй швидким
    ```
    Для фронтенду (якщо змінений): `npm run typecheck && npm test`.
    Також: `python3 scripts/sync_ai_rules.py --check`.

@@ -296,6 +296,7 @@ async def test_admission_takes_no_reports_from_the_caller() -> None:
     assert not names & {"report", "unfiltered", "scored_unfiltered", "walk_forward"}
 
 
+@pytest.mark.slow
 async def test_meta_admission_recomputes_the_holdout_from_data_and_model(conn: AsyncConnection, tmp_path: Path) -> None:
     async with AsyncSession(bind=conn, expire_on_commit=False) as session:
         world = await _meta_world(session, tmp_path, version="lgbm-meta-2026-11-18-001")
@@ -323,6 +324,7 @@ async def test_meta_admission_recomputes_the_holdout_from_data_and_model(conn: A
     assert stored["holdout_entry_ms"] == good
 
 
+@pytest.mark.slow
 async def test_meta_admission_is_reproduced_by_an_independent_model_of_the_same_recipe(
     conn: AsyncConnection, tmp_path: Path
 ) -> None:
@@ -364,6 +366,7 @@ async def test_forged_holdout_candles_are_refused_and_nothing_is_written(conn: A
         assert "admission" not in await _stored_result(session, world.opening_id)
 
 
+@pytest.mark.slow
 async def test_a_model_the_recipe_does_not_reproduce_is_refused(conn: AsyncConnection, tmp_path: Path) -> None:
     """Модель допуску, що бачила hold-out або не з рецепта, не оцінює hold-out: відтворення рецептом раніше за звіти."""
 
@@ -452,6 +455,7 @@ async def test_rule_only_admission_trades_every_rule_signal_of_the_holdout(
     assert stored["n_signals"] == {"filtered": len(every), "scored": None, "unfiltered": None}
 
 
+@pytest.mark.slow
 async def test_a_concurrent_admission_during_the_computation_wins_and_this_one_writes_nothing(
     conn: AsyncConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -478,6 +482,7 @@ async def test_a_concurrent_admission_during_the_computation_wins_and_this_one_w
         assert (await _stored_result(session, world.opening_id))["admission"] == {"passed": False}
 
 
+@pytest.mark.slow
 async def test_retrain_refuses_histories_other_than_the_admission_data(
     conn: AsyncConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -725,6 +730,7 @@ async def _direct_world(
     )
 
 
+@pytest.mark.slow
 async def test_direct_admission_is_recomputed_from_data_and_model_and_reproduced(
     conn: AsyncConnection, tmp_path: Path
 ) -> None:
@@ -833,6 +839,7 @@ async def test_a_missing_candle_of_the_trading_symbol_is_refused_even_with_its_o
 # ---------------------------------------------------------------- look-ahead саме в шляху допуску
 
 
+@pytest.mark.slow
 async def test_the_holdout_decision_at_t_does_not_see_candles_from_t(conn: AsyncConnection, tmp_path: Path) -> None:
     """Результат доброго пробою перемальовано на SL зі свічки входу `t`: рішення фільтра на `t` те саме, угода — збиток.
 
@@ -863,6 +870,7 @@ async def test_the_holdout_decision_at_t_does_not_see_candles_from_t(conn: Async
 # ---------------------------------------------------------------- повний ланцюг: допуск → перенавчання → CANDIDATE
 
 
+@pytest.mark.slow
 async def test_a_computed_admission_leads_to_a_candidate_only_with_its_own_trades(
     conn: AsyncConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

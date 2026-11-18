@@ -31,7 +31,7 @@ docker-compose.yml  TimescaleDB (лише 127.0.0.1:5432)
 
 ```bash
 # бекенд (з apps/backend)
-uv run pytest -q
+uv run pytest -q -n auto -m "not slow"            # швидкий набір (~3 хв); повний — `uv run pytest -q -n auto` (~6 хв); послідовний еталон — `uv run pytest -q`
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 uv run python -m app                              # торговий процес + API на 127.0.0.1:8000 (другий екземпляр на тій самій БД не стартує; коди виходу — apps/backend/README.md)
 uv run python -m app.jobs.worker                  # воркер задач (backfill); коди виходу — apps/backend/README.md
