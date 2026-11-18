@@ -80,6 +80,7 @@ from app.ml.trade_sim import SimCandle, TargetParams
 from app.ml.validation import (
     ResearchSplit,
     SplitLeakError,
+    backtest_payload,
     build_split,
     costs_payload,
     create_experiment,
@@ -459,7 +460,7 @@ async def load_optuna_inputs(sessions: SessionFactory, request: OptunaJobRequest
         if request.experiment_id is not None:
             experiment = await _experiment(session, request.experiment_id)
             # Задача воркера вчить з витратами за замовчуванням, як і `run_optuna_search(costs=None)`.
-            _match_experiment(experiment, request, target, CostModel())
+            _match_experiment(experiment, request, target, CostModel(), _backtest(request))
             validation = experiment.params.get("validation")
             if not isinstance(validation, Mapping):
                 raise OptunaDataError("у експерименту немає розбивки")
@@ -700,6 +701,9 @@ async def run_optuna_study(
         seed=seed,
         target=target,
         costs=model_costs,
+        backtest=backtest_payload(
+            limits=limits, initial_equity=initial_equity, maintenance_margin_rate=maintenance_margin_rate
+        ),
         experiment_id=experiment_id,
         on_created=on_created,
     )
@@ -935,6 +939,15 @@ def _dedup(trading_symbol: str) -> str:
     return f"optuna:{trading_symbol}"
 
 
+def _backtest(request: OptunaJobRequest) -> dict[str, Any]:
+    """`params.backtest` задачі: ті самі ліміти, капітал і маржа, з якими задача проганяє бектест."""
+    return backtest_payload(
+        limits=_limits(request),
+        initial_equity=request.initial_equity,
+        maintenance_margin_rate=request.maintenance_margin_rate,
+    )
+
+
 def _limits(request: OptunaJobRequest) -> RiskLimits:
     return RiskLimits(
         min_equity_usd=request.min_equity_usd,
@@ -961,7 +974,11 @@ async def _experiment(session: AsyncSession, experiment_id: str) -> Experiment:
 
 
 def _match_experiment(
-    experiment: Experiment, request: OptunaJobRequest, target: TargetParams, costs: CostModel
+    experiment: Experiment,
+    request: OptunaJobRequest,
+    target: TargetParams,
+    costs: CostModel,
+    backtest: Mapping[str, Any],
 ) -> None:
     if experiment.label_type != "meta" or experiment.research_line != request.trading_symbol:
         raise OptunaParamsError("експеримент не цієї meta-лінії")
@@ -975,6 +992,10 @@ def _match_experiment(
         raise OptunaParamsError("таргет експерименту не збігається із задачею")
     if experiment.params.get("costs") != costs_payload(costs):
         raise OptunaParamsError("витрати експерименту не збігаються із задачею")
+    # Експеримент без `params.backtest` (створений до T2.18) теж не продовжується: інакше нові спроби мали б
+    # бектест, якого журнал не знає, і допуск hold-out не зміг би його повторити.
+    if experiment.params.get("backtest") != dict(backtest):
+        raise OptunaParamsError("налаштування бектесту експерименту не збігаються із задачею")
     if experiment.params.get("optuna_search") != search_space_payload():
         raise OptunaParamsError("діапазони пошуку експерименту не збігаються з ТЗ §5А.7")
 
@@ -1275,6 +1296,7 @@ async def _ensure_experiment(
     seed: int,
     target: TargetParams,
     costs: CostModel,
+    backtest: Mapping[str, Any],
     experiment_id: str | None,
     on_created: CreatedHook | None,
 ) -> str:
@@ -1297,12 +1319,14 @@ async def _ensure_experiment(
                 max_notional_per_symbol_usd=Decimal(1),
                 experiment_id=experiment_id,
             )
-            _match_experiment(experiment, request, target, costs)
+            _match_experiment(experiment, request, target, costs, backtest)
         return experiment_id
     recipe = meta_recipe(shuffled_labels=False, min_probability=META_MIN_PROBABILITY)
     recipe["optuna_search"] = search_space_payload()
     recipe["target"] = target_payload(target)
     recipe["costs"] = costs_payload(costs)
+    # Налаштування бектесту — у журналі: допуск hold-out проганяє бектест рівно з ними (T2.18).
+    recipe["backtest"] = dict(backtest)
     async with sessions() as session, session.begin():
         created = await create_experiment(
             session,

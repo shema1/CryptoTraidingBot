@@ -47,6 +47,7 @@ from app.ml.validation import (
     DIRECT_STAGE,
     RecordedTrial,
     ResearchSplit,
+    backtest_payload,
     costs_payload,
     create_experiment,
     target_payload,
@@ -181,7 +182,14 @@ async def run_iteration_one(
             symbols=tuple(history.symbol for history in histories),
             label_type="meta",
             primary_strategy=selection.metadata(),
-            params={"stage": CATALOG_STAGE, "target": target_payload(target), "costs": costs_payload(cost_model)},
+            params={
+                "stage": CATALOG_STAGE,
+                "target": target_payload(target),
+                "costs": costs_payload(cost_model),
+                "backtest": backtest_payload(
+                    limits=limits, initial_equity=initial_equity, maintenance_margin_rate=maintenance_margin_rate
+                ),
+            },
             seed=seed,
         )
         comparison_trials = await record_strategy_comparison(

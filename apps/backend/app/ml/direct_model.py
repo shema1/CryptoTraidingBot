@@ -91,6 +91,7 @@ from app.ml.validation import (
     SampleRow,
     SplitLeakError,
     SplitPurpose,
+    backtest_payload,
     costs_payload,
     create_experiment,
     guard_sample_weights,
@@ -381,6 +382,10 @@ async def run_direct_experiment(
         **direct_recipe(shuffled_labels=shuffled_labels),
         "target": target_payload(target),
         "costs": costs_payload(cost_model),
+        # Налаштування бектесту — у журналі: допуск hold-out проганяє бектест рівно з ними (T2.18).
+        "backtest": backtest_payload(
+            limits=limits, initial_equity=initial_equity, maintenance_margin_rate=maintenance_margin_rate
+        ),
     }
     symbols = tuple(history.symbol for history in _books(histories, trading_symbol))
     experiment_id = await create_experiment(

@@ -682,3 +682,69 @@ async def test_an_opening_of_the_window_by_another_line_marks_later_trials(conn:
         assert await holdout_was_opened(session, eth) is False
         assert await _open(session, split, btc, model) == 1
         assert await holdout_was_opened(session, eth) is True
+
+
+async def test_the_shared_segment_is_opened_at_most_twice_by_all_lines_together(conn: AsyncConnection) -> None:
+    """Рішення 0026, T2.18: ліміт «≤ 2 відкриттів» — на спільний відрізок для всіх ліній разом, а не на лінію."""
+    model = await make_model(conn)
+    split = _split()
+    async with AsyncSession(bind=conn) as session:
+        btc = await _experiment(session, split)
+        eth = await create_experiment(
+            session,
+            split=split,
+            research_line=ETH,
+            symbols=(ETH, BTC),
+            label_type="meta",
+            primary_strategy={"name": "ema_cross"},
+            params={},
+            seed=7,
+        )
+        eth_window: dict[str, Any] = {
+            "research_line": ETH,
+            "holdout_from_ms": split.holdout_from_ms,
+            "holdout_to_ms": split.holdout_to_ms,
+            "experiment_id": eth,
+            "model_version": model,
+        }
+        assert await _open(session, split, btc, model) == 1
+        # Перше відкриття лінії ETH — друге відкриття відрізка.
+        second = await _open_holdout(session, **eth_window)
+        assert second.opening_no == 2
+        with pytest.raises(HoldoutLimitError):
+            await _open(session, split, btc, model)
+        with pytest.raises(HoldoutLimitError):
+            await _open_holdout(session, **eth_window)
+        stmt = select(HoldoutOpening.research_line, HoldoutOpening.opening_no).order_by(HoldoutOpening.opening_no)
+        rows = [tuple(row) for row in (await session.execute(stmt)).all()]
+        assert rows == [(BTC, 1), (ETH, 2)]
+
+
+async def test_two_openings_by_one_line_exhaust_the_segment_for_another(conn: AsyncConnection) -> None:
+    model = await make_model(conn)
+    split = _split()
+    async with AsyncSession(bind=conn) as session:
+        btc = await _experiment(session, split)
+        eth = await create_experiment(
+            session,
+            split=split,
+            research_line=ETH,
+            symbols=(ETH, BTC),
+            label_type="meta",
+            primary_strategy={"name": "ema_cross"},
+            params={},
+            seed=7,
+        )
+        assert await _open(session, split, btc, model) == 1
+        assert await _open(session, split, btc, model) == 2
+        with pytest.raises(HoldoutLimitError):
+            await _open_holdout(
+                session,
+                research_line=ETH,
+                holdout_from_ms=split.holdout_from_ms,
+                holdout_to_ms=split.holdout_to_ms,
+                experiment_id=eth,
+                model_version=model,
+            )
+        count = select(HoldoutOpening.id).where(HoldoutOpening.research_line == ETH)
+        assert (await session.execute(count)).all() == []

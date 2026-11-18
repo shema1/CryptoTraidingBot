@@ -72,6 +72,7 @@ from app.ml.trade_sim import TargetParams
 from app.ml.validation import (
     ResearchSplit,
     SplitLeakError,
+    backtest_payload,
     build_split,
     costs_payload,
     line_trial_count,
@@ -637,10 +638,14 @@ async def test_comparison_records_the_same_target_and_costs_as_the_meta_runs(con
     expected_target = target_payload(TargetParams(horizon_bars=split.horizon_bars))
     assert comparison.params["target"] == expected_target
     assert comparison.params["costs"] == costs_payload(_zero_costs())
+    # Налаштування бектесту — теж у журналі (T2.18): допуск hold-out проганяє бектест рівно з ними.
+    expected_backtest = backtest_payload(limits=_wide_limits(), initial_equity=_EQUITY, maintenance_margin_rate=_MARGIN)
+    assert comparison.params["backtest"] == expected_backtest
     for meta in metas:
         assert meta is not None
         assert meta.params["target"] == comparison.params["target"]
         assert meta.params["costs"] == comparison.params["costs"]
+        assert meta.params["backtest"] == expected_backtest
 
 
 @pytest.mark.integration

@@ -73,6 +73,7 @@ from app.ml.validation import (
     ResearchSplit,
     SampleRow,
     SplitPurpose,
+    backtest_payload,
     build_split,
     create_experiment,
     label_diagnostics,
@@ -578,6 +579,9 @@ async def test_trained_trial_is_a_complete_direct_trial_with_its_schema(conn: As
         ).scalar_one()
     assert experiment.label_type == "direct"
     assert experiment.primary_strategy == {}
+    assert experiment.params["backtest"] == backtest_payload(
+        limits=_wide_limits(), initial_equity=_EQUITY, maintenance_margin_rate=_MARGIN
+    )
     assert trial.state == "COMPLETE"
     assert trial.params["stage"] == DIRECT_STAGE
     assert trial.params["feature_schema_hash"] == recorded.run.folds[-1].model.schema_hash

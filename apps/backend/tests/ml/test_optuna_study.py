@@ -22,11 +22,11 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionm
 
 from app.ml.features import HOUR_MS
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
-from app.ml.optuna_search import run_optuna_study
+from app.ml.optuna_search import OptunaParamsError, run_optuna_study
 from app.ml.statistics import deflated_sharpe, entry_rule_evaluated, trial_series_from_journal
 from app.ml.strategy import BREAKOUT
 from app.ml.trade_sim import SimCandle, TargetParams
-from app.ml.validation import ResearchSplit, build_split, line_trial_count
+from app.ml.validation import ResearchSplit, backtest_payload, build_split, line_trial_count
 
 
 def _lightgbm_loads() -> bool:
@@ -172,6 +172,12 @@ async def test_trial_ignores_holdout_and_resume_does_not_duplicate(conn: AsyncCo
             await session.execute(select(ExperimentTrial).where(ExperimentTrial.experiment_id == first.experiment_id))
         ).scalar_one()
         openings = (await session.execute(select(func.count()).select_from(HoldoutOpening))).scalar_one()
+        experiment = await session.get(Experiment, first.experiment_id)
+    assert experiment is not None
+    # Налаштування бектесту — у журналі експерименту (T2.18): допуск hold-out проганяє бектест рівно з ними.
+    assert experiment.params["backtest"] == backtest_payload(
+        limits=meta._wide_limits(), initial_equity=meta._EQUITY, maintenance_margin_rate=meta._MARGIN
+    )
     assert trial.state == "COMPLETE"
     assert openings == 0
     assert trial.oos_entry_ms
@@ -223,6 +229,49 @@ async def test_trial_ignores_holdout_and_resume_does_not_duplicate(conn: AsyncCo
     series = [trial_series_from_journal(row.oos_results, row.oos_entry_ms, row.metrics).returns for row in rows]
     estimate = deflated_sharpe(series[0], trial_returns=series, n_trials=counted)
     assert estimate.n_trials == 2
+
+
+async def test_resume_with_other_backtest_settings_is_refused(conn: AsyncConnection) -> None:
+    """Продовження з іншим капіталом, маржею чи лімітами писало б спроби з бектестом, якого немає в журналі (T2.18)."""
+    meta = _meta()
+    candles, split = _one_fold()
+    sessions = _sessions(conn)
+    books = (meta._history(meta.BTC, candles),)
+    common: dict[str, Any] = {
+        "spec": BREAKOUT,
+        "split": split,
+        "trading_symbol": meta.BTC,
+        "seed": meta._SEED,
+        "costs": meta._zero_costs(),
+        "params": TargetParams(horizon_bars=4),
+        "trial_bounds": (1, 2),
+        "sampler": _Pinned(),
+    }
+    first = await run_optuna_study(
+        sessions,
+        books,
+        limits=meta._wide_limits(),
+        initial_equity=meta._EQUITY,
+        maintenance_margin_rate=meta._MARGIN,
+        n_trials=1,
+        **common,
+    )
+    for changed in (
+        {"initial_equity": meta._EQUITY * 2},
+        {"maintenance_margin_rate": meta._MARGIN * 2},
+        {"limits": meta._wide_limits().model_copy(update={"max_trades_per_day": 9})},
+    ):
+        options: dict[str, Any] = {
+            "limits": meta._wide_limits(),
+            "initial_equity": meta._EQUITY,
+            "maintenance_margin_rate": meta._MARGIN,
+            **changed,
+        }
+        with pytest.raises(OptunaParamsError, match="бектест"):
+            await run_optuna_study(sessions, books, n_trials=2, experiment_id=first.experiment_id, **options, **common)
+    async with sessions() as session:
+        trials = (await session.execute(select(func.count()).select_from(ExperimentTrial))).scalar_one()
+    assert trials == 1
 
 
 async def test_cancel_during_training_stops_after_the_current_fold(

@@ -22,10 +22,11 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable, Mapping, Sequence
-from decimal import ROUND_CEILING, Decimal
+from dataclasses import dataclass
+from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
-from pydantic import model_validator
+from pydantic import ValidationError, model_validator
 from sqlalchemy import and_, func, insert, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,6 +40,7 @@ from app.ml.features import HOUR_MS
 from app.ml.models import LABEL_TYPES, TRIAL_STATES, Experiment, ExperimentTrial, HoldoutOpening, TrialInvalidation
 from app.ml.trade_sim import DirectSample, ExitReason, MetaSample, StopPriceSource, TargetParams
 from app.risk.costs import CostModel
+from app.risk.limits import RiskLimits
 from app.risk.numbers import FrozenModel, fixed_context, require_decimal
 
 # 90 і 180 діб — наближення «3 і 6 місяців» без прив'язки до календаря.
@@ -60,7 +62,7 @@ DIRECT_STAGE: str = "direct_model"
 TIMEFRAME_NAMES: dict[int, str] = {HOUR_MS: "1h", H4_MS: "4h"}
 _SYMBOL = re.compile(SYMBOL_RE)
 _EXPERIMENT_ID = re.compile(r"^exp-(\d+)$")
-_OPENING_LIMIT = ("opening_no_max_2", "uq_holdout_openings_window_opening_no")
+_OPENING_LIMIT = ("opening_no_max_2", "uq_holdout_openings_segment_opening_no")
 
 TradeCount = Callable[[int, int], int]
 
@@ -489,6 +491,87 @@ def costs_payload(costs: CostModel) -> dict[str, Any]:
     return payload
 
 
+@dataclass(frozen=True, slots=True)
+class BacktestSettings:
+    """Налаштування бектесту експерименту: ліміти Risk Engine, стартовий капітал і ставка маржі (T2.18)."""
+
+    limits: RiskLimits
+    initial_equity: Decimal
+    maintenance_margin_rate: Decimal
+
+
+_BACKTEST_KEYS = frozenset({"limits", "initial_equity", "maintenance_margin_rate"})
+
+
+def backtest_payload(
+    *, limits: RiskLimits, initial_equity: Decimal, maintenance_margin_rate: Decimal
+) -> dict[str, Any]:
+    """Налаштування бектесту в журналі експерименту (`params.backtest`, T2.18).
+
+    Кожне поле `RiskLimits` — рядком Decimal, int або `null`; капітал і маржа — рядками Decimal. Допуск hold-out
+    читає їх звідси (`backtest_from_payload`) і проганяє бектест запечатаного вікна рівно з ними, а не з
+    налаштувань викликача.
+    """
+    if type(limits) is not RiskLimits:
+        raise ValueError("limits має бути RiskLimits")
+    require_decimal("initial_equity", initial_equity, positive=True)
+    require_decimal("maintenance_margin_rate", maintenance_margin_rate, positive=True)
+    stored: dict[str, Any] = {}
+    for key, value in limits.model_dump().items():
+        if value is None or (type(value) is int):
+            stored[key] = value
+        elif type(value) is Decimal:
+            stored[key] = format(value, "f")
+        else:
+            raise ValueError("ліміти містять не Decimal і не int")
+    return {
+        "limits": stored,
+        "initial_equity": format(initial_equity, "f"),
+        "maintenance_margin_rate": format(maintenance_margin_rate, "f"),
+    }
+
+
+def backtest_from_payload(payload: object) -> BacktestSettings:
+    """Розібрати `params.backtest`. Бракує ключа, зайвий ключ, float чи інший тип поля — `ValueError`."""
+    if not isinstance(payload, Mapping) or set(payload) != _BACKTEST_KEYS:
+        raise ValueError("налаштування бектесту в журналі неповні або з зайвими ключами")
+    stored = payload["limits"]
+    fields = RiskLimits.model_fields
+    if not isinstance(stored, Mapping) or set(stored) != set(fields):
+        raise ValueError("ліміти бектесту в журналі неповні або з зайвими ключами")
+    values: dict[str, Any] = {}
+    for key, value in stored.items():
+        if value is None:
+            values[key] = None
+        elif type(value) is int:
+            values[key] = value
+        elif type(value) is str:
+            values[key] = _stored_decimal(key, value)
+        else:
+            raise ValueError(f"ліміт {key} у журналі — не рядок Decimal, не int і не null")
+    try:
+        limits = RiskLimits.model_validate(values)
+    except ValidationError as exc:
+        raise ValueError(f"ліміти бектесту в журналі не проходять перевірку: {exc}") from exc
+    equity = _stored_decimal("initial_equity", payload["initial_equity"])
+    margin = _stored_decimal("maintenance_margin_rate", payload["maintenance_margin_rate"])
+    if equity <= 0 or margin <= 0:
+        raise ValueError("капітал і ставка маржі в журналі мають бути > 0")
+    return BacktestSettings(limits=limits, initial_equity=equity, maintenance_margin_rate=margin)
+
+
+def _stored_decimal(name: str, value: object) -> Decimal:
+    if type(value) is not str:
+        raise ValueError(f"{name} у журналі має бути рядком Decimal")
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as exc:
+        raise ValueError(f"{name} у журналі — не Decimal") from exc
+    if not parsed.is_finite():
+        raise ValueError(f"{name} у журналі — не скінченне число")
+    return parsed
+
+
 def validation_payload(split: ResearchSplit) -> dict[str, Any]:
     """Геометрія розбивки, яку експеримент зберігає і з якою звіряється кожна спроба."""
     return {
@@ -907,7 +990,10 @@ async def _open_holdout(
     if program is not None and (start, end) != program:
         # Рішення 0026: відкривається лише спільний запечатаний відрізок; розбіжні вікна ліній — розбирає людина.
         raise SplitLeakError("відкривається лише запечатаний відрізок програми (рішення 0026)")
-    opening_no = _opening_no(existing, start, end)
+    # Ліміт «≤ 2 відкриттів» — на спільний відрізок для всіх ліній разом (рішення 0026, T2.18): відкриття того
+    # самого вікна іншими лініями рахуються в номер. Перевірка «не старіше за останнє вікно» — за лінією.
+    shared = await _segment_openings(session, start, end, other_than=research_line)
+    opening_no = _opening_no([*existing, *shared], start, end)
     payload = None if result is None else _jsonable(dict(result), path="result")
     try:
         async with session.begin_nested():
@@ -1104,7 +1190,10 @@ def _sealed_holdout(
 
 
 def _opening_no(existing: Sequence[tuple[int, int, int]], from_ms: int, to_ms: int) -> int:
-    """`existing` — `(from, to, opening_no)` лінії. Старе вікно після зсуву знову не відкривається."""
+    """`existing` — `(from, to, opening_no)` лінії і відкриття того самого відрізка іншими лініями (рішення 0026).
+
+    Старе вікно після зсуву знову не відкривається; номер і ліміт — на відрізок для всіх ліній разом.
+    """
     if not existing:
         return 1
     latest_to = max(row[1] for row in existing)
@@ -1449,6 +1538,18 @@ async def _line_windows(session: AsyncSession, research_line: str) -> list[tuple
 async def _openings(session: AsyncSession, research_line: str) -> list[tuple[int, int, int]]:
     stmt = select(HoldoutOpening.holdout_from_ms, HoldoutOpening.holdout_to_ms, HoldoutOpening.opening_no).where(
         HoldoutOpening.research_line == research_line
+    )
+    return [(int(row[0]), int(row[1]), int(row[2])) for row in (await session.execute(stmt)).all()]
+
+
+async def _segment_openings(
+    session: AsyncSession, holdout_from_ms: int, holdout_to_ms: int, *, other_than: str
+) -> list[tuple[int, int, int]]:
+    """Відкриття того самого відрізка іншими лініями (`(from, to, opening_no)`, рішення 0026)."""
+    stmt = select(HoldoutOpening.holdout_from_ms, HoldoutOpening.holdout_to_ms, HoldoutOpening.opening_no).where(
+        HoldoutOpening.holdout_from_ms == holdout_from_ms,
+        HoldoutOpening.holdout_to_ms == holdout_to_ms,
+        HoldoutOpening.research_line != other_than,
     )
     return [(int(row[0]), int(row[1]), int(row[2])) for row in (await session.execute(stmt)).all()]
 

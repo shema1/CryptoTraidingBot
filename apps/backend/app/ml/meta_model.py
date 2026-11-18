@@ -77,6 +77,7 @@ from app.ml.validation import (
     SampleRow,
     SplitLeakError,
     SplitPurpose,
+    backtest_payload,
     costs_payload,
     create_experiment,
     guard_sample_weights,
@@ -648,6 +649,10 @@ async def run_meta_experiment(
     target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
     recipe["target"] = target_payload(target)
     recipe["costs"] = costs_payload(costs if costs is not None else CostModel())
+    # Налаштування бектесту — теж у журналі: допуск hold-out проганяє бектест рівно з ними (T2.18).
+    recipe["backtest"] = backtest_payload(
+        limits=limits, initial_equity=initial_equity, maintenance_margin_rate=maintenance_margin_rate
+    )
     symbols = tuple(history.symbol for history in _books(histories, trading_symbol))
     experiment_id = await create_experiment(
         session,

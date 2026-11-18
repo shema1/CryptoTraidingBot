@@ -505,7 +505,46 @@ async def test_holdout_opened_at_most_twice(conn: AsyncConnection) -> None:
     await expect_violation(
         conn,
         insert(HoldoutOpening).values(opening_no=2, **common),
-        "uq_holdout_openings_window_opening_no",
+        "uq_holdout_openings_segment_opening_no",
+    )
+
+
+async def test_holdout_segment_is_opened_at_most_twice_across_lines(conn: AsyncConnection) -> None:
+    """Відрізок спільний для всіх ліній (рішення 0026, T2.18): номер відкриття унікальний на відрізок, не на лінію."""
+    model = await make_model(conn)
+    other = "ETH/USDT:USDT"
+    for experiment_id, line in (("exp-h1", SYMBOL), ("exp-h2", other)):
+        await conn.execute(
+            insert(Experiment).values(
+                id=experiment_id,
+                research_line=line,
+                symbols=[line],
+                timeframe="1h",
+                label_type="meta",
+                primary_strategy={},
+                params={},
+                seed=1,
+                data_from_ms=T0,
+                data_to_ms=T0 + HOUR_MS,
+            )
+        )
+    window = {"holdout_from_ms": T0, "holdout_to_ms": T0 + 100 * HOUR_MS, "model_version": model}
+    await conn.execute(
+        insert(HoldoutOpening).values(opening_no=1, research_line=SYMBOL, experiment_id="exp-h1", **window)
+    )
+    # Друга лінія не отримує власного «першого» відкриття того самого відрізка.
+    await expect_violation(
+        conn,
+        insert(HoldoutOpening).values(opening_no=1, research_line=other, experiment_id="exp-h2", **window),
+        "uq_holdout_openings_segment_opening_no",
+    )
+    await conn.execute(
+        insert(HoldoutOpening).values(opening_no=2, research_line=other, experiment_id="exp-h2", **window)
+    )
+    await expect_violation(
+        conn,
+        insert(HoldoutOpening).values(opening_no=2, research_line=SYMBOL, experiment_id="exp-h1", **window),
+        "uq_holdout_openings_segment_opening_no",
     )
 
 

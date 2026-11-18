@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from hypothesis import given, settings
@@ -54,6 +55,7 @@ from app.ml.validation import (
     rows_for,
     train_coverage_ms,
 )
+from app.risk.limits import RiskLimits
 
 BTC = "BTC/USDT:USDT"
 ETH = "ETH/USDT:USDT"
@@ -472,3 +474,62 @@ def test_same_window_gives_the_same_holdout_on_one_and_four_hours() -> None:
     """Варіанти 4h ділять запечатаний hold-out лінії 1h (рішення 0025), якщо межі кратні 4h."""
     start, end = 0, 9000 * H4
     assert holdout_bounds(start, end) == holdout_bounds(start, end, bar_ms=H4)
+
+
+# ---------------------------------------------------------------- налаштування бектесту в журналі (T2.18)
+
+
+def _research_limits() -> RiskLimits:
+    return RiskLimits(
+        min_equity_usd=Decimal("100"),
+        max_notional_per_symbol_usd=Decimal("50000"),
+        max_funding_rate_abs=Decimal("0.003"),
+    )
+
+
+def test_backtest_settings_roundtrip_every_limit_as_text() -> None:
+    from app.ml.validation import BacktestSettings, backtest_from_payload, backtest_payload
+
+    limits = _research_limits()
+    payload = backtest_payload(limits=limits, initial_equity=Decimal("10000"), maintenance_margin_rate=Decimal("0.01"))
+    assert payload["initial_equity"] == "10000"
+    assert payload["maintenance_margin_rate"] == "0.01"
+    # Кожне поле лімітів — у журналі: допуск hold-out проганяє бектест рівно з ними.
+    assert set(payload["limits"]) == set(RiskLimits.model_fields)
+    assert payload["limits"]["risk_per_trade_pct"] == "0.005"
+    assert payload["limits"]["max_open_positions"] == 3
+    assert payload["limits"]["max_funding_rate_abs"] == "0.003"
+    restored = backtest_from_payload(payload)
+    assert restored == BacktestSettings(
+        limits=limits, initial_equity=Decimal("10000"), maintenance_margin_rate=Decimal("0.01")
+    )
+    no_funding = RiskLimits(min_equity_usd=Decimal("1"), max_notional_per_symbol_usd=Decimal("1"))
+    stored = backtest_payload(limits=no_funding, initial_equity=Decimal("1"), maintenance_margin_rate=Decimal("0.5"))
+    assert stored["limits"]["max_funding_rate_abs"] is None
+    assert backtest_from_payload(stored).limits == no_funding
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p.pop("limits"),
+        lambda p: p.pop("initial_equity"),
+        lambda p: p.update(extra="1"),
+        lambda p: p["limits"].pop("max_drawdown_pct"),
+        lambda p: p["limits"].update(unknown="1"),
+        lambda p: p["limits"].update(max_drawdown_pct=0.1),
+        lambda p: p["limits"].update(max_open_positions="3"),
+        lambda p: p.update(initial_equity="-1"),
+        lambda p: p.update(maintenance_margin_rate="abc"),
+        lambda p: p["limits"].update(risk_per_trade_pct="0.5"),
+    ],
+)
+def test_backtest_settings_refuse_a_broken_payload(mutate: Any) -> None:
+    from app.ml.validation import backtest_from_payload, backtest_payload
+
+    payload = backtest_payload(
+        limits=_research_limits(), initial_equity=Decimal("10000"), maintenance_margin_rate=Decimal("0.01")
+    )
+    mutate(payload)
+    with pytest.raises(ValueError, match="журнал"):
+        backtest_from_payload(payload)

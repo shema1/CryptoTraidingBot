@@ -7,7 +7,8 @@
   (`confirmed_audit_id`, перевіряє тригер `ctb_require_confirmed_audit()` у міграції);
 - символ торгівлі та дослідницька лінія — у канонічному форматі (`SYMBOL_RE`);
 - `experiment_trials` — append-only (тригер у міграції): спроби не видаляються й не перезаписуються (DSR/PBO);
-- не більше двох відкриттів одного hold-out (`holdout_openings.opening_no ∈ {1, 2}` + `UNIQUE`, ТЗ §5А.10).
+- не більше двох відкриттів одного hold-out (`holdout_openings.opening_no ∈ {1, 2}` + `UNIQUE` на відрізок для всіх
+  ліній разом, ТЗ §5А.10, рішення 0026).
 """
 
 from __future__ import annotations
@@ -163,19 +164,23 @@ class ExperimentTrial(Base):
 
 
 class HoldoutOpening(Base):
-    """Відкриття hold-out після Gate G1 (ТЗ §5А.10). Третє відкриття того самого відрізка → `IntegrityError`."""
+    """Відкриття hold-out після Gate G1 (ТЗ §5А.10).
+
+    Третє відкриття того самого відрізка будь-якою лінією → `IntegrityError` (рішення 0026, T2.18).
+    """
 
     __tablename__ = "holdout_openings"
     __table_args__ = (
         CheckConstraint("opening_no IN (1, 2)", name="opening_no_max_2"),
         symbol_check("research_line"),
         CheckConstraint("holdout_to_ms > holdout_from_ms", name="holdout_range_valid"),
+        # Відрізок спільний для всіх ліній (рішення 0026): номер відкриття унікальний на відрізок, а не на лінію
+        # (міграція 0008, T2.18).
         UniqueConstraint(
-            "research_line",
             "holdout_from_ms",
             "holdout_to_ms",
             "opening_no",
-            name="uq_holdout_openings_window_opening_no",
+            name="uq_holdout_openings_segment_opening_no",
         ),
     )
 

@@ -75,7 +75,6 @@ pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 BTC = "BTC/USDT:USDT"
 ETH = "ETH/USDT:USDT"
-SOL = "SOL/USDT:USDT"
 HOUR = HOUR_MS
 _G1: dict[str, Any] = {
     "gate": "G1",
@@ -338,20 +337,21 @@ async def test_journal_must_carry_the_target_costs_and_entry_rule_of_the_recipe(
 ) -> None:
     other_costs = costs_payload(zero_costs())
     other_rule = decision_payload(DecisionRule(min_edge_atr=Decimal("0.2")), isotonic_calibrator())
-    cases: tuple[tuple[str, dict[str, Any], str], ...] = (
-        ("BTC/USDT:USDT", {"experiment_extra": {"target": None}}, "таргет"),
-        ("ETH/USDT:USDT", {"experiment_extra": {"costs": other_costs}}, "витрати"),
-        ("SOL/USDT:USDT", {"trial_extra": {"decision": None}}, "правило входу"),
-        ("XRP/USDT:USDT", {"trial_extra": {"decision": other_rule}}, "правило входу"),
-        ("ADA/USDT:USDT", {"trial_extra": {"strategy": None}}, "правило моделі допуску"),
-        ("DOGE/USDT:USDT", {"trial_extra": {"shuffled_labels": True}}, "перемішаними"),
-        ("LTC/USDT:USDT", {"trial_extra": {"feature_schema_hash": None}}, "схема фіч"),
-        ("BNB/USDT:USDT", {"trial_extra": {"feature_schema_hash": "sha256:" + "0" * 64}}, "схема фіч"),
+    cases: tuple[tuple[dict[str, Any], str], ...] = (
+        ({"experiment_extra": {"target": None}}, "таргет"),
+        ({"experiment_extra": {"costs": other_costs}}, "витрати"),
+        ({"trial_extra": {"decision": None}}, "правило входу"),
+        ({"trial_extra": {"decision": other_rule}}, "правило входу"),
+        ({"trial_extra": {"strategy": None}}, "правило моделі допуску"),
+        ({"trial_extra": {"shuffled_labels": True}}, "перемішаними"),
+        ({"trial_extra": {"feature_schema_hash": None}}, "схема фіч"),
+        ({"trial_extra": {"feature_schema_hash": "sha256:" + "0" * 64}}, "схема фіч"),
     )
     async with AsyncSession(bind=conn, expire_on_commit=False) as session:
-        for index, (symbol, changes, reason) in enumerate(cases):
+        for index, (changes, reason) in enumerate(cases):
+            # Кожен випадок — своє вікно лінії: відрізок відкривається не більше двох разів (рішення 0026).
             world = await _world(
-                session, tmp_path, version=f"lgbm-meta-2026-11-03-{130 + index:03d}", symbol=symbol, **changes
+                session, tmp_path, version=f"lgbm-meta-2026-11-03-{130 + index:03d}", window=index, **changes
             )
             with pytest.raises(ArtifactError, match=reason):
                 await _admit(session, world)
@@ -436,11 +436,11 @@ async def test_validation_model_must_precede_the_holdout_and_match_the_g1_recipe
         with pytest.raises(SplitLeakError, match="hold-out"):
             await _admit(session, leaky)
         other_lgbm = {**lgbm_journal_params(), "num_leaves": 15}
-        other = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-092", symbol=ETH, trial_lgbm=other_lgbm)
+        other = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-092", window=1, trial_lgbm=other_lgbm)
         with pytest.raises(ArtifactError, match="спробі G1"):
             await _admit(session, other)
         stopped = await _world(
-            session, tmp_path, version="lgbm-meta-2026-11-03-093", symbol=SOL, trial_extra={"best_iteration": [40, 60]}
+            session, tmp_path, version="lgbm-meta-2026-11-03-093", window=2, trial_extra={"best_iteration": [40, 60]}
         )
         with pytest.raises(ArtifactError, match="ранньою зупинкою"):
             await _admit(session, stopped)
@@ -468,7 +468,8 @@ async def test_validation_model_must_precede_the_holdout_and_match_the_g1_recipe
 async def test_holdout_rows_need_a_g1_opening_of_this_experiment(conn: AsyncConnection, tmp_path) -> None:  # type: ignore[no-untyped-def]
     async with AsyncSession(bind=conn, expire_on_commit=False) as session:
         world = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-051")
-        foreign = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-052", symbol=ETH)
+        # Лінія ETH на тому самому відрізку, без власного відкриття: відрізок спільний (рішення 0026).
+        foreign = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-052", symbol=ETH, opened=False)
         sealed = world.split
         rows = (
             SampleRow(symbol=BTC, time_ms=sealed.folds[0].test_start_ms, index=0),
@@ -692,10 +693,16 @@ async def _retrain(
     )
 
 
-def _split() -> ResearchSplit:
+# Кінці даних, чиї hold-out не перетинаються: кожне наступне вікно починається не раніше за кінець попереднього
+# (зсув лінії). Відрізок спільний для всіх ліній і відкривається не більше двох разів (рішення 0026, T2.18), тож тест,
+# якому потрібно більше відкриттів, бере новіше вікно тієї самої лінії, а не іншу лінію.
+_WINDOW_ENDS = (500, 625, 782, 978, 1223, 1529, 1912, 2390, 2988)
+
+
+def _split(window: int = 0) -> ResearchSplit:
     return build_split(
         data_from_ms=0,
-        data_to_ms=500 * HOUR,
+        data_to_ms=_WINDOW_ENDS[window] * HOUR,
         horizon_bars=4,
         count_trades=lambda _start, _end: 20,
         min_train_ms=48 * HOUR,
@@ -716,9 +723,11 @@ async def _world(
     trial_extra: dict[str, Any] | None = None,
     g1: dict[str, Any] | None = None,
     experiment_extra: dict[str, Any] | None = None,
+    window: int = 0,
+    opened: bool = True,
 ) -> World:
-    """Експеримент на `_split()`, спроба G1 у журналі, модель допуску до hold-out і відкриття."""
-    split = _split()
+    """Експеримент на `_split(window)`, спроба G1 у журналі, модель допуску до hold-out і (`opened`) відкриття."""
+    split = _split(window)
     experiment_id = await _experiment(
         session, split, symbol=symbol, label_type=label_type, spec=EMA_CROSS, seed=1, overrides=experiment_extra
     )
@@ -749,6 +758,8 @@ async def _world(
         split=split,
         symbol=symbol,
     )
+    if not opened:
+        return world
     opening = await _open(session, world, result={**_G1, **(g1 or {})})
     return dataclasses.replace(world, opening_id=opening)
 

@@ -90,6 +90,9 @@ async def _rows(url: URL, sql: str) -> list[tuple[object, ...]]:
         await engine.dispose()
 
 
+HOLDOUT_UNIQUE_SQL = (
+    "SELECT conname FROM pg_constraint WHERE conrelid = 'holdout_openings'::regclass AND contype = 'u' ORDER BY conname"
+)
 LEDGER_CURSOR_SQL = (
     "SELECT conname FROM pg_constraint WHERE conname IN"
     " ('fk_equity_snapshots_ledger_cursor', 'uq_ledger_id_account_id') ORDER BY conname"
@@ -128,6 +131,13 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0008 (T2.18): ліміт відкриттів hold-out — на відрізок для всіх ліній. Відкат повертає `UNIQUE` на лінію.
+    assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0007"]
+    assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_window_opening_no"]
+    assert await _public_tables(migrated_db) == expected
 
     # 0007 (T3.4): курсор журналу в знімку капіталу. Відкат прибирає колонку, складений FK і `UNIQUE (id, account_id)`.
     assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == [
@@ -213,7 +223,8 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
 
     await run_alembic(migrated_db, "upgrade", "head")
     assert await _public_tables(migrated_db) == expected
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0007"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0008"]
+    assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
     assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == [
         "fk_equity_snapshots_ledger_cursor",
         "uq_ledger_id_account_id",
