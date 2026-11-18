@@ -1,0 +1,364 @@
+"""Статуси бота: граф ТЗ §6.1, сила статусів, причини паузи, запис з OCC (рішення 0031; T3.5).
+
+**Єдине місце**, що пише `bots.status` і `bots.pause_reasons` (тест `test_only_the_status_module_writes_bot_status`).
+Переходи — таблиця `ALLOWED_STATUS_TRANSITIONS`, як граф ордера в `order_state.py`; запис — `UPDATE … WHERE id AND
+version` (OCC). Програна гонка — перечитати рядок і застосувати ту саму операцію до свіжого стану; після `attempts`
+програшів — `BotStatusConflict`.
+
+Операції (чисті функції над `BotState` і їхні записи в БД):
+- тригер звірки (`reconcile_trigger` / `mark_reconciling`, `mark_account_reconciling`): `RUNNING`/`PAUSED` →
+  `RECONCILING`; `STARTING` і `RECONCILING` лишаються (покоління звірки росте в супервізорі, `app/reconcile/stream.py`);
+- вихід зі звірки (`resume_after_reconcile` / `resume_from_reconcile`): `RECONCILING`/`STARTING` → попередній статус за
+  `pause_reasons` — без причин `RUNNING`, з причинами `PAUSED` (рішення 0031 п. 1, 8). Умови виходу (успішна звірка
+  в поточному поколінні, потік, годинник, немає невизначених ордерів) перевіряє викликач — T4.4 і T4.5;
+- ескалація (`escalate_error` / `mark_error`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` → `ERROR`, причини лишаються;
+- причина паузи (`with_pause_reason` / `add_pause_reason`): дописується за будь-якого статусу, `RUNNING` → `PAUSED`;
+- зняття причини (`without_pause_reason` / `remove_pause_reason`): лише причини з автоматичним виходом
+  (`AUTO_EXIT_REASONS`, ТЗ §6.1); `PAUSED` без причин, що лишились, → `RUNNING`. Решту знімає людина (T6.2).
+
+**Сила статусів:** `EMERGENCY_STOP` > `ERROR` > `STARTING` = `RECONCILING` > `PAUSED` > `RUNNING`. Тригер (звірка,
+`ERROR`, пауза) ніколи не послаблює статус. `STOPPED` тригери не змінюють (інакше порушився б
+`uq_bots_account_id_symbol_active`); виняток — `OPEN`-позиція `STOPPED`-бота (T4.4), ребро `STOPPED → ERROR` у графі.
+
+Життєвий цикл (`STOPPED → STARTING`, ручні `PAUSED ⇄ RUNNING`, `→ STOPPED`) — T5.1; `EMERGENCY_STOP` — T4.6; старт
+процесу (`→ STARTING`) — T4.4. Їхні ребра вже в графі, операції додають ці задачі.
+
+Модуль не комітить і не логує: транзакція й лог — за викликачем (лог — після коміту, щоб відкат не лишав запису
+про статус, якого в БД немає).
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Final
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.clock import now_ms
+from app.trading.models import BOT_STATUSES, PAUSE_REASONS, Bot
+
+__all__ = [
+    "ALLOWED_STATUS_TRANSITIONS",
+    "AUTO_EXIT_REASONS",
+    "BOT_STATUS_STRENGTH",
+    "STATUS_WRITE_ATTEMPTS",
+    "BotState",
+    "BotStatusChange",
+    "BotStatusConflict",
+    "BotStatusViolation",
+    "add_pause_reason",
+    "check_status_transition",
+    "escalate_error",
+    "mark_account_reconciling",
+    "mark_error",
+    "mark_reconciling",
+    "reconcile_trigger",
+    "remove_pause_reason",
+    "resume_after_reconcile",
+    "resume_from_reconcile",
+    "with_pause_reason",
+    "without_pause_reason",
+]
+
+_ACTIVE: Final = ("STARTING", "RUNNING", "PAUSED", "RECONCILING")
+
+ALLOWED_STATUS_TRANSITIONS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        # Життєвий цикл (T5.1) і звірка (§6.1, §11).
+        ("STOPPED", "STARTING"),
+        ("STARTING", "RUNNING"),
+        ("STARTING", "PAUSED"),
+        ("RUNNING", "PAUSED"),
+        ("PAUSED", "RUNNING"),
+        ("RUNNING", "RECONCILING"),
+        ("PAUSED", "RECONCILING"),
+        ("RECONCILING", "RUNNING"),
+        ("RECONCILING", "PAUSED"),
+        # Старт процесу (рішення 0031 п. 8, T4.4).
+        ("RUNNING", "STARTING"),
+        ("PAUSED", "STARTING"),
+        ("RECONCILING", "STARTING"),
+        # `OPEN`-позиція `STOPPED`-бота без активного бота на символі (T4.4).
+        ("STOPPED", "ERROR"),
+        *((status, "ERROR") for status in _ACTIVE),
+        *((status, "EMERGENCY_STOP") for status in (*_ACTIVE, "ERROR")),
+        # Ручна зупинка, вихід з `ERROR` після аналізу й з Emergency Stop (рішення 0031 п. 9; T5.1, T6.2).
+        *((status, "STOPPED") for status in (*_ACTIVE, "ERROR", "EMERGENCY_STOP")),
+    }
+)
+
+BOT_STATUS_STRENGTH: Final = {
+    "RUNNING": 0,
+    "PAUSED": 1,
+    "STARTING": 2,
+    "RECONCILING": 2,
+    "ERROR": 3,
+    "EMERGENCY_STOP": 4,
+}
+
+# ТЗ §6.1: причини, що знімаються автоматично. Решта (`DRIFT`, `MODEL_UNDERPERFORMS`, `UNKNOWN_POSITION`,
+# `FOREIGN_HOST_ORDERS`, `MANUAL`) — лише вручну, після рішення людини.
+AUTO_EXIT_REASONS: Final[frozenset[str]] = frozenset(
+    {"DAILY_LOSS", "COOLDOWN", "DATA_GAP", "INSTRUMENT_NOT_TRADING", "MODEL_SWAP", "LEVERAGE_MISMATCH"}
+)
+
+STATUS_WRITE_ATTEMPTS: Final = 5
+
+_RECONCILE_FROM: Final = frozenset({"RUNNING", "PAUSED"})
+_RESUME_FROM: Final = frozenset({"RECONCILING", "STARTING"})
+_ERROR_FROM: Final = frozenset(_ACTIVE)
+
+
+class BotStatusViolation(Exception):
+    """Перехід поза графом ТЗ §6.1 — помилка інваріанта, а не гонка."""
+
+
+class BotStatusConflict(Exception):
+    """`bots.version` змінювався під час кожної з `attempts` спроб запису. Транзакцію викликача треба відкотити."""
+
+    def __init__(self, bot_id: uuid.UUID) -> None:
+        super().__init__(f"bots.version змінювався під час запису статусу: {bot_id}")
+        self.bot_id = bot_id
+
+
+def _known_reason(reason: object) -> str:
+    if type(reason) is not str or reason not in PAUSE_REASONS:
+        raise ValueError(f"pause_reasons містить невідому причину: {reason!r}")
+    return reason
+
+
+@dataclass(frozen=True, slots=True)
+class BotState:
+    """Статус і причини паузи одного бота. Ті самі умови, що CHECK-и `bots`; дублі причин згортаються по порядку."""
+
+    status: str
+    pause_reasons: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.status) is not str or self.status not in BOT_STATUSES:
+            raise ValueError(f"невідомий статус бота: {self.status!r}")
+        reasons = tuple(dict.fromkeys(_known_reason(reason) for reason in self.pause_reasons))
+        if self.status == "RUNNING" and reasons:
+            raise ValueError("RUNNING не має причин паузи (CHECK running_has_no_reason)")
+        if self.status == "PAUSED" and not reasons:
+            raise ValueError("PAUSED має щонайменше одну причину (CHECK paused_has_reason)")
+        object.__setattr__(self, "pause_reasons", reasons)
+
+
+def check_status_transition(from_status: str, to_status: str) -> None:
+    """Ребро графа §6.1 або той самий статус; інакше `BotStatusViolation`. Невідомий статус — `ValueError`."""
+    for status in (from_status, to_status):
+        if type(status) is not str or status not in BOT_STATUSES:
+            raise ValueError(f"невідомий статус бота: {status!r}")
+    if from_status != to_status and (from_status, to_status) not in ALLOWED_STATUS_TRANSITIONS:
+        raise BotStatusViolation(f"перехід статусу бота поза графом §6.1: {from_status} → {to_status}")
+
+
+def reconcile_trigger(state: BotState) -> BotState:
+    """Тригер звірки: `RUNNING`/`PAUSED` → `RECONCILING`, причини лишаються. Інші статуси не змінюються."""
+    if state.status in _RECONCILE_FROM:
+        return BotState(status="RECONCILING", pause_reasons=state.pause_reasons)
+    return state
+
+
+def resume_after_reconcile(state: BotState) -> BotState:
+    """Вихід із `RECONCILING`/`STARTING` у попередній статус: без причин — `RUNNING`, з причинами — `PAUSED`."""
+    if state.status in _RESUME_FROM:
+        return BotState(status="PAUSED" if state.pause_reasons else "RUNNING", pause_reasons=state.pause_reasons)
+    return state
+
+
+def escalate_error(state: BotState) -> BotState:
+    """`STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` → `ERROR`; причини лишаються (вихід — вручну, T6.2)."""
+    if state.status in _ERROR_FROM:
+        return BotState(status="ERROR", pause_reasons=state.pause_reasons)
+    return state
+
+
+def with_pause_reason(state: BotState, reason: str) -> BotState:
+    """Дописати причину за будь-якого статусу; `RUNNING` → `PAUSED`."""
+    reason = _known_reason(reason)
+    reasons = state.pause_reasons if reason in state.pause_reasons else (*state.pause_reasons, reason)
+    status = "PAUSED" if state.status == "RUNNING" else state.status
+    return BotState(status=status, pause_reasons=reasons)
+
+
+def without_pause_reason(state: BotState, reason: str) -> BotState:
+    """Зняти причину з автоматичним виходом; `PAUSED` без причин, що лишились, → `RUNNING`.
+
+    Причину «лише вручну» (ТЗ §6.1) тригер не знімає — `ValueError`.
+    """
+    reason = _known_reason(reason)
+    if reason not in AUTO_EXIT_REASONS:
+        raise ValueError(f"причину {reason} знімають лише вручну (ТЗ §6.1)")
+    if reason not in state.pause_reasons:
+        return state
+    reasons = tuple(r for r in state.pause_reasons if r != reason)
+    status = "RUNNING" if state.status == "PAUSED" and not reasons else state.status
+    return BotState(status=status, pause_reasons=reasons)
+
+
+# --- Запис у БД ---
+
+
+@dataclass(frozen=True, slots=True)
+class BotStatusChange:
+    """Записана зміна статусу або причин одного бота (для логу викликача після коміту)."""
+
+    bot_id: uuid.UUID
+    account_id: uuid.UUID
+    symbol: str
+    status_before: str
+    status_after: str
+    reasons_before: tuple[str, ...]
+    reasons_after: tuple[str, ...]
+    version_after: int
+
+
+def _now(now_ms_value: int | None) -> int:
+    current = now_ms() if now_ms_value is None else now_ms_value
+    if type(current) is not int or current < 0:
+        raise ValueError("now_ms має бути int мс ≥ 0")
+    return current
+
+
+def _attempts(attempts: int) -> int:
+    if type(attempts) is not int or attempts < 1:
+        raise ValueError("attempts має бути int ≥ 1")
+    return attempts
+
+
+async def _change(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    transition: Callable[[BotState], BotState],
+    *,
+    attempts: int,
+    now_ms_value: int | None,
+) -> BotStatusChange | None:
+    """Застосувати `transition` до свіжого рядка й записати з OCC. Без змін — `None` і без нового `version`."""
+    current = _now(now_ms_value)
+    for _attempt in range(_attempts(attempts)):
+        bot = await session.get(Bot, bot_id, populate_existing=True)
+        if bot is None:
+            return None
+        before = BotState(status=bot.status, pause_reasons=tuple(bot.pause_reasons))
+        after = transition(before)
+        if after == before:
+            return None
+        check_status_transition(before.status, after.status)
+        updated = (
+            await session.execute(
+                update(Bot)
+                .where(Bot.id == bot.id, Bot.version == bot.version)
+                .values(
+                    status=after.status,
+                    pause_reasons=list(after.pause_reasons),
+                    version=bot.version + 1,
+                    updated_at_ms=current,
+                )
+                .returning(Bot.version)
+            )
+        ).scalar_one_or_none()
+        if updated is not None:
+            return BotStatusChange(
+                bot_id=bot.id,
+                account_id=bot.account_id,
+                symbol=bot.symbol,
+                status_before=before.status,
+                status_after=after.status,
+                reasons_before=before.pause_reasons,
+                reasons_after=after.pause_reasons,
+                version_after=updated,
+            )
+    raise BotStatusConflict(bot_id)
+
+
+async def mark_reconciling(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """Тригер звірки для одного бота (`reconcile_trigger`)."""
+    return await _change(session, bot_id, reconcile_trigger, attempts=attempts, now_ms_value=now_ms_value)
+
+
+async def mark_account_reconciling(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    *,
+    attempts: int = STATUS_WRITE_ATTEMPTS,
+    now_ms_value: int | None = None,
+) -> tuple[BotStatusChange, ...]:
+    """Тригер звірки для всіх ботів акаунта (розрив WS, аномалія fills, стрибок годинника; ТЗ §11.2 п. 2).
+
+    Кожен бот — окремий OCC-запис у транзакції викликача. Бот, створений після вибірки, не потрапляє: він стартує
+    через `STARTING` і звірку (T5.1), тож входів до звірки не матиме.
+    """
+    current = _now(now_ms_value)
+    bot_ids = (
+        await session.scalars(select(Bot.id).where(Bot.account_id == account_id, Bot.status.in_(_RECONCILE_FROM)))
+    ).all()
+    return await _each(session, bot_ids, reconcile_trigger, attempts=attempts, now_ms_value=current)
+
+
+async def _each(
+    session: AsyncSession,
+    bot_ids: Iterable[uuid.UUID],
+    transition: Callable[[BotState], BotState],
+    *,
+    attempts: int,
+    now_ms_value: int,
+) -> tuple[BotStatusChange, ...]:
+    changes: list[BotStatusChange] = []
+    for bot_id in sorted(bot_ids):  # один порядок блокувань рядків для всіх писачів — без взаємних блокувань
+        change = await _change(session, bot_id, transition, attempts=attempts, now_ms_value=now_ms_value)
+        if change is not None:
+            changes.append(change)
+    return tuple(changes)
+
+
+async def resume_from_reconcile(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """Вихід зі звірки (`resume_after_reconcile`). Умови виходу перевіряє викликач (T4.4, T4.5)."""
+    return await _change(session, bot_id, resume_after_reconcile, attempts=attempts, now_ms_value=now_ms_value)
+
+
+async def mark_error(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """Ескалація в `ERROR` (`escalate_error`)."""
+    return await _change(session, bot_id, escalate_error, attempts=attempts, now_ms_value=now_ms_value)
+
+
+async def add_pause_reason(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    reason: str,
+    *,
+    attempts: int = STATUS_WRITE_ATTEMPTS,
+    now_ms_value: int | None = None,
+) -> BotStatusChange | None:
+    """Дописати причину паузи (`with_pause_reason`)."""
+    _known_reason(reason)
+    return await _change(
+        session, bot_id, lambda state: with_pause_reason(state, reason), attempts=attempts, now_ms_value=now_ms_value
+    )
+
+
+async def remove_pause_reason(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    reason: str,
+    *,
+    attempts: int = STATUS_WRITE_ATTEMPTS,
+    now_ms_value: int | None = None,
+) -> BotStatusChange | None:
+    """Зняти причину з автоматичним виходом (`without_pause_reason`); причина «лише вручну» — `ValueError`."""
+    if _known_reason(reason) not in AUTO_EXIT_REASONS:
+        raise ValueError(f"причину {reason} знімають лише вручну (ТЗ §6.1)")
+    return await _change(
+        session, bot_id, lambda state: without_pause_reason(state, reason), attempts=attempts, now_ms_value=now_ms_value
+    )

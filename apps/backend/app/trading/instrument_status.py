@@ -19,12 +19,20 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import now_ms
 from app.core.logging import get_logger
-from app.trading.models import PAUSE_REASONS, Bot
+from app.trading.bot_status import (
+    BotState,
+    BotStatusConflict,
+    add_pause_reason,
+    remove_pause_reason,
+    with_pause_reason,
+    without_pause_reason,
+)
+from app.trading.models import Bot
 
 _LOG = get_logger("app.trading")
 
@@ -32,12 +40,8 @@ INSTRUMENT_NOT_TRADING = "INSTRUMENT_NOT_TRADING"
 _PAUSE_ATTEMPTS = 2
 
 
-class InstrumentPauseConflict(Exception):
+class InstrumentPauseConflict(BotStatusConflict):
     """`bots.version` змінився під час запису паузи. Транзакцію треба відкотити й повторити знімок."""
-
-    def __init__(self, bot_id: uuid.UUID) -> None:
-        super().__init__(f"bots.version змінився під час паузи інструмента: {bot_id}")
-        self.bot_id = bot_id
 
 
 @dataclass(frozen=True)
@@ -55,31 +59,20 @@ class PauseChange:
 def instrument_pause_transition(
     *, status: str, pause_reasons: Sequence[str], tradable: bool
 ) -> tuple[str, tuple[str, ...]]:
-    """Наступні `status` і `pause_reasons`. Без запису в БД.
+    """Наступні `status` і `pause_reasons`. Без запису в БД; правила — модуль статусів (`bot_status`).
 
     Неторгованість: додати `INSTRUMENT_NOT_TRADING`; з `RUNNING` перейти в `PAUSED`.
     Торгованість: прибрати цю причину; `PAUSED` без причин, що лишились, — знову `RUNNING`.
     """
-    if type(status) is not str or not status:
-        raise ValueError("status має бути непорожній рядок")
     if type(tradable) is not bool:
         raise TypeError("tradable має бути bool")
-    reasons = tuple(pause_reasons)
-    if any(type(reason) is not str or reason not in PAUSE_REASONS for reason in reasons):
-        raise ValueError("pause_reasons містить невідому причину")
-    has = INSTRUMENT_NOT_TRADING in reasons
-    if not tradable:
-        updated = reasons if has else (*reasons, INSTRUMENT_NOT_TRADING)
-        # `RUNNING` з причиною заборонений CHECK-ом. Навіть якщо причина вже стоїть — у `PAUSED`.
-        if status == "RUNNING":
-            return "PAUSED", updated
-        return status, updated
-    if not has:
-        return status, reasons
-    updated = tuple(reason for reason in reasons if reason != INSTRUMENT_NOT_TRADING)
-    if status == "PAUSED" and not updated:
-        return "RUNNING", updated
-    return status, updated
+    state = BotState(status=status, pause_reasons=tuple(pause_reasons))
+    after = (
+        without_pause_reason(state, INSTRUMENT_NOT_TRADING)
+        if tradable
+        else with_pause_reason(state, INSTRUMENT_NOT_TRADING)
+    )
+    return after.status, after.pause_reasons
 
 
 async def apply_instrument_pauses(
@@ -102,49 +95,30 @@ async def apply_instrument_pauses(
     if type(current) is not int or isinstance(current, bool) or current < 0:
         raise ValueError("now_ms має бути int мс ≥ 0")
     symbols = tuple(tradable_by_symbol)
-    bots = list((await session.scalars(select(Bot).where(Bot.mode == mode, Bot.symbol.in_(symbols)))).all())
+    bots = sorted(
+        (await session.execute(select(Bot.id, Bot.symbol).where(Bot.mode == mode, Bot.symbol.in_(symbols)))).all()
+    )
     changes: list[PauseChange] = []
-    for bot in bots:
-        change = await _apply_one(session, bot_id=bot.id, tradable=tradable_by_symbol[bot.symbol], now_ms_value=current)
+    for bot_id, symbol in bots:
+        write = remove_pause_reason if tradable_by_symbol[symbol] else add_pause_reason
+        try:
+            change = await write(
+                session, bot_id, INSTRUMENT_NOT_TRADING, attempts=_PAUSE_ATTEMPTS, now_ms_value=current
+            )
+        except BotStatusConflict as exc:
+            raise InstrumentPauseConflict(exc.bot_id) from exc
         if change is not None:
-            changes.append(change)
-    return tuple(changes)
-
-
-async def _apply_one(
-    session: AsyncSession, *, bot_id: uuid.UUID, tradable: bool, now_ms_value: int
-) -> PauseChange | None:
-    for _attempt in range(_PAUSE_ATTEMPTS):
-        bot = await session.get(Bot, bot_id, populate_existing=True)
-        if bot is None:
-            return None
-        before = tuple(bot.pause_reasons)
-        status, reasons = instrument_pause_transition(status=bot.status, pause_reasons=before, tradable=tradable)
-        if status == bot.status and reasons == before:
-            return None
-        updated_id = (
-            await session.execute(
-                update(Bot)
-                .where(Bot.id == bot.id, Bot.version == bot.version)
-                .values(
-                    status=status,
-                    pause_reasons=list(reasons),
-                    version=bot.version + 1,
-                    updated_at_ms=now_ms_value,
+            changes.append(
+                PauseChange(
+                    bot_id=change.bot_id,
+                    symbol=change.symbol,
+                    status_before=change.status_before,
+                    status_after=change.status_after,
+                    reasons_before=change.reasons_before,
+                    reasons_after=change.reasons_after,
                 )
-                .returning(Bot.id)
             )
-        ).scalar_one_or_none()
-        if updated_id is not None:
-            return PauseChange(
-                bot_id=bot.id,
-                symbol=bot.symbol,
-                status_before=bot.status,
-                status_after=status,
-                reasons_before=before,
-                reasons_after=reasons,
-            )
-    raise InstrumentPauseConflict(bot_id)
+    return tuple(changes)
 
 
 def log_instrument_pauses(changes: Sequence[PauseChange], *, mode: str, tradable_by_symbol: Mapping[str, bool]) -> None:

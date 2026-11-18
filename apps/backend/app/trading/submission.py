@@ -60,7 +60,8 @@ from app.exchange.errors import ExchangeError, RequestRejected, is_definite_reje
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Order as ExchangeOrder
 from app.exchange.types import OrderType, PlaceOrderRequest, Position, PositionSide, Side, TimeInForce
-from app.trading.models import Bot, DecisionLog, Order, OrderEvent, Signal
+from app.trading.bot_status import mark_error
+from app.trading.models import DecisionLog, Order, OrderEvent, Signal
 from app.trading.order_state import (
     NewOrder,
     OrderConflict,
@@ -103,9 +104,6 @@ ENTRY_SEND_TIMEOUT_MS: Final = 15_000
 # Запас після вікна, в якому біржа ще може прийняти запит: Bybit створює ордер асинхронно, і пошук може його ще не
 # бачити в ту мить, коли вікно формально закрилось.
 FINAL_CHECK_MARGIN_MS: Final = 1_000
-# Статуси бота, з яких ескалація переводить у `ERROR`. `EMERGENCY_STOP` сильніший і не перетирається; `STOPPED`
-# не має нетермінальних ордерів (тригер `ctb_bots_guard()`); `ERROR` — уже.
-_ESCALATE_FROM: Final = ("STARTING", "RUNNING", "PAUSED", "RECONCILING")
 _SIGNAL_OPEN: Final = ("NEW", "EXECUTING")
 
 
@@ -708,15 +706,10 @@ async def _bot_error(
 ) -> None:
     if bot_id is None:
         return
+    # Модуль статусів (рішення 0031 п. 3): `EMERGENCY_STOP` сильніший і не перетирається; `STOPPED` не має
+    # нетермінальних ордерів (тригер `ctb_bots_guard()`); `ERROR` — уже.
     async with sessions() as session, session.begin():
-        changed = (
-            await session.execute(
-                update(Bot)
-                .where(Bot.id == bot_id, Bot.status.in_(_ESCALATE_FROM))
-                .values(status="ERROR", version=Bot.version + 1, updated_at_ms=now_ms())
-                .returning(Bot.id)
-            )
-        ).scalar_one_or_none()
+        changed = await mark_error(session, bot_id)
     if changed is not None:
         _LOG.error("bot_error_after_unknown_order", bot_id=str(bot_id), order_id=str(order_id), reason=reason)
 

@@ -391,15 +391,16 @@
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §7.2, §15
 - **Опис і примітки:** [`docs/ai/tasks/T3.4.md`](tasks/T3.4.md)
 
-#### T3.5 · Приватний WebSocket і реконект `[ ]`
+#### T3.5 · Приватний WebSocket і реконект `[~]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §5.5, §11.2
-- **Зробити:** підписки order/execution/position/wallet (+ закриті свічки публічного потоку); ping/pong, `ws_stale_s`; реконект з backoff+jitter; після реконекту — REST-дозавантаження (`fetch_executions`); подія розриву → `RECONCILING`.
+- **Зробити:** підписки order/execution/position/wallet (закриті свічки публічного потоку — у T5.2, рішення власника 2026-11-18); ping/pong, `ws_stale_s`; реконект з backoff+jitter; після реконекту — REST-дозавантаження (`fetch_executions`); подія розриву → `RECONCILING`.
 - **Готово, коли:** тести з Fake: розрив, дублікати, пропуски; `testnet`-тест реконекту.
 - **Передано з попередніх задач** (у дужках — задача, у примітці якої подробиці):
   - (T1.6) реконект WS → `ClockGuard.request_recheck(reason=...)`.
   - (T3.3) на ордері в `SUBMISSION_UNKNOWN` id біржі може бути вже записаний (`record_exchange_order_id`, без події, `version + 1`): WS-обробник бере актуальний ref і передає той самий id; перехід — лише з `SUBMISSION_UNKNOWN` за графом (`transition_order` з OCC, програна гонка — `OrderConflict`, не помилка).
   - (T3.4) WS-подія `FillUpdate` → `fills.ingest_fill(source="WS")`; після реконекту — `backfill_fills(start_ms=…)` з перекриттям від найбільшого `ts_ms` (`BackfillResult.last_ts_ms`), а не від локального «зараз»; `FillResult.RECORDED` → `EquityRecorder.request()`; `FillMismatch`/`FillOverflow`/`UNKNOWN_ORDER`/`FillIngestError`, а також `RECORDED` з `contradicts_order_state` (ордер у `REJECTED`/`CREATED` виконався) → акаунт у звірку (`RECONCILING`), не пропуск. Запуск `EquityRecorder.run()` на кожен акаунт торгового процесу (ТЗ §15: щохвилини й після fill).
   - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md` (розділи 3, 4, 7): диспетчер подій акаунта в `app/reconcile`, FIFO на акаунт, аномалія обробника — у звірку; **модуль статусів бота** `app/trading/bot_status.py` (граф §6.1 + OCC, сила статусів, вихід із `RECONCILING` у попередній статус за `pause_reasons`, рішення 0031) — перевести на нього `submission._bot_error` і `instrument_status.py`; `RECONCILING` від розриву WS і `ClockGuard.run(on_jump=...)`; `ws_stale_s` у `Settings`.
+- **Примітки (2026-11-18, частина 1/3):** `app/trading/bot_status.py` — єдиний писач `bots.status`/`pause_reasons` (граф §6.1 таблицею, сила статусів, OCC з повтором на свіжому рядку, `BotStatusConflict`; операції: тригер звірки, у т. ч. на весь акаунт, вихід зі звірки за `pause_reasons`, `ERROR`, додати/зняти причину; автоматично знімаються лише причини з автовиходом ТЗ §6.1). На модуль переведено `submission._bot_error` і `instrument_status.py` (API і дві спроби OCC збережено, `InstrumentPauseConflict` — підклас `BotStatusConflict`). Тест-сторож: інший модуль `bots.status` не пише. **Рішення власника:** випадок тесту T1.7 «`RUNNING` з причиною → `PAUSED`» (неможливий рядок за CHECK) замінено суворим — `ValueError`. Лишилось: частина 2 — приватний WS Bybit (`bybit_private_ws.py`, `ws_stale_s`, Testnet); частина 3 — супервізор акаунта (`app/reconcile/stream.py`).
 
 #### T3.6 · Ключі з `.env` і перевірка дозволів при старті `[ ]`
 - **Ризик:** R2 · **Модель:** Opus 5.5 (`opus`, `high`) · **ТЗ:** §14, §19 · рішення `docs/decisions/0002-keys-in-env.md`
@@ -568,6 +569,7 @@
   - (T2.1) фічі деривативів читають години до `T - DERIVATIVE_LAG_MS` (1 год): година `[T-2h, T-1h)` має бути в БД до рішення. Перевіряти години `derivative_window(source, T)` для кожного джерела моделі. `BACKFILL_INTERVAL_S` конфіг дозволяє до доби (за замовчуванням 600 с): понад ~50 хв година `[T-2h, T-1h)` не встигне, рядки live стануть недійсними, а бектест торгуватиме ці години — потрібен тест-інваріант між інтервалом і лагом (так само для `SEAL_MARGIN_MS`). Буфер — `FeatureBuffer` з `enabled_sources` моделі; `latest()` не знає часу рішення — перевіряти `entry_open_time_ms == T` (інакше після пропущеної свічки рядок застарілий). `gaps["funding"]` подавати однаково в буфер і офлайн.
   - (T3.1, рішення 0027) тайм-аут входу `entry_timeout_s` — скасування `OPEN → PENDING_CANCEL → CANCELED`, не локальний `EXPIRED`.
   - (T3.3) цикл бота: `check_entry_allowed` у своїй транзакції до `create_order` входу (обмежене очікування блокування, `lock_timeout` викликача відновлюється), потім `submit_order`; `NOT_SENT` — сигнал уже `EXPIRED_UNEXECUTED` з рядком `decision_log`; адаптер — того самого акаунта й режиму, що й бот.
+  - (T3.5) публічний потік закритих свічок (ТЗ §5.5: WS — основний канал закриття свічки, REST — резервний): метод адаптера, розбір, ping/`ws_stale_s`, реконект — разом зі споживачем у циклі бота (рішення власника 2026-11-18; документ блоку Б1, розділ 1). Приватний WS T3.5 — зразок транспорту.
   - (T4.0) передумова — T3.8 (черга лімітера на акаунт): до неї 429 одного UID зупиняє SL усіх акаунтів процесу; цикл бота кличе `RiskGate` під локом бота (вкладеність: бот → акаунт), `docs/architecture/b1-trading-loop.md`.
 
 #### T5.3 · Входи, виходи, time-stop `[ ]`

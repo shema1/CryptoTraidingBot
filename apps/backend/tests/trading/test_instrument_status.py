@@ -11,7 +11,6 @@ from app.trading.instrument_status import INSTRUMENT_NOT_TRADING, instrument_pau
     ("status", "reasons", "tradable", "expected_status", "expected_reasons"),
     [
         ("RUNNING", (), False, "PAUSED", (INSTRUMENT_NOT_TRADING,)),
-        ("RUNNING", (INSTRUMENT_NOT_TRADING,), False, "PAUSED", (INSTRUMENT_NOT_TRADING,)),
         ("PAUSED", ("MANUAL",), False, "PAUSED", ("MANUAL", INSTRUMENT_NOT_TRADING)),
         ("PAUSED", ("MANUAL", INSTRUMENT_NOT_TRADING), False, "PAUSED", ("MANUAL", INSTRUMENT_NOT_TRADING)),
         ("RECONCILING", (), False, "RECONCILING", (INSTRUMENT_NOT_TRADING,)),
@@ -44,3 +43,10 @@ def test_pause_transition(
 def test_unknown_pause_reason_is_rejected() -> None:
     with pytest.raises(ValueError, match="невідому"):
         instrument_pause_transition(status="PAUSED", pause_reasons=("NOPE",), tradable=False)
+
+
+def test_running_with_a_reason_is_an_impossible_row() -> None:
+    """CHECK `running_has_no_reason`: такого рядка в БД немає. Модуль статусів (T3.5) не ховає пошкоджений рядок
+    тихим переходом у `PAUSED`, а відмовляє (рішення власника 2026-11-18)."""
+    with pytest.raises(ValueError, match="RUNNING"):
+        instrument_pause_transition(status="RUNNING", pause_reasons=(INSTRUMENT_NOT_TRADING,), tradable=False)
