@@ -27,7 +27,7 @@ paths:
    - `sizing_equity = min(wallet_balance, total_equity)`; нереалізований прибуток не збільшує розмір;
    - денний ліміт і просадка рахуються з `total_equity`; депозит/виведення коригують `peak_equity` і `day_start_equity`;
    - parity: той самий вхід → той самий розмір і ті самі рішення `risk/limits.py` у бектестері та `RiskGate`;
-   - захист: немає підтвердженого SL за `protection_timeout_s` → 3 повтори → `reduceOnly` market → `ERROR`; нові входи заблоковані весь цей час;
+   - захист: немає підтвердженого SL за `protection_timeout_s` → до 3 повторів у межах цього вікна → `reduceOnly` market не пізніше кінця вікна → `ERROR`; нові входи заблоковані весь цей час;
    - SL можна змінити лише в бік зменшення ризику.
 3. Реалізуй з `Decimal`. Кожна відмова — код причини (`RISK_*`) у `risk_events` і `decision_log`.
 4. `uv run pytest -q tests/risk tests/protection && uv run mypy app/risk app/protection`.

@@ -399,6 +399,7 @@
   - (T1.6) реконект WS → `ClockGuard.request_recheck(reason=...)`.
   - (T3.3) на ордері в `SUBMISSION_UNKNOWN` id біржі може бути вже записаний (`record_exchange_order_id`, без події, `version + 1`): WS-обробник бере актуальний ref і передає той самий id; перехід — лише з `SUBMISSION_UNKNOWN` за графом (`transition_order` з OCC, програна гонка — `OrderConflict`, не помилка).
   - (T3.4) WS-подія `FillUpdate` → `fills.ingest_fill(source="WS")`; після реконекту — `backfill_fills(start_ms=…)` з перекриттям від найбільшого `ts_ms` (`BackfillResult.last_ts_ms`), а не від локального «зараз»; `FillResult.RECORDED` → `EquityRecorder.request()`; `FillMismatch`/`FillOverflow`/`UNKNOWN_ORDER`/`FillIngestError`, а також `RECORDED` з `contradicts_order_state` (ордер у `REJECTED`/`CREATED` виконався) → акаунт у звірку (`RECONCILING`), не пропуск. Запуск `EquityRecorder.run()` на кожен акаунт торгового процесу (ТЗ §15: щохвилини й після fill).
+  - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md` (розділи 3, 4, 7): диспетчер подій акаунта в `app/reconcile`, FIFO на акаунт, аномалія обробника — у звірку; **модуль статусів бота** `app/trading/bot_status.py` (граф §6.1 + OCC, сила статусів, вихід із `RECONCILING` у попередній статус за `pause_reasons`, рішення 0031) — перевести на нього `submission._bot_error` і `instrument_status.py`; `RECONCILING` від розриву WS і `ClockGuard.run(on_jump=...)`; `ws_stale_s` у `Settings`.
 
 #### T3.6 · Ключі з `.env` і перевірка дозволів при старті `[ ]`
 - **Ризик:** R2 · **Модель:** Opus 5.5 (`opus`, `high`) · **ТЗ:** §14, §19 · рішення `docs/decisions/0002-keys-in-env.md`
@@ -438,10 +439,9 @@
 
 ### Етап 4. Ризик і захист
 
-#### T4.0 · Накидка блоку Б1: події біржі, ризик, захист, звірка `[ ]`
+#### T4.0 · Накидка блоку Б1: події біржі, ризик, захист, звірка `[x]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`), Plan Mode · **ТЗ:** §5.5, §6, §7, §8, §9, §10, §11 · **Блок:** Б1 (T3.5, T4.1–T4.6), правила — розділ 1 «Самостійні задачі й блоки»
-- **Зробити:** `docs/architecture/b1-trading-loop.md` без коду. Потік приватних WS-подій і REST-дозавантаження до fills, ордерів і позицій. `RiskGate` і статуси Risk Engine. Position Protection Manager. Стартова й періодична звірка. Emergency Stop. Власники станів (`RECONCILING`, статуси ризику, `ENTRY_FILLED_UNPROTECTED`, `SUBMISSION_UNKNOWN`) і хто їх вмикає та знімає. Для кожного збою (розрив WS, пропуск або дубль події, розсинхрон часу, невдала звірка, відмова SL) — що блокується, а що ні. Межі транзакцій і мережевих викликів, конкурентність (блокування, OCC). Розподіл за задачами T3.5, T4.1–T4.6 з позначками `> Заплановано: T<ID>`. Зібрати пункти «Передано з попередніх задач» задач блоку й показати, де кожен лягає в схему. Розбіжності з ТЗ — питаннями власнику.
-- **Готово, коли:** документ затверджено власником; рев'ю `trading-safety-reviewer` — блокерів немає; у кожного пункту «Передано» задач блоку є місце в схемі або явна позначка «поза блоком»; `docs/architecture/` згадано в `.claude/rules/documentation.md`.
+- **Опис і примітки:** [`docs/ai/tasks/T4.0.md`](tasks/T4.0.md)
 
 #### T4.1 · `RiskGate` і pre-trade перевірки `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `risk-engine-change` · **ТЗ:** §8.1, §8.2, §8.4
@@ -456,6 +456,9 @@
   - (T2.2) ядро входу — `assess_entry`, з `bot_open_positions` (позиції бота) і `open_positions` (акаунта). `entry_price` — котирування на момент відправки, SL/TP — від нього ж (ТЗ §6.6), не ціна сигналу: інакше різниця до `max_slippage_bps` у бюджет ризику не потрапить (вузький стоп — до +13% понад `risk_usd`). Окремо `check_entry_slippage` (котирування проти ціни сигналу; у `assess_entry` його немає). Входи ботів одного акаунта серіалізувати на рівні акаунта, а в `open_positions` і `current_notional` рахувати й вхідні ордери в дорозі (`SUBMITTING`, `NEW`, `SUBMISSION_UNKNOWN`): `asyncio.Lock` на бота не заважає двом ботам одночасно побачити ту саму кількість позицій і обом увійти понад `max_open_positions` / `max_total_exposure_pct`. `entry_is_maker` у v1 завжди `False` (post-only вимкнено, ТЗ §6.6). День і просадка — з `total_equity`; total equity вище за пік зі знімка — нова вершина, не помилка. `RiskLimits` у `risk_config.params`: писати `model_dump_json()`, читати `model_validate_json()` (схема strict; `model_validate` на dict з JSONB відхиляє рядки і float, а float втратив би точність). Якщо `max_funding_rate_abs` заданий, передати ставку і бік, інакше `RISK_FUNDING`. MMR і `mm_deduction` передає гейт: розмір розрахований на тир 1 (deduction 0) — номінал не вище межі тиру 1 risk limit символу (найпростіше — `max_notional_per_symbol_usd` не вище за неї); при deduction > 0 розмір безпечний, але може вийти в рази меншим. `ValueError` на зіпсованих якорях — fail-closed, входу немає. Запис `risk_events` — тут, не в чистих функціях.
   - (T3.1) `create_order`/`begin_submission` не вимагають доказу проходження RiskGate для `reduce_only=False`: вхід має йти лише після рішення RiskGate (наприклад, рішення як аргумент `begin_submission`).
   - (T3.4) свіжість знімка капіталу: останній `equity_snapshots` акаунта старший за кілька інтервалів `EQUITY_SNAPSHOT_INTERVAL_MS` (журнал біржі нерозбірний, баланс недоступний, журнал попереду балансу) — блок нових входів з власним кодом причини, а не «останній відомий пік».
+  - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md`, розділ 5: допуск RiskGate обов'язковий для `create_order` входу, лок входів акаунта до коміту write-ahead, порядок перевірок і нові коди причин, `max_reconcile_age_s`.
+  - (T4.0) gate сам читає `signals` за `signal_id` (`decision`, статус, вік, модель, схема) і вимагає покоління звірки акаунта, підтверджене цим процесом; позиції — гірше з біржі (`fetch_positions` під локом) і БД (зокрема виконані входи без позиції); `RESTRICTED` теж відмова; `equity_snapshot_max_age_s`.
+  - (T4.0, рев'ю) тести: виконаний вхід без рядка `positions` + `max_open_positions` іншого бота; повторний вхід після закритої позиції не блокується п. 3; відмова при розбіжності версії бібліотеки; рестарт із `RUNNING` у БД і свіжим `last_reconcile_at_ms` — вхід заблоковано до звірки цього процесу.
 
 #### T4.2 · Ліміти рахунку та статуси Risk Engine `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §8.2, §8.5, §15
@@ -465,6 +468,8 @@
   - (T0.4) немає рядка `system_state` або `peak_equity` / `day_start_equity` = 0 → fail-closed, а не `NORMAL`.
   - (T2.2) якір депозиту/виведення — `adjust_equity_anchors` у момент потоку, `equity_after` одразу після нього і до пізнішого торгового PnL. `day_start_equity <= 0` або капітал до потоку `<= 0` — `ValueError` (fail-closed); пік нижче капіталу до потоку — нова вершина, від неї й масштабується. Пік — `next_peak_equity(peak, total_equity)` на кожному отриманні балансу, що бере участь у рішенні, а не лише в писачі знімків: зупинений писач інакше мовчки занижує просадку. Статус (`HALTED` → Emergency Stop, `PAUSED` з `DAILY_LOSS`) визначати з `check_drawdown` / `check_daily_loss` на кожному оновленні капіталу, а не з причини відмови `check_entry_limits` (там порядок інший і перевірка лише на вході); `ValueError` тут — блок нових входів і критичне сповіщення, а не «нічого не робити». Вихід з `HALTED` вручну (ТЗ §8.5) — разом зі скиданням якорів (пік, початок дня) з підтвердженням людини і записом в `audit_log`: інакше старий пік після поповнення блокує входи назавжди. Серія збитків — `next_consecutive_losses` (нульовий PnL серію не змінює).
   - (T3.4) якорі пишуть знімки `app/risk/equity.py` (`next_anchors`, рішення 0029): знімок — лише коли журнал наздогнав баланс (`JOURNAL_BEHIND` інакше); потік застосовується на найближчому знімку в гіршому з двох порядків «PnL/потік» (точного equity на момент потоку журнал не дає), нульовий капітал до потоку чи початок дня 0 скидають якір на equity; початок доби — більше з першого знімка доби й попереднього. Ручне перезакріплення якорів (пік, початок дня, курсор) з підтвердженням людини й `audit_log` — і для виходу з `HALTED`, і для зависання знімків (`equity_snapshots_stalled`: приріст гаманця ніколи не сходиться з журналом). **Рішення власника (2026-11-17, рішення 0029 п. 7):** збиток за час простою через північ рахується денним (консервативно), але (а) коли початок дня отримано через проміжок без знімків, денний ліміт дає лише `PAUSED` (`DAILY_LOSS`) — без примусового закриття позицій (опція ТЗ §8.5) і без `HALTED` з цієї причини; для цього знімок має позначати наближений початок дня (напр. прапорець або час попереднього знімка до 00:00); (б) опційно — точна оцінка equity на 00:00: гаманець з `cashBalance` останнього запису журналу до 00:00 + нереалізований PnL з позиції за fills і mark-ціни на 00:00.
+  - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md`, розділ 6.1; **рішення 0031:** `RESTRICTED` = денний ліміт збитків (боти `PAUSED` `DAILY_LOSS` до 00:00 UTC, потім `NORMAL`), `HALTED` = просадка → Emergency Stop; `COOLDOWN` (область — бот) знімає `check_cooldown` з `limits.py` за барами від закриття збиткової угоди (як у бектесті); `HALTED` і запуск Emergency Stop — в одній транзакції.
+  - (T4.0, рев'ю) тести: хибного `HALTED` немає після виведення/депозиту при `JOURNAL_BEHIND`; падіння між `HALTED` і вставкою `emergency_runs` неможливе (одна транзакція).
 
 #### T4.3 · Position Protection Manager `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `risk-engine-change` · **ТЗ:** §9
@@ -478,6 +483,10 @@
   - (T1.1) точкові запити за символом; «SL є» — лише з позиції; напрям руху SL перевіряє PPM (адаптер і фейк не перевіряють).
   - (T3.3) відправка виходу — `submission.submit_order(priority=PROTECTION)`; `ACCEPTED`/`FOUND` не означає «позицію закрито» (вихід міг бути скасований біржею без fills) — позицію читати самому; після `ESCALATED` модуль більше нічого не відправляє — подальший захист і повтор за PPM; пряму відмову біржі (`REJECTED` з кодом allowlist) модуль не повторює; `CREATED`-вихід з некоректним запитом — виняток (`order_request_invalid`).
   - (T3.4) кеш позиції (`positions.qty`/`entry_price`/`realized_pnl`) — лише з `fills` (`fills.load_fill_legs` + `pnl.fills_pnl` на межах позиції); обробник fills позицію не чіпає. Ордер біржі (`EXCHANGE`, спрацювання SL/TP) має `position_id` відкритої позиції символу на момент fill або `NULL`.
+  - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md`, розділ 6.2: PPM створює `positions` на першому fill входу, відлік `protection_timeout_s` — від часу fill біржі; `protection_timeout_s`, `protection_retry_s` у `Settings`.
+  - (T4.0, рішення 0031 п. 4–5) дедлайн-таймер на позицію: примусове закриття не пізніше `protection_timeout_s` від першого fill; закриття не вдалося — Emergency Stop `CRITICAL_ERROR`; під час `EMERGENCY_STOP` — лише постановка/відновлення SL; PnL позиції фіналізується, коли виходи за fills = входу.
+  - (T4.0, рев'ю) тести: PPM-дедлайн без подій; запізнілий fill з наявним нативним SL — без примусового закриття; повільний `set_position_protection` не зсуває закриття за дедлайн; довгий обробник не блокує FIFO іншого символу.
+  - (T4.0, рев'ю) `orders.position_id` входу — через функцію `order_state`, в одній транзакції зі вставкою `positions`; читання позиції на дедлайні стартує так, щоб закриття пішло не пізніше дедлайну, збій читання = «SL не підтверджено» → закриття.
 
 #### T4.4 · Звірка при старті та правила розбіжностей `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §6.4, §11.1, §11.3, §11.4
@@ -490,6 +499,8 @@
   - (T2.2) звірка плеча — з `PositionSize.leverage` угоди, не з голого `min(конфіг, instruments.max_leverage)`: розмір міг знизити плече заради відстані до ліквідації. `isolated_liq_price` — оцінка, не біржова ціна.
   - (T3.3) стартова звірка — єдине місце, що викликає `resolve_unknown(process_restarted=True)` для `SUBMITTING`; `CREATED`-входи після рестарту — через `submit_order` (старші за 15 с стають `NOT_SENT`), `CREATED`-виходи — рішення звірки/PPM; `Resolution.retry` виконувати самому (`create_order` + `submit_order`); `seen_then_missing`/`intent_mismatch` автоматичного виходу не мають — runbook для людини.
   - (T3.4) fill з `clientOrderId` без ордера в БД не записується (`UNKNOWN_ORDER`, CRITICAL `fill_unknown_order`) — звірка класифікує ордер (ручний / чужий `HOST_ID` / сирота) і дозавантажує його fills після імпорту (`ORPHAN`); fill ордера в `REJECTED` (CRITICAL `fill_contradicts_order_state`) — позиція могла відкритися. Ордер біржі без id імпортується з `reduce_only=False` (крім ліквідації/ADL): ручний ордер з UI без `orderLinkId` виглядає так само, як спрацювання SL.
+  - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md`, розділ 6.3: порядок кроків стартової звірки; ребро `STARTING → RUNNING/PAUSED` у модулі статусів бота (викликає T5.1).
+  - (T4.0) на старті процесу `RUNNING`/`PAUSED`/`RECONCILING` → `STARTING` до запуску потоку (не `ERROR`/`EMERGENCY_STOP`/`STOPPED`); позиції перечитуються після розв'язання й backfill.
 
 #### T4.5 · Періодична звірка і розрив WS `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §6.1, §6.6, §11.2
@@ -498,6 +509,8 @@
 - **Передано з попередніх задач** (у дужках — задача, у примітці якої подробиці):
   - (T1.6) у періодичній звірці — `check_drift()` і квиток `begin_reconcile(scope)` → `confirm_reconciled(ticket)`.
   - (T3.3) REST-звірка після кожного `SUBMISSION_UNKNOWN` (ТЗ §11) — `resolve_unknown` без `process_restarted` (ніколи `True` у живому процесі: `SUBMITTING` може бути ще в польоті); виконувати `Resolution.retry`; ескальований ордер кожен прохід дає новий CRITICAL — дедуплікація разом із T5.6; `SUBMISSION_UNKNOWN` після скасування задачі (`cancelled`) розв'язує саме звірка.
+  - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md`, розділи 4, 6.3: `RECONCILING` від `SUBMISSION_UNKNOWN`, умови виходу (покоління тригерів акаунта); `reconcile_interval_s`, `reconcile_escalation_s` у `Settings`.
+  - (T4.0, рев'ю) тести: тригер між перевіркою покоління й записом виходу з `RECONCILING`; звірка, що почалась до `StreamConnected`; тригер під час `STARTING`.
 
 #### T4.6 · Протокол Emergency Stop `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §10
@@ -506,6 +519,10 @@
 - **Передано з попередніх задач** (у дужках — задача, у примітці якої подробиці):
   - (T0.4) новий тригер при `COMPLETED`-запуску продовжує наявний запуск; Emergency Stop не оновлює рядок `bots` в одній транзакції зі вставкою ордера/позиції і повторює кроки при SQLSTATE `40P01`.
   - (T1.1) точкові запити за символом; «SL є» — лише з позиції.
+  - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md`, розділ 6.4: модуль `app/protection/emergency.py`; `emergency_max_attempts`, `emergency_alert_interval_s` у `Settings`.
+  - (T4.0, рішення 0031 п. 6) ціль включає ручні ордери й позиції на символах ботів (чужий `HOST_ID` — лише CRITICAL); `COMPLETED` — лише без вхідних ордерів у дорозі; `submission` перевіряє `emergency_run_id` між write-ahead і `place_order`; `STOPPED`-ботів не змінювати; періодична звірка повертає запуск на крок 2.
+  - (T4.0, рев'ю) тести: вхід у `SUBMITTING` у черзі лімітера + Emergency Stop → `COMPLETED` не настає, позицій 0; ордер чужого `HOST_ID` на символі не блокує `COMPLETED`; `STOPPED`- і активний бот на одному символі.
+  - (T4.0, рев'ю) перевірку `emergency_run_id` у `submission` робити якомога ближче до відправки (запит у черзі лімітера ловить лише крок 6).
 
 #### T4.7 · Chaos-тести на `FakeExchangeAdapter` `[ ]`
 - **Ризик:** R2 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · субагент `test-engineer`, skill `chaos-scenario` · **ТЗ:** §18.2
@@ -532,6 +549,7 @@
   - (T1.6) `ClockGuard.run(on_jump=...)` у торговому процесі (один на процес): `on_jump` → усі боти в `RECONCILING`, вихід — після звірки акаунта й `confirm_reconciled`; завершення `run` → блок нових входів.
   - (T1.7) не виходити в `RUNNING`, поки стоїть `INSTRUMENT_NOT_TRADING`; стартовий `InstrumentCache.refresh` — лише після переведення ботів у `STARTING`: `apply_instrument_pauses` сам повертає в `RUNNING` бота `PAUSED` з єдиною цією причиною, і до стартової звірки це обійшло б ТЗ §11.1.
   - (T3.3) `RECONCILING` після `SUBMISSION_UNKNOWN` (ТЗ §6.1) ще не реалізовано — зараз блок лише входів (`check_entry_allowed`) і `ERROR` при ескалації; `_not_sent` для `bot_locked` вставляє рядок `decision_log` (FK на бота, `KEY SHARE`): рядок бота не тримати `FOR UPDATE` (лише `FOR NO KEY UPDATE`), інакше закриття входу чекатиме без межі; вихід з `ERROR` після ескалації — лише після розв'язання ордера.
+  - (T4.0) модуль статусів бота створює T3.5 (рішення 0031, `docs/architecture/b1-trading-loop.md`, розділ 4): T5.1 додає життєвий цикл `STOPPED → STARTING → RUNNING`, ручні `PAUSED ⇄ RUNNING`, `STOPPED`. Пункти (T0.4) про попередній статус, (T1.6) `on_jump` і (T3.3) `RECONCILING` після `SUBMISSION_UNKNOWN` реалізує блок Б1 (T3.5, T4.5); попередній статус окремо не зберігається — він виводиться з `pause_reasons`.
 
 #### T5.2 · Цикл бота на закритті свічки `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `order-state-machine` · **ТЗ:** §5.5, §5.5.1, §6.3
@@ -550,6 +568,7 @@
   - (T2.1) фічі деривативів читають години до `T - DERIVATIVE_LAG_MS` (1 год): година `[T-2h, T-1h)` має бути в БД до рішення. Перевіряти години `derivative_window(source, T)` для кожного джерела моделі. `BACKFILL_INTERVAL_S` конфіг дозволяє до доби (за замовчуванням 600 с): понад ~50 хв година `[T-2h, T-1h)` не встигне, рядки live стануть недійсними, а бектест торгуватиме ці години — потрібен тест-інваріант між інтервалом і лагом (так само для `SEAL_MARGIN_MS`). Буфер — `FeatureBuffer` з `enabled_sources` моделі; `latest()` не знає часу рішення — перевіряти `entry_open_time_ms == T` (інакше після пропущеної свічки рядок застарілий). `gaps["funding"]` подавати однаково в буфер і офлайн.
   - (T3.1, рішення 0027) тайм-аут входу `entry_timeout_s` — скасування `OPEN → PENDING_CANCEL → CANCELED`, не локальний `EXPIRED`.
   - (T3.3) цикл бота: `check_entry_allowed` у своїй транзакції до `create_order` входу (обмежене очікування блокування, `lock_timeout` викликача відновлюється), потім `submit_order`; `NOT_SENT` — сигнал уже `EXPIRED_UNEXECUTED` з рядком `decision_log`; адаптер — того самого акаунта й режиму, що й бот.
+  - (T4.0) передумова — T3.8 (черга лімітера на акаунт): до неї 429 одного UID зупиняє SL усіх акаунтів процесу; цикл бота кличе `RiskGate` під локом бота (вкладеність: бот → акаунт), `docs/architecture/b1-trading-loop.md`.
 
 #### T5.3 · Входи, виходи, time-stop `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §6.6

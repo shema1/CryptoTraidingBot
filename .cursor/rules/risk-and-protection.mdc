@@ -22,7 +22,7 @@ alwaysApply: false
 
 ## Position Protection Manager
 - Основний режим — нативні TP/SL Bybit на рівні позиції (`tpslMode=Full`), SL trigger `MarkPrice`, TP trigger `LastPrice`.
-- Інваріант: позиція без **підтвердженого** (прочитаного з біржі) ненульового `stopLoss` існує не довше `protection_timeout_s`. Далі — 3 повтори з backoff → примусове `reduceOnly` market закриття → бот `ERROR` → CRITICAL у Telegram.
+- Інваріант: позиція без **підтвердженого** (прочитаного з біржі) ненульового `stopLoss` існує не довше `protection_timeout_s`. До 3 повторів з backoff — у межах цього вікна від першого fill; примусове `reduceOnly` market закриття відправляється не пізніше кінця вікна (таймер на позицію, а не лише події) → бот `ERROR` → CRITICAL у Telegram; закриття не вдалося — Emergency Stop `CRITICAL_ERROR` (рішення 0031).
 - Поки є `ENTRY_FILLED_UNPROTECTED`, нові входи заборонені.
 - SL можна рухати лише в бік зменшення ризику (для LONG — лише вгору, для SHORT — лише вниз). Перевірка — в коді, з тестом.
 - Після закриття позиції — перевірити й скасувати залишкові умовні ордери.

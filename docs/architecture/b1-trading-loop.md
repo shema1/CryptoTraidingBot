@@ -1,0 +1,455 @@
+# Блок Б1 · Події біржі, ризик, захист, звірка
+
+**Задача-накидка:** T4.0. **Задачі блоку:** T3.5, T4.1–T4.6 (порядок — розділ 9). **ТЗ:** §4.3, §5.5, §6–§11.
+**Рішення:** 0027, 0028, 0029, 0031.
+
+Документ — контракт між задачами блоку: хто шле події, хто їх обробляє, хто володіє станами, що блокується при
+збої. Коду й сигнатур тут немає: назви модулів і функцій — орієнтир, остаточні імена визначає задача.
+
+- Якщо реалізація відходить від документа, документ оновлюється в тій самій задачі.
+- Позначка `> Заплановано: T<ID>` знімається, коли задача стає `[x]`.
+- Уся поведінка в розділах 3–8 запланована; задача вказана в позначці розділу або в колонці «Задача».
+
+## 1. Межі
+
+- **Процес.** Усе в блоці працює лише в торговому процесі. Він тримає single-instance lock
+  (`app/core/instance_lock.py`) і має ключі. Воркер і колектор не торгують.
+- **Рівні:**
+  - процес — `ClockGuard` (`app/data/time_sync.py`), rate limiter;
+  - акаунт (`exchange_accounts`) — приватний потік, покоління звірки, звірка, монітор лімітів, `system_state`,
+    Emergency Stop, лок входів;
+  - бот — статус, `asyncio.Lock` бота (цикл, T5.1);
+  - символ — черга задач PPM.
+- **Поза блоком:**
+  - T3.6 — `HOST_ID` у `Settings`, ключі, прив'язка «адаптер ↔ акаунт ↔ режим»;
+  - T3.8 — черга лімітера на акаунт. **Передумова T5.2**: зараз 429 одного UID ставить на паузу всю чергу процесу,
+    разом із SL інших акаунтів;
+  - T5.1–T5.4 — життєвий цикл бота, цикл свічки й публічний потік закритих свічок (споживач — T5.2),
+    `entry_timeout_s`, `MODEL_SWAP`;
+  - T5.6 — Telegram;
+  - T6.2 — API небезпечних дій і `MANUAL_TEST`-входи.
+
+## 2. Компоненти
+
+| Компонент | Модуль (орієнтир) | Задача |
+| --- | --- | --- |
+| Приватний WS Bybit, детектор «тиші» (ping/pong, `ws_stale_s`) → `PrivateStreamLost` | `app/exchange/bybit.py` | T3.5 |
+| Супервізор акаунта: потік, диспетчер, покоління звірки, запуск `EquityRecorder.run()` | `app/reconcile/stream.py` | T3.5 |
+| Модуль статусів бота (граф §6.1 + OCC) | `app/trading/bot_status.py` | T3.5 |
+| `RiskGate` (pre-trade §8.4, допуск входу) | `app/risk/gate.py` | T4.1 |
+| Монітор лімітів акаунта (`risk_status`, паузи §8.5) | `app/risk/monitor.py` | T4.2 |
+| Position Protection Manager | `app/protection/manager.py` | T4.3 |
+| Стартова звірка | `app/reconcile/startup.py` | T4.4 |
+| Періодична звірка, повтор time-stop | `app/reconcile/periodic.py` | T4.5 |
+| Emergency Stop | `app/protection/emergency.py` | T4.6 |
+
+Блок змінює `submission.py` у трьох місцях:
+- `_bot_error` переходить на модуль статусів (T3.5);
+- тригер `RECONCILING` при `SUBMISSION_UNKNOWN` (T4.5);
+- повторна перевірка «Emergency Stop / статус бота» між write-ahead і `place_order` входу (T4.6).
+
+Решта наявного коду лише споживається:
+- `order_state.py`, `fills.py`, `pnl.py`;
+- `app/risk/equity.py`, `ledger.py`, `limits.py`, `sizing.py`;
+- `ClockGuard`, `entry_block`.
+
+## 3. Події та маршрутизація
+
+На кожен акаунт відкрита одна підписка `subscribe_private_stream()` (order, execution, position, wallet). Потік
+ненадійний за контрактом: події дублюються, губляться й приходять не по порядку. Тому **жодна подія не є єдиним
+джерелом стану**: кожна має REST-дублер у звірці.
+
+| Подія | Обробник | Ідемпотентність / дубль | Пропуск ловить |
+| --- | --- | --- | --- |
+| `StreamConnected` | супервізор: **покоління + 1**, позначка «потік з `connected_at_ms`», REST-звірка | нова звірка | — |
+| `FillUpdate` | `fills.ingest_fill(WS)`; `RECORDED` → `EquityRecorder.request()` і задача PPM символу | `exec_id UNIQUE` → `DUPLICATE` | `backfill_fills` з перекриттям від `last_ts_ms` |
+| `OrderUpdate` | `exchange_target` → `transition_order(WS)` з актуальним ref | застарілий статус — без переходу; `OrderConflict` — не помилка | REST-звірка ордерів |
+| `PositionUpdate` | задача PPM символу (є `stop_loss`, розмір; `None` — закрито) | читання стану | `fetch_positions` у звірці |
+| `BalanceUpdate` | лише `EquityRecorder.request()` | — | `EquityRecorder` щохвилини |
+| `PrivateStreamLost` | супервізор: тригер звірки (розділ 4), реконект з backoff + jitter | — | — |
+
+Правила:
+- **Обробник лише записує й ставить задачу.** Довгі дії (повтори SL, примусове закриття, розв'язання) виконує задача
+  PPM символу або звірки, а не диспетчер. Тому fill одного символу не чекає на SL іншого.
+- **Порядок обробки.** FIFO в межах акаунта. Обробник, що впав, ставить акаунт у звірку, а подія не губиться
+  мовчки.
+- **Аномалії fills** — `FillMismatch`, `FillOverflow`, `UNKNOWN_ORDER`, `FillIngestError`, `contradicts_order_state`:
+  тригер звірки й CRITICAL (рішення 0031 п. 7).
+- **Fill входу → PPM символу**, з якого б джерела він не прийшов: WS, `backfill_fills` чи fills імпортованого
+  `ORPHAN`.
+- **Після реконекту:**
+  1. `ClockGuard.request_recheck(reason="private_ws_reconnect")`;
+  2. `backfill_fills` з перекриттям;
+  3. повна REST-звірка, яка стартує не раніше `connected_at_ms`.
+
+> Заплановано: T3.5 (потік, супервізор, диспетчер), T4.3 (PPM-задачі), T4.5 (звірка за тригером).
+
+## 4. Стани та їхні власники
+
+| Стан | Де | Хто вмикає | Хто знімає | Блокує | Не блокує ніколи |
+| --- | --- | --- | --- | --- | --- |
+| Покоління звірки акаунта | пам'ять супервізора | кожен тригер (розрив WS, `StreamConnected`, `SUBMISSION_UNKNOWN`, стрибок годинника, аномалія fills, старт процесу) | успішна звірка, що почалась у тому самому поколінні | нові входи акаунта (`RiskGate`, п. 1) | SL, закриття, Emergency Stop |
+| `RECONCILING` | `bots.status` | ті самі тригери, через модуль статусів | звірка (умови нижче) | нові входи | SL, закриття, Emergency Stop |
+| `STARTING` | `bots.status` | старт процесу (T4.4) / старт бота (T5.1) | стартова звірка (умови нижче) | нові входи | SL, закриття |
+| `PAUSED` + `pause_reasons` | `bots` | монітор (`DAILY_LOSS`, `COOLDOWN`), звірка (`UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS`, `LEVERAGE_MISMATCH`), `instrument_status` | за таблицею §6.1 | нові входи | SL, закриття |
+| `ERROR` | `bots.status` | `submission` (ескалація), PPM (захист не вдався), непередбачений збій звірки | лише вручну (T6.2) | нові входи | SL, закриття |
+| `EMERGENCY_STOP` | `bots.status` + `system_state.emergency_run_id` | Emergency Stop, крок 1 | лише вручну, після чистої звірки + `audit_log` | усе, крім закриття **і постановки/відновлення SL** (рішення 0031 п. 5) | закриття, SL, верифікацію |
+| `risk_status` | `system_state` | монітор лімітів | `RESTRICTED` → `NORMAL` о 00:00 UTC; `HALTED` — лише вручну зі скиданням якорів | `RESTRICTED`, `HALTED`: нові входи; перехід у `HALTED` запускає Emergency Stop | виходи `reduceOnly` |
+| `ENTRY_FILLED_UNPROTECTED` | `positions.protection_status` | PPM, перший fill входу | PPM: біржа підтвердила SL | нові входи акаунта | захист, примусове закриття |
+| Захист погіршений (рух SL не вдався, §9.4) | пам'ять PPM символу; після рестарту перевіряє звірка | PPM | PPM: SL підтверджено | нові входи акаунта | повтори SL |
+| `SUBMITTING` / `SUBMISSION_UNKNOWN` | `orders.state` | `submission` | `resolve_unknown` | нові входи бота | `reduceOnly`, SL, Emergency Stop |
+| Годинник | `ClockGuard` | стрибок/дрейф > 1 с, recheck | вимір і `confirm_reconciled(ticket)` | нові входи | захист, закриття |
+
+**Модуль статусів бота** (рішення 0031):
+- Це **єдине місце**, що пише `bots.status` і `pause_reasons`. Переходи задані таблицею, запис — через OCC
+  `UPDATE … WHERE version`. Програна гонка — перечитати й повторити.
+- **Сила статусів:** `EMERGENCY_STOP` > `ERROR` > `STARTING`/`RECONCILING` > `PAUSED` > `RUNNING`. Слабший тригер не
+  перезаписує сильніший статус. Причина паузи дописується за будь-якого статусу. `STOPPED` не змінюють тригери звірки,
+  ризику й Emergency Stop: інакше порушиться `uq_bots_account_id_symbol_active`. Єдиний виняток — `OPEN`-позиція
+  `STOPPED`-бота (розділ 6.3, крок 6).
+- **Тригер звірки:** `RUNNING`/`PAUSED` → `RECONCILING`; `STARTING` і `RECONCILING` лишаються, але покоління росте.
+- **Старт процесу (T4.4):** до запуску потоку й циклів `RUNNING`/`PAUSED`/`RECONCILING` → `STARTING`. `ERROR`,
+  `EMERGENCY_STOP` і `STOPPED` не змінюються.
+- **Умови виходу** з `RECONCILING` і з `STARTING`. Мають виконуватися всі разом:
+  - звірка акаунта пройшла успішно;
+  - вона почалась у поточному поколінні, і поки вона йшла, покоління не змінилось;
+  - потік підключений, `connected_at_ms` ≤ початок звірки;
+  - у бота немає `SUBMITTING` / `SUBMISSION_UNKNOWN`;
+  - `ClockGuard.state(account).entries_allowed`.
+- **Куди виходить бот** — у попередній статус: `pause_reasons` порожній → `RUNNING`, інакше → `PAUSED`. CHECK-и
+  `running_has_no_reason` / «`PAUSED` має причину» роблять це однозначним, окрема колонка не потрібна.
+- **Вікно між перевіркою й записом** закриває `RiskGate`: він сам вимагає «підтверджене покоління = поточне»
+  (розділ 5, п. 1). Статус у БД — для людини й наступного старту, а не єдиний бар'єр.
+- **Хто переходить на модуль у T3.5:** `submission._bot_error` і `instrument_status.py`. T5.1 додає
+  `STOPPED → STARTING`, ручні `PAUSED ⇄ RUNNING` і `→ STOPPED`.
+
+> Заплановано: T3.5 (модуль, покоління, тригери WS і `ClockGuard.run(on_jump=...)`; завершення `ClockGuard.run` —
+> блок входів), T4.4 (старт процесу, вихід зі `STARTING`), T4.5 (тригер `SUBMISSION_UNKNOWN`, вихід із `RECONCILING`),
+> T4.2, T4.3, T4.6 (власні рядки таблиці).
+
+## 5. `RiskGate`
+
+Єдиний шлях до ордера, що збільшує експозицію. Виходи `reduceOnly`, SL і Emergency Stop через gate не проходять і
+ним не блокуються.
+
+**Допуск.** Gate видає допуск: акаунт, бот, `signal_id`, розмір, SL/TP, термін дії.
+- `create_order` для `reduce_only=False` без допуску неможливий. `begin_submission` перевіряє допуск ще раз.
+- Тест: іншого шляху до вхідного ордера немає.
+- `MANUAL_TEST`-входи (не Live, без сигналу) теж ідуть через gate, окремим видом допуску без перевірки сигналу
+  (T6.2). Обходу не існує.
+
+**Локи.** Порядок захоплення: лок бота (цикл, T5.1) → **лок входів акаунта** → рядок бота в БД (`check_entry_allowed`).
+- Лок входів тримається від читання біржі до коміту write-ahead. Під ним:
+  1. `fetch_balance` / `fetch_positions` / котирування / funding — мережа, поза транзакцією, пріоритет `RECONCILE`;
+  2. читання БД;
+  3. рішення;
+  4. `create_order` + `begin_submission`.
+- `place_order` входу — після звільнення локу, з пріоритетом `RECONCILE` (ніколи не `PROTECTION`).
+- PPM, закриття, Emergency Stop і диспетчер лок входів **не беруть**.
+
+**Позиції акаунта** — гірше з двох джерел:
+- біржа: `fetch_positions` під локом, бо біржа — джерело фактів;
+- БД: `OPEN`-позиції + вхідні ордери в дорозі (`CREATED`, `SUBMITTING`, `SUBMISSION_UNKNOWN`, `OPEN`,
+  `PARTIALLY_FILLED`, `PENDING_CANCEL`) + вхідні ордери з `filled_qty > 0 AND position_id IS NULL` (PPM пише
+  `orders.position_id` входу, коли створює позицію). Останні рахуються ще й як незахищена позиція для п. 3.
+
+Ці позиції йдуть у `open_positions` і `current_notional`.
+
+**Перевірки §8.4 у порядку.** Перша відмова — код у `risk_events` і `decision_log`; будь-який виняток — відмова.
+
+| № | Перевірка | Джерело |
+| --- | --- | --- |
+| 0 | lock процесу (`ensure_held()`) | `InstanceLock` |
+| 1 | бот `RUNNING`; `emergency_run_id` порожній; `risk_status` = `NORMAL`; `HOST_ID` = `allowed_host_id`; покоління звірки акаунта підтверджене **цим процесом** | `bots`, `system_state`, `Settings` (T3.6), супервізор |
+| 2 | gate сам читає рядок `signals` за `signal_id`: `decision = ENTER`, статус `NEW`/`EXECUTING`, вік `computed_at_ms` ≤ `max_signal_age_ms`, `model_version` = модель бота, `feature_schema_hash` = схема моделі; версії бібліотек і `preprocessing_version` моделі = рантайм (та сама перевірка, що в `assert_runtime`); статус моделі торгує в режимі — зі свіжої сесії, не `LoadedModel.db_status`; немає `data_gaps` у вікні фіч | `signals`, `models`, `data_gaps` |
+| 2а | годинник `ClockGuard.state(account).entries_allowed`; інструмент `entry_block` | `ClockGuard`, `instruments` |
+| 3 | немає `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» і виконаних входів без позиції | `positions`, PPM, `orders` |
+| 4 | ліміти §8.2 — `assess_entry` | `limits.py`, `sizing.py` |
+| 4а | slippage котирування до ціни сигналу (`check_entry_slippage`); SL/TP — від котирування | `limits.py` |
+| 5 | немає `SUBMITTING` / `SUBMISSION_UNKNOWN` | `orders` |
+| 6 | `last_reconcile_at_ms` не старший за `max_reconcile_age_s`; знімок капіталу не старший за `equity_snapshot_max_age_s` | `system_state`, `equity_snapshots` |
+
+**Входи `assess_entry`:**
+- `total_equity`, `wallet_balance` — живий `fetch_balance`;
+- пік і початок дня — з останнього **узгодженого** знімка;
+- `check_drawdown` / `check_daily_loss` за живим equity лише **блокують вхід**, статусу не змінюють (розділ 6.1);
+- `trades_today` — вхідні fills акаунта від 00:00 UTC;
+- `consecutive_losses` і `bars_since_last_loss` — із закритих позицій бота (`next_consecutive_losses`, чистий PnL),
+  бари — `check_cooldown` з `limits.py`;
+- funding і бік — якщо задано `max_funding_rate_abs`;
+- `entry_is_maker = False`;
+- MMR і `mm_deduction` — тир 1 (`max_notional_per_symbol_usd` не вище межі тиру 1);
+- `rule_only` у Live — мінімальний розмір.
+
+**Інші правила:**
+- Немає рядка `system_state` або якорі ≤ 0 → відмова.
+- `risk_config` — остання версія акаунта (`model_validate_json`); послаблення — лише з `confirmed_audit_id`.
+- Нові коди причин додає T4.1, наприклад: `RISK_HALTED`, `RISK_RESTRICTED`, `RISK_EMERGENCY_STOP`,
+  `RISK_BOT_NOT_RUNNING`, `RISK_HOST_MISMATCH`, `RISK_RECONCILE_PENDING`, `RISK_SIGNAL_STALE`, `RISK_SIGNAL_INVALID`,
+  `RISK_DATA_GAP`, `RISK_MODEL_STATUS`, `RISK_CLOCK`, `RISK_INSTRUMENT`, `RISK_UNPROTECTED`, `RISK_UNRESOLVED_ORDER`,
+  `RISK_RECONCILE_STALE`, `RISK_EQUITY_STALE`.
+
+> Заплановано: T4.1.
+
+## 6. Монітор лімітів, PPM, звірка, Emergency Stop
+
+### 6.1. Монітор лімітів акаунта
+> Заплановано: T4.2.
+
+- **Коли працює.** Лише на **узгодженому** знімку `EquityRecorder` (`RECORDED`, журнал наздогнав баланс, якорі —
+  `next_anchors`). `BalanceUpdate` і живий баланс статус не змінюють і пік у БД не пишуть. Інакше виведення при
+  `JOURNAL_BEHIND` дало б хибний `HALTED` (рішення 0029 п. 4, 8).
+- **Просадка** (`check_drawdown`) → перехід у `HALTED`. Emergency Stop (`trigger = RISK_HALTED`) запускається **лише
+  на переході**, а не на кожному знімку. `risk_status = HALTED`, рядок `emergency_runs` і `emergency_run_id` пишуться
+  **в одній транзакції** (вона ж — крок 1 Emergency Stop): падіння між ними не може лишити `HALTED` без запуску.
+- **Застарілий знімок** (тривалий `JOURNAL_BEHIND`): якщо живий drawdown досягає ліміту, а узгодженого знімка немає —
+  CRITICAL (дедуплікований). Статус не змінюється, входи заблоковані (`RISK_EQUITY_STALE`), позиції під SL.
+  Залишковий ризик: до узгодження `HALTED` і Emergency Stop не спрацюють.
+- **Денний ліміт** (`check_daily_loss`) → `RESTRICTED`, боти акаунта `PAUSED` (`DAILY_LOSS`). Бот, стартований при
+  `RESTRICTED`, одразу отримує `DAILY_LOSS`.
+- **Новий день о 00:00 UTC** → `NORMAL`, `DAILY_LOSS` знімається. `HALTED` сильніший за `RESTRICTED`, тож північ його
+  не знімає.
+- **Наближений початок дня** (через проміжок без знімків) — лише `PAUSED`, без примусового закриття й без `HALTED`
+  (рішення 0029 п. 7).
+- **Серія збитків** (`next_consecutive_losses` на фіналізованій позиції) → бот `PAUSED` (`COOLDOWN`, область — бот,
+  ТЗ §8.5). Причину знімає `check_cooldown` з барами від закриття збиткової угоди.
+- **`ValueError`** → блок входів + CRITICAL.
+- **Вихід із `HALTED`** — вручну, зі скиданням якорів, підтвердженням людини й `audit_log`. Так само перезакріплення
+  при `equity_snapshots_stalled`.
+- `adjust_equity_anchors` у живому шляху замінено на `next_anchors` (рішення 0029).
+
+### 6.2. Position Protection Manager
+> Заплановано: T4.3.
+
+- **Черга на символ.** На кожен символ — одна черга задач PPM, яка тримає `asyncio.Lock` символу. Трейлінг і
+  відновлення при звірці йдуть по черзі. Напрям руху SL перевіряється до виклику, і SL рухається лише в бік меншого
+  ризику.
+- **Позиція.**
+  - Перший fill входу (з будь-якого джерела, розділ 3) → PPM створює `positions`: `OPEN`,
+    `ENTRY_FILLED_UNPROTECTED`, `unprotected_since_ms` = час fill біржі.
+  - Кеш позиції — лише з fills (`load_fill_legs` + `fills_pnl`). Писачі позиції — тільки PPM і звірка.
+  - PPM записує `orders.position_id` вхідного ордера. Ордер біржі (`EXCHANGE`, спрацювання TP/SL) отримує
+    `position_id` відкритої позиції символу.
+  - **Запізнілий fill** (знайдений backfill-ом, дедлайн уже минув): перед будь-якою дією — одне REST-читання позиції.
+    Ненульовий `stop_loss` → одразу `PROTECTED`, закриття не потрібне.
+- **Захист.**
+  - Нативний TP/SL — у запиті входу (`tpslMode=Full`, SL за `MarkPrice`).
+  - Перша постановка (fallback) — ціна SL з `orders.sl_price` входу. Відновлення зниклого SL — з останнього
+    підтвердженого `positions.sl_price`, бо `orders.sl_price` після трейлінгу означав би відсунути SL.
+  - Підтвердження — лише ненульовий `stop_loss` позиції з WS/REST.
+  - Ідемпотентність `set_position_protection` порівнює ціни, не тип тригера. Після `RateLimited` лімітер повторює
+    запис на старому читанні, тому перед кожним записом позицію треба перечитати.
+- **Дедлайн** (рішення 0031 п. 4). Таймер на кожну незахищену позицію: `unprotected_since_ms +
+  protection_timeout_s`, спрацьовує й без подій.
+  - Повтори `set_position_protection` вкладаються у вікно до дедлайну. Таймаут кожного виклику — не більший за
+    залишок вікна.
+  - `RequestRejected(ZERO_POSITION_CODE)` — спершу перечитати позицію; час ідеться в той самий дедлайн.
+  - На дедлайні — одне REST-читання позиції (SL є → `PROTECTED`). Якщо SL немає, примусове закриття
+    `submit_order(priority=PROTECTION)` відправляється **не пізніше дедлайну**, навіть якщо не всі повтори встигли. Таймер
+    не чекає поточної спроби SL: спроба скасовується, а її результат визначає читання позиції.
+  - Mark-ціна вже за SL → закриття одразу.
+  - Після закриття — бот `ERROR`, CRITICAL.
+- **Закриття не вдалось.**
+  - `ACCEPTED` / `FOUND` не означає «закрито»: позицію PPM читає сам.
+  - Пряма відмова з allowlist або `ESCALATED` → повтор новим `clientOrderId` кожні `protection_retry_s`.
+  - Після `MAX_EXIT_RETRIES` — Emergency Stop акаунта, `trigger = CRITICAL_ERROR` (ТЗ §10.1). Запускає PPM.
+- **Кожен fill і кожна звірка**: звірити розмір і SL.
+- **Рух SL не вдався** (§9.4) → «захист погіршений» (блок входів), повтори кожні `protection_retry_s`, CRITICAL.
+- **Позицію закрито** (`PositionUpdate None` / REST 0) → дозавантажити fills.
+  - Запис `CLOSED`, PnL і серія збитків — **лише коли сума виходів за fills = сумі входу**. Інакше — `backfill_fills`
+    і повтор.
+  - Далі скасувати залишкові захисні й умовні ордери **бота**.
+- **Захисні операції** не оновлюють `bots` в одній транзакції з ордером чи позицією; повтор при `40P01`.
+- **Інваріант** «без підтвердженого SL ≤ `protection_timeout_s`» перевіряє property-тест на Fake. Під час Emergency Stop
+  PPM лише ставить або відновлює SL, без трейлінгу (рішення 0031 п. 5).
+
+### 6.3. Звірка
+> Заплановано: T4.4 (старт), T4.5 (періодична).
+
+Одна процедура на акаунт за таблицею §11.4. Звірка стартує в поточному поколінні й не раніше `connected_at_ms`.
+
+**Старт процесу.** Спершу боти → `STARTING` (розділ 4). Далі:
+1. `verify_account_config(symbols)`; `AdapterConfigError` → боти акаунта не стартують.
+2. `ClockGuard.begin_reconcile(account)` → квиток.
+3. Відкриті ордери (REST `RECONCILE`), класифікація за `client_order_id_origin`:
+   - наш `HOST_ID` без запису → `ORPHAN`, його fills дозавантажуються й ідуть у PPM;
+   - чужий або `BOT_PREFIX_MALFORMED` → усі боти акаунта `PAUSED` (`FOREIGN_HOST_ORDERS`), ордер не чіпати;
+   - `NOT_BOT` → не чіпати, сповіщення. Ручний ордер з `orderLinkId` на `tb` ставить ботів на паузу — це пише runbook;
+   - ордер біржі без id імпортується з `reduce_only=False` (крім ліквідації та ADL);
+   - статус `UNKNOWN` → CRITICAL.
+4. `resolve_unknown(process_restarted=True)` для `SUBMITTING` і `SUBMISSION_UNKNOWN`; `Resolution.retry` виконує
+   звірка. `CREATED`-входи → `submit_order` (старші 15 с стають `NOT_SENT`). `CREATED`-виходи — рішення звірки або
+   PPM. `seen_then_missing` / `intent_mismatch` — runbook для людини.
+5. `backfill_fills` від останнього `ts_ms` акаунта з перекриттям. Fill входу → PPM. Ордер, знайдений після
+   `REJECTED`, — лише через fills. `IntegrityError` одного переходу не обриває звірку.
+6. **Позиції — перечитати після кроків 4–5** і звірити за §11.4:
+   - невідома → символ `PAUSED` (`UNKNOWN_POSITION`), не усиновлюється;
+   - зникла → `CLOSED_EXTERNALLY`, PnL з fills;
+   - інший розмір → розмір біржі;
+   - немає SL → PPM негайно.
+   - `OPEN`-позиція `STOPPED`-бота → CRITICAL. Якщо на символі немає активного бота, бот → `ERROR`, інакше активний
+     бот → `UNKNOWN_POSITION`.
+7. Плече й маржа. Плече — з `PositionSize.leverage` угоди. Не вдалося виправити → `PAUSED` (`LEVERAGE_MISMATCH`).
+8. Незавершені сигнали `NEW` / `EXECUTING` (ТЗ §6.3).
+9. `check_drift()` → `confirm_reconciled(ticket)`, `last_reconcile_at_ms`, підтвердження покоління.
+10. Вихід зі `STARTING` за умовами розділу 4. Догрузка свічок (§11.1 п. 5) — T5.2.
+
+**Періодична.**
+- Запуск — кожні `reconcile_interval_s` і негайно за тригером.
+- Ті самі кроки 3–7 і 9. `resolve_unknown` — без `process_restarted`.
+- Позиція з віком понад `positions.max_hold_bars` (`check_time_stop`) → повторне закриття `reduceOnly` market новим
+  `clientOrderId` (§6.6).
+- Вхідні `CREATED`-ордери, старші за 15 с, → `NOT_SENT` (той самий шлях, що в `submit_order`), бо інакше Emergency Stop
+  чекав би їх вічно.
+- Запуск у `COMPLETED`, а на символах акаунта знову є позиції чи ордери (у межах цілі розділу 6.4) → той самий запуск
+  продовжується з кроку 2. Активний запуск звірка не дублює: на акаунт одна задача Emergency Stop.
+- Успіх → вихід із `RECONCILING`.
+- Невдача лишає `RECONCILING` (рішення 0031 п. 7): входи заблоковані, захист працює. Довше `reconcile_escalation_s` —
+  CRITICAL, дедуплікований (T5.6).
+- **Передбачений збій** — `ExchangeError` і його підкласи, `OrderConflict`, `40P01`, таймаут: це `RECONCILING` і
+  повтор. **Непередбачений** — будь-який інший виняток, зокрема збій БД поза повтором і `InvariantViolation`: CRITICAL і
+  боти акаунта `ERROR` (як `submission`, рішення 0031 п. 7).
+
+### 6.4. Emergency Stop
+> Заплановано: T4.6.
+
+- **Запуск і тригери.** Запуск `emergency_runs` — на акаунт; «Зупинити все» — по запуску на кожен, зі спільним
+  `group_id`.
+  - Тригери: `UI` (T6.2), `RISK_HALTED` (T4.2), `CRITICAL_ERROR` (PPM, T4.3), `TELEGRAM` (T5.6).
+  - Новий тригер при активному (не `RELEASED`) запуску продовжує його.
+- **Ціль** (рішення 0031 п. 6): на символах ботів акаунта 0 позицій і 0 відкритих ордерів, **включно з ручними**.
+  - Символи ботів — це символи ботів акаунта в будь-якому статусі плюс символи `OPEN`-позицій у БД.
+  - Ордери з префіксом `tb` і чужим `HOST_ID` **не входять у ціль**: їх не чіпають, а один CRITICAL на запуск фіксує їх
+    (дедуплікація).
+- **Кроки.** Кожна спроба — рядок `emergency_steps`:
+  1. окремою короткою транзакцією `emergency_runs` + `system_state.emergency_run_id` (для `RISK_HALTED` — разом із
+     `risk_status = HALTED`, розділ 6.1). Входи блокуються одразу:
+     `RiskGate` п. 1 і повторна перевірка перед `place_order`. Далі окремо, з повторами, боти → `EMERGENCY_STOP`
+     через модуль статусів (`STOPPED` не змінюються). Кроки 2–3 на ботів не чекають;
+  2. скасувати вхідні й ручні ордери, пріоритет `PROTECTION`;
+  3. закрити позиції `reduceOnly` market (`submit_order(PROTECTION)`). SL/TP лишаються, PPM може їх відновити;
+  4. REST-верифікація розміру 0. Інакше — повтор кроку 3 до `emergency_max_attempts`, далі агресивний limit IOC і
+     CRITICAL. Цикл не завершується, поки не досягнуто цілі або не зроблено ручний release;
+  5. скасувати решту захисних і умовних ордерів;
+  6. **лише коли** на акаунті немає вхідних ордерів у `CREATED` / `SUBMITTING` / `SUBMISSION_UNKNOWN` / `OPEN` /
+     `PARTIALLY_FILLED` / `PENDING_CANCEL` і повторна верифікація дає 0/0 — звіт і сповіщення, `COMPLETED`. Інакше —
+     повтор із кроку 2.
+- **Пізній вхід.** Вхід, що застряг після write-ahead (черга лімітера, вікно `recv_window`), не може «вистрілити» після
+  `COMPLETED`:
+  - перед `place_order` він бачить `emergency_run_id` і не відправляється — розв'язується як невизначений (ТЗ §7.2
+    п. 1);
+  - якщо він уже на біржі, крок 6 чекає його розв'язання;
+  - якщо позиція з'явилася після `COMPLETED`, періодична звірка повертає запуск на крок 2.
+- **Рестарт.** Після рестарту — продовження з `current_step`, не чекаючи звірки. Кожен крок спершу читає факти біржі,
+  тож повтор не дає подвійних дій.
+- **Що Emergency Stop не блокує.** Його не блокують ні `RiskGate`, ні `RECONCILING`, ні годинник, ні невизначені
+  ордери. Біржа недоступна → backoff і нагадування кожні `emergency_alert_interval_s`. Не оновлює `bots` в одній
+  транзакції з ордером чи позицією; повтор при `40P01`. Точкові запити за символом; «SL є» — лише з позиції.
+- **Вихід.** Лише вручну: чиста звірка + `audit_log` `emergency.release` → `RELEASED`, `emergency_run_id` порожній.
+  Боти переходять у `STOPPED` (розділ 11 п. 1).
+- **Одна задача на акаунт.** Новий тригер, рестарт або звірка лише будять наявну задачу Emergency Stop акаунта, а не
+  запускають другу. Так кроки не конфліктують на `UNIQUE (run_id, step_no, attempt)`.
+
+## 7. Збої: що блокується, а що ні
+
+> Заплановано: кожен рядок реалізує задача відповідного компонента (розділи 3–6).
+
+| Збій | Стан | Блокує | Ніколи не блокує |
+| --- | --- | --- | --- |
+| Розрив WS або «тиша» > `ws_stale_s` | покоління + 1, `RECONCILING`, recheck годинника | входи акаунта | SL, закриття, Emergency Stop (REST) |
+| Дубль події | — (`exec_id`, OCC) | — | — |
+| Пропуск або неправильний порядок події | ловить REST-звірка | — | — |
+| Аномалія fills | покоління + 1, `RECONCILING`, CRITICAL | входи акаунта | захист |
+| Дрейф > 1 с / `10002` | `CLOCK_DRIFT` / `CLOCK_UNVERIFIED` | входи | захист; вихід повторюється новим підписом |
+| Стрибок годинника > 1 с | покоління + 1, `RECONCILING`, `CLOCK_JUMP_UNRECONCILED` | входи до звірки | захист |
+| `SUBMISSION_UNKNOWN` | покоління + 1, бот `RECONCILING`; > `unknown_escalation_s` → `ERROR` | входи | `reduceOnly`, SL, Emergency Stop |
+| Звірка не вдається | `RECONCILING` лишається; > `reconcile_escalation_s` — CRITICAL | входи | захист, біржовий SL |
+| SL не підтверджено до дедлайну | закриття не пізніше дедлайну → `ERROR` | входи акаунта | закриття |
+| Примусове закриття не вдалося | повтори → Emergency Stop `CRITICAL_ERROR` | усе, крім закриття й SL | закриття, SL |
+| 429 / IP-бан | пауза всієї черги процесу (до T3.8) | REST на час паузи | біржовий SL на біржі |
+| Втрата advisory lock, збій БД > 5 с, збій API (рішення 0007) | процес завершується | усе до рестарту | біржовий SL; старт — через звірку |
+| Рестарт процесу | боти → `STARTING`, нове покоління | входи до звірки цього процесу | SL, закриття, Emergency Stop |
+| `40P01` | повтор транзакції | — | — |
+| `JOURNAL_BEHIND`, застарілий знімок | — | входи (`RISK_EQUITY_STALE`) | захист |
+| Денний ліміт | `RESTRICTED`, `PAUSED` (`DAILY_LOSS`) | входи акаунта | SL, закриття |
+| Просадка (узгоджений знімок) | `HALTED` → Emergency Stop | усе, крім закриття й SL | закриття, SL |
+| Рестарт посеред Emergency Stop | продовження з `current_step` | — | закриття |
+
+## 8. Транзакції, мережа, конкурентність
+
+> Заплановано: правила обов'язкові для всіх задач блоку.
+
+- Мережевий виклик ніколи не йде у відкритій транзакції. Write-ahead `SUBMITTING` комітиться до `place_order`.
+- **OCC:**
+  - `bots.version` — модуль статусів;
+  - `orders.version` — `transition_order`;
+  - `positions.version` — PPM і звірка;
+  - `system_state.version` — монітор і Emergency Stop.
+
+  Програна гонка — перечитати й повторити.
+- **Вкладеність локів:** бот → акаунт (входи) → рядок бота в БД. Лок символу PPM — окремо, ніколи разом із локом
+  входів акаунта.
+- **Пріоритети лімітера:**
+  - `PROTECTION` — SL, закриття, скасування Emergency Stop;
+  - `RECONCILE` — звірка, баланс, вхід;
+  - `DATA` — дані.
+- Перед дією, що збільшує експозицію, — `ensure_held()`. Захист і Emergency Stop lock не перевіряють: процес без lock
+  завершується сам.
+
+## 9. Параметри й порядок задач
+
+> Заплановано: параметр додає задача з колонки «Задача», разом із `.env.example`, довідкою й тестом діапазону.
+
+| Параметр | За замовч. | Джерело | Задача |
+| --- | --- | --- | --- |
+| `ws_stale_s` | 30 | ТЗ §11.2 | T3.5 |
+| `protection_timeout_s` | 5 | ТЗ §9.2 | T4.3 |
+| `protection_retry_s` | 5 | власник, 2026-11-18 | T4.3 |
+| `reconcile_interval_s` | 20 (15–30) | ТЗ §11.2 | T4.5 |
+| `reconcile_escalation_s` | 60 | ТЗ §11.2 | T4.5 |
+| `max_reconcile_age_s` | 60, валідатор ≥ 2 × `reconcile_interval_s` | власник, 2026-11-18 | T4.1 |
+| `equity_snapshot_max_age_s` | 180 (3 інтервали знімка) | власник, 2026-11-18 | T4.1 |
+| `emergency_max_attempts` | 5 | власник, 2026-11-18 | T4.6 |
+| `emergency_alert_interval_s` | 300 | власник, 2026-11-18 | T4.6 |
+
+`unknown_escalation_s` і `recv_window_ms` уже є.
+
+**Порядок:**
+1. **T3.5** — потік, супервізор, модуль статусів;
+2. **T4.1** — `RiskGate`;
+3. **T4.2** — монітор лімітів;
+4. **T4.3** — PPM;
+5. **T4.4** — стартова звірка;
+6. **T4.5** — періодична звірка;
+7. **T4.6** — Emergency Stop.
+
+**Тимчасові прогалини між задачами:**
+- до T4.4/T4.5 немає підтвердження покоління й виходу з `RECONCILING`;
+- до T4.3 fill не створює позицію.
+
+Обидві безпечні, бо до T5.2 жоден вхід не відправляється.
+
+**Ті, хто читає документ:** T4.7 (chaos), T3.7 (Testnet/Demo), T5.0.
+
+## 10. Пункти «Передано з попередніх задач» — де лягають
+
+Пункти лишаються в задачах; тут лише місце в схемі.
+
+| Задача | Джерело → місце |
+| --- | --- |
+| T3.5 | T1.6 recheck → §3; T3.3 ref/OCC `OrderUpdate` → §3; T3.4 `ingest_fill` / `backfill_fills` / аномалії → §3, `EquityRecorder.run()` → §2 (супервізор) |
+| T4.1 | T2.11 статус моделі зі свіжої сесії, `rule_only` → §5 п. 2, «Входи»; T1.1/T3.1 допуск → §5; T1.6, T1.7 → §5 п. 2а; T2.2 `assess_entry`, котирування, `check_entry_slippage`, серіалізація, ордери в дорозі, `entry_is_maker`, `RiskLimits` JSON, funding, тир 1, `ValueError`, `risk_events` → §5; T3.4 свіжість знімка → §5 п. 6 |
+| T4.2 | T0.4 немає `system_state` / якорі 0 → §5; T2.2 пік, статус з `check_drawdown`/`check_daily_loss`, `HALTED` зі скиданням якорів, серія → §6.1 (`adjust_equity_anchors` замінено на `next_anchors`, рішення 0029); T3.4 `next_anchors`, `equity_snapshots_stalled`, 0029 п. 7 → §6.1 |
+| T4.3 | T0.4 `40P01` → §6.2; T0.6, T0.7 зупинка процесу → §7; T3.2 черга символу, напрям SL, повтор лімітера на старому читанні, ідемпотентність за цінами, `ZERO_POSITION` → §6.2; T1.1 «SL є» з позиції → §6.2; T3.3 `submit_order(PROTECTION)`, `ACCEPTED` ≠ закрито, `ESCALATED`, allowlist, `order_request_invalid` → §6.2; T3.4 кеш з fills, `position_id` ордера біржі → §6.2 |
+| T4.4 | T0.4 знайдений після `REJECTED` — лише fills, `IntegrityError`, позиція `STOPPED`-бота → §6.3 кроки 5–6; T1.1 `client_order_id_origin`, runbook → крок 3; T1.6 квиток → кроки 2, 9; T2.2 плече угоди → крок 7; T3.3 `process_restarted=True`, `retry`, `CREATED`, runbook → крок 4; T3.4 `UNKNOWN_ORDER`, `ORPHAN`, ордер без id → крок 3 |
+| T4.5 | T1.6 квиток → §6.3; T3.3 `resolve_unknown` без рестарту, `retry`, дедуплікація CRITICAL, `cancelled` → §6.3 «Періодична» |
+| T4.6 | T0.4 продовження запуску, `40P01` → §6.4; T1.1 точкові запити, «SL є» → §6.4 |
+| T5.1 (забирає блок) | T0.4 попередній статус після `RECONCILING` → §4 (виводиться з `pause_reasons`); T1.6 `on_jump` → §4 (T3.5); T3.3 `RECONCILING` після `SUBMISSION_UNKNOWN` → §4 (T4.5) |
+| Поза блоком | T3.6 `HOST_ID`, адаптер ↔ акаунт ↔ режим; T3.8 черга на акаунт (передумова T5.2); T5.6 Telegram; T5.2/T5.3 тайм-аут входу, свічки при старті, публічний потік свічок; T6.2 `MANUAL_TEST` і ручні виходи зі статусів |
+
+## 11. Затверджено власником (2026-11-18)
+
+Документ затверджено разом із пропозиціями, на які він посилався:
+
+1. Після виходу з Emergency Stop боти переходять у `STOPPED`; наступний старт іде через `STARTING` і звірку.
+2. Значення за замовчуванням без джерела в ТЗ (розділ 9, «власник, 2026-11-18») затверджено.
