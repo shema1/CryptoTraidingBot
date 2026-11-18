@@ -40,7 +40,9 @@ from app.ml.decision import (
     ENTRY_RULE_WARMUP_FOLDS,
     CalibrationError,
     DecisionFit,
+    DecisionRule,
     OosObservation,
+    ProbabilityCalibrator,
     decide_entry,
     fit_decision,
     past_fold_pool,
@@ -613,6 +615,105 @@ def fit_frozen_meta(
         lgbm=checked,
         include_holdout=include_holdout,
         coverage_ms=coverage,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class HoldoutMetaSignals:
+    """Сигнали запечатаного hold-out торгового символу: фільтр ⊆ оцінені ⊆ усе правило (рішення 0017, T2.18)."""
+
+    filtered: tuple[EntrySignal, ...]
+    scored: tuple[EntrySignal, ...]
+    unfiltered: tuple[EntrySignal, ...]
+
+
+def _holdout_rule_signals(
+    history: SymbolHistory,
+    spec: StrategySpec,
+    *,
+    split: ResearchSplit,
+    seed: int,
+) -> tuple[EntrySignal, ...]:
+    """Сигнали правила з входом у `[holdout_from, holdout_to)` — тим самим `primary_signals`, що фолди (T2.18).
+
+    Не публічна: рядки hold-out дістає лише допуск після відкриття G1 (`artifacts.record_holdout_admission`).
+    Свічки — лише до кінця даних розбивки; хвіст без `horizon_bars` свічок після входу відкидає `primary_signals`.
+    """
+    _spec(spec)
+    _seed(seed)
+    if history.bar_ms != split.bar_ms or split.bar_ms != HOUR_MS:
+        raise ValueError("сигнали hold-out лише на свічках 1h: 4h — дослідження без допуску (рішення 0025)")
+    prefix = tuple(bar for bar in history.candles if bar.open_time_ms < split.data_to_ms)
+    signals = primary_signals(spec, prefix, horizon_bars=split.horizon_bars, seed=seed, bar_ms=history.bar_ms)
+    return tuple(
+        signal
+        for signal in signals
+        if split.holdout_from_ms <= prefix[signal.entry_index].open_time_ms < split.holdout_to_ms
+    )
+
+
+def _holdout_meta_signals(
+    fit: FrozenFit,
+    histories: Sequence[SymbolHistory],
+    *,
+    spec: StrategySpec,
+    split: ResearchSplit,
+    trading_symbol: str,
+    seed: int,
+    costs: CostModel,
+    params: TargetParams,
+    calibrator: ProbabilityCalibrator,
+    rule: DecisionRule,
+    feature_data: Mapping[str, SymbolData] | None = None,
+) -> HoldoutMetaSignals:
+    """Сигнали hold-out моделлю допуску і правилом входу рецепта — тим самим шляхом, що тест фолду (T2.18).
+
+    Не публічна: рядки hold-out дістає лише допуск після відкриття G1 (`artifacts.record_holdout_admission`).
+    Усе правило — `_holdout_rule_signals`. Оцінені — ті, чий рядок фіч валідний і скінченний (`_join`): фічі з тим
+    самим покриттям і схемою, що в моделі допуску, свічки — до кінця даних. Фільтр — оцінені, для яких
+    `decide_entry` з каліброваною ймовірністю моделі, ціною `open` свічки входу і ATR(t−1) каже `ENTER` (та сама
+    функція, що в live і на фолдах). Рядок без ATR — помилка, не пропуск (як `decision_observations`).
+    """
+    if fit.include_holdout:
+        raise ValueError("сигнали hold-out рахує модель допуску, не перенавчена")
+    if split.bar_ms != HOUR_MS:
+        raise ValueError("сигнали hold-out лише на свічках 1h: 4h — дослідження без допуску (рішення 0025)")
+    books = _books(histories, trading_symbol)
+    trading = _history(books, trading_symbol)
+    unfiltered = _holdout_rule_signals(trading, spec, split=split, seed=seed)
+    series = _feature_series(books, feature_data, split.holdout_from_ms, cutoff_ms=split.data_to_ms)
+    features = compute_features(series, coverage_start_ms=fit.coverage_ms[0], coverage_end_ms=fit.coverage_ms[1])
+    if features.schema_hash != fit.model.schema_hash:
+        raise MetaTrainError("схема фіч hold-out не збігається з моделлю допуску")
+    by_key: dict[tuple[str, int], _Candidate] = {}
+    for signal in unfiltered:
+        row = SampleRow(
+            symbol=trading.symbol,
+            time_ms=trading.candles[signal.entry_index].open_time_ms,
+            index=signal.entry_index,
+        )
+        by_key[(row.symbol, row.index)] = _Candidate(row=row, side=signal.side, sample=None)
+    rows = tuple(sorted((item.row for item in by_key.values()), key=lambda row: (row.time_ms, row.index)))
+    scored = _score(fit.model, _join(rows, by_key, features), min_probability=META_MIN_PROBABILITY)
+    taken: set[int] = set()
+    for item in scored:
+        verdict = decide_entry(
+            raw_probability=item.probability,
+            side=item.side,
+            entry=trading.candles[item.entry_index].open,
+            atr=atr_before_entry(trading.candles, item.entry_index, bar_ms=trading.bar_ms),
+            costs=costs,
+            params=params,
+            calibrator=calibrator,
+            rule=rule,
+        )
+        if verdict.decision == ENTER:
+            taken.add(item.entry_index)
+    seen = {item.entry_index for item in scored}
+    return HoldoutMetaSignals(
+        filtered=tuple(signal for signal in unfiltered if signal.entry_index in taken),
+        scored=tuple(signal for signal in unfiltered if signal.entry_index in seen),
+        unfiltered=unfiltered,
     )
 
 

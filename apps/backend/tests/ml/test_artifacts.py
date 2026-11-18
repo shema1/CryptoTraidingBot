@@ -607,7 +607,10 @@ def _assess(  # type: ignore[no-untyped-def]
         label_type=label_type,
         trade_symbol=BTC,
         report=report,
-        walk_forward=walk_forward_trades() if walk_forward is None else walk_forward,
+        # Допуск бере час входу угод walk-forward з журналу спроби G1 (`oos_entry_ms`), не угоди викликача (T2.18).
+        walk_forward_entry_ms=[
+            item.entry_open_time_ms for item in (walk_forward_trades() if walk_forward is None else walk_forward)
+        ],
         holdout_from_ms=100 * HOUR,
         holdout_to_ms=holdout_to_ms,
         profitable_fold_share=Decimal("0.80"),

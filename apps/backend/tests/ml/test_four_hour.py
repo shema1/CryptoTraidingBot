@@ -512,11 +512,12 @@ def test_direct_holdout_signals_refuse_four_hours() -> None:
     with pytest.raises(ValueError, match="рішення 0025"):
         _holdout_signals(
             fit,
-            None,  # type: ignore[arg-type]
             books,
             split=split,  # type: ignore[arg-type]
             trading_symbol=BTC,
             costs=CostModel(),
             params=TargetParams(horizon_bars=6),
+            calibrator=None,  # type: ignore[arg-type]
+            rule=None,  # type: ignore[arg-type]
             feature_data=feature_data,
         )

@@ -9,17 +9,17 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import insert, select
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy import insert, select, update
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from app.api.models import AuditLog
 from app.exchange.types import PositionSide
 from app.ml.artifacts import (
     CALIBRATOR_FILE,
+    HOLDOUT_MAX_DRAWDOWN_PCT,
     METADATA_FILE,
     MODEL_FILE,
-    REASON_DRAWDOWN,
-    REASON_FOLD_SHARE,
+    AdmissionDecision,
     ArtifactError,
     GitState,
     ModelNotTradable,
@@ -27,10 +27,12 @@ from app.ml.artifacts import (
     _register_retrained,
     accept_primary,
     approve_model,
+    assess_holdout,
     booster_of,
     build_metadata,
     current_library_versions,
     decision_payload,
+    hash_inputs,
     load_registered_model,
     promote_to_candidate,
     record_holdout_admission,
@@ -251,6 +253,29 @@ async def test_candidate_requires_a_recorded_holdout_pass(conn: AsyncConnection,
         assert row.status == "TRAINED"
 
 
+async def test_an_admission_without_its_data_hash_gives_no_candidate_and_no_retrain(  # type: ignore[no-untyped-def]
+    conn: AsyncConnection, tmp_path
+) -> None:
+    """Допуск формату до T2.18 (без `data_hash` даних, на яких його пораховано) не приймається на слово."""
+    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+        world = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-171")
+        assert (await _admit(session, world)).passed is True
+        opening = await session.get(HoldoutOpening, world.opening_id, populate_existing=True)
+        assert opening is not None
+        result = dict(opening.result or {})
+        legacy = {key: value for key, value in result["admission"].items() if key != "data_hash"}
+        await session.execute(
+            update(HoldoutOpening)
+            .where(HoldoutOpening.id == world.opening_id)
+            .values(result={**result, "admission": legacy})
+        )
+        candidate = await _candidate(session, tmp_path, world, version="lgbm-meta-2026-11-03-172", dirty=False)
+        with pytest.raises(ArtifactError, match="data_hash"):
+            await promote_to_candidate(session, model_version=candidate, oos_trades=_oos_trades(world))
+        with pytest.raises(ArtifactError, match="data_hash"):
+            await retrain_registered_recipe(session, (), validation_version=world.evidence, root=tmp_path)
+
+
 async def test_loosened_g1_does_not_give_a_candidate(conn: AsyncConnection, tmp_path) -> None:  # type: ignore[no-untyped-def]
     async with AsyncSession(bind=conn, expire_on_commit=False) as session:
         world = await _world(
@@ -260,76 +285,6 @@ async def test_loosened_g1_does_not_give_a_candidate(conn: AsyncConnection, tmp_
         candidate = await _candidate(session, tmp_path, world, version="lgbm-meta-2026-11-03-072", dirty=False)
         with pytest.raises(ArtifactError, match="без послаблень"):
             await promote_to_candidate(session, model_version=candidate, oos_trades=_oos_trades(world))
-
-
-async def test_admission_is_computed_from_reports_and_written_once(conn: AsyncConnection, tmp_path) -> None:  # type: ignore[no-untyped-def]
-    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
-        world = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-041")
-        start = world.split.holdout_from_ms
-        with pytest.raises(ArtifactError, match="спробі G1"):
-            await _admit(session, world, walk_forward=walk_forward_trades()[:-1])
-        with pytest.raises(ArtifactError, match="seed"):
-            await _admit(session, world, seed=2)
-        honest = await _admit(session, world)
-        assert honest.passed is True
-        opening = await session.get(HoldoutOpening, world.opening_id)
-        assert opening is not None
-        admission = dict(opening.result or {})["admission"]
-        assert admission["seed"] == 1
-        assert admission["n_replicates"] == DEFAULT_BOOTSTRAP_REPLICATES
-        assert admission["max_drawdown_limit_pct"] == "0.10"
-        assert admission["profitable_fold_share"] == "0.80"
-        assert admission["trial_id"] == world.trial_id
-        assert admission["holdout_entry_ms"] == [start + index * HOUR for index in range(30)]
-        with pytest.raises(ArtifactError, match="уже записаний"):
-            await _admit(session, world)
-        not_g1 = await _open(session, world, result={**_G1, "passed": False})
-        with pytest.raises(ArtifactError, match="Gate G1"):
-            await _admit(session, dataclasses.replace(world, opening_id=not_g1))
-
-
-async def test_admission_takes_fold_share_from_g1_and_gives_no_second_chance(conn: AsyncConnection, tmp_path) -> None:  # type: ignore[no-untyped-def]
-    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
-        world = await _world(
-            session, tmp_path, version="lgbm-meta-2026-11-03-081", g1={"profitable_fold_share": "0.60"}
-        )
-        failed = await _admit(session, world, drawdown=Decimal("0.5"))
-        assert failed.passed is False
-        assert REASON_FOLD_SHARE in failed.reasons
-        assert REASON_DRAWDOWN in failed.reasons
-        # Друге відкриття тієї самої моделі й спроби з чесним G1 не дає ще одного допуску.
-        second = await _open(session, world)
-        with pytest.raises(ArtifactError, match="уже перевірявся"):
-            await _admit(session, dataclasses.replace(world, opening_id=second))
-        with pytest.raises(ArtifactError, match="невдалий допуск"):
-            await retrain_registered_recipe(session, (), validation_version=world.evidence, root=tmp_path)
-
-
-async def test_the_same_g1_trial_gets_no_second_admission_through_another_model(  # type: ignore[no-untyped-def]
-    conn: AsyncConnection, tmp_path
-) -> None:
-    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
-        world = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-121")
-        assert (await _admit(session, world, losing=True)).passed is False
-        # Інша модель того самого рецепта й тієї самої спроби G1 — друге відкриття, але не другий допуск.
-        other_version = "lgbm-meta-2026-11-03-122"
-        meta = _meta(
-            version=other_version,
-            experiment_id=world.experiment_id,
-            spec=EMA_CROSS,
-            symbol=BTC,
-            train_range=(0, world.split.holdout_from_ms),
-        )
-        write_artifact(
-            tmp_path / other_version,
-            meta,
-            booster=random_booster(len(feature_columns(())) + 1),
-            calibrator=isotonic_calibrator(),
-        )
-        other = dataclasses.replace(world, evidence=await register_model(session, tmp_path / other_version))
-        second = await _open(session, other)
-        with pytest.raises(ArtifactError, match="уже перевірявся"):
-            await _admit(session, dataclasses.replace(other, opening_id=second))
 
 
 async def test_journal_must_carry_the_target_costs_and_entry_rule_of_the_recipe(  # type: ignore[no-untyped-def]
@@ -354,7 +309,7 @@ async def test_journal_must_carry_the_target_costs_and_entry_rule_of_the_recipe(
                 session, tmp_path, version=f"lgbm-meta-2026-11-03-{130 + index:03d}", window=index, **changes
             )
             with pytest.raises(ArtifactError, match=reason):
-                await _admit(session, world)
+                await _refused_admission(session, world)
 
 
 async def test_retire_does_not_depend_on_writing_the_metadata_file(  # type: ignore[no-untyped-def]
@@ -409,41 +364,22 @@ async def test_status_change_from_another_session_is_seen_not_the_cached_row(  #
         assert cached.status == "RETIRED"
 
 
-async def test_failed_admission_from_another_session_blocks_the_second_opening(  # type: ignore[no-untyped-def]
-    conn: AsyncConnection, tmp_path
-) -> None:
-    async with (
-        AsyncSession(bind=conn, expire_on_commit=False) as researcher,
-        AsyncSession(bind=conn, expire_on_commit=False) as other,
-    ):
-        world = await _world(researcher, tmp_path, version="lgbm-meta-2026-11-03-161")
-        second = await _open(researcher, world)
-        cached = await researcher.get(HoldoutOpening, world.opening_id)
-        assert cached is not None
-        assert "admission" not in dict(cached.result or {})
-        assert (await _admit(other, world, losing=True)).passed is False
-        with pytest.raises(ArtifactError, match="уже перевірявся"):
-            await _admit(researcher, dataclasses.replace(world, opening_id=second))
-        with pytest.raises(ArtifactError, match="невдалий допуск"):
-            await retrain_registered_recipe(researcher, (), validation_version=world.evidence, root=tmp_path)
-
-
 async def test_validation_model_must_precede_the_holdout_and_match_the_g1_recipe(
     conn: AsyncConnection, tmp_path: Path
 ) -> None:
     async with AsyncSession(bind=conn, expire_on_commit=False) as session:
         leaky = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-091", train_to=450 * HOUR)
         with pytest.raises(SplitLeakError, match="hold-out"):
-            await _admit(session, leaky)
+            await _refused_admission(session, leaky)
         other_lgbm = {**lgbm_journal_params(), "num_leaves": 15}
         other = await _world(session, tmp_path, version="lgbm-meta-2026-11-03-092", window=1, trial_lgbm=other_lgbm)
         with pytest.raises(ArtifactError, match="спробі G1"):
-            await _admit(session, other)
+            await _refused_admission(session, other)
         stopped = await _world(
             session, tmp_path, version="lgbm-meta-2026-11-03-093", window=2, trial_extra={"best_iteration": [40, 60]}
         )
         with pytest.raises(ArtifactError, match="ранньою зупинкою"):
-            await _admit(session, stopped)
+            await _refused_admission(session, stopped)
         # Модель, що бачила hold-out, публічно не реєструється: її пише лише перенавчання.
         sneaky = _meta(
             version="lgbm-meta-2026-11-03-094",
@@ -655,7 +591,8 @@ async def test_rule_only_retrains_without_a_model_file_and_promotes(  # type: ig
     books, _learning_split = learning_books()
     async with AsyncSession(bind=conn, expire_on_commit=False) as session:
         world = await _world(session, tmp_path, version="rule-only-2026-11-03-001", label_type="rule_only")
-        decision = await _admit(session, world)
+        # Допуск записано на тих самих рядах, на яких далі вчиться перенавчання (T2.18).
+        decision = await _admit(session, world, data_hash=hash_inputs(books, None))
         assert decision.passed is True
         assert decision.unfiltered_net is None
         retrained = await _retrain(session, books, world.evidence, tmp_path, at_ms=world.split.data_to_ms)
@@ -800,7 +737,7 @@ async def _learning_world(
         rule=DecisionRule(),
         experiment_id=experiment_id,
         seed=7,
-        data_hash="sha256:" + "ef" * 32,
+        data_hash=hash_inputs(books, None),
         git=GitState(commit="abc123", dirty=False),
         library_versions=current_library_versions(),
         train_range_ms=(split.data_from_ms, split.holdout_from_ms),
@@ -978,32 +915,63 @@ async def _open(session: AsyncSession, world: World, *, result: dict[str, Any] |
     return int(opening.opening_id)
 
 
+async def _refused_admission(session: AsyncSession, world: World) -> None:
+    """Справжній допуск: перевірки відкриття, моделі допуску й рецепта йдуть до даних, тож рядів тут не треба."""
+    sessions = async_sessionmaker(bind=session.bind, expire_on_commit=False, join_transaction_mode="create_savepoint")
+    await record_holdout_admission(sessions, opening_id=world.opening_id, histories=())
+
+
 async def _admit(
     session: AsyncSession,
     world: World,
     *,
     losing: bool = False,
     drawdown: Decimal = Decimal("0.04"),
-    seed: int | None = None,
-    walk_forward: tuple[BacktestTrade, ...] | None = None,
-) -> Any:
-    """Допуск зі звітів: 30 угод фільтра і правило без фільтра з п'ятьма зайвими збитками."""
+    data_hash: str | None = None,
+) -> AdmissionDecision:
+    """Записаний допуск hold-out для тестів статусів: 30 угод фільтра, правило без фільтра з п'ятьма зайвими збитками.
+
+    Тут перевіряється шлях після допуску (`CANDIDATE`, перенавчання, статуси), тож запис відкриття пишеться так,
+    як його пише `record_holdout_admission` (ті самі пороги `assess_holdout`, `trial_id`, `data_hash` моделі
+    допуску). Сам допуск — розрахунок звітів з даних і моделі — перевіряє `test_holdout_admission.py` (T2.18).
+    """
     experiment = await session.get(Experiment, world.experiment_id)
+    evidence = await session.get(ModelArtifact, world.evidence)
     assert experiment is not None
-    run_seed = experiment.seed if seed is None else seed
+    assert evidence is not None
     start = world.split.holdout_from_ms
     filtered = holdout_trades(start=start, loss=Decimal("-5") if losing else Decimal("-1"))
-    report = _with_symbol(backtest_report(filtered, drawdown=drawdown, seed=run_seed), world.symbol)
-    rule = _with_symbol(backtest_report((*filtered, *extra_losers(start=start)), seed=run_seed), world.symbol)
+    report = _with_symbol(backtest_report(filtered, drawdown=drawdown, seed=experiment.seed), world.symbol)
+    rule = _with_symbol(backtest_report((*filtered, *extra_losers(start=start)), seed=experiment.seed), world.symbol)
     meta = experiment.label_type == "meta"
-    return await record_holdout_admission(
-        session,
-        opening_id=world.opening_id,
+    opening = await session.get(HoldoutOpening, world.opening_id, populate_existing=True)
+    assert opening is not None
+    result = dict(opening.result or {})
+    decision = assess_holdout(
+        label_type=experiment.label_type,
+        trade_symbol=world.symbol,
         report=report,
-        walk_forward=walk_forward_trades() if walk_forward is None else walk_forward,
+        walk_forward_entry_ms=[trade.entry_open_time_ms for trade in walk_forward_trades()],
+        holdout_from_ms=opening.holdout_from_ms,
+        holdout_to_ms=opening.holdout_to_ms,
+        profitable_fold_share=Decimal(str(result["profitable_fold_share"])),
+        max_drawdown_limit_pct=HOLDOUT_MAX_DRAWDOWN_PCT,
+        seed=int(evidence.metadata_json["reproducibility"]["seed"]),
+        n_replicates=DEFAULT_BOOTSTRAP_REPLICATES,
         unfiltered=rule if meta else None,
         scored_unfiltered=rule if meta else None,
     )
+    admission = decision.payload()
+    admission["trial_id"] = world.trial_id
+    admission["evaluated_at_ms"] = 1
+    # Дані, на яких допуск порахував hold-out: за замовчуванням — зафіксовані моделлю допуску.
+    admission["data_hash"] = evidence.metadata_json["reproducibility"]["data_hash"] if data_hash is None else data_hash
+    await session.execute(
+        update(HoldoutOpening)
+        .where(HoldoutOpening.id == world.opening_id)
+        .values(result={**result, "admission": admission})
+    )
+    return decision
 
 
 def _with_symbol(report: BacktestReport, symbol: str) -> BacktestReport:

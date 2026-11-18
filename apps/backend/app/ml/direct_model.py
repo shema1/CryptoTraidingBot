@@ -47,7 +47,9 @@ from app.ml.decision import (
     ENTRY_RULE_WARMUP_FOLDS,
     CalibrationError,
     DecisionFit,
+    DecisionRule,
     OosObservation,
+    ProbabilityCalibrator,
     decide_entry,
     fit_decision,
     past_fold_pool,
@@ -877,22 +879,22 @@ def fit_frozen_direct(
 
 def _holdout_signals(
     fit: FrozenDirectFit,
-    rule: DecisionFit,
     histories: Sequence[SymbolHistory],
     *,
     split: ResearchSplit,
     trading_symbol: str,
     costs: CostModel,
     params: TargetParams,
+    calibrator: ProbabilityCalibrator,
+    rule: DecisionRule,
     feature_data: Mapping[str, SymbolData] | None = None,
 ) -> tuple[EntrySignal, ...]:
-    """Сигнали входу на запечатаному hold-out тією самою моделлю і правилом журналу (рішення 0022).
+    """Сигнали входу на запечатаному hold-out тією самою моделлю і правилом журналу (рішення 0022, T2.18).
 
-    Не публічна: рядки hold-out віддає лише відкриття G1 (`rows_for_opened_holdout`, правило 10). Тут немає
-    перевірки відкриття, тож звіт для допуску будує лише код, що вже має відкриття цього hold-out.
-
-    Фічі — з тим самим покриттям і схемою, що в моделі допуску; рядки — лише вікна hold-out. Вхід — `decide_entry`
-    з `rule` і його калібратором. Звіт бектесту будує викликач (як для meta). Лише для `fit` без гранту.
+    Не публічна: її кличе лише допуск (`artifacts.record_holdout_admission`) після відкриття G1 і відтворення моделі
+    допуску; тут перевірки відкриття немає. Фічі — з тим самим покриттям і схемою, що в моделі допуску; рядки —
+    лише вікна hold-out. Вхід — `decide_entry` з калібратором і `decision_rule` артефакту. Звіт бектесту будує
+    допуск (прогін запечатаного вікна в `strategy.py`). Лише для `fit` без гранту.
     """
     if fit.include_holdout:
         raise ValueError("сигнали hold-out рахує модель допуску, не перенавчена")
@@ -919,8 +921,8 @@ def _holdout_signals(
             atr=observation.atr,
             costs=costs,
             params=params,
-            calibrator=rule.calibrator,
-            rule=rule.rule,
+            calibrator=calibrator,
+            rule=rule,
         ).decision
         == ENTER
     )

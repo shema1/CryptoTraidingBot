@@ -9,9 +9,10 @@
 
 Hold-out перевіряє рецепт моделі допуску — тієї, що вчилась лише до hold-out розбивки експерименту
 за рецептом спроби, яка пройшла Gate G1. Умова 1 — уже в записі відкриття. Умови 2–4 рахує
-`record_holdout_admission` сам, зі звітів бектесту на запечатаному вікні, з часткою фолдів із G1,
-лімітом просадки Risk Engine за замовчуванням і seed артефакту. Назад у walk-forward вікно не
-розширюється (рішення 0018).
+`record_holdout_admission` сам (T2.18, рішення 0030): відтворює модель допуску рецептом, будує сигнали
+hold-out правилом входу артефакту і проганяє бектест запечатаного вікна з налаштуваннями журналу, на рядах,
+зафіксованих `data_hash` моделі допуску; частка фолдів — з G1, ліміт просадки — Risk Engine за замовчуванням,
+seed — артефакту. Звітів від викликача він не приймає. Назад у walk-forward вікно не розширюється (рішення 0018).
 Другий допуск тієї самої моделі чи спроби на тому самому hold-out відхиляється.
 
 `CANDIDATE` — лише модель, яку зареєстрував `retrain_registered_recipe`: він відтворює модель допуску
@@ -49,14 +50,14 @@ import lightgbm as lgb
 import numpy as np
 from pydantic import BaseModel
 from sqlalchemy import func, insert, select, update
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.models import AUDIT_ACTION_MODEL_APPROVE, AuditLog
 from app.core.clock import now_ms
 from app.core.db import MODES, SYMBOL_RE
 from app.core.logging import get_logger
 from app.exchange.types import PositionSide
-from app.ml.backtest import BacktestReport, BacktestTrade
+from app.ml.backtest import BacktestReport, BacktestTrade, EntrySignal
 from app.ml.decision import (
     DecisionFit,
     DecisionRule,
@@ -65,12 +66,14 @@ from app.ml.decision import (
     calibrator_from_payload,
     decide_entry,
 )
-from app.ml.features import HOUR_MS, PREPROCESSING_VERSION, SymbolData, feature_schema_hash
+from app.ml.features import FEATURE_LOOKBACK_BARS, HOUR_MS, PREPROCESSING_VERSION, SymbolData, feature_schema_hash
 from app.ml.meta_model import (
     SIDE_COLUMN,
     HoldoutGrant,
     MetaTrainError,
     _grant_holdout,
+    _holdout_meta_signals,
+    _holdout_rule_signals,
     fit_frozen_meta,
 )
 from app.ml.models import LABEL_TYPES, Experiment, ExperimentTrial, HoldoutOpening, ModelArtifact
@@ -84,16 +87,19 @@ from app.ml.statistics import (
     corridor_payload,
     live_corridor,
 )
-from app.ml.strategy import PRIMARY_CANDIDATES, StrategySpec, SymbolHistory
-from app.ml.trade_sim import TargetParams
+from app.ml.strategy import PRIMARY_CANDIDATES, StrategySpec, SymbolHistory, _backtest_holdout_signals
+from app.ml.trade_sim import NoAtr, TargetParams
 from app.ml.validation import (
     DIRECT_STAGE,
+    BacktestSettings,
     ResearchSplit,
     SampleRow,
     SplitLeakError,
+    _lock_journal,
     _lock_line,
     _report_matches_trades,
     _signal_keys,
+    backtest_from_payload,
     costs_payload,
     is_holdout_row,
     split_from_payload,
@@ -103,6 +109,7 @@ from app.risk.costs import CostModel
 from app.risk.limits import RiskLimits
 from app.risk.numbers import fixed_context, require_decimal
 
+SessionFactory = async_sessionmaker[AsyncSession]
 METADATA_FILE = "model_metadata.json"
 MODEL_FILE = "model.txt"
 CALIBRATOR_FILE = "calibrator.json"
@@ -780,7 +787,7 @@ def assess_holdout(
     label_type: str,
     trade_symbol: str,
     report: BacktestReport,
-    walk_forward: Sequence[BacktestTrade],
+    walk_forward_entry_ms: Sequence[int],
     holdout_from_ms: int,
     holdout_to_ms: int,
     profitable_fold_share: Decimal,
@@ -792,8 +799,9 @@ def assess_holdout(
 ) -> AdmissionDecision:
     """Умови 2–4 на запечатаному hold-out `[holdout_from_ms, holdout_to_ms)`. Gate G1 тут не перераховується.
 
-    Чиста функція для перегляду. У журнал допуск пише лише `record_holdout_admission`: частку фолдів,
-    ліміт, seed і число реплік він бере сам, тож перебір seed тут нічого не дає.
+    Чиста функція порогів. У журнал допуск пише лише `record_holdout_admission`: звіти він рахує сам з даних
+    і моделі допуску, а частку фолдів, ліміт, seed, число реплік і час входу угод walk-forward (`oos_entry_ms`
+    спроби G1) бере з журналу, тож перебір seed чи звітів тут нічого не дає (T2.18).
     Вікно не розширюється назад: модель допуску вчилась на всьому walk-forward (рішення 0018).
     Для `meta` умова 4 — звіти правила без фільтра на тих самих сигналах (рішення 0017), не голі числа.
     """
@@ -810,8 +818,9 @@ def assess_holdout(
         raise ArtifactError("частка фолдів поза [0, 1]")
     _holdout_report(report, trade_symbol, holdout_from_ms, holdout_to_ms)
     trades = report.trades
-    forward = tuple(walk_forward)
-    forward_times = [trade.entry_open_time_ms for trade in forward]
+    forward_times = list(walk_forward_entry_ms)
+    if any(type(time) is not int or isinstance(time, bool) for time in forward_times):
+        raise ArtifactError("час входу угод walk-forward — int мс")
     if forward_times != sorted(forward_times) or len(set(forward_times)) != len(forward_times):
         raise ArtifactError("угоди walk-forward мають іти за часом без повторів")
     if any(time >= holdout_from_ms for time in forward_times):
@@ -823,7 +832,7 @@ def assess_holdout(
     reasons: list[str] = []
     if len(trades) < HOLDOUT_MIN_TRADES:
         reasons.append(REASON_MIN_TRADES)
-    oos_trades = len(forward) + len(trades)
+    oos_trades = len(forward_times) + len(trades)
     if oos_trades < OOS_MIN_TRADES:
         reasons.append(REASON_OOS_TRADES)
     observed = report.metrics.profit_factor
@@ -899,77 +908,118 @@ async def register_model(session: AsyncSession, directory: Path) -> str:
 
 
 async def record_holdout_admission(
-    session: AsyncSession,
+    sessions: SessionFactory,
     *,
     opening_id: int,
-    report: BacktestReport,
-    walk_forward: Sequence[BacktestTrade],
-    unfiltered: BacktestReport | None = None,
-    scored_unfiltered: BacktestReport | None = None,
+    histories: Sequence[SymbolHistory],
+    feature_data: Mapping[str, SymbolData] | None = None,
 ) -> AdmissionDecision:
-    """Порахувати й дописати умови 2–4 в `holdout_openings.result.admission`. Один допуск на відкриття.
+    """Порахувати з даних і моделі, записати й закомітити умови 2–4 в `holdout_openings.result.admission` (T2.18).
 
-    Модуль бере сам: вікно — з відкриття; частку прибуткових фолдів — з результату G1; ліміт просадки —
-    `HOLDOUT_MAX_DRAWDOWN_PCT` (дефолт `RiskLimits`); seed — артефакту; число реплік —
-    `DEFAULT_BOOTSTRAP_REPLICATES`. Угоди walk-forward мають збігтися з рядом спроби G1 у журналі
-    (час входу і R). Модель допуску — `TRAINED`, без hold-out, з рецептом спроби G1. Невдалий допуск
-    теж записується, і та сама модель чи спроба на цьому hold-out другого допуску не отримає
-    (ТЗ §5А.10: після перегляду не підганяють).
+    Звітів і угод від викликача допуск не приймає: підмінений звіт допуску не дає. Викликач передає фабрику сесій і
+    ряди розбивки (`histories`, `feature_data`). Відкриття читається у свіжій сесії, тож воно має бути вже
+    закомічене; запис допуску комітиться у власній транзакції **до** повернення результату. Так результат hold-out
+    не можна побачити й відкотити разом з відкриттям: кожен перегляд лишається в журналі (ТЗ §5А.10, рішення 0030).
+
+    Перевірки до розрахунку (будь-яка відмова нічого не пише):
+
+    - відкриття, модель допуску і спроба G1 (`_admission_context`);
+    - налаштування бектесту з журналу експерименту (`params.backtest`) — ліміти live за замовчуванням (крім
+      `min_equity_usd` і `max_notional_per_symbol_usd`, які не мають обмежувати торгівлю), витрати не дешевші за
+      базову модель (`_require_live_settings`);
+    - ряди дають той самий `hash_inputs`, що зафіксувала модель допуску (усі ряди до `data_to_ms`, включно із
+      запечатаним вікном), і свічки торгового символу — повна сітка від вікна фіч перед hold-out до кінця
+      розбивки (`_require_holdout_covered`).
+
+    Розрахунок — у потоці, поза транзакцією і lock: відтворення моделі допуску рецептом без hold-out (той самий
+    бустер), сигнали hold-out тим самим кодом, що фолди, і бектест запечатаного вікна з налаштуваннями журналу,
+    базовими витратами рецепта і seed експерименту. Угоди walk-forward — `oos_entry_ms` спроби G1; частка фолдів — з
+    G1; ліміт просадки — `HOLDOUT_MAX_DRAWDOWN_PCT`; seed bootstrap — артефакту; реплік —
+    `DEFAULT_BOOTSTRAP_REPLICATES`.
+
+    Запис — у новій транзакції під lock журналу і лінії (той самий порядок, що `_open_holdout`) і `FOR UPDATE`, з
+    повторною перевіркою відкриття (допуску ще немає, тієї самої моделі чи спроби на цьому вікні — теж) і того, що
+    модель, спроба, розбивка й налаштування бектесту не змінилися. Невдалий допуск записується, і та сама модель чи
+    спроба на цьому hold-out другого допуску не отримає (ТЗ §5А.10: після перегляду не підганяють).
     """
-    found = await session.get(HoldoutOpening, opening_id)
-    if found is None:
-        raise ArtifactError("немає такого відкриття hold-out")
-    # Той самий advisory lock лінії, що в `_open_holdout`: паралельний допуск на другому відкритті
-    # того самого вікна чекає, і `_refuse_second_chance` бачить перший.
-    await _lock_line(session, found.research_line)
-    opening = await session.get(HoldoutOpening, opening_id, with_for_update=True, populate_existing=True)
-    if opening is None:
-        raise ArtifactError("немає такого відкриття hold-out")
-    result = dict(opening.result or {})
-    if result.get("passed") is not True or result.get("gate") != "G1":
-        raise ArtifactError("допуск пишеться лише на відкриття, яке пройшло Gate G1")
-    if "admission" in result:
-        raise ArtifactError("результат hold-out уже записаний")
-    if str(result.get("model_version", opening.model_version)) != opening.model_version:
-        raise ArtifactError("відкриття не збігається з моделлю")
-    evidence = await _model(session, opening.model_version)
-    experiment = await _experiment(session, opening.experiment_id)
-    split = _stored_split(experiment)
-    _require_validation_model(evidence, opening, experiment, split)
-    trial = await _g1_trial(session, opening, result)
-    _recipe_matches_trial(evidence.metadata_json, trial)
-    await _refuse_second_chance(session, opening, evidence.model_version, trial.id)
-    _walk_forward_matches(walk_forward, trial)
-    for checked in (report, unfiltered, scored_unfiltered):
-        if checked is not None and checked.seed != experiment.seed:
-            raise ArtifactError("seed прогону hold-out не збігається з експериментом")
-    decision = assess_holdout(
-        label_type=str(evidence.label_type),
-        trade_symbol=str(evidence.trade_symbol),
-        report=report,
-        walk_forward=walk_forward,
-        holdout_from_ms=opening.holdout_from_ms,
-        holdout_to_ms=opening.holdout_to_ms,
-        profitable_fold_share=_stored_decimal(result.get("profitable_fold_share"), "profitable_fold_share"),
-        max_drawdown_limit_pct=HOLDOUT_MAX_DRAWDOWN_PCT,
-        seed=int(evidence.metadata_json["reproducibility"]["seed"]),
-        n_replicates=DEFAULT_BOOTSTRAP_REPLICATES,
-        unfiltered=unfiltered,
-        scored_unfiltered=scored_unfiltered,
+    async with sessions() as session:
+        first = await _admission_context(session, opening_id, for_update=False)
+        meta = first.evidence.metadata_json
+        try:
+            settings = backtest_from_payload(first.experiment.params.get("backtest"))
+        except ValueError as exc:
+            raise ArtifactError(
+                f"налаштування бектесту не записані в журналі експерименту або зіпсовані: {exc}"
+            ) from exc
+        _require_live_settings(settings, _costs(meta["cost_model"]))
+        # Копія, не посилання: під lock звіряється з тим, що лежить у БД тоді.
+        backtest_snapshot = json.loads(json.dumps(first.experiment.params["backtest"]))
+        books = tuple(histories)
+        if any(type(history) is not SymbolHistory for history in books):
+            raise ArtifactError("ряди допуску мають бути SymbolHistory")
+        if sorted(history.symbol for history in books) != sorted(meta["train_symbols"]):
+            raise ArtifactError("символи даних допуску не ті, що в моделі допуску")
+        data_hash = await asyncio.to_thread(hash_inputs, books, feature_data)
+        if data_hash != meta["reproducibility"]["data_hash"]:
+            raise ArtifactError("дані допуску не ті, що зафіксувала модель допуску (data_hash)")
+        # Хеш доводить, що ряди ті самі, але не що вони повні: модель, зареєстрована з хешем рядів, обрізаних до
+        # hold-out чи з вирізаною свічкою перед збитковим сигналом, «перевірила» б інше вікно.
+        _require_holdout_covered(books, str(first.evidence.trade_symbol), first.split)
+        loaded = await load_registered_model(session, first.evidence.model_version)
+        expected = (first.evidence.model_version, first.trial.id, first.split, first.evidence.artifact_sha256)
+        seed = int(first.experiment.seed)
+    computed = await _holdout_reports(
+        loaded,
+        books,
+        feature_data,
+        split=expected[2],
+        settings=settings,
+        seed=seed,
+        expected_sha256=expected[3],
     )
-    admission = decision.payload()
-    admission["trial_id"] = trial.id
-    admission["evaluated_at_ms"] = now_ms()
-    result["admission"] = admission
-    opening.result = result
-    await session.flush()
+    async with sessions() as session, session.begin():
+        await _lock_journal(session)
+        context = await _admission_context(session, opening_id, for_update=True)
+        if (
+            context.evidence.model_version,
+            context.trial.id,
+            context.split,
+            context.evidence.artifact_sha256,
+        ) != expected or context.experiment.params.get("backtest") != backtest_snapshot:
+            raise ArtifactError("відкриття змінилося під час розрахунку допуску")
+        opening = context.opening
+        result = context.result
+        decision = assess_holdout(
+            label_type=str(context.evidence.label_type),
+            trade_symbol=str(context.evidence.trade_symbol),
+            report=computed.report,
+            walk_forward_entry_ms=list(context.trial.oos_entry_ms or []),
+            holdout_from_ms=opening.holdout_from_ms,
+            holdout_to_ms=opening.holdout_to_ms,
+            profitable_fold_share=_stored_decimal(result.get("profitable_fold_share"), "profitable_fold_share"),
+            max_drawdown_limit_pct=HOLDOUT_MAX_DRAWDOWN_PCT,
+            seed=int(context.evidence.metadata_json["reproducibility"]["seed"]),
+            n_replicates=DEFAULT_BOOTSTRAP_REPLICATES,
+            unfiltered=computed.unfiltered,
+            scored_unfiltered=computed.scored_unfiltered,
+        )
+        admission = decision.payload()
+        admission["trial_id"] = context.trial.id
+        admission["evaluated_at_ms"] = now_ms()
+        admission["data_hash"] = data_hash
+        admission["backtest"] = backtest_snapshot
+        admission["n_signals"] = dict(computed.n_signals)
+        result["admission"] = admission
+        opening.result = result
+        opening_ref = (opening.id, opening.model_version)
     _LOG.info(
         "holdout_admission",
-        opening_id=opening.id,
-        model_version=opening.model_version,
-        trial_id=trial.id,
+        opening_id=opening_ref[0],
+        model_version=opening_ref[1],
+        trial_id=expected[1],
         passed=decision.passed,
         reasons=list(decision.reasons),
+        n_signals=dict(computed.n_signals),
     )
     return decision
 
@@ -1142,6 +1192,10 @@ async def retrain_registered_recipe(
         raise ArtifactError("символи перенавчання відрізняються від рецепта")
     git = await asyncio.to_thread(read_git_state, repo_models_dir().parent)
     data_hash = await asyncio.to_thread(hash_inputs, histories, feature_data)
+    # Перенавчання — на тих самих рядах, на яких допуск перевірив hold-out (T2.18): інакше рецепт, перевірений на
+    # одних свічках запечатаного вікна, вчився б на інших.
+    if data_hash != dict(opening.result or {})["admission"].get("data_hash"):
+        raise ArtifactError("дані перенавчання не ті, на яких допуск перевірив hold-out (data_hash)")
     grant = _grant_holdout(opening.id, opening.holdout_from_ms, opening.holdout_to_ms)
     seed = int(meta["reproducibility"]["seed"])
     if meta["label_type"] == "rule_only":
@@ -1454,13 +1508,267 @@ async def _refuse_second_chance(
             raise ArtifactError("цей рецепт уже перевірявся на цьому hold-out")
 
 
-def _walk_forward_matches(walk_forward: Sequence[BacktestTrade], trial: ExperimentTrial) -> None:
-    times = [trade.entry_open_time_ms for trade in walk_forward]
-    r_values = [trade.r_multiple for trade in walk_forward]
-    if times != list(trial.oos_entry_ms or []):
-        raise ArtifactError("угоди walk-forward не ті, що в спробі G1")
-    if r_values != [_stored_decimal(item, "oos_results") for item in trial.oos_results]:
-        raise ArtifactError("R угод walk-forward не ті, що в спробі G1")
+@dataclass(frozen=True, slots=True)
+class _AdmissionContext:
+    opening: HoldoutOpening
+    result: dict[str, Any]
+    evidence: ModelArtifact
+    experiment: Experiment
+    split: ResearchSplit
+    trial: ExperimentTrial
+
+
+async def _admission_context(session: AsyncSession, opening_id: int, *, for_update: bool) -> _AdmissionContext:
+    """Відкриття, модель допуску, експеримент і спроба G1 з БД — і всі перевірки до розрахунку звітів.
+
+    `for_update` бере той самий advisory lock лінії, що `_open_holdout` (lock журналу викликач бере перед ним), і
+    читає відкриття `FOR UPDATE`: паралельні допуски на двох відкриттях того самого вікна йдуть по черзі, і другий
+    бачить перший.
+    """
+    if type(opening_id) is not int or isinstance(opening_id, bool) or opening_id < 1:
+        raise ArtifactError("відкриття hold-out зіпсоване")
+    found = await session.get(HoldoutOpening, opening_id, populate_existing=True)
+    if found is None:
+        raise ArtifactError("немає такого відкриття hold-out")
+    opening: HoldoutOpening | None = found
+    if for_update:
+        await _lock_line(session, found.research_line)
+        opening = await session.get(HoldoutOpening, opening_id, with_for_update=True, populate_existing=True)
+    if opening is None:
+        raise ArtifactError("немає такого відкриття hold-out")
+    result = dict(opening.result or {})
+    if result.get("passed") is not True or result.get("gate") != "G1":
+        raise ArtifactError("допуск пишеться лише на відкриття, яке пройшло Gate G1")
+    if "admission" in result:
+        raise ArtifactError("результат hold-out уже записаний")
+    if str(result.get("model_version", opening.model_version)) != opening.model_version:
+        raise ArtifactError("відкриття не збігається з моделлю")
+    evidence = await _model(session, opening.model_version)
+    experiment = await _experiment(session, opening.experiment_id)
+    split = _stored_split(experiment)
+    _require_validation_model(evidence, opening, experiment, split)
+    trial = await _g1_trial(session, opening, result)
+    _recipe_matches_trial(evidence.metadata_json, trial)
+    await _refuse_second_chance(session, opening, evidence.model_version, trial.id)
+    return _AdmissionContext(
+        opening=opening, result=result, evidence=evidence, experiment=experiment, split=split, trial=trial
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _HoldoutReports:
+    """Звіти бектесту запечатаного вікна, пораховані допуском. Правило без фільтра — лише для `meta`."""
+
+    report: BacktestReport
+    unfiltered: BacktestReport | None
+    scored_unfiltered: BacktestReport | None
+    n_signals: Mapping[str, int | None]
+
+
+async def _holdout_reports(
+    loaded: LoadedModel,
+    histories: tuple[SymbolHistory, ...],
+    feature_data: Mapping[str, SymbolData] | None,
+    *,
+    split: ResearchSplit,
+    settings: BacktestSettings,
+    seed: int,
+    expected_sha256: str | None,
+) -> _HoldoutReports:
+    """Відтворення моделі, сигнали й бектест hold-out — у потоці: event loop воркера не блокується."""
+    return await asyncio.to_thread(
+        _compute_holdout_reports,
+        loaded,
+        histories,
+        feature_data,
+        split=split,
+        settings=settings,
+        seed=seed,
+        expected_sha256=expected_sha256,
+    )
+
+
+def _compute_holdout_reports(
+    loaded: LoadedModel,
+    histories: tuple[SymbolHistory, ...],
+    feature_data: Mapping[str, SymbolData] | None,
+    *,
+    split: ResearchSplit,
+    settings: BacktestSettings,
+    seed: int,
+    expected_sha256: str | None,
+) -> _HoldoutReports:
+    # Імпорт тут: `direct_model` імпортує `artifacts` (`decision_payload`), на рівні модуля був би цикл.
+    from app.ml.direct_model import DirectTrainError, _holdout_signals, fit_frozen_direct
+
+    meta = loaded.metadata
+    label_type = meta["label_type"]
+    trade_symbol = str(meta["trade_symbol"])
+    costs = _costs(meta["cost_model"])
+    target = _target(meta["target_params"])
+    trading = next(history for history in histories if history.symbol == trade_symbol)
+
+    def backtest(signals: Sequence[EntrySignal]) -> BacktestReport:
+        return _backtest_holdout_signals(
+            trading,
+            signals,
+            split=split,
+            limits=settings.limits,
+            initial_equity=settings.initial_equity,
+            maintenance_margin_rate=settings.maintenance_margin_rate,
+            seed=seed,
+            costs=costs,
+            params=target,
+        )
+
+    try:
+        if label_type == "rule_only":
+            rule_signals = _holdout_rule_signals(
+                trading, strategy_from_metadata(meta["primary_strategy"]), split=split, seed=seed
+            )
+            rule_report = backtest(rule_signals)
+            return _HoldoutReports(
+                report=rule_report,
+                unfiltered=None,
+                scored_unfiltered=None,
+                n_signals={"filtered": rule_report.n_signals, "scored": None, "unfiltered": None},
+            )
+        if loaded.calibrator is None:
+            raise ArtifactError("немає калібратора моделі допуску")
+        rule = _rule(meta["decision_rule"])
+        recipe_lgbm = _lgbm_from_payload(meta["recipe"]["lgbm"])
+        common: dict[str, Any] = {
+            "split": split,
+            "trading_symbol": trade_symbol,
+            "seed": seed,
+            "costs": costs,
+            "params": target,
+            "feature_data": feature_data,
+            "lgbm": recipe_lgbm,
+            "expected_schema_hash": str(meta["feature_schema_hash"]),
+        }
+        if label_type == "meta":
+            spec = strategy_from_metadata(meta["primary_strategy"])
+            try:
+                replay = fit_frozen_meta(histories, spec=spec, **common)
+            except (MetaTrainError, ValueError) as exc:
+                raise ArtifactError(f"модель допуску не відтворюється рецептом: {exc}") from exc
+            _require_same_booster(booster_of(replay.model), expected_sha256)
+            found = _holdout_meta_signals(
+                replay,
+                histories,
+                spec=spec,
+                split=split,
+                trading_symbol=trade_symbol,
+                seed=seed,
+                costs=costs,
+                params=target,
+                calibrator=loaded.calibrator,
+                rule=rule,
+                feature_data=feature_data,
+            )
+            filtered_report = backtest(found.filtered)
+            unfiltered_report = backtest(found.unfiltered)
+            scored_report = backtest(found.scored)
+            return _HoldoutReports(
+                report=filtered_report,
+                unfiltered=unfiltered_report,
+                scored_unfiltered=scored_report,
+                # Сигнали, що дійшли до бектесту (хвіст без `horizon_bars` свічок до кінця даних він відкидає).
+                n_signals={
+                    "filtered": filtered_report.n_signals,
+                    "scored": scored_report.n_signals,
+                    "unfiltered": unfiltered_report.n_signals,
+                },
+            )
+        if label_type == "direct":
+            try:
+                direct_replay = fit_frozen_direct(histories, **common)
+            except (DirectTrainError, ValueError) as exc:
+                raise ArtifactError(f"модель допуску не відтворюється рецептом: {exc}") from exc
+            _require_same_booster(booster_of(direct_replay.model), expected_sha256)
+            taken = _holdout_signals(
+                direct_replay,
+                histories,
+                split=split,
+                trading_symbol=trade_symbol,
+                costs=costs,
+                params=target,
+                calibrator=loaded.calibrator,
+                rule=rule,
+                feature_data=feature_data,
+            )
+            direct_report = backtest(taken)
+            return _HoldoutReports(
+                report=direct_report,
+                unfiltered=None,
+                scored_unfiltered=None,
+                n_signals={"filtered": direct_report.n_signals, "scored": None, "unfiltered": None},
+            )
+    except ArtifactError:
+        raise
+    except (ValueError, RuntimeError, NoAtr) as exc:
+        # Рядок без ATR, сигнал поза вікном, інша схема фіч — допуск не рахується і нічого не пише (fail-closed).
+        raise ArtifactError(f"звіти hold-out не порахувались: {type(exc).__name__}: {exc}") from exc
+    raise ArtifactError("невідомий label_type для допуску")
+
+
+def _require_holdout_covered(histories: Sequence[SymbolHistory], trade_symbol: str, split: ResearchSplit) -> None:
+    """Свічки торгового символу — повна сітка від вікна фіч перед hold-out до кінця розбивки (рішення 0030).
+
+    Жодної пропущеної свічки на `[holdout_from − FEATURE_LOOKBACK_BARS, holdout_to)` і жодної після кінця даних:
+    вирізана свічка перед збитковим сигналом прибрала б його з оцінки (фічі й правило стали б невалідними). Справжня
+    дірка біржі теж дає відмову без запису — її розбирає людина.
+    """
+    trading = next((history for history in histories if history.symbol == trade_symbol), None)
+    if trading is None or trading.bar_ms != split.bar_ms:
+        raise ArtifactError("немає рядів торгового символу на таймфреймі розбивки")
+    start = max(split.data_from_ms, split.holdout_from_ms - FEATURE_LOOKBACK_BARS * split.bar_ms)
+    times = [bar.open_time_ms for bar in trading.candles]
+    if times and times[-1] >= split.data_to_ms:
+        raise ArtifactError("дані допуску виходять за кінець розбивки")
+    window = [time for time in times if time >= start]
+    if window != list(range(start, split.holdout_to_ms, split.bar_ms)):
+        raise ArtifactError("дані допуску не покривають запечатаний hold-out повною сіткою свічок")
+
+
+def _require_live_settings(settings: BacktestSettings, costs: CostModel) -> None:
+    """Бектест допуску — з лімітами live за замовчуванням і витратами не дешевшими за базову модель (ТЗ §5.3 п. 3).
+
+    Суворіші ліміти теж відмова: менший ризик на угоду чи раніший HALT штучно зменшують просадку hold-out. Два поля,
+    які ТЗ лишає задавати (`min_equity_usd`, `max_notional_per_symbol_usd`), не мають обмежувати торгівлю раніше за
+    ліміт просадки й розмір угоди.
+    """
+    limits = settings.limits
+    defaults = RiskLimits(
+        min_equity_usd=limits.min_equity_usd, max_notional_per_symbol_usd=limits.max_notional_per_symbol_usd
+    )
+    changed = sorted(key for key in RiskLimits.model_fields if getattr(limits, key) != getattr(defaults, key))
+    if changed:
+        raise ArtifactError(f"ліміти бектесту допуску не ті, що в live за замовчуванням: {', '.join(changed)}")
+    if limits.max_notional_per_symbol_usd < settings.initial_equity * limits.max_leverage:
+        raise ArtifactError("max_notional_per_symbol_usd обмежує розмір угод допуску (менший за капітал × плече)")
+    if limits.min_equity_usd > settings.initial_equity * (1 - HOLDOUT_MAX_DRAWDOWN_PCT):
+        raise ArtifactError("min_equity_usd зупиняє торгівлю допуску раніше за ліміт просадки")
+    base = CostModel()
+    floors = (
+        ("taker_fee_rate", costs.taker_fee_rate, base.taker_fee_rate),
+        ("maker_fee_rate", costs.maker_fee_rate, base.maker_fee_rate),
+        ("slippage_entry_bps", costs.slippage_entry_bps, base.slippage_entry_bps),
+        ("slippage_entry_atr", costs.slippage_entry_atr, base.slippage_entry_atr),
+        ("slippage_sl_bps", costs.stop_slippage_bps, base.stop_slippage_bps),
+        ("slippage_sl_atr", costs.stop_slippage_atr, base.stop_slippage_atr),
+        ("slippage_tp_bps", costs.slippage_tp_bps, base.slippage_tp_bps),
+        ("slippage_tp_atr", costs.slippage_tp_atr, base.slippage_tp_atr),
+    )
+    cheaper = [name for name, value, floor in floors if value < floor]
+    if cheaper:
+        raise ArtifactError(f"витрати допуску дешевші за базову модель: {', '.join(cheaper)}")
+
+
+def _require_same_booster(booster: lgb.Booster, expected_sha256: str | None) -> None:
+    if expected_sha256 is None or _booster_sha256(booster) != expected_sha256:
+        raise ArtifactError("модель допуску не відтворюється рецептом: інший файл моделі")
 
 
 def _corridor_trades_match(
@@ -1487,6 +1795,10 @@ def _require_stored_admission(admission: Mapping[str, Any], opening: HoldoutOpen
     """Записаний допуск ще раз проти порогів: рядок БД теж не приймається на слово."""
     if admission.get("passed") is not True or admission.get("reasons") not in ([],):
         raise ArtifactError("немає успішного результату hold-out")
+    data_hash = admission.get("data_hash")
+    if not isinstance(data_hash, str) or not data_hash.startswith("sha256:") or len(data_hash) != 7 + 64:
+        # Допуск до T2.18 рахувався зі звітів викликача і даних не фіксував — такий запис не приймається.
+        raise ArtifactError("допуск без data_hash даних, на яких його пораховано")
     window_from = admission.get("window_from_ms")
     window_to = admission.get("window_to_ms")
     if (

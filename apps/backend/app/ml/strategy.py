@@ -516,6 +516,64 @@ def backtest_fold_signals(
     )
 
 
+def _backtest_holdout_signals(
+    history: SymbolHistory,
+    signals: Sequence[EntrySignal],
+    *,
+    split: ResearchSplit,
+    limits: RiskLimits,
+    initial_equity: Decimal,
+    maintenance_margin_rate: Decimal,
+    seed: int,
+    costs: CostModel,
+    params: TargetParams,
+) -> BacktestReport:
+    """Прогін сигналів на запечатаному hold-out `[holdout_from, holdout_to)` — дзеркало `backtest_fold_signals` (T2.18).
+
+    Лише для допуску hold-out (`artifacts.record_holdout_admission`): рядки hold-out дозволені лише за відкриттям
+    після Gate G1. Рахунок порожній на початку вікна, витрати базові (`cost_factor = 1`). Шлях — від
+    `FEATURE_LOOKBACK_BARS` свічок до hold-out (лише ATR угоди) до кінця hold-out; сигнал, чия угода не встигає
+    закритися до кінця даних, відкидається, як у фолді. `entry_index` — позиція в повному ряді `history.candles`.
+    """
+    if split.bar_ms != history.bar_ms:
+        raise ValueError("таймфрейм історії не той, що в розбивці")
+    run = _run(
+        horizon_bars=split.horizon_bars,
+        limits=limits,
+        initial_equity=initial_equity,
+        maintenance_margin_rate=maintenance_margin_rate,
+        seed=seed,
+        costs=costs,
+        params=params,
+    )
+    candles = history.candles
+    hits: list[_Hit] = []
+    seen: set[int] = set()
+    for signal in signals:
+        if type(signal) is not EntrySignal:
+            raise ValueError("сигнал має бути EntrySignal")
+        if signal.entry_index >= len(candles):
+            raise ValueError("немає свічки сигналу")
+        bar = candles[signal.entry_index]
+        if bar.open_time_ms < split.holdout_from_ms or bar.open_time_ms >= split.holdout_to_ms:
+            raise ValueError("сигнал поза запечатаним hold-out")
+        if signal.entry_index in seen:
+            raise ValueError("дубль сигналу hold-out")
+        seen.add(signal.entry_index)
+        hits.append(_Hit(time_ms=bar.open_time_ms, index=signal.entry_index, side=signal.side))
+    hits.sort(key=lambda hit: (hit.time_ms, hit.index))
+    return _window_report(
+        history,
+        candles,
+        None,
+        run,
+        start_ms=split.holdout_from_ms,
+        end_ms=split.holdout_to_ms,
+        path_to=split.holdout_to_ms,
+        allowed=tuple(hits),
+    )
+
+
 def compare_strategies(
     histories: Sequence[SymbolHistory],
     *,

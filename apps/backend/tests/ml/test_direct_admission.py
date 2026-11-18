@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.api.models import AUDIT_ACTION_MODEL_APPROVE, AuditLog
@@ -22,25 +22,29 @@ from app.exchange.types import PositionSide
 from app.ml.artifacts import (
     _DIRECT_CLASSES,
     CALIBRATOR_FILE,
+    HOLDOUT_MAX_DRAWDOWN_PCT,
+    AdmissionDecision,
     ArtifactError,
     GitState,
     ModelNotTradable,
     _lgbm_payload,
     _recipe_matches_trial,
     approve_model,
+    assess_holdout,
     booster_of,
     build_metadata,
     current_library_versions,
     decision_payload,
+    hash_inputs,
     load_model,
     load_registered_model,
     promote_to_candidate,
-    record_holdout_admission,
     register_model,
     require_model_for_start,
     retrain_registered_recipe,
     write_artifact,
 )
+from app.ml.backtest import BacktestReport
 from app.ml.decision import (
     ENTRY_EVALUATION_PAST_FOLDS,
     ENTRY_RULE_WARMUP_FOLDS,
@@ -184,7 +188,16 @@ def test_holdout_signals_are_only_for_a_model_without_the_grant() -> None:
     fit = fit_frozen_direct(books, split=split, trading_symbol=BTC, seed=SEED, costs=zero_costs(), params=TARGET)
     granted = dataclasses.replace(fit, include_holdout=True)
     with pytest.raises(ValueError, match="модель допуску"):
-        _holdout_signals(granted, None, books, split=split, trading_symbol=BTC, costs=zero_costs(), params=TARGET)  # type: ignore[arg-type]
+        _holdout_signals(
+            granted,
+            books,
+            split=split,
+            trading_symbol=BTC,
+            costs=zero_costs(),
+            params=TARGET,
+            calibrator=isotonic_calibrator(),
+            rule=DecisionRule(),
+        )
 
 
 async def _direct_trial(session: AsyncSession, experiment_id: str, *, schema: str) -> int:
@@ -266,6 +279,30 @@ async def _audit(session: AsyncSession, target: str) -> int:
     return int(inserted.scalar_one())
 
 
+async def _stored_admission(
+    session: AsyncSession, opening_id: int, *, report: BacktestReport, trial_id: int, data_hash: str
+) -> AdmissionDecision:
+    opening = await session.get(HoldoutOpening, opening_id, populate_existing=True)
+    assert opening is not None
+    result = dict(opening.result or {})
+    decision = assess_holdout(
+        label_type="direct",
+        trade_symbol=BTC,
+        report=report,
+        walk_forward_entry_ms=[trade.entry_open_time_ms for trade in walk_forward_trades()],
+        holdout_from_ms=opening.holdout_from_ms,
+        holdout_to_ms=opening.holdout_to_ms,
+        profitable_fold_share=Decimal(str(result["profitable_fold_share"])),
+        max_drawdown_limit_pct=HOLDOUT_MAX_DRAWDOWN_PCT,
+        seed=SEED,
+    )
+    admission = {**decision.payload(), "trial_id": trial_id, "evaluated_at_ms": 1, "data_hash": data_hash}
+    await session.execute(
+        update(HoldoutOpening).where(HoldoutOpening.id == opening_id).values(result={**result, "admission": admission})
+    )
+    return decision
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_direct_model_reaches_candidate_only_through_its_holdout_and_never_trades_before_t5(
@@ -305,11 +342,10 @@ async def test_direct_model_reaches_candidate_only_through_its_holdout_and_never
         report = backtest_report(holdout_trades(start=split.holdout_from_ms), seed=SEED).model_copy(
             update={"symbol": BTC}
         )
-        admission = await record_holdout_admission(
-            session,
-            opening_id=opening.opening_id,
-            report=report,
-            walk_forward=walk_forward_trades(),
+        # Шлях після допуску: запис відкриття — як його пише `record_holdout_admission`. Сам допуск direct з даних
+        # і моделі — `test_holdout_admission.py` (T2.18).
+        admission = await _stored_admission(
+            session, opening.opening_id, report=report, trial_id=trial_id, data_hash=hash_inputs(books, None)
         )
         assert admission.passed, admission.reasons
 
