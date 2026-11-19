@@ -24,13 +24,15 @@ from app.exchange.accounts import (
     UNVERIFIABLE_CONFIRM_ACTION,
     TradingBlock,
     account_trading_block,
+    confirmation_target,
     credentials_for,
     expected_key_set,
+    key_statuses,
     run_startup_key_checks,
 )
 from app.exchange.bybit import ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
-from app.exchange.errors import ExchangeTimeout
+from app.exchange.errors import ExchangeTimeout, MalformedResponse
 from app.exchange.key_check import ApiKeyInfo, key_fingerprint
 from app.exchange.models import ExchangeAccount
 from tests.exchange.factories import FAKE_NOW_MS
@@ -119,10 +121,13 @@ async def _row(conn: AsyncConnection, account_id: uuid.UUID) -> ExchangeAccount:
         return (await session.execute(select(ExchangeAccount).where(ExchangeAccount.id == account_id))).scalar_one()
 
 
-async def _confirm(conn: AsyncConnection, account_id: uuid.UUID, target: str, *, confirmed: bool = True) -> None:
+async def _confirm(
+    conn: AsyncConnection, account_id: uuid.UUID, target: str | None, *, confirmed: bool = True, actor: str = "cli"
+) -> None:
+    assert target is not None
     await conn.execute(
         insert(AuditLog).values(
-            actor="cli",
+            actor=actor,
             action=UNVERIFIABLE_CONFIRM_ACTION,
             account_id=account_id,
             target=target,
@@ -130,6 +135,11 @@ async def _confirm(conn: AsyncConnection, account_id: uuid.UUID, target: str, *,
             confirmed=confirmed,
         )
     )
+
+
+async def _target(conn: AsyncConnection, account_id: uuid.UUID) -> str | None:
+    row = await _row(conn, account_id)
+    return confirmation_target(row.key_check_details, row.key_check_at_ms)
 
 
 # --- Набір ключів і режим ---
@@ -284,63 +294,229 @@ async def test_one_account_failing_does_not_stop_the_others(conn: AsyncConnectio
 # --- Допуск до торгівлі (для T5.1/T4.4) ---
 
 
+async def _block(
+    conn: AsyncConnection, account_id: uuid.UUID, settings: Settings, since: int = FAKE_NOW_MS
+) -> TradingBlock | None:
+    async with _sessions(conn)() as session:
+        return await account_trading_block(session, account_id, settings=settings, checked_since_ms=since)
+
+
+async def _listed(
+    conn: AsyncConnection, account_id: uuid.UUID, settings: Settings, since: int = FAKE_NOW_MS
+) -> TradingBlock | None:
+    async with _sessions(conn)() as session:
+        statuses = await key_statuses(session, settings=settings, checked_since_ms=since)
+    return next(status.block for status in statuses if status.account_id == account_id)
+
+
 @pytest.mark.asyncio
 async def test_trading_block_requires_a_check_by_this_process(conn: AsyncConnection, fake_clock: FakeClock) -> None:
     account = await _account(conn, host="u1")
     settings = _settings("u1", **_demo_keys())
-    async with _sessions(conn)() as session:
-        assert await account_trading_block(session, account, host_id="u1", checked_since_ms=0) == (
-            TradingBlock.KEY_NOT_CHECKED
-        )
+    assert await _block(conn, account, settings, since=0) == TradingBlock.KEY_NOT_CHECKED
     await run_startup_key_checks(_sessions(conn), settings, source_factory=_Factory(_info()))
+    assert await _block(conn, account, settings) is None
+    # Результат попереднього запуску процесу не рахується.
+    assert await _block(conn, account, settings, since=FAKE_NOW_MS + 1) == TradingBlock.KEY_NOT_CHECKED
+    assert await _block(conn, account, _settings("u2", **_demo_keys()), since=0) == TradingBlock.HOST_ID_MISMATCH
     async with _sessions(conn)() as session:
-        assert await account_trading_block(session, account, host_id="u1", checked_since_ms=FAKE_NOW_MS) is None
-        # Результат попереднього запуску процесу не рахується.
-        stale = await account_trading_block(session, account, host_id="u1", checked_since_ms=FAKE_NOW_MS + 1)
-        assert stale == TradingBlock.KEY_NOT_CHECKED
-        assert await account_trading_block(session, account, host_id="u2", checked_since_ms=0) == (
-            TradingBlock.HOST_ID_MISMATCH
-        )
-        assert await account_trading_block(session, uuid.uuid4(), host_id="u1", checked_since_ms=0) == (
-            TradingBlock.ACCOUNT_NOT_FOUND
-        )
+        missing = await account_trading_block(session, uuid.uuid4(), settings=settings, checked_since_ms=0)
+    assert missing == TradingBlock.ACCOUNT_NOT_FOUND
 
 
 @pytest.mark.asyncio
-async def test_unverifiable_needs_a_confirmation_for_this_very_key(
+async def test_result_for_another_key_than_in_env_is_not_admitted(conn: AsyncConnection, fake_clock: FakeClock) -> None:
+    # Рев'ю T3.6: результат міг записати інший процес (інший `.env`) уже після старту цього — допуск лише для
+    # того ключа, який тримає цей процес.
+    account = await _account(conn, host="u6")
+    await run_startup_key_checks(_sessions(conn), _settings("u6", **_demo_keys()), source_factory=_Factory(_info()))
+    other_key = _settings("u6", bybit_demo_api_key="AAanotherKeyAccounts1", bybit_demo_api_secret=SECRET)
+    assert await _block(conn, account, other_key) == TradingBlock.KEY_NOT_CHECKED
+    assert await _listed(conn, account, other_key) == TradingBlock.KEY_NOT_CHECKED
+    assert await _block(conn, account, _settings("u6")) == TradingBlock.KEY_NOT_CHECKED
+
+
+@pytest.mark.asyncio
+async def test_unverifiable_needs_a_cli_confirmation_for_this_key_and_permissions(
     conn: AsyncConnection, fake_clock: FakeClock
 ) -> None:
     account = await _account(conn, host="u3")
     settings = _settings("u3", **_demo_keys())
     factory = _Factory(_info(permissions={"FiatP2P": ("FiatP2POrder",)}))
     await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    target = await _target(conn, account)
+    assert target is not None
+    assert target.startswith(key_fingerprint(SecretStr(KEY)) + "/scope:")
 
-    async def block() -> TradingBlock | None:
-        async with _sessions(conn)() as session:
-            return await account_trading_block(session, account, host_id="u3", checked_since_ms=FAKE_NOW_MS)
-
-    assert await block() == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    assert await _block(conn, account, settings) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    # Відбиток іншого ключа, лише відбиток ключа (без набору дозволів), непідтверджений запис, запис не з терміналу.
     await _confirm(conn, account, key_fingerprint(SecretStr("another-key-123")))
-    assert await block() == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
-    await _confirm(conn, account, key_fingerprint(SecretStr(KEY)), confirmed=False)
-    assert await block() == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
     await _confirm(conn, account, key_fingerprint(SecretStr(KEY)))
-    assert await block() is None
+    await _confirm(conn, account, target, confirmed=False)
+    await _confirm(conn, account, target, actor="api")
+    assert await _block(conn, account, settings) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    assert await _listed(conn, account, settings) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    await _confirm(conn, account, target)
+    assert await _block(conn, account, settings) is None
+    assert await _listed(conn, account, settings) is None
     statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
     assert statuses[0].block is None
     assert statuses[0].unverifiable_confirmed is True
 
 
 @pytest.mark.asyncio
-async def test_confirmation_never_unblocks_withdraw(conn: AsyncConnection, fake_clock: FakeClock) -> None:
-    account = await _account(conn, host="u4")
+async def test_new_permission_on_the_same_key_needs_a_new_confirmation(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    # Рев'ю T3.6: дозволи ключа редагуються в кабінеті без зміни ключа — підтвердження стосується лише того набору,
+    # який бачила людина.
+    account = await _account(conn, host="u7")
+    settings = _settings("u7", **_demo_keys())
     await run_startup_key_checks(
-        _sessions(conn),
-        _settings("u4", **_demo_keys()),
-        source_factory=_Factory(_info(permissions={"Wallet": ("Withdraw",)})),
+        _sessions(conn), settings, source_factory=_Factory(_info(permissions={"FiatP2P": ("FiatP2POrder",)}))
     )
-    await _confirm(conn, account, key_fingerprint(SecretStr(KEY)))
+    await _confirm(conn, account, await _target(conn, account))
+    assert await _block(conn, account, settings) is None
+    fake_clock.advance(1_000)
+    statuses = await run_startup_key_checks(
+        _sessions(conn),
+        settings,
+        source_factory=_Factory(_info(permissions={"FiatP2P": ("FiatP2POrder",), "BitCard": ("BitCardTrade",)})),
+    )
+    assert statuses[0].block == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    assert statuses[0].unverifiable_confirmed is False
+    assert await _block(conn, account, settings, since=FAKE_NOW_MS + 1_000) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+
+
+def test_confirmation_target_ignores_order_and_empty_categories() -> None:
+    base = {"key_fingerprint": "sha256:00", "reason": "r", "permissions": {"A": ["x", "y"], "B": []}}
+    same = {"key_fingerprint": "sha256:00", "reason": "r", "permissions": {"A": ["y", "x"], "C": []}}
+    assert confirmation_target(base, 1) == confirmation_target(same, 1)
+    assert confirmation_target({**base, "reason": "other"}, 1) != confirmation_target(base, 1)
+    assert confirmation_target({**base, "permissions": {"A": ["x"]}}, 1) != confirmation_target(base, 1)
+    assert confirmation_target({**base, "key_fingerprint": "sha256:01"}, 1) != confirmation_target(base, 1)
+    assert confirmation_target({"reason": "r"}, 1) is None
+    assert confirmation_target(None, 1) is None
+
+
+@pytest.mark.asyncio
+async def test_confirmation_never_unblocks_other_results(conn: AsyncConnection, fake_clock: FakeClock) -> None:
+    account = await _account(conn, host="u4")
+    settings = _settings("u4", **_demo_keys())
+    await run_startup_key_checks(
+        _sessions(conn), settings, source_factory=_Factory(_info(permissions={"Wallet": ("Withdraw",)}))
+    )
+    await _confirm(conn, account, await _target(conn, account))
+    assert await _block(conn, account, settings) == TradingBlock.KEY_CHECK
+    assert await _listed(conn, account, settings) == TradingBlock.KEY_CHECK
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answer", "keys", "key_set", "expected"),
+    [
+        (_info(), True, None, None),
+        (_info(permissions={"FiatP2P": ("FiatP2POrder",)}), True, None, TradingBlock.UNVERIFIABLE_NOT_CONFIRMED),
+        (_info(permissions={"Wallet": ("Withdraw",)}), True, None, TradingBlock.KEY_CHECK),
+        (_info(read_only=True), True, None, TradingBlock.KEY_CHECK),
+        (ExchangeTimeout("t"), True, None, TradingBlock.KEY_CHECK),
+        (_info(), False, None, TradingBlock.KEY_CHECK),
+        (_info(), True, "BYBIT_DEMO_OTHER", TradingBlock.KEY_SET_MISMATCH),
+    ],
+    ids=["ok", "unverifiable", "withdraw", "read-only", "check-failed", "no-key", "key-set"],
+)
+async def test_key_statuses_and_trading_block_agree(
+    conn: AsyncConnection,
+    fake_clock: FakeClock,
+    answer: ApiKeyInfo | BaseException,
+    keys: bool,
+    key_set: str | None,
+    expected: TradingBlock | None,
+) -> None:
+    account = await _account(conn, host="u8", key_set=key_set)
+    settings = _settings("u8", **(_demo_keys() if keys else {}))
+    statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=_Factory(answer))
+    assert [status.block for status in statuses if status.account_id == account] == [expected]
+    assert await _block(conn, account, settings) == expected
+    assert await _listed(conn, account, settings) == expected
+
+
+@pytest.mark.asyncio
+async def test_never_checked_account_is_not_checked_in_both(conn: AsyncConnection, fake_clock: FakeClock) -> None:
+    account = await _account(conn, host="u9")
+    settings = _settings("u9", **_demo_keys())
+    assert await _block(conn, account, settings, since=0) == TradingBlock.KEY_NOT_CHECKED
+    assert await _listed(conn, account, settings, since=0) == TradingBlock.KEY_NOT_CHECKED
+
+
+@pytest.mark.asyncio
+async def test_statuses_ignore_previous_runs_and_foreign_hosts(conn: AsyncConnection, fake_clock: FakeClock) -> None:
+    own = await _account(conn, host="u5")
+    foreign = await _account(conn, mode="testnet", host="v5")
+    settings = _settings("u5", **_demo_keys())
+    await run_startup_key_checks(_sessions(conn), settings, source_factory=_Factory(_info()))
+    assert await _listed(conn, own, settings) is None
+    assert await _listed(conn, foreign, settings) == TradingBlock.HOST_ID_MISMATCH
+    # Результат попереднього запуску показується, але допуску не дає.
     async with _sessions(conn)() as session:
-        assert await account_trading_block(session, account, host_id="u4", checked_since_ms=0) == (
-            TradingBlock.KEY_CHECK
-        )
+        stale = [
+            s
+            for s in await key_statuses(session, settings=settings, checked_since_ms=FAKE_NOW_MS + 1)
+            if s.account_id == own
+        ]
+    assert stale[0].block == TradingBlock.KEY_NOT_CHECKED
+    assert stale[0].key_check_result == "OK"
+    assert stale[0].key_check_at_ms == FAKE_NOW_MS
+    # Без `HOST_ID` жоден акаунт не допущений.
+    no_host = Settings(_env_file=None, **{name: SecretStr(value) for name, value in _demo_keys().items()})  # type: ignore[arg-type]
+    assert await _listed(conn, own, no_host) == TradingBlock.HOST_ID_MISMATCH
+
+
+@pytest.mark.asyncio
+async def test_api_view_of_real_statuses_has_no_key_or_fingerprint(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    # Рев'ю T3.6: відбиток лежить у `key_check_details` — у відповідь `/system/keys` він не потрапляє.
+    from app.api.system import KeysResponse, _key_check
+
+    account = await _account(conn, host="w1")
+    settings = _settings("w1", **_demo_keys())
+    await run_startup_key_checks(
+        _sessions(conn), settings, source_factory=_Factory(_info(permissions={"FiatP2P": ("FiatP2POrder",)}))
+    )
+    stored = (await _row(conn, account)).key_check_details or {}
+    assert stored["key_fingerprint"] == key_fingerprint(SecretStr(KEY))
+    async with _sessions(conn)() as session:
+        statuses = [
+            s for s in await key_statuses(session, settings=settings, checked_since_ms=0) if s.account_id == account
+        ]
+    body = KeysResponse(host_id="w1", accounts=[_key_check(status) for status in statuses]).model_dump_json()
+    assert "UNVERIFIABLE_NOT_CONFIRMED" in body
+    for value in (KEY, SECRET, key_fingerprint(SecretStr(KEY)), "scope:"):
+        assert value not in body
+
+
+def test_without_a_permission_list_the_confirmation_is_one_time() -> None:
+    # Рішення власника (рев'ю T3.6, раунд 2): без переліку дозволів увімкнений пізніше Withdraw не змінив би `target`.
+    details = {"key_fingerprint": "sha256:00", "reason": "malformed_response", "warnings": []}
+    assert confirmation_target(details, 1) != confirmation_target(details, 2)
+    assert confirmation_target(details, None) is None
+    with_permissions = {**details, "reason": "unknown_permission:A.x", "permissions": {"A": ["x"]}}
+    assert confirmation_target(with_permissions, 1) == confirmation_target(with_permissions, 2)
+
+
+@pytest.mark.asyncio
+async def test_malformed_answer_confirmation_lasts_only_until_the_next_check(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    account = await _account(conn, host="w2")
+    settings = _settings("w2", **_demo_keys())
+    factory = _Factory(MalformedResponse("bybit: permissions — не об'єкт"))
+    await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    assert (await _row(conn, account)).key_check_result == "UNVERIFIABLE"
+    await _confirm(conn, account, await _target(conn, account))
+    assert await _block(conn, account, settings) is None
+    fake_clock.advance(1_000)
+    statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    assert statuses[0].block == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    assert await _block(conn, account, settings, since=FAKE_NOW_MS + 1_000) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED

@@ -111,7 +111,7 @@ def test_exposure_endpoint_refused_after_lock_lost() -> None:
 def test_create_app_requires_api_token() -> None:
     from app.api.audit import AuditWriter
     from app.api.context import ApiContext
-    from tests.api.fakes import FakeDbPing, MemoryIdempotencyStore, make_settings
+    from tests.api.fakes import FakeDbPing, FakeKeyStatuses, MemoryIdempotencyStore, make_settings
 
     settings = make_settings(api_token=None)
     ctx = ApiContext(
@@ -120,6 +120,7 @@ def test_create_app_requires_api_token() -> None:
         db_ping=FakeDbPing(),
         idempotency=MemoryIdempotencyStore(),
         audit=AuditWriter.from_settings(settings),
+        key_statuses=FakeKeyStatuses(),
     )
     with pytest.raises(ValueError, match="API_TOKEN"):
         create_app(ctx)

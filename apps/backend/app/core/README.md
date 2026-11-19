@@ -37,7 +37,8 @@
 | `CLOCK_DRIFT_LIMIT_MS` | `clock.py` | 1000 мс — допуск розбіжності з часом біржі (ТЗ §4.3); одне джерело для контролю часу (`app/data/time_sync.py`), запасу детектора прогалин, допуску `signals` і нижньої межі `RECV_WINDOW_MS` |
 | `Clock`, `SystemClock`, `FakeClock` | `clock.py` | протокол годинника, реальний і фейковий; `FakeClock.advance(ms)` рухає обидва, `jump_wall(delta_ms)` / `set_now(ms)` — лише системний (імітація стрибка) |
 | `get_clock()`, `use_clock(clock)` | `clock.py` | поточний годинник і context manager підміни (відновлює попередній і при винятку) |
-| `configure_logging(settings, *, process, extra_secrets=())` | `logging.py` | налаштувати логування процесу (`backend` / `worker` / `collector` / `enqueue` / `research`); ідемпотентно |
+| `configure_logging(settings, *, process, extra_secrets=())` | `logging.py` | налаштувати логування процесу (`backend` / `worker` / `collector` / `enqueue` / `research` / `keys`); ідемпотентно |
+| `interactive_terminal()`, `read_stdin_line()` | `tty.py` | ручні підтвердження людиною: stdin і stderr — TTY; рядок зі stdin у потоці-демоні (Ctrl-C і тайм-аут не блокують вихід). Спільні для перехоплення lock (`app/__main__.py`) і `python -m app.keys confirm` (T3.6) |
 | `shutdown_logging()` | `logging.py` | зняти й закрити хендлери (завершення процесу, тести) |
 | `get_logger(name=APP, **initial)` | `logging.py` | structlog-логер; канали `APP`, `TRADING`, `ORDERS` або `app.<модуль>` |
 | `bind_context(**values)`, `clear_context()` | `logging.py` | контекст запису (`bot_id`, `symbol`, `client_order_id`, `signal_id`) через contextvars |
@@ -81,7 +82,7 @@
 | `host_id` | `HOST_ID` | — | `HOST_ID` комп'ютера (ТЗ §6.4): рівно 2 символи `[a-z0-9]` (`HOST_ID_RE`, той самий формат, що CHECK `allowed_host_id_format`). Входить у кожен `clientOrderId`; без нього торговий процес не стартує (код 15, `app/__main__.py`); акаунт з іншим `allowed_host_id` цей комп'ютер не торгує (`app/exchange/accounts.py`, T3.6) |
 | `bybit_demo_api_key` / `bybit_demo_api_secret` | `BYBIT_DEMO_API_KEY` / `_SECRET` | — | `SecretStr`; ключ Bybit Demo Trading (набір `BYBIT_DEMO` акаунта в режимі `demo`). Маскується в логах за значенням |
 | `bybit_testnet_api_key` / `bybit_testnet_api_secret` | `BYBIT_TESTNET_API_KEY` / `_SECRET` | — | `SecretStr`; ключ Bybit Testnet (набір `BYBIT_TESTNET`); його ж читає contract-набір `-m testnet` (`tests/exchange/test_bybit_testnet_contract.py`) |
-| `bybit_live_api_key` / `bybit_live_api_secret` | `BYBIT_LIVE_API_KEY` / `_SECRET` | — | `SecretStr`; ключ Bybit Live (набір `BYBIT_LIVE`), лише етап 8. Усі ключі — лише право торгівлі, без виводу: дозволи перевіряються при старті (`app/exchange/key_check.py`, ТЗ §14, рішення 0029) |
+| `bybit_live_api_key` / `bybit_live_api_secret` | `BYBIT_LIVE_API_KEY` / `_SECRET` | — | `SecretStr`; ключ Bybit Live (набір `BYBIT_LIVE`), лише етап 8. Усі ключі — лише право торгівлі, без виводу: дозволи перевіряються при старті (`app/exchange/key_check.py`, ТЗ §14, рішення 0032) |
 
 ## Логування
 

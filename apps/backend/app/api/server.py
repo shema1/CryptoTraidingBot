@@ -28,9 +28,11 @@ from app.api.app import create_app as create_app
 from app.api.audit import AuditWriter
 from app.api.context import ApiContext, LockState
 from app.api.idempotency import DbIdempotencyStore
+from app.core.clock import now_ms
 from app.core.config import API_BIND_HOST, Settings
 from app.core.db import create_engine, session_factory
 from app.core.logging import get_logger
+from app.exchange.accounts import AccountKeyStatus, key_statuses
 
 _log = get_logger("app.api")
 
@@ -101,8 +103,19 @@ def uvicorn_config(app: FastAPI, settings: Settings) -> uvicorn.Config:
     )
 
 
-async def serve_api(settings: Settings, lock: LockState, *, sock: socket.socket | None = None) -> None:
-    """Обслуговувати API до скасування. `sock` — уже зайнятий сокет (тести); інакше — `API_PORT`."""
+async def serve_api(
+    settings: Settings,
+    lock: LockState,
+    *,
+    sock: socket.socket | None = None,
+    keys_checked_since_ms: int | None = None,
+) -> None:
+    """Обслуговувати API до скасування. `sock` — уже зайнятий сокет (тести); інакше — `API_PORT`.
+
+    `keys_checked_since_ms` — старт роботи процесу: результат перевірки ключа, старший за нього (попередній запуск),
+    `GET /system/keys` показує як `KEY_NOT_CHECKED` (за замовчуванням — момент виклику).
+    """
+    checked_since_ms = now_ms() if keys_checked_since_ms is None else keys_checked_since_ms
     try:
         if settings.api_token is None:
             raise ValueError("API_TOKEN не задано: локальний API без токена не запускається")
@@ -127,12 +140,19 @@ async def serve_api(settings: Settings, lock: LockState, *, sock: socket.socket 
             async with engine.connect() as conn:
                 await conn.execute(text("SELECT 1"))
 
+        sessions = session_factory(engine)
+
+        async def read_key_statuses() -> list[AccountKeyStatus]:
+            async with sessions() as session:
+                return await key_statuses(session, settings=settings, checked_since_ms=checked_since_ms)
+
         ctx = ApiContext(
             settings=settings,
             lock=lock,
             db_ping=db_ping,
-            idempotency=DbIdempotencyStore(session_factory(engine)),
+            idempotency=DbIdempotencyStore(sessions),
             audit=AuditWriter.from_settings(settings),
+            key_statuses=read_key_statuses,
         )
         server = _Server(uvicorn_config(create_app(ctx), settings))
         _log.info(

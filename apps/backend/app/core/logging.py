@@ -47,7 +47,7 @@ from app.core.config import Settings
 
 # `enqueue` і `research` — команди `python -m app.jobs.enqueue` і `python -m app.ml.research`: кожна у своїй підтеці,
 # бо `RotatingFileHandler` не розрахований на кілька процесів в одному файлі (прогін і постановка задач — паралельно).
-Process = Literal["backend", "worker", "collector", "enqueue", "research"]
+Process = Literal["backend", "worker", "collector", "enqueue", "research", "keys"]
 
 APP: Final = "app"
 TRADING: Final = "trading"

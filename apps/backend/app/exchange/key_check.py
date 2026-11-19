@@ -1,4 +1,4 @@
-"""Перевірка дозволів ключа API біржі при старті (ТЗ §14, рішення 0002 і 0029, T3.6).
+"""Перевірка дозволів ключа API біржі при старті (ТЗ §14, рішення 0002 і 0032, T3.6).
 
 Ключ має право лише торгувати: **право виводу** (`Wallet: Withdraw` у `GET /v5/user/query-api`) → боти режиму не
 стартують. Правило fail-closed: `OK` дає лише відповідь, у якій кожен непорожній дозвіл — з відомого безпечного
@@ -62,14 +62,17 @@ SAFE_PERMISSIONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     }
 )
 WITHDRAW_PERMISSION: Final = "Withdraw"
-# Дозволи, з якими ключ торгує USDT-perpetual. TODO(verify-bybit): яка саме пара потрібна UTA для linear —
-# перевіряється contract-тестом Testnet/Demo (T3.6/T3.7); поки відсутність обох — лише попередження.
+# Дозволи, з якими ключ торгує USDT-perpetual. Testnet і Demo UTA (2026-11-19, `test_key_check_network.py`):
+# ключі ботів мають обидва (`ContractTrade: Order, Position` і `Derivatives: DerivativesTrade`); відповідь містить і
+# порожні категорії (Demo — менший перелік, ніж Testnet). TODO(verify-bybit): яка з двох обов'язкова для linear — T3.7
+# (ключ лише з однією); поки відсутність обох — лише попередження.
 TRADE_PERMISSIONS: Final[frozenset[tuple[str, str]]] = frozenset(
     {("ContractTrade", "Order"), ("Derivatives", "DerivativesTrade")}
 )
 # Скільки днів до завершення дії ключа — уже попередження (ключ без IP whitelist живе 90 днів).
 EXPIRY_WARNING_DAYS: Final = 7
 _FINGERPRINT_HEX: Final = 16
+NOTE_MAX_LEN: Final = 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +89,8 @@ class ApiKeyInfo:
     deadline_day: int | None
     expired_at: str | None
     uta: int | None
+    # Назва ключа, яку власник задав у кабінеті (`note`): не секрет, щоб упізнати ключ. У `details` — до `NOTE_MAX_LEN`.
+    note: str | None = None
 
 
 class ApiKeyInfoSource(Protocol):
@@ -135,6 +140,7 @@ def classify_key_info(info: ApiKeyInfo) -> KeyCheckOutcome:
         "deadline_day": info.deadline_day,
         "expired_at": info.expired_at,
         "uta": info.uta,
+        "note": None if info.note is None else info.note[:NOTE_MAX_LEN],
         "warnings": list(warnings),
         "reason": reason,
     }

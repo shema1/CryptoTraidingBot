@@ -24,6 +24,7 @@ from app.exchange.errors import (
     RequestRejected,
 )
 from app.exchange.key_check import (
+    NOTE_MAX_LEN,
     ApiKeyInfo,
     KeyCheckResult,
     check_key,
@@ -126,7 +127,21 @@ async def test_adapter_parses_query_api_without_keeping_the_key(fake_clock: Fake
     assert info.ip_bound is True
     assert info.is_master is False
     assert info.uta == 1
+    assert info.note == "ctb"
     assert API_KEY not in repr(info)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("note", "expected"), [("", None), (5, None), (None, None)], ids=["empty", "int", "null"])
+async def test_odd_note_is_ignored_not_malformed(fake_clock: FakeClock, note: object, expected: str | None) -> None:
+    async with _open(fake_clock, _key_handler(_ok(_key_body(note=note)))) as (adapter, _limiter, _private):
+        info = await adapter.fetch_api_key_info()
+    assert info.note is expected
+
+
+def test_note_is_kept_short_in_details() -> None:
+    outcome = classify_key_info(_info(note="n" * 200))
+    assert outcome.details["note"] == "n" * NOTE_MAX_LEN
 
 
 @pytest.mark.asyncio
@@ -250,6 +265,7 @@ def test_details_are_a_json_whitelist_without_the_key() -> None:
         "deadline_day",
         "expired_at",
         "uta",
+        "note",
         "warnings",
         "reason",
     }

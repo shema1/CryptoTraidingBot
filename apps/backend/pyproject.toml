@@ -132,6 +132,8 @@ module = [
     # Гейт Live для моделі (лише APPROVED, блок інференсу при іншій версії бібліотеки) і правило входу (T0.9).
     "app.ml.artifacts",
     "app.ml.decision",
+    # Ручне підтвердження ключа біржі (`audit_log`, допуск ботів, T3.6).
+    "app.keys",
 ]
 disallow_any_generics = true
 disallow_subclassing_any = true

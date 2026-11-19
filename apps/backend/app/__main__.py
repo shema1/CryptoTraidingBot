@@ -21,12 +21,12 @@ import contextlib
 import os
 import signal
 import sys
-import threading
 from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final, TextIO
 
 from app.api.server import ApiBindError, serve_api
+from app.core.clock import now_ms
 from app.core.config import Settings
 from app.core.instance_lock import (
     InstanceLock,
@@ -38,6 +38,8 @@ from app.core.instance_lock import (
     run_exclusive,
 )
 from app.core.logging import configure_logging, get_logger, shutdown_logging
+from app.core.tty import interactive_terminal as _interactive_terminal
+from app.core.tty import read_stdin_line as _read_stdin_line
 from app.exchange.accounts import startup_key_checks
 
 EXIT_OK: Final = 0  # завершення за сигналом
@@ -106,14 +108,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _interactive_terminal() -> bool:
-    """І stdin, і stderr — термінал: людина бачить запит (stderr) і може відповісти (stdin)."""
-    try:
-        return all(stream is not None and stream.isatty() for stream in (sys.stdin, sys.stderr))
-    except (AttributeError, OSError, ValueError):
-        return False
-
-
 def _exit_stuck(reason: str) -> None:
     """Робота не зупинилась після скасування: аварійний вихід (ОС закриє сокет, сервер звільнить lock)."""
     code = EXIT_LOCK_LOST if reason == "lock_lost" else EXIT_STOP_TIMEOUT
@@ -180,9 +174,11 @@ async def _work(settings: Settings, lock: InstanceLock) -> None:
     Перевірка сама ловить свої збої (лог CRITICAL, боти лишаються заблокованими) і не зупиняє API. Коли API
     завершується (сигнал, втрата lock, помилка), перевірку скасовують і дочікуються — вона не переживає роботу.
     """
+    # Межа «перевірено цим процесом»: і для `GET /system/keys`, і (етап 5) для допуску ботів.
+    work_started_ms = now_ms()
     checks = asyncio.create_task(startup_key_checks(settings), name="startup_key_checks")
     try:
-        await serve_api(settings, lock)
+        await serve_api(settings, lock, keys_checked_since_ms=work_started_ms)
     finally:
         checks.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -234,35 +230,6 @@ def _describe_holders(holders: Sequence[LockHolder], timeout_s: float) -> str:
         f"Введіть {TAKEOVER_WORD}, щоб перехопити lock (будь-що інше або мовчання {timeout_s:.0f} с — відмова): ",
     ]
     return "\n".join(lines)
-
-
-async def _read_stdin_line() -> str:
-    """Рядок зі stdin у фоновому потоці-демоні: Ctrl-C під час очікування не блокує завершення процесу."""
-    loop = asyncio.get_running_loop()
-    future: asyncio.Future[str] = loop.create_future()
-
-    def deliver(line: str | None, error: BaseException | None) -> None:
-        if future.done():
-            return
-        if error is not None:
-            future.set_exception(error)
-        else:
-            future.set_result(line or "")
-
-    def reader() -> None:
-        line: str | None = None
-        error: BaseException | None = None
-        try:
-            line = sys.stdin.readline()
-            if line == "":
-                error = EOFError()
-        except (OSError, ValueError) as exc:
-            error = exc
-        with contextlib.suppress(RuntimeError):  # цикл подій уже закрито (процес завершується)
-            loop.call_soon_threadsafe(deliver, line, error)
-
-    threading.Thread(target=reader, name="force-takeover-confirm", daemon=True).start()
-    return await future
 
 
 if __name__ == "__main__":

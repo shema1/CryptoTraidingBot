@@ -2741,6 +2741,8 @@ def _parse_api_key_info(result: dict[str, object]) -> ApiKeyInfo:
     expired_at = result.get("expiredAt")
     if expired_at is not None and type(expired_at) is not str:
         raise MalformedResponse("bybit: expiredAt не є рядком")
+    # `note` — довільна назва ключа від власника; не впливає на рішення, тож нерядок просто ігнорується.
+    note = result.get("note")
     return ApiKeyInfo(
         read_only=read_only == 1,
         permissions=MappingProxyType(permissions),
@@ -2749,6 +2751,7 @@ def _parse_api_key_info(result: dict[str, object]) -> ApiKeyInfo:
         deadline_day=deadline_day,
         expired_at=expired_at or None,
         uta=uta,
+        note=note if type(note) is str and note else None,
     )
 
 

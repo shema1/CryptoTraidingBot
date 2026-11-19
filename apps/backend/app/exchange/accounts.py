@@ -1,19 +1,23 @@
 """Акаунти біржі: прив'язка «акаунт ↔ режим ↔ ключ ↔ комп'ютер» і перевірка ключів при старті (ТЗ §6.4, §14, T3.6).
 
-Правила (рішення 0029):
+Правила (рішення 0032):
 - набір ключів акаунта — лише `BYBIT_<MODE>` його режиму (`expected_key_set`): ключ demo не потрапить до live-акаунта,
   а адаптер іншого режиму — до ботів акаунта. Інший набір → `KEY_MISSING` (`key_set_mismatch`) без мережі;
 - акаунт із `allowed_host_id ≠ HOST_ID` цей комп'ютер не торгує й не перевіряє (його веде інший комп'ютер);
 - перевірка — при кожному старті торгового процесу; результат, час і деталі (без ключа) — в `exchange_accounts`;
-- допуск до торгівлі (`account_trading_block`) вимагає перевірки **цим** процесом (`checked_since_ms`), результату
-  `OK` або `UNVERIFIABLE` з ручним підтвердженням саме цього ключа (`audit_log`, `UNVERIFIABLE_CONFIRM_ACTION`,
-  `target` = відбиток ключа). `WITHDRAW_ENABLED` і решту не знімає ніщо, крім іншого ключа й перезапуску.
+- допуск до торгівлі (`account_trading_block`, `key_statuses` — одна функція `_block`) вимагає перевірки **цим**
+  процесом (`checked_since_ms`) саме ключа з `.env` цього процесу (відбиток) і результату `OK` або `UNVERIFIABLE` з
+  ручним підтвердженням людиною з терміналу для цього ключа й набору дозволів (`audit_log`,
+  `UNVERIFIABLE_CONFIRM_ACTION`, `actor = cli`, `target` = `confirmation_target`). `WITHDRAW_ENABLED` і решту не
+  знімає ніщо, крім іншого ключа й перезапуску.
 
 Мережеві виклики — поза транзакціями: спершу читання акаунтів, потім запити до біржі, потім короткий запис на акаунт.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -47,6 +51,9 @@ _log = get_logger("app.exchange.accounts")
 
 # Дія `audit_log`: людина підтвердила, що в ключа, який біржа не дала перевірити, немає права виводу.
 UNVERIFIABLE_CONFIRM_ACTION: Final = "keys.unverifiable_confirmed"
+# Хто може підтвердити: лише людина з терміналу (`python -m app.keys confirm`); запис від API чи іншого `actor` не діє.
+UNVERIFIABLE_CONFIRM_ACTOR: Final = "cli"
+_SCOPE_HEX: Final = 16
 
 SourceFactory = Callable[[ExchangeMode, BybitCredentials], AbstractAsyncContextManager[ApiKeyInfoSource]]
 
@@ -156,14 +163,22 @@ async def run_startup_key_checks(
                 )
             )
         async with sessions() as session:
-            confirmed = await _unverifiable_confirmed(session, account.id, details)
+            confirmed = await unverifiable_confirmed(session, account.id, details, checked_at)
         status = _status(
             account,
             result=outcome.result.value,
             checked_at=checked_at,
             details=details,
             confirmed=confirmed,
-            block=_block_for(account, outcome.result.value, confirmed),
+            block=_block(
+                account,
+                settings,
+                result=outcome.result.value,
+                checked_at=checked_at,
+                details=details,
+                checked_since_ms=checked_at,
+                confirmed=confirmed,
+            ),
         )
         _log_outcome(account, outcome, confirmed=confirmed)
         statuses.append(status)
@@ -195,44 +210,55 @@ async def startup_key_checks(settings: Settings) -> None:
 
 
 async def account_trading_block(
-    session: AsyncSession, account_id: uuid.UUID, *, host_id: str, checked_since_ms: int
+    session: AsyncSession, account_id: uuid.UUID, *, settings: Settings, checked_since_ms: int
 ) -> TradingBlock | None:
-    """`None` — ключ акаунта перевірено цим процесом (не раніше `checked_since_ms`) і торгувати можна (T5.1, T4.4)."""
+    """`None` — торгувати можна (T5.1, T4.4): акаунт цього комп'ютера, набір ключів режиму, ключ перевірено цим
+    процесом (`key_check_at_ms ≥ checked_since_ms`) і перевірено саме ключ із `.env` цього процесу (відбиток), а
+    результат — `OK` або підтверджений людиною `UNVERIFIABLE` для цього ключа й набору дозволів.
+    """
     account = (
         await session.execute(select(ExchangeAccount).where(ExchangeAccount.id == account_id))
     ).scalar_one_or_none()
     if account is None:
         return TradingBlock.ACCOUNT_NOT_FOUND
-    if account.allowed_host_id != host_id:
-        return TradingBlock.HOST_ID_MISMATCH
-    if (
-        account.key_check_result is None
-        or account.key_check_at_ms is None
-        or account.key_check_at_ms < checked_since_ms
-    ):
-        return _static_block(account) or TradingBlock.KEY_NOT_CHECKED
-    confirmed = await _unverifiable_confirmed(session, account.id, account.key_check_details)
-    return _block_for(account, account.key_check_result, confirmed)
+    confirmed = await unverifiable_confirmed(session, account.id, account.key_check_details, account.key_check_at_ms)
+    return _block(
+        account,
+        settings,
+        result=account.key_check_result,
+        checked_at=account.key_check_at_ms,
+        details=account.key_check_details,
+        checked_since_ms=checked_since_ms,
+        confirmed=confirmed,
+    )
 
 
-async def key_statuses(session: AsyncSession, *, host_id: str) -> list[AccountKeyStatus]:
-    """Стан ключів усіх акаунтів (і чужих — з `HOST_ID_MISMATCH`) для `GET /system/keys`."""
+async def key_statuses(session: AsyncSession, *, settings: Settings, checked_since_ms: int) -> list[AccountKeyStatus]:
+    """Стан ключів усіх акаунтів для `GET /system/keys` — та сама функція допуску, що й `account_trading_block`.
+
+    Чужий акаунт (або немає `HOST_ID`) — `HOST_ID_MISMATCH`. Результат, старший за `checked_since_ms` (попередній
+    запуск процесу) або для іншого ключа, ніж у `.env`, показується, але допуску не дає — `KEY_NOT_CHECKED`.
+    """
     accounts = list((await session.execute(select(ExchangeAccount).order_by(ExchangeAccount.name))).scalars())
     statuses: list[AccountKeyStatus] = []
     for account in accounts:
-        confirmed = await _unverifiable_confirmed(session, account.id, account.key_check_details)
-        if account.allowed_host_id != host_id:
-            block: TradingBlock | None = TradingBlock.HOST_ID_MISMATCH
-        elif account.key_check_result is None:
-            block = _static_block(account) or TradingBlock.KEY_NOT_CHECKED
-        else:
-            block = _block_for(account, account.key_check_result, confirmed)
+        details = account.key_check_details or {}
+        confirmed = await unverifiable_confirmed(session, account.id, details, account.key_check_at_ms)
+        block = _block(
+            account,
+            settings,
+            result=account.key_check_result,
+            checked_at=account.key_check_at_ms,
+            details=details,
+            checked_since_ms=checked_since_ms,
+            confirmed=confirmed,
+        )
         statuses.append(
             _status(
                 account,
                 result=account.key_check_result,
                 checked_at=account.key_check_at_ms,
-                details=account.key_check_details or {},
+                details=details,
                 confirmed=confirmed,
                 block=block,
             )
@@ -262,6 +288,15 @@ async def _check_account(
     return outcome, fingerprint
 
 
+def current_key_fingerprint(settings: Settings, mode: str) -> str | None:
+    """Відбиток ключа режиму з `.env` цього процесу; `None` — ключа немає або режим невідомий."""
+    try:
+        credentials, _reason = credentials_for(settings, ExchangeMode(mode))
+    except ValueError:
+        return None
+    return None if credentials is None else key_fingerprint(credentials.api_key)
+
+
 def _static_block(account: ExchangeAccount) -> TradingBlock | None:
     try:
         mode = ExchangeMode(account.mode)
@@ -272,27 +307,81 @@ def _static_block(account: ExchangeAccount) -> TradingBlock | None:
     return None
 
 
-def _block_for(account: ExchangeAccount, result: str, confirmed: bool) -> TradingBlock | None:
+def _block(
+    account: ExchangeAccount,
+    settings: Settings,
+    *,
+    result: str | None,
+    checked_at: int | None,
+    details: dict[str, Any] | None,
+    checked_since_ms: int,
+    confirmed: bool,
+) -> TradingBlock | None:
+    """Єдине правило допуску (старт, `account_trading_block`, `GET /system/keys`). Порядок — від загального до ключа."""
+    if settings.host_id is None or account.allowed_host_id != settings.host_id:
+        return TradingBlock.HOST_ID_MISMATCH
     static = _static_block(account)
     if static is not None:
         return static
-    if result == KeyCheckResult.OK:
+    if result is None or checked_at is None or checked_at < checked_since_ms:
+        return TradingBlock.KEY_NOT_CHECKED
+    if result not in (KeyCheckResult.OK, KeyCheckResult.UNVERIFIABLE):
+        return TradingBlock.KEY_CHECK
+    # Перевірено мав бути саме ключ цього процесу: інакше результат міг записати інший процес з іншим `.env`.
+    stored = (details or {}).get("key_fingerprint")
+    current = current_key_fingerprint(settings, account.mode)
+    if current is None or stored != current:
+        return TradingBlock.KEY_NOT_CHECKED
+    if result == KeyCheckResult.UNVERIFIABLE and not confirmed:
+        return TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    return None
+
+
+def confirmation_target(details: dict[str, Any] | None, checked_at_ms: int | None) -> str | None:
+    """`target` запису підтвердження: відбиток ключа + відбиток того, що бачила людина (причина й непорожні дозволи).
+
+    Новий ключ, новий дозвіл чи інша причина `UNVERIFIABLE` дають інший `target` — потрібне нове підтвердження
+    (рішення 0032). Якщо біржа не повернула переліку дозволів (`malformed_response`, `endpoint_unavailable`,
+    `rejected:…`), увімкнений пізніше Withdraw не змінив би `target`, тому підтвердження **одноразове**: до відбитка
+    входить час цієї перевірки, і після кожної нової перевірки (перезапуску) його треба дати знову.
+    `None` — у результаті немає відбитка ключа (або часу перевірки для одноразового підтвердження).
+    """
+    if details is None:
         return None
-    if result == KeyCheckResult.UNVERIFIABLE:
-        return None if confirmed else TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
-    return TradingBlock.KEY_CHECK
-
-
-async def _unverifiable_confirmed(session: AsyncSession, account_id: uuid.UUID, details: dict[str, Any] | None) -> bool:
-    fingerprint = None if details is None else details.get("key_fingerprint")
+    fingerprint = details.get("key_fingerprint")
     if not isinstance(fingerprint, str):
+        return None
+    raw = details.get("permissions")
+    scope: dict[str, Any] = {"reason": details.get("reason")}
+    if isinstance(raw, dict):
+        permissions: dict[str, list[str]] = {}
+        for category, items in raw.items():
+            values = sorted(str(item) for item in items) if isinstance(items, list) else [repr(items)]
+            if values:
+                permissions[str(category)] = values
+        scope["permissions"] = dict(sorted(permissions.items()))
+    else:
+        if checked_at_ms is None:
+            return None
+        scope["one_time_check_at_ms"] = checked_at_ms
+    encoded = json.dumps(scope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return f"{fingerprint}/scope:{hashlib.sha256(encoded).hexdigest()[:_SCOPE_HEX]}"
+
+
+async def unverifiable_confirmed(
+    session: AsyncSession, account_id: uuid.UUID, details: dict[str, Any] | None, checked_at_ms: int | None
+) -> bool:
+    """Є запис `audit_log` від людини з терміналу (`actor = cli`) для цього ключа й набору дозволів (рішення 0032)."""
+    target = confirmation_target(details, checked_at_ms)
+    if target is None:
         return False
     found = await session.execute(
         select(AuditLog.id)
         .where(
             AuditLog.action == UNVERIFIABLE_CONFIRM_ACTION,
+            AuditLog.actor == UNVERIFIABLE_CONFIRM_ACTOR,
             AuditLog.account_id == account_id,
-            AuditLog.target == fingerprint,
+            AuditLog.target == target,
             AuditLog.confirmed.is_(True),
         )
         .limit(1)
@@ -359,14 +448,18 @@ def _require_host(settings: Settings) -> str:
 
 __all__: Sequence[str] = (
     "UNVERIFIABLE_CONFIRM_ACTION",
+    "UNVERIFIABLE_CONFIRM_ACTOR",
     "AccountKeyStatus",
     "SourceFactory",
     "TradingBlock",
     "account_trading_block",
     "bybit_source_factory",
+    "confirmation_target",
     "credentials_for",
+    "current_key_fingerprint",
     "expected_key_set",
     "key_statuses",
     "run_startup_key_checks",
     "startup_key_checks",
+    "unverifiable_confirmed",
 )

@@ -7,7 +7,7 @@
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
 > Заплановано: T6.1 (групи `/data /models /bots /positions /orders /risk /system`), T6.2 (небезпечні дії з
-> підтвердженням), T6.3 (WebSocket-канали). Зараз є лише `GET /system/health`.
+> підтвердженням), T6.3 (WebSocket-канали). Зараз є `GET /system/health` і `GET /system/keys` (T3.6).
 
 ## Розділи ТЗ
 
@@ -34,8 +34,11 @@
 | `AuditWriter`, `AuditWriter.from_settings(settings)`, `API_ACTOR` | `audit.py` | запис `audit_log` у транзакції викликача з маскуванням секретів |
 | `ErrorCode`, `ErrorResponse`, `ApiError`, `install_error_handlers` | `errors.py` | єдиний формат помилок |
 | `router`, `HealthResponse`, `HEALTH_DB_TIMEOUT_MS` | `system.py` | `GET /system/health` |
+| `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
+| `ApiContext.key_statuses` (`KeyStatusReader`) | `context.py` | читач стану ключів: у процесі — `app.exchange.accounts.key_statuses` з `HOST_ID` і межею `keys_checked_since_ms` (старт роботи процесу, `serve_api`); у тестах — фейк |
 | `AuditLog`, `ApiIdempotencyKey` | `models.py` | таблиці `audit_log`, `api_idempotency_keys` |
 | `AUDIT_ACTION_RISK_LOOSEN`, `AUDIT_ACTION_EMERGENCY_RELEASE`, `AUDIT_ACTION_MODEL_APPROVE`, `AUDIT_ACTION_TRIAL_INVALIDATE` | `models.py` | дії, що підтверджують небезпечні зміни (`risk.config.loosen`, `emergency.release`, `model.approve`, `trial.invalidate`) |
+| `UNVERIFIABLE_CONFIRM_ACTION` | `app/exchange/accounts.py` | `keys.unverifiable_confirmed` — людина з терміналу підтвердила, що в ключа з результатом `UNVERIFIABLE` немає права виводу (`app/keys.py`, `actor = cli`, `confirmed = true`, `target` = відбиток ключа й набору дозволів; запис іншого `actor` допуску не дає; рішення 0032). Через API не пишеться |
 | `AUDIT_ACTION_FORCE_TAKEOVER` | `models.py` | `instance.force_takeover` — ручне перехоплення single-instance lock торгового процесу (пише `app/core/instance_lock.py` до завершення сесії-власника, `actor = cli`, `confirmed = true` після введення `TAKEOVER` у терміналі; ні на що не посилається) |
 
 ## Безпека запиту (порядок middleware, зовні → всередину)
@@ -123,6 +126,7 @@
 | `VALIDATION_ERROR` | 422 | параметри не пройшли валідацію |
 | `NOT_FOUND` / `METHOD_NOT_ALLOWED` / `HTTP_ERROR` | 404 / 405 / інший | помилки роутера; 405 — і для невідомого небезпечного методу |
 | `INSTANCE_LOCK_LOST` | 503 | `require_instance_lock`: lock втрачено, процес завершується |
+| `DATABASE_UNAVAILABLE` | 503 | обробник лише на читання не дочекався БД (`GET /system/keys`, `KEYS_DB_TIMEOUT_MS`) |
 | `INTERNAL_ERROR` | 500 | необроблений виняток |
 
 ## `GET /system/health`
@@ -130,6 +134,19 @@
 200 `{"status": "ok", "time_ms", "uptime_ms", "checks": {"instance_lock": true, "database": true}}`; lock втрачено або
 `SELECT 1` не пройшов за `HEALTH_DB_TIMEOUT_MS` = 2000 мс → 503 з `"status": "degraded"` і тими самими полями (текст
 помилки БД назовні не віддається; у лог — `api_health_db_failed` з типом помилки). Потрібен токен.
+
+## `GET /system/keys`
+
+200 `{"host_id", "accounts": [{"account_id", "name", "mode", "allowed_host_id", "key_check_result", "key_check_at_ms",
+"reason", "warnings", "unverifiable_confirmed", "trading_block"}]}` — по рядку на кожен акаунт `exchange_accounts`
+(ТЗ §14, §16). Лише результат: ключа, секрету й відбитка ключа у відповіді немає. `key_check_result` — `OK` /
+`WITHDRAW_ENABLED` / `KEY_MISSING` / `UNVERIFIABLE` / `KEY_INVALID` / `READ_ONLY` / `CHECK_FAILED` або `null` (ще не
+перевірявся); невідоме значення показується як `CHECK_FAILED`. `trading_block` — чому боти акаунта не стартують на
+цьому комп'ютері (`TradingBlock`: `HOST_ID_MISMATCH`, `KEY_SET_MISMATCH`, `KEY_NOT_CHECKED`,
+`UNVERIFIABLE_NOT_CONFIRMED`, `KEY_CHECK`), `null` — допущений; та сама логіка, що й `account_trading_block`:
+результат попереднього запуску процесу або для іншого ключа, ніж у `.env`, показується, але дає `KEY_NOT_CHECKED`.
+БД не відповіла за `KEYS_DB_TIMEOUT_MS` = 5000 мс — 503 `DATABASE_UNAVAILABLE`; інший збій читання — 500
+`INTERNAL_ERROR` без тексту. Лише читання: `Idempotency-Key` не потрібен. Потрібен токен.
 
 ## Аудит (`audit.py`)
 
@@ -194,7 +211,8 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 
 - `tests/api/` (unit, без БД; фейки — `tests/api/fakes.py`): `test_security.py` (`Host`/`Origin` → 403, токен → 401,
   CORS, preflight, WebSocket, заголовки, логи без токена), `test_idempotency.py` (повтор не виконує дію двічі, 400/409/
-  413/422/503, збої сховища), `test_health.py`, `test_app.py` (OpenAPI, формат помилок, `require_instance_lock`),
+  413/422/503, збої сховища), `test_health.py`, `test_system_keys.py` (поля, без ключа/секрету/відбитка, 401, збій читання, тайм-аут БД → 503),
+  `test_app.py` (OpenAPI, формат помилок, `require_instance_lock`),
   `test_server.py` (реальний uvicorn на ефемерному порту: бінд лише 127.0.0.1, зайнятий порт, зупинка в межах 5 с,
   сигнали не перехоплено, логи uvicorn через root).
 - `tests/db/test_api_idempotency_db.py`, `tests/db/test_audit_writer.py` (integration).
@@ -205,6 +223,7 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | --- | --- | --- |
 | T0.4 | `[x]` | модель і таблиця `audit_log` (append-only) |
 | T0.7 | `[x]` | каркас FastAPI: `127.0.0.1`, токен, `Host`/`Origin`, CORS, `Idempotency-Key` (таблиця `api_idempotency_keys`), `AuditWriter`, `/system/health` |
+| T3.6 | `[x]` | `GET /system/keys` — статус перевірки ключів без самих ключів |
 | T6.1 | `[ ]` | REST API |
 | T6.2 | `[ ]` | Небезпечні дії в API |
 | T6.3 | `[ ]` | WebSocket-канали для UI |

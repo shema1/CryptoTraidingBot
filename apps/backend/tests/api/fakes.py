@@ -18,6 +18,7 @@ from app.api.context import ApiContext
 from app.api.idempotency import IdempotencyRecord, IdempotencyStatus, IdempotencyStore, StoredResponse
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
+from app.exchange.accounts import AccountKeyStatus
 
 # Токен генерується на кожен запуск тестів: у коді немає жодного «секрету»-літерала.
 API_TOKEN = secrets.token_urlsafe(32)
@@ -58,6 +59,24 @@ class FakeDbPing:
             await asyncio.Event().wait()
         if self.error is not None:
             raise self.error
+
+
+@dataclass
+class FakeKeyStatuses:
+    """Стан ключів для `GET /system/keys` без БД; `error` — збій читання."""
+
+    statuses: list[AccountKeyStatus] = field(default_factory=list)
+    error: BaseException | None = None
+    hang: bool = False
+    calls: int = 0
+
+    async def __call__(self) -> list[AccountKeyStatus]:
+        self.calls += 1
+        if self.hang:
+            await asyncio.Event().wait()
+        if self.error is not None:
+            raise self.error
+        return list(self.statuses)
 
 
 @dataclass
@@ -117,6 +136,7 @@ def make_app(
     db_ping: FakeDbPing | None = None,
     settings: Settings | None = None,
     instance_id: str = "test-instance",
+    key_statuses: FakeKeyStatuses | None = None,
 ) -> FastAPI:
     settings = settings or make_settings()
     ctx = ApiContext(
@@ -125,6 +145,7 @@ def make_app(
         db_ping=db_ping or FakeDbPing(),
         idempotency=store or MemoryIdempotencyStore(),
         audit=AuditWriter.from_settings(settings),
+        key_statuses=key_statuses or FakeKeyStatuses(),
         instance_id=instance_id,
     )
     app = create_app(ctx)

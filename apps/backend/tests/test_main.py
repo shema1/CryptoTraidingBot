@@ -26,6 +26,7 @@ from app.core.instance_lock import (
     LockHolder,
     TakeoverRefused,
 )
+from tests.conftest import FAKE_NOW_MS
 
 HOLDER = LockHolder(
     session_pid=777,
@@ -187,13 +188,15 @@ def test_work_under_lock_is_the_api_server_and_the_key_check(
 ) -> None:
     served: list[tuple[Settings, object]] = []
     checked: list[Settings] = []
+    since: list[object] = []
 
     async def fake_key_checks(settings: Settings) -> None:
         checked.append(settings)
 
-    async def fake_serve_api(settings: Settings, lock: object) -> None:
+    async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
         await asyncio.sleep(0)  # перевірка ключів іде паралельно з API, а не замість нього
         served.append((settings, lock))
+        since.append(kwargs.get("keys_checked_since_ms"))
 
     monkeypatch.setattr(backend, "startup_key_checks", fake_key_checks)
 
@@ -207,6 +210,8 @@ def test_work_under_lock_is_the_api_server_and_the_key_check(
     assert lock is fake_lock.instances[0]
     assert settings.api_token is not None
     assert checked == [settings]
+    # Межа «перевірено цим процесом» для `/system/keys` — час старту роботи (фіксований годинник тестів).
+    assert since == [FAKE_NOW_MS]
 
 
 def test_hanging_key_check_is_cancelled_when_the_api_stops(
@@ -221,7 +226,7 @@ def test_hanging_key_check_is_cancelled_when_the_api_stops(
             cancelled.append(True)
             raise
 
-    async def fake_serve_api(settings: Settings, lock: object) -> None:
+    async def fake_serve_api(settings: Settings, lock: object, **_: object) -> None:
         await asyncio.sleep(0)
 
     async def run_exclusive(lock: object, body: Callable[[], Coroutine[Any, Any, None]], **kwargs: object) -> None:

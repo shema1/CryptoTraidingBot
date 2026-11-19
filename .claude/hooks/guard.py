@@ -30,6 +30,9 @@ SHELL_RULES: list[tuple[str, str, str]] = [
      "Доступ до .env заборонено: там секрети. Використовуйте .env.example або попросіть користувача."),
     (r"--force-takeover", "deny",
      "--force-takeover виконується лише людиною вручну після перевірки, що старий процес не працює (ТЗ §6.4)."),
+    (r"\bapp[./]keys\b", "deny",
+     "Підтвердження ключа біржі (python -m app.keys) виконує лише людина з терміналу після перевірки в кабінеті "
+     "Bybit, що в ключа немає права виводу (ТЗ §14, рішення 0032). Агенту — ніколи, зокрема через pty/script/expect."),
     (r"\b(?:TRADING_MODE|BOT_MODE|MODE)=['\"]?live\b|\bBYBIT_TESTNET=['\"]?(?:false|0)\b|--mode[= ]live\b", "deny",
      "Запуск у режимі LIVE агентом заборонений. Live запускає лише людина через UI з підтвердженням."),
     (r"\bBYBIT_LIVE_API_(?:KEY|SECRET)\b", "deny",

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -15,9 +15,12 @@ from app.api.idempotency import IdempotencyStore
 from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
+from app.exchange.accounts import AccountKeyStatus
 
 # Перевірка БД для health: `SELECT 1`; помилка або виняток — БД недоступна.
 DbPing = Callable[[], Awaitable[None]]
+# Стан ключів акаунтів для `GET /system/keys` (`app.exchange.accounts.key_statuses`), без самих ключів.
+KeyStatusReader = Callable[[], Awaitable[Sequence[AccountKeyStatus]]]
 
 
 class LockState(Protocol):
@@ -38,6 +41,7 @@ class ApiContext:
     db_ping: DbPing
     idempotency: IdempotencyStore
     audit: AuditWriter
+    key_statuses: KeyStatusReader
     # Власник записів `api_idempotency_keys`: новий на кожен запуск процесу.
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_ms: int = field(default_factory=now_ms)

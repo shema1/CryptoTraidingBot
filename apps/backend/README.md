@@ -30,6 +30,8 @@ uv run python -m app                              # торговий проце�
 uv run python -m app.jobs.worker                  # воркер задач (backfill, далі Optuna); без торгових ключів і без API_TOKEN
 uv run python -m app.data.collector               # колектор ліквідацій і деривативів; без торгових ключів і без API_TOKEN
 uv run python -m app.jobs.enqueue market-data     # поставити воркеру кеш інструментів і історію ринку (лише БД, без мережі)
+uv run python -m app.keys confirm --account <назва> --reason "<що перевірено>"   # підтвердити ключ UNVERIFIABLE (лише з терміналу)
+uv run pytest -q -m "testnet or demo" tests/exchange/test_key_check_network.py     # дозволи ключів Testnet і Demo (без ордерів)
 uv run python -m app.ml.research iteration-one    # дослідницький прогін ітерації 1 на даних з БД; пише спроби в журнал, hold-out не відкриває
 uv run python -m app.ml.research iteration-two --variant B   # ітерація 2 (пряме прогнозування) на фолдах ітерації 1 варіанта
 uv run alembic upgrade head                       # міграції основної dev-БД (`-x db=test` — тестової)
@@ -65,11 +67,13 @@ uv run mypy                                       # app/, tests/, migrations/env
 uv run python -m app                              # торговий процес: lock → робота до SIGTERM/SIGINT (з apps/backend)
 ```
 
-- Старт: `Settings` → `configure_logging(process="backend")` → перевірка `API_TOKEN` (немає — код 15, до БД) →
+- Старт: `Settings` → `configure_logging(process="backend")` → перевірка `API_TOKEN` і `HOST_ID` (немає — код 15, до БД) →
   single-instance lock (`app/core/instance_lock.py`, деталі — [`app/core/README.md`](app/core/README.md)) → робота під
   watchdog-ом lock → звільнення lock. Робота — локальний API (`app/api/server.py`, деталі —
   [`app/api/README.md`](app/api/README.md)): uvicorn лише на `127.0.0.1:API_PORT`, bearer-токен, перевірка
-  `Host`/`Origin`, CORS, `Idempotency-Key`, `GET /system/health` (> Заплановано: цикли ботів — етап 5).
+  `Host`/`Origin`, CORS, `Idempotency-Key`, `GET /system/health`, `GET /system/keys`; паралельно з API — перевірка
+  дозволів ключів акаунтів цього комп'ютера (`app/exchange/accounts.py`, ТЗ §14; деталі —
+  [`app/exchange/README.md`](app/exchange/README.md), «Ключі й акаунти») (> Заплановано: цикли ботів — етап 5).
 - Перевірка, що API живий (токен через stdin, а не в аргументах — інакше його видно в `ps`):
   `printf 'Authorization: Bearer %s\n' "$API_TOKEN" | curl -H @- http://127.0.0.1:8000/system/health`.
 - Другий екземпляр на тій самій БД не стартує: `LOCK_WAIT_S` (60 с) повторює спроби, потім пише в лог власника lock
@@ -91,7 +95,7 @@ uv run python -m app                              # торговий проце�
 | 12 | `EXIT_LOCK_LOST` | lock втрачено під час роботи (рестарт БД, обрив, перехоплення) — fail-closed; новий старт іде через звірку. Зокрема аварійний вихід (`os._exit`), якщо після втрати робота не зупинилась за 5 с |
 | 13 | `EXIT_TAKEOVER_REFUSED` | перехоплення не підтверджено (вкл. мовчання 120 с), власник змінився, немає TTY або не записано `audit_log` |
 | 14 | `EXIT_STOP_TIMEOUT` | після SIGTERM/SIGINT робота не зупинилась за 5 с — аварійний вихід (`os._exit`) |
-| 15 | `EXIT_CONFIG_INVALID` | не задано `API_TOKEN` — процес не стартує (до підключення до БД і перевірки TTY) |
+| 15 | `EXIT_CONFIG_INVALID` | не задано `API_TOKEN` або `HOST_ID` — процес не стартує (до підключення до БД і перевірки TTY) |
 | 16 | `EXIT_API_BIND_FAILED` | `127.0.0.1:API_PORT` зайнятий або недоступний (`api_bind_failed`) — lock звільнено |
 
 ## Воркер задач (`python -m app.jobs.worker`)
@@ -179,6 +183,14 @@ uv run python -m app.data.collector               # публічний WS лік
   baseline/A/B/C, ETH — лише B; без прапорця — `TRADING_SYMBOL`). Нова лінія бере запечатаний відрізок уже
   існуючих (`program_sealed_holdout`); N для DSR — усі спроби журналу (`journal_trial_count`). Недозволений лінії
   варіант — код 2 до підключення до БД.
+- `python -m app.keys confirm --account <назва> --reason "<текст 10–500 символів>"` (T3.6, рішення 0032) — лише
+  БД, без мережі й без lock: людина підтверджує, що в ключа з результатом `UNVERIFIABLE` немає права виводу. Лише
+  з TTY; показує стан ключа й чекає введення назви акаунта до 120 с; запис `audit_log`
+  (`keys.unverifiable_confirmed`, `actor = cli`, `target` = відбиток ключа й набору дозволів; без переліку дозволів
+  від біржі — одноразове, до перезапуску). Логи — `logs/keys/`. Коди: 0 —
+  підтверджено або вже було; 1; 2 — аргументи; 15 — конфіг / немає `HOST_ID`; 20 — стан не дозволяє (не
+  `UNVERIFIABLE`, чужий комп'ютер, інший ключ у `.env`, стан змінився під час відповіді, акаунта немає); 21 — людина
+  не підтвердила; 22 — немає TTY. Агентам запуск заборонено hook-ом (`.claude/hooks/guard.py`).
 - launchd-агенти колектора й воркера на macOS — `scripts/macos/launch_agents.sh install|uninstall|status`
   (T1.12, ТЗ §12.1.1): `caffeinate -i -s`, перезапуск лише після ненульового коду, без перехоплення lock.
 

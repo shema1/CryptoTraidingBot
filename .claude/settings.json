@@ -49,7 +49,9 @@
       "Edit(./.env.live)",
       "Edit(./.env.testnet)",
       "Edit(./models/**)",
-      "Bash(*--force-takeover*)"
+      "Bash(*--force-takeover*)",
+      "Bash(*-m app.keys*)",
+      "Bash(*app/keys.py*)"
     ]
   },
   "hooks": {

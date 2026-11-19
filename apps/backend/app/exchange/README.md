@@ -26,6 +26,7 @@
 - ТЗ §7.1, §7.2 — стани ордера, `SUBMISSION_UNKNOWN`, формат `clientOrderId`, дедуплікація fills
 - ТЗ §9.1 — нативні TP/SL на рівні позиції (режим `Full`), тригери SL — mark, TP — last
 - ТЗ §11.2, §11.4 — приватний потік, розрив WS, класифікація чужих ордерів
+- ТЗ §6.4, §14 — `HOST_ID` і `allowed_host_id`, ключі з `.env`, перевірка дозволів ключа при старті (рішення 0002, 0032)
 - ТЗ §19 — припущення про Bybit, що перевіряються на Testnet
 
 ## Публічний інтерфейс
@@ -45,6 +46,8 @@
 | `BybitAdapter`, `ExchangeMode`, `BybitPublicClient`, `exchange_symbol` | `bybit.py` | публічні REST і `fetch_time` (нижче); `exchange_symbol` — `BTC/USDT:USDT` → `BTCUSDT` без мережі; імпорт `from app.exchange.bybit import …` (пакет `app.exchange` CCXT не тягне) |
 | `liquidation_stream_url`, `liquidation_topic`, `parse_liquidation_message`, `read_liquidation_session`, `AiohttpLiquidationConnector` | `liquidations.py` | публічний WS ліквідацій (нижче); сирий aiohttp за модуль не виходить |
 | `BybitPrivateStream`, `private_stream_url`, `auth_signature`, `ping_interval_ms`, `PRIVATE_TOPICS`, `PRIVATE_WS_URLS`, `AiohttpPrivateConnector`, `PrivateConnector`, `PrivateSocket` | `bybit_private_ws.py` | приватний WS Bybit (T3.5, нижче): auth, підписка order/execution/position/wallet, розбір у `PrivateStreamEvent`, ping і «тиша» (`ws_stale_s`) |
+| `KeyCheckResult`, `classify_key_info`, `check_key`, `key_fingerprint`, `SAFE_PERMISSIONS`, `TRADE_PERMISSIONS`, `ApiKeyInfo` | `key_check.py` | класифікація дозволів ключа (`GET /v5/user/query-api`, нижче «Ключі й акаунти»); модуль чистий — без `Settings` і БД |
+| `run_startup_key_checks`, `startup_key_checks`, `account_trading_block`, `key_statuses`, `unverifiable_confirmed`, `confirmation_target`, `current_key_fingerprint`, `credentials_for`, `expected_key_set`, `TradingBlock`, `AccountKeyStatus`, `UNVERIFIABLE_CONFIRM_ACTION`, `UNVERIFIABLE_CONFIRM_ACTOR` | `accounts.py` | прив'язка «акаунт ↔ режим ↔ ключ ↔ комп'ютер», перевірка при старті, допуск ботів (нижче) |
 | `ExchangeAccount`, `Instrument` (ORM) | `models.py` | таблиці `exchange_accounts`, `instruments` (ТЗ §6.4, §15); у кеші ще `launch_time_ms` (T1.7) |
 | `EXCHANGES`, `KEY_CHECK_RESULTS` | `models.py` | допустимі біржі (`bybit`); результати перевірки ключа |
 | `PriceRole`, `round_price`, `floor_to_step`, `ceil_to_step` | `rounding.py` | ціна кратна `tickSize`; напрям — той, що не збільшує ризик (нижче) |
@@ -501,14 +504,55 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
 > до ліквідації має лишитись не меншою за `min_liq_distance_sl_multiple` відстаней до стопа; T5.6 — Telegram
 > для `instrument_not_trading`.
 
+## Ключі й акаунти (`key_check.py`, `accounts.py`, T3.6, ТЗ §6.4, §14, рішення 0002, 0032)
+
+- **Ключі** — лише в `.env`, по парі на режим: `BYBIT_<MODE>_API_KEY` / `_SECRET` (`Settings`, `SecretStr`, маскер
+  логів знає значення). Набір акаунта — строго `BYBIT_<MODE>` його режиму (`expected_key_set`): інший `env_key_set` →
+  `KEY_MISSING` (`key_set_mismatch`) без мережі, тож ключ demo не потрапить до live-акаунта, а адаптер іншого режиму —
+  до ботів акаунта.
+- **Комп'ютер:** акаунт з `allowed_host_id ≠ HOST_ID` цей процес не перевіряє й не торгує (`HOST_ID_MISMATCH`).
+- **Перевірка при старті** (`startup_key_checks`, паралельно з API у `python -m app`): для кожного акаунта цього
+  комп'ютера — `BybitAdapter.fetch_api_key_info()` (`GET /v5/user/query-api`, група лімітера `API_KEY_INFO`,
+  пріоритет звірки), класифікація `classify_key_info`, запис `key_check_result`, `key_check_at_ms` і
+  `key_check_details` (білий список полів + `key_fingerprint`, без ключа, UID та IP). Мережа — поза транзакціями.
+  Збій одного акаунта не зупиняє інших; будь-який збій — не `OK`.
+- **Класифікація (fail-closed):** `Withdraw` у будь-якій категорії → `WITHDRAW_ENABLED` (CRITICAL `key_withdraw_enabled`);
+  будь-який непорожній дозвіл поза `SAFE_PERMISSIONS` → `UNVERIFIABLE` (`unknown_permission:…`); лише читання →
+  `READ_ONLY`; інакше `OK`. Збій відповіді: auth → `KEY_INVALID`, незрозуміла відповідь / маршрут недоступний /
+  відмова → `UNVERIFIABLE`, мережа / 5xx / ліміт / інше → `CHECK_FAILED`. Попередження без блоку:
+  `master_account_key`, `no_ip_whitelist`, `expires_soon` (≤ `EXPIRY_WARNING_DAYS` = 7 днів), `no_trade_permission`.
+- **Допуск ботів** (`account_trading_block(session, account_id, *, settings, checked_since_ms)`, етап 5 / T4.4; та
+  сама функція `_block` у `key_statuses` і в стартовому статусі): `None` лише якщо акаунт цього комп'ютера, набір
+  ключів режиму, перевірку зроблено **цим** процесом (`key_check_at_ms ≥ checked_since_ms`), перевірено саме ключ із
+  `.env` цього процесу (`current_key_fingerprint` = `key_check_details.key_fingerprint`) і результат `OK` або
+  `UNVERIFIABLE` з підтвердженням людини для цього ключа й набору дозволів. `WITHDRAW_ENABLED`, `READ_ONLY`,
+  `KEY_INVALID`, `KEY_MISSING`, `CHECK_FAILED` знімає лише інший ключ (або повторна перевірка) і перезапуск.
+- **Ручне підтвердження `UNVERIFIABLE`** — `python -m app.keys confirm --account <назва> --reason "…"` (`app/keys.py`):
+  лише людиною з TTY і на комп'ютері акаунта (агентам заборонено hook-ом). Запит показує причину, непорожні дозволи,
+  назву ключа з кабінету (`note`, ≤ `NOTE_MAX_LEN` = 64 символи; керівні символи прибрано) і відбиток. Відмова, якщо
+  результат не `UNVERIFIABLE`, ключ у `.env` має інший відбиток, ніж перевірений, або рядок змінився (час,
+  результат, ключ, дозволи), поки людина відповідала: його перечитують `FOR UPDATE` в одній транзакції із записом.
+  Запис `audit_log`: `keys.unverifiable_confirmed`, `actor = cli` (`UNVERIFIABLE_CONFIRM_ACTOR`; запис іншого
+  `actor` не діє), `confirmed = true`, `target` = `confirmation_target(details, key_check_at_ms)` — відбиток ключа + відбиток
+  причини й непорожніх дозволів (порядок і порожні категорії не впливають). Новий ключ, новий дозвіл чи інша
+  причина — нове підтвердження. Без переліку дозволів від біржі (`malformed_response`, `endpoint_unavailable`,
+  `rejected:…`) підтвердження одноразове: у `target` входить `key_check_at_ms`, тож після наступної перевірки
+  його треба дати знову. Діє одразу, без перезапуску; не відкликається (замінити ключ). Що дію пише лише CLI,
+  перевіряє `tests/test_guard_hook.py`.
+- **Статус** — `GET /system/keys` (`key_statuses`, без ключів і відбитка; `app/api/README.md`).
+- **Перевірено на Testnet і Demo** (2026-11-19, `tests/exchange/test_key_check_network.py`): `query-api` доступний
+  в обох режимах; відповідь містить і порожні категорії (Demo — менший перелік); ключі ботів мають
+  `ContractTrade: Order, Position` і `Derivatives: DerivativesTrade` → `OK`. TODO(verify-bybit): обов'язкова для
+  linear пара дозволів — T3.7.
+
 ## Таблиці БД
 
 - `exchange_accounts` — акаунт біржі: `name` (UNIQUE), `exchange`, `mode` (`demo`/`testnet`/`live`), `env_key_set`
   (назва набору змінних `.env`, напр. `BYBIT_DEMO` → `BYBIT_DEMO_API_KEY`/`_SECRET`; самих ключів у БД немає;
   **UNIQUE** — два записи з тими самими ключами означали б один реальний акаунт із розділеними лімітами),
   `allowed_host_id` (`^[a-z0-9]{2}$`, ТЗ §6.4), результат перевірки ключа `key_check_result`
-  (`OK` / `WITHDRAW_ENABLED` / `KEY_MISSING` / `UNVERIFIABLE`) разом із `key_check_at_ms` і `key_check_details`
-  (T3.6 може уточнити набір). `UNIQUE (id, mode)` — ціль складених FK: режим бота, ордера, позиції, fill дорівнює
+  (`OK` / `WITHDRAW_ENABLED` / `KEY_MISSING` / `UNVERIFIABLE` / `KEY_INVALID` / `READ_ONLY` / `CHECK_FAILED`, останні
+  три — міграція `0009`, T3.6) разом із `key_check_at_ms` і `key_check_details`. `UNIQUE (id, mode)` — ціль складених FK: режим бота, ордера, позиції, fill дорівнює
   режиму акаунта.
 - `instruments` — кеш правил, PK `(exchange, mode, symbol)` (символ — канонічний CCXT) (на Testnet правила можуть відрізнятися): `tick_size`,
   `qty_step`, `min_qty` (> 0), `min_notional` (≥ 0), `max_qty`, `max_leverage` (≥ 1), `launch_time_ms` (≥ 0, мс UTC;
@@ -552,7 +596,13 @@ handshake), `test_bybit_private.py` (записані відповіді при�
 `Settings`; немає ключа — тест падає з інструкцією; обидва хости перевіряються до першого запиту, акаунт Testnet
 переводиться в `ISOLATED_MARGIN` і проходить `verify_account_config`; далі — увесь `ExchangeAdapterContract`, разом
 із приватним потоком: підписка, реконект, події циклу позиції з SL), `test_bybit_private_ws.py` (рукостискання, розбір,
-ping і «тиша», fail-closed, секрети, склейка з адаптером). Contract-набір на Demo — T3.7.
+ping і «тиша», fail-closed, секрети, склейка з адаптером), `test_key_check.py` (класифікація, збої, відбиток,
+розбір відповіді), `test_accounts.py` (integration: набір режиму, чужий комп'ютер, запис результату, допуск цим
+процесом і ключем із `.env`, підтвердження за ключем і набором дозволів лише від `cli`, збіг `key_statuses` з
+`account_trading_block` за кожним результатом, відповідь API без відбитка), `test_keys_cli.py` (integration: `python -m app.keys confirm`
+— передумови, зміна часу/результату/дозволів під час відповіді, запис іншого `actor`), `test_keys_cli_unit.py`
+(без БД: TTY, текст запиту без ключа й керівних символів, аргументи, `run`/`main`, коди виходу), `test_key_check_network.py` (`-m testnet`, `-m demo`:
+дозволи реального ключа, без ордерів; немає ключа — тест падає з інструкцією). Contract-набір на Demo — T3.7.
 
 ## Стан реалізації
 
@@ -567,4 +617,5 @@ ping і «тиша», fail-closed, секрети, склейка з адапт�
 | T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |
 | T3.4 | `[x]` | `fetch_transactions` (журнал транзакцій акаунта для `ledger`): тип, Bybit, фейк, contract-набір (Testnet) |
 | T3.5 | `[x]` | приватний WS Bybit (`bybit_private_ws.py`): auth, підписки, розбір, ping/`ws_stale_s`; contract-набір потоку пройдено на Testnet |
+| T3.6 | `[x]` | ключі всіх режимів, `HOST_ID`, перевірка дозволів при старті (`key_check.py`, `accounts.py`), `GET /system/keys`, `python -m app.keys confirm`; перевірено на Testnet і Demo |
 | T3.8 | `[ ]` | Черга лімітера на акаунт: UID окремо, IP спільний |
