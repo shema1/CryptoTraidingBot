@@ -445,3 +445,27 @@ def test_unknown_escalation_default_and_bounds(monkeypatch: pytest.MonkeyPatch) 
             _settings(unknown_escalation_s=value)
     monkeypatch.setenv("UNKNOWN_ESCALATION_S", "")
     assert _settings().unknown_escalation_s == 60
+
+
+# --- Приватний WebSocket (ТЗ §11.2, T3.5) ---
+
+
+def test_ws_stale_default_follows_the_spec() -> None:
+    from app.core.config import DEFAULT_WS_STALE_S, WS_STALE_MAX_S, WS_STALE_MIN_S
+    from app.exchange.bybit_private_ws import DEFAULT_WS_STALE_MS, WS_STALE_MAX_MS, WS_STALE_MIN_MS
+
+    assert _settings().ws_stale_s == DEFAULT_WS_STALE_S == 30
+    assert (WS_STALE_MIN_S, WS_STALE_MAX_S) == (10, 120)
+    # Адаптер бере ті самі числа, у мс.
+    assert (DEFAULT_WS_STALE_MS, WS_STALE_MIN_MS, WS_STALE_MAX_MS) == (30_000, 10_000, 120_000)
+
+
+@pytest.mark.parametrize("value", [9, 121, 0, -30])
+def test_ws_stale_bounds(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _settings(ws_stale_s=value)
+
+
+@pytest.mark.parametrize("value", [10, 120])
+def test_ws_stale_boundaries_are_accepted(value: int) -> None:
+    assert _settings(ws_stale_s=value).ws_stale_s == value

@@ -623,10 +623,11 @@ async def test_protection_read_is_retried_but_the_write_is_not(fake_clock: FakeC
 
 
 @pytest.mark.asyncio
-async def test_private_stream_is_refused_explicitly_until_t3_5(fake_clock: FakeClock) -> None:
+async def test_private_stream_without_a_key_is_refused_before_the_network(fake_clock: FakeClock) -> None:
+    """Готовий REST-транспорт без ключа (і без `private_stream`) — потік не відкривається (T3.5)."""
     async with _open(fake_clock, _only(PATH_ORDER_CREATE, _ack())) as (adapter, _limiter, private):
         stream = adapter.subscribe_private_stream()
-        with pytest.raises(AdapterConfigError, match=r"T3\.5"):
+        with pytest.raises(AdapterConfigError, match="ключа"):
             await anext(stream)
     assert private.calls == []
 

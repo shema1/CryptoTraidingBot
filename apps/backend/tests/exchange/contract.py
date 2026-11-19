@@ -21,7 +21,9 @@ SL/TP і закриває її reduceOnly. Передумова — за сим�
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Literal
@@ -35,14 +37,19 @@ from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import (
     AccountTransaction,
     Balance,
+    BalanceUpdate,
     ExchangeOrderStatus,
+    FillUpdate,
     Instrument,
     MarginMode,
     OrderType,
+    OrderUpdate,
     PlaceOrderRequest,
     Position,
     PositionProtection,
     PositionSide,
+    PositionUpdate,
+    PrivateStreamEvent,
     Side,
     StreamConnected,
     Timeframe,
@@ -135,6 +142,29 @@ async def _close_own_long_quietly(adapter: ExchangeAdapter, market: ContractMark
                 ),
                 priority=RequestPriority.RECONCILE,
             )
+
+
+# Скільки чекати подію приватного потоку після дії (Testnet 2026-11-18 — TODO(verify-bybit): реальна затримка, T3.7).
+_STREAM_WAIT_S = 30.0
+
+
+async def _until(
+    stream: AsyncGenerator[PrivateStreamEvent, None],
+    seen: list[PrivateStreamEvent],
+    done: Callable[[list[PrivateStreamEvent]], bool],
+) -> None:
+    """Читати потік у `seen`, доки `done(seen)`; довше `_STREAM_WAIT_S` — падіння тесту з тим, що встигло прийти."""
+
+    async def read() -> None:
+        while not done(seen):
+            seen.append(await anext(stream))
+
+    try:
+        await asyncio.wait_for(read(), timeout=_STREAM_WAIT_S)
+    except TimeoutError:
+        pytest.fail(
+            f"приватний потік не доставив очікуваних подій за {_STREAM_WAIT_S} с: {[type(e).__name__ for e in seen]}"
+        )
 
 
 class ExchangeAdapterContract:
@@ -272,6 +302,107 @@ class ExchangeAdapterContract:
             assert type(first) is StreamConnected
         finally:
             await stream.aclose()
+
+    @pytest.mark.asyncio
+    async def test_private_stream_reconnects_as_a_new_subscription(self, adapter: ExchangeAdapter) -> None:
+        """Реконект — новий виклик: знову `StreamConnected`, не раніше за перше підключення (ТЗ §11.2 п. 3)."""
+        first = adapter.subscribe_private_stream()
+        try:
+            connected = await anext(first)
+        finally:
+            await first.aclose()
+        second = adapter.subscribe_private_stream()
+        try:
+            again = await anext(second)
+        finally:
+            await second.aclose()
+        assert type(connected) is StreamConnected
+        assert type(again) is StreamConnected
+        assert again.connected_at_ms >= connected.connected_at_ms
+
+    @pytest.mark.asyncio
+    async def test_private_stream_delivers_a_protected_round_trip(
+        self, adapter: ExchangeAdapter, contract_market: ContractMarket
+    ) -> None:
+        """Підписка до дії → вхід із SL: fill і ордер входу, позиція з SL, баланс → вихід: fill виходу, позиції немає
+        (ТЗ §11.2: order, execution, position, wallet)."""
+        symbol = contract_market.symbol
+        instrument = await _instrument(adapter, symbol)
+        reference = await _last_close(adapter, contract_market)
+        qty = _ceil_to_step(
+            max(instrument.min_qty, instrument.min_notional * Decimal("1.1") / reference), instrument.qty_step
+        )
+        stop_loss = _floor_to_step(reference * Decimal("0.8"), instrument.tick_size)
+        entry = PlaceOrderRequest(
+            symbol=symbol,
+            client_order_id=new_client_order_id(contract_market.host_id),
+            side=Side.BUY,
+            order_type=OrderType.MARKET,
+            qty=qty,
+            reduce_only=False,
+            stop_loss=stop_loss,
+        )
+        exit_ = PlaceOrderRequest(
+            symbol=symbol,
+            client_order_id=new_client_order_id(contract_market.host_id),
+            side=Side.SELL,
+            order_type=OrderType.MARKET,
+            qty=qty,
+            reduce_only=True,
+        )
+        assert await adapter.fetch_positions(symbols=[symbol], priority=RequestPriority.RECONCILE) == [], (
+            "передумова: позиції за символом немає"
+        )
+        stream = adapter.subscribe_private_stream()
+        seen: list[PrivateStreamEvent] = []
+        entered = False
+        try:
+            assert type(await anext(stream)) is StreamConnected
+
+            def fills_of(cid: str, events: list[PrivateStreamEvent]) -> Decimal:
+                return sum(
+                    (e.fill.qty for e in events if isinstance(e, FillUpdate) and e.fill.client_order_id == cid),
+                    Decimal(0),
+                )
+
+            def entry_seen(events: list[PrivateStreamEvent]) -> bool:
+                return (
+                    fills_of(entry.client_order_id, events) == qty
+                    and any(
+                        isinstance(e, OrderUpdate)
+                        and e.order.client_order_id == entry.client_order_id
+                        and e.order.status is ExchangeOrderStatus.FILLED
+                        for e in events
+                    )
+                    and any(
+                        isinstance(e, PositionUpdate)
+                        and e.position is not None
+                        and (e.position.side, e.position.qty, e.position.stop_loss)
+                        == (PositionSide.LONG, qty, stop_loss)
+                        for e in events
+                    )
+                    and any(isinstance(e, BalanceUpdate) for e in events)
+                )
+
+            entered = True  # до виклику: вхід міг виконатися, навіть якщо відповідь втрачено
+            await adapter.place_order(entry, priority=RequestPriority.RECONCILE)
+            await _until(stream, seen, entry_seen)
+            mark = len(seen)
+            await adapter.place_order(exit_, priority=RequestPriority.RECONCILE)
+            await _until(
+                stream,
+                seen,
+                lambda events: (
+                    fills_of(exit_.client_order_id, events) == qty
+                    and any(e == PositionUpdate(symbol=symbol, position=None) for e in events[mark:])
+                ),
+            )
+        finally:
+            await stream.aclose()
+            if entered:
+                await _close_own_long_quietly(adapter, contract_market, qty)
+        fills = [e.fill for e in seen if isinstance(e, FillUpdate)]
+        assert all(f.symbol == symbol for f in fills)
 
     @pytest.mark.asyncio
     async def test_position_round_trip_with_protection(

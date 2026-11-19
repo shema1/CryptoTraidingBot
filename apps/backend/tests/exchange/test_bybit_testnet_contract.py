@@ -21,7 +21,6 @@ from app.core.config import Settings
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import PRIVATE_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
-from app.exchange.errors import AdapterConfigError
 from app.exchange.rate_limit import ProcessRole, RateLimitConfig, RateLimiter, RequestPriority
 from app.exchange.types import MarginMode, Timeframe
 from tests.exchange.contract import ContractMarket, ExchangeAdapterContract
@@ -57,6 +56,7 @@ async def adapter() -> AsyncIterator[ExchangeAdapter]:
         limiter=limiter,
         credentials=BybitCredentials(api_key=key, api_secret=secret),
         recv_window_ms=settings.recv_window_ms,
+        ws_stale_ms=settings.ws_stale_s * 1000,
     )
     try:
         # До першого запиту: обидва хости — Testnet, ніколи mainnet чи demo.
@@ -84,10 +84,3 @@ def contract_market() -> ContractMarket:
 @pytest.mark.testnet
 class TestBybitTestnetContract(ExchangeAdapterContract):
     """Contract-набір на Bybit Testnet."""
-
-    @pytest.mark.xfail(
-        raises=AdapterConfigError, strict=True, reason="T3.5: приватний WebSocket Bybit ще не реалізовано"
-    )
-    @pytest.mark.asyncio
-    async def test_private_stream_starts_with_stream_connected(self, adapter: ExchangeAdapter) -> None:
-        await super().test_private_stream_starts_with_stream_connected(adapter)

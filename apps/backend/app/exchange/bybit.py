@@ -6,7 +6,7 @@ demo ринкові дані ті самі, що на mainnet). Приватни
 `api-demo`, mainnet), перевіряється до першого запиту. `category=linear` підставляється в кожен запит; інша
 категорія — `AdapterConfigError` до будь-якого вводу-виводу.
 
-Клас реалізує весь протокол `ExchangeAdapter`; `subscribe_private_stream` до T3.5 явно відмовляє. Конфігурацію
+Клас реалізує весь протокол `ExchangeAdapter`; приватний WS — `bybit_private_ws.py` (T3.5). Конфігурацію
 акаунта (UTA 2.0, isolated, one-way) перевіряє `verify_account_config` — метод адаптера, не протоколу. Транспорт,
 коди й маршрути приватного API — `bybit_private.py`, `bybit_codes.py`; таблиці — `app/exchange/README.md`.
 
@@ -40,6 +40,7 @@ TODO(verify-bybit): чи вистачає цього запасу на mainnet (
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping
@@ -83,6 +84,8 @@ from app.exchange.errors import (
     ExchangeTimeout,
     ExchangeUnavailable,
     MalformedResponse,
+    PrivateStreamLost,
+    RateLimited,
     RequestRejected,
 )
 from app.exchange.rate_limit import (
@@ -130,6 +133,7 @@ from app.exchange.types import (
 
 if TYPE_CHECKING:
     from app.exchange.bybit_private import BybitCredentials, BybitPrivateClient
+    from app.exchange.bybit_private_ws import BybitPrivateStream
 
 _log = get_logger(__name__)
 
@@ -306,6 +310,8 @@ class BybitAdapter:
         private_client: BybitPrivateClient | None = None,
         recv_window_ms: int | None = None,
         on_recv_window_rejected: Callable[[], None] | None = None,
+        private_stream: BybitPrivateStream | None = None,
+        ws_stale_ms: int | None = None,
     ) -> None:
         """Без `credentials` і `private_client` приватні методи — `AdapterConfigError` до мережі (публічні дані — так).
 
@@ -316,6 +322,10 @@ class BybitAdapter:
 
         `on_recv_window_rejected` — що робити на `retCode 10002` (час підпису поза вікном біржі): у торговому процесі —
         `ClockGuard.request_recheck` (T1.6, ТЗ §4.3). Його збій лише логується.
+
+        Приватний WS (T3.5): з `credentials` адаптер сам створює `BybitPrivateStream` того самого режиму
+        (`ws_stale_ms` — `Settings.ws_stale_s` × 1000, за замовчуванням 30 с); `private_stream` — готовий потік
+        (тести), без `credentials` і `ws_stale_ms`, лише того самого режиму. Без ключа потік — `AdapterConfigError`.
         """
         # Категорія — до створення клієнта: інша категорія не відкриває сесію і не ходить у мережу.
         if type(category) is not str or category != LINEAR_CATEGORY:
@@ -348,6 +358,19 @@ class BybitAdapter:
         elif recv_window_ms is not None:
             raise AdapterConfigError("recv_window_ms без credentials нічого не означає")
         self._private_client = private_client
+        if private_stream is not None:
+            if credentials is not None or ws_stale_ms is not None:
+                raise AdapterConfigError("private_stream передається без credentials і ws_stale_ms")
+            if private_stream.mode is not mode:
+                raise AdapterConfigError("private_stream іншого режиму, ніж адаптер")
+        elif credentials is not None:
+            from app.exchange.bybit_private_ws import DEFAULT_WS_STALE_MS, BybitPrivateStream
+
+            stale = DEFAULT_WS_STALE_MS if ws_stale_ms is None else ws_stale_ms
+            private_stream = BybitPrivateStream(mode, credentials, stale_ms=stale)
+        elif ws_stale_ms is not None:
+            raise AdapterConfigError("ws_stale_ms без credentials нічого не означає")
+        self._private_stream = private_stream
         self._closed = False
 
     @property
@@ -372,6 +395,8 @@ class BybitAdapter:
         await self._client.aclose()
         if self._private_client is not None:
             await self._private_client.aclose()
+        if self._private_stream is not None:
+            await self._private_stream.aclose()
 
     async def fetch_time(self) -> int:
         """Час біржі, мс UTC. Пріоритет `RECONCILE`. Береться поле `time`, звірене з `timeNano`."""
@@ -1302,9 +1327,24 @@ class BybitAdapter:
             retry_limit=True,
         )
 
-    def subscribe_private_stream(self) -> AsyncGenerator[PrivateStreamEvent, None]:
-        """Приватний WebSocket — T3.5. До того — явна відмова на першій ітерації, а не тихий порожній потік."""
-        return _private_stream_refused()
+    async def subscribe_private_stream(self) -> AsyncGenerator[PrivateStreamEvent, None]:
+        """Приватний WebSocket (T3.5, `bybit_private_ws.py`): нове з'єднання на кожен виклик.
+
+        Перед підпискою — `/v5/account/info` (пріоритет `RECONCILE`): режим маржі акаунта для подій позиції (у рядку
+        WS його немає). Збій біржі на цьому кроці — `PrivateStreamLost` (реконект і звірка, як при обриві); ключ,
+        дозволи й конфігурація — свої винятки. Без ключа — `AdapterConfigError` на першій ітерації, до мережі.
+        """
+        self._ensure_open()
+        stream = self._private_stream
+        if stream is None:
+            raise AdapterConfigError("приватний WebSocket Bybit потребує ключа API (credentials)")
+        try:
+            info = await self._account_info(priority=RequestPriority.RECONCILE)
+        except (ExchangeOutcomeUnknown, RateLimited) as exc:
+            raise PrivateStreamLost("account info before private stream failed") from exc
+        async with contextlib.aclosing(stream.open(margin_mode=info.margin_mode)) as events:
+            async for event in events:
+                yield event
 
     # --- Приватний транспорт ---
 
@@ -2495,11 +2535,6 @@ def _with_reasons(message: str, body: object) -> str:
         reason_text = " ".join(text.split())[:_MSG_CHARS] if type(text) is str else ""
         parts.append(f"{code_text}: {reason_text}")
     return message if not parts else f"{message} ({'; '.join(parts)})"
-
-
-async def _private_stream_refused() -> AsyncGenerator[PrivateStreamEvent, None]:
-    raise AdapterConfigError("приватний WebSocket Bybit ще не реалізовано (T3.5)")
-    yield  # недосяжно: робить функцію async-генератором, як вимагає протокол
 
 
 def _require_one_way(row: dict[str, object]) -> None:

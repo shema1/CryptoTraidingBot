@@ -6,13 +6,13 @@
 (live / demo / testnet — один код), `FakeExchangeAdapter` з ін'єкцією збоїв для тестів, централізований rate limiter.
 Прямі виклики CCXT поза цим пакетом заборонені (AGENTS.md інваріант 4).
 
-> Заплановано: T3.5 — приватний WebSocket; T3.7 — contract-набір на Demo і решта `TODO(verify-bybit)`.
+> Заплановано: T3.7 — contract-набір на Demo і решта `TODO(verify-bybit)`.
 > Зараз є контракт, доменні типи, винятки, `FakeExchangeAdapter` (T1.1), rate limiter (T1.2),
 > публічні REST-методи Bybit і `fetch_time` (`bybit.py`, T1.3), моделі БД (T0.4), кеш `instruments`
 > і округлення (T1.7), приватний REST Bybit — читання, запис і перевірка акаунта (`bybit_private.py`,
 > `bybit_codes.py`, T3.2).
-> `BybitAdapter` реалізує весь протокол `ExchangeAdapter` (перевіряє mypy), але `subscribe_private_stream` до T3.5
-> явно відмовляє (`AdapterConfigError` на першій ітерації).
+> `BybitAdapter` реалізує весь протокол `ExchangeAdapter` (перевіряє mypy), включно з приватним WS
+> (`bybit_private_ws.py`, T3.5).
 > Годинник, що випереджає біржу на ~1 с і більше, дає `10002` на всі приватні запити, і на SL та закритті теж —
 > рішення для захисту відкрите (`docs/ai/tasks/T1.6.md`; повтор із виправленим часом — T3.3/T4).
 > T3.3 (з T1.6): біржа може прийняти запит до `recv_window` + ~1 с після відправки, тож «не знайдено» за
@@ -44,6 +44,7 @@
 | `RateLimiter`, `RequestPriority`, `ProcessRole`, `EndpointGroup` | `rate_limit.py` | черга REST одного процесу (нижче); числа лімітів — константи модуля |
 | `BybitAdapter`, `ExchangeMode`, `BybitPublicClient`, `exchange_symbol` | `bybit.py` | публічні REST і `fetch_time` (нижче); `exchange_symbol` — `BTC/USDT:USDT` → `BTCUSDT` без мережі; імпорт `from app.exchange.bybit import …` (пакет `app.exchange` CCXT не тягне) |
 | `liquidation_stream_url`, `liquidation_topic`, `parse_liquidation_message`, `read_liquidation_session`, `AiohttpLiquidationConnector` | `liquidations.py` | публічний WS ліквідацій (нижче); сирий aiohttp за модуль не виходить |
+| `BybitPrivateStream`, `private_stream_url`, `auth_signature`, `ping_interval_ms`, `PRIVATE_TOPICS`, `PRIVATE_WS_URLS`, `AiohttpPrivateConnector`, `PrivateConnector`, `PrivateSocket` | `bybit_private_ws.py` | приватний WS Bybit (T3.5, нижче): auth, підписка order/execution/position/wallet, розбір у `PrivateStreamEvent`, ping і «тиша» (`ws_stale_s`) |
 | `ExchangeAccount`, `Instrument` (ORM) | `models.py` | таблиці `exchange_accounts`, `instruments` (ТЗ §6.4, §15); у кеші ще `launch_time_ms` (T1.7) |
 | `EXCHANGES`, `KEY_CHECK_RESULTS` | `models.py` | допустимі біржі (`bybit`); результати перевірки ключа |
 | `PriceRole`, `round_price`, `floor_to_step`, `ceil_to_step` | `rounding.py` | ціна кратна `tickSize`; напрям — той, що не збільшує ризик (нижче) |
@@ -325,6 +326,31 @@ fill; `Funding` — пропуск (funding — з журналу транзак
 відкритий кінець з початком 7 діб тому бачить усі записи явного діапазону. Повний набір (15 пройдено, приватний потік
 — `xfail` до T3.5): приріст `walletBalance` за цикл позиції **точно** дорівнює сумі `change` записів циклу.
 
+## Приватний WebSocket (`bybit_private_ws.py`, T3.5, ТЗ §11.2)
+
+`BybitAdapter.subscribe_private_stream()` — нове з'єднання на кожен виклик: спершу `/v5/account/info` (пріоритет
+`RECONCILE`, режим маржі для подій позиції), далі `BybitPrivateStream.open()`. Адаптер з `credentials` створює потік
+сам (`ws_stale_ms` = `Settings.ws_stale_s` × 1000); `private_stream` — готовий потік для тестів (без `credentials` і
+`ws_stale_ms`, лише того самого режиму). Без ключа — `AdapterConfigError` на першій ітерації, до мережі; збій біржі
+на читанні акаунта — `PrivateStreamLost`.
+
+| Крок | Що відбувається | Збій |
+| --- | --- | --- |
+| підключення | `PRIVATE_WS_URLS[mode]` (testnet `stream-testnet`, demo `stream-demo`, live `stream`), aiohttp, відкриття ≤ 15 с | `PrivateStreamLost` |
+| auth | `{"op":"auth","args":[key, expires, hex HMAC-SHA256("GET/realtime{expires}")]}`, `expires` = зараз + 10 с | відмова / немає відповіді за 10 с — `PrivateStreamLost`, лог `private_stream_handshake_rejected` (ключ вирізано) |
+| підписка | `order.linear`, `execution.linear`, `position.linear`, `wallet` одним запитом | те саме |
+| `StreamConnected` | `connected_at_ms` — момент підтвердження підписок; події до нього — одразу після | — |
+| події | order → `OrderUpdate`, execution → `FillUpdate` (funding пропускається — він у журналі транзакцій), position → `PositionUpdate` (розмір 0 — `position=None`; ціна — `entryPrice`; час — `updatedTime` або `creationTime` кадру), wallet → `BalanceUpdate` | зламаний кадр нашої теми (JSON, поле, `category` ≠ `linear`) — `PrivateStreamLost` («unreadable», лог error): fail-closed, звірка дозавантажить; hedge mode — `AdapterConfigError`; чужа тема і службові кадри — пропуск |
+| ping / «тиша» | ping кожні `min(20 с, ws_stale_s / 2)`; будь-який кадр скидає таймер | жодного кадру довше `ws_stale_s` — `PrivateStreamLost` («stale») |
+| закриття | `aclose()` генератора закриває сокет і зупиняє сторожа | — |
+
+Ключі розкриваються лише для підпису й кадру auth: ні в логи, ні в винятки, ні в `repr` (тест). Реконект і backoff —
+супервізор акаунта (`app/reconcile/stream.py`, T3.5). **Перевірено на Bybit Testnet** (2026-11-18, контракт
+`-k private_stream`, 3 пройдено; кадри — лише набори ключів): поля відповідей auth/subscribe (`success`, `ret_msg`,
+`conn_id`, `req_id`), кадр теми (`id`, `topic`, `creationTime` ціле, `data`), `category = "linear"` у рядках
+order/execution/position (у wallet — немає), `entryPrice` і `updatedTime` у позиції; після набору — 0 ордерів і 0
+позицій. TODO(verify-bybit): pong приватного каналу й формат Demo — T3.7.
+
 ## Публічний потік ліквідацій (`liquidations.py`, T1.10)
 
 Окремо від CCXT: тема `allLiquidation.{symbol}` на `wss://stream.bybit.com/v5/public/linear` (demo і live — той самий
@@ -522,8 +548,9 @@ handshake), `test_bybit_private.py` (записані відповіді при�
 кожна операція, лише відмова з переліку — `is_definite_rejection`; статуси, `stopOrderType`, `execType`, режим
 маржі), `test_bybit_testnet_contract.py` (`-m testnet`, ключ `BYBIT_TESTNET_API_KEY` / `_SECRET` з `.env` через
 `Settings`; немає ключа — тест падає з інструкцією; обидва хости перевіряються до першого запиту, акаунт Testnet
-переводиться в `ISOLATED_MARGIN` і проходить `verify_account_config`; далі — увесь `ExchangeAdapterContract`, тест
-приватного потоку — `xfail(strict=True)` до T3.5). Contract-набір на Demo — T3.7.
+переводиться в `ISOLATED_MARGIN` і проходить `verify_account_config`; далі — увесь `ExchangeAdapterContract`, разом
+із приватним потоком: підписка, реконект, події циклу позиції з SL), `test_bybit_private_ws.py` (рукостискання, розбір,
+ping і «тиша», fail-closed, секрети, склейка з адаптером). Contract-набір на Demo — T3.7.
 
 ## Стан реалізації
 
@@ -537,5 +564,5 @@ handshake), `test_bybit_private.py` (записані відповіді при�
 | T1.10 | `[~]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора ще відкритий |
 | T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |
 | T3.4 | `[x]` | `fetch_transactions` (журнал транзакцій акаунта для `ledger`): тип, Bybit, фейк, contract-набір (Testnet) |
-| T3.5 | `[ ]` | Приватний WebSocket і реконект |
+| T3.5 | `[~]` | приватний WS Bybit (`bybit_private_ws.py`): auth, підписки, розбір, ping/`ws_stale_s`; contract-набір потоку пройдено на Testnet |
 | T3.8 | `[ ]` | Черга лімітера на акаунт: UID окремо, IP спільний |

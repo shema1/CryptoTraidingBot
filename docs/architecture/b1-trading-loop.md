@@ -33,7 +33,7 @@
 
 | Компонент | Модуль (орієнтир) | Задача |
 | --- | --- | --- |
-| Приватний WS Bybit, детектор «тиші» (ping/pong, `ws_stale_s`) → `PrivateStreamLost` | `app/exchange/bybit.py` | T3.5 |
+| Приватний WS Bybit, детектор «тиші» (ping/pong, `ws_stale_s`) → `PrivateStreamLost` | `app/exchange/bybit_private_ws.py` (склейка — `BybitAdapter.subscribe_private_stream`) | T3.5 |
 | Супервізор акаунта: потік, диспетчер, покоління звірки, запуск `EquityRecorder.run()` | `app/reconcile/stream.py` | T3.5 |
 | Модуль статусів бота (граф §6.1 + OCC) | `app/trading/bot_status.py` | T3.5 |
 | `RiskGate` (pre-trade §8.4, допуск входу) | `app/risk/gate.py` | T4.1 |

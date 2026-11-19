@@ -83,6 +83,12 @@ RECV_WINDOW_MAX_MS: Final = 10_000
 DEFAULT_UNKNOWN_ESCALATION_S: Final = 60
 UNKNOWN_ESCALATION_MIN_S: Final = 30
 UNKNOWN_ESCALATION_MAX_S: Final = 600
+# «Тиша» приватного WS (ТЗ §11.2 п. 1: за замовчуванням 30 с): жодного кадру довше — потік втрачено, боти акаунта в
+# `RECONCILING`. Ping — кожні `min(20 с, ws_stale_s / 2)`. Нижня межа — щоб ping встигав двічі за вікно і коротка
+# пауза мережі не давала звірку щохвилини; верхня — щоб розрив не лишався непоміченим понад дві хвилини.
+DEFAULT_WS_STALE_S: Final = 30
+WS_STALE_MIN_S: Final = 10
+WS_STALE_MAX_S: Final = 120
 _SYMBOL: Final = re.compile(SYMBOL_RE)
 
 
@@ -169,6 +175,11 @@ class Settings(BaseSettings):
     unknown_escalation_s: Annotated[int, Field(ge=UNKNOWN_ESCALATION_MIN_S, le=UNKNOWN_ESCALATION_MAX_S)] = (
         DEFAULT_UNKNOWN_ESCALATION_S
     )
+
+    # --- Приватний WebSocket (ТЗ §11.2, T3.5) ---
+    # Скільки секунд без жодного кадру приватного потоку означає розрив (10 … 120):
+    # `BybitAdapter(ws_stale_ms=ws_stale_s * 1000)`.
+    ws_stale_s: Annotated[int, Field(ge=WS_STALE_MIN_S, le=WS_STALE_MAX_S)] = DEFAULT_WS_STALE_S
 
     # --- Ключ Bybit Testnet (ТЗ §14): лише право торгівлі, без права виводу ---
     # Поки читає лише contract-набір `-m testnet` (T3.2); набори ключів усіх режимів і перевірка дозволів — T3.6.
