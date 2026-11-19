@@ -451,6 +451,8 @@ order/execution/position (у wallet — немає), `entryPrice` і `updatedTim
 - Огляд: `calls` / `calls_to(method)` (включно з невдалими викликами) зберігають `priority` (`None` лише в
   `subscribe_private_stream`; в `args` пріоритет не дублюється), `all_orders()`, `stream_subscribers`,
   `pending_stream_events()`. Фейк лімітер не викликає.
+- Id виконання (`exec_id`) глобально унікальний, як `execId` Bybit: `fake-exec-<сіль екземпляра>-<номер>` — тести з
+  кількома Fake на одній БД не стикаються на `fills.exec_id UNIQUE`.
 - Відмінності від Bybit, про які треба пам'ятати в тестах торгового ядра: `set_margin_mode` у фейка — на символ,
   приймає `CROSS` і з відкритою позицією відмовляє `POSITION_EXISTS`; Bybit (UTA) — на весь акаунт, `CROSS` —
   `AdapterConfigError`. Коди `ZERO_POSITION_CODE` / `POSITION_SIDE_MISMATCH_CODE` (`errors.py`) — однакові.
@@ -564,5 +566,5 @@ ping і «тиша», fail-closed, секрети, склейка з адапт�
 | T1.10 | `[~]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора ще відкритий |
 | T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |
 | T3.4 | `[x]` | `fetch_transactions` (журнал транзакцій акаунта для `ledger`): тип, Bybit, фейк, contract-набір (Testnet) |
-| T3.5 | `[~]` | приватний WS Bybit (`bybit_private_ws.py`): auth, підписки, розбір, ping/`ws_stale_s`; contract-набір потоку пройдено на Testnet |
+| T3.5 | `[x]` | приватний WS Bybit (`bybit_private_ws.py`): auth, підписки, розбір, ping/`ws_stale_s`; contract-набір потоку пройдено на Testnet |
 | T3.8 | `[ ]` | Черга лімітера на акаунт: UID окремо, IP спільний |

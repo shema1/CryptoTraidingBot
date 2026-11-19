@@ -99,22 +99,29 @@ class FillMismatch(Exception):
 
 
 class FillIngestError(Exception):
-    """Дозавантаження записало все, що змогло, але частину fills записати не вдалося (кожен — CRITICAL у лозі)."""
+    """Дозавантаження записало все, що змогло, але частину fills записати не вдалося (кожен — CRITICAL у лозі).
 
-    def __init__(self, failed: Sequence[str]) -> None:
+    `earliest_ts_ms` — найранішій `ts_ms` невдалих fills: наступне дозавантаження має стартувати не пізніше (T3.5)."""
+
+    def __init__(self, failed: Sequence[str], *, earliest_ts_ms: int | None = None) -> None:
         super().__init__(f"не записано fills: {', '.join(failed)}")
         self.failed = tuple(failed)
+        self.earliest_ts_ms = earliest_ts_ms
 
 
 @dataclass(frozen=True, slots=True)
 class BackfillResult:
-    """Підсумок `backfill_fills`. `last_ts_ms` — найбільший `ts_ms` отриманих fills (курсор дозавантаження
-    просувається за ним, з перекриттям, а не до локального «зараз»); `None` — біржа нічого не віддала."""
+    """Підсумок `backfill_fills`. `last_ts_ms` — найбільший `ts_ms` отриманих fills; `None` — біржа нічого не
+    віддала. Курсор наступного дозавантаження веде викликач: супервізор потоку (`app/reconcile/stream.py`) бере старт
+    від найранішого неперевіреного REST-вікна з перекриттям, бо найновіший записаний fill може бути новішим за
+    пропущений.
+    `contradictions` — записані fills з `contradicts_order_state` (викликач переводить акаунт у звірку, T3.5)."""
 
     recorded: int
     duplicates: int
     unknown_orders: int
     last_ts_ms: int | None
+    contradictions: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,32 +256,41 @@ async def backfill_fills(
     symbol: str | None = None,
     priority: RequestPriority = RequestPriority.RECONCILE,
     on_recorded: Callable[[], None] | None = None,
+    on_result: Callable[[ExchangeFill, FillResult], None] | None = None,
 ) -> BackfillResult:
     """Дозавантажити виконання через REST (`fetch_executions`, ТЗ §11.2) і записати кожне (`ingest_fill`, `REST`).
 
     Збій біржі — виняток адаптера (нічого не записано, «порожньо» не буває). Fill, який не вдалося записати, не
     зупиняє решту: після всіх — `FillIngestError` з переліком (кожен уже CRITICAL у лозі). `on_recorded` викликається,
-    якщо записано хоч один новий fill (знімок капіталу після fill, ТЗ §15).
+    якщо записано хоч один новий fill (знімок капіталу після fill, ТЗ §15). `on_result` — кожен **новий** fill
+    (`RECORDED`) одразу після запису: fill входу з будь-якого джерела йде в PPM символу (T3.5, T4.3).
     """
     fills = await adapter.fetch_executions(priority=priority, start_ms=start_ms, end_ms=end_ms, symbol=symbol)
     counts = dict.fromkeys(FillOutcome, 0)
+    contradictions = 0
     failed: list[str] = []
+    failed_ts: list[int] = []
     for fill in fills:
         try:
             result = await ingest_fill(sessions, account_id=account_id, fill=fill, source="REST")
         except Exception:  # noqa: BLE001 — уже CRITICAL в `ingest_fill`; решта fills записується, далі виняток
             failed.append(fill.exec_id)
+            failed_ts.append(fill.ts_ms)
             continue
         counts[result.outcome] += 1
+        contradictions += result.contradicts_order_state
+        if on_result is not None and result.outcome is FillOutcome.RECORDED:
+            on_result(fill, result)
     if counts[FillOutcome.RECORDED] and on_recorded is not None:
         on_recorded()
     if failed:
-        raise FillIngestError(failed)
+        raise FillIngestError(failed, earliest_ts_ms=min(failed_ts))
     return BackfillResult(
         recorded=counts[FillOutcome.RECORDED],
         duplicates=counts[FillOutcome.DUPLICATE],
         unknown_orders=counts[FillOutcome.UNKNOWN_ORDER],
         last_ts_ms=max((fill.ts_ms for fill in fills), default=None),
+        contradictions=contradictions,
     )
 
 

@@ -44,6 +44,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -361,6 +362,8 @@ class FakeExchangeAdapter:
         self._hidden_transactions: set[str] = set()
         self._order_seq = 0
         self._exec_seq = 0
+        # `execId` Bybit унікальний глобально (`fills.exec_id UNIQUE`): у різних екземплярів Fake — різні id.
+        self._exec_salt = uuid.uuid4().hex[:8]
         self._transaction_seq = 0
 
         self._faults: dict[str, deque[Fault]] = {}
@@ -1071,7 +1074,7 @@ class FakeExchangeAdapter:
         self._exec_seq += 1
         fee = qty * price * (self._maker_fee_rate if is_maker else self._taker_fee_rate)
         fill = Fill(
-            exec_id=f"fake-exec-{self._exec_seq:08d}",
+            exec_id=f"fake-exec-{self._exec_salt}-{self._exec_seq:08d}",
             symbol=order.symbol,
             exchange_order_id=order.exchange_order_id,
             client_order_id=order.client_order_id,

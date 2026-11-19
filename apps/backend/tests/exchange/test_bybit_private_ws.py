@@ -706,3 +706,21 @@ def test_private_stream_of_another_mode_is_refused(fake_clock: FakeClock) -> Non
             client=ScriptedClient(_no_public),
             private_stream=stream,
         )
+
+
+@pytest.mark.asyncio
+async def test_a_dead_watchdog_closes_the_stream(fake_clock: FakeClock) -> None:
+    """Рев'ю T3.5 (10): сторож упав — без ping і детектора «тиші» потік не лишається: CRITICAL і `PrivateStreamLost`."""
+
+    async def broken_sleep(_ms: int) -> None:
+        raise RuntimeError("bug in watchdog")
+
+    socket = _ready_socket()
+    stream = BybitPrivateStream(ExchangeMode.TESTNET, CREDS, connector=_Connector(socket), sleep=broken_sleep)
+    gen = stream.open(margin_mode=MarginMode.ISOLATED)
+    with capture_logs() as logs:
+        assert type(await _next(gen)) is StreamConnected
+        with pytest.raises(PrivateStreamLost, match="watchdog"):
+            await _next(gen)
+    assert socket.closed
+    assert [e["log_level"] for e in logs if e["event"] == "private_stream_watchdog_failed"] == ["critical"]

@@ -61,9 +61,9 @@
 
 | Подія | Обробник | Ідемпотентність / дубль | Пропуск ловить |
 | --- | --- | --- | --- |
-| `StreamConnected` | супервізор: **покоління + 1**, позначка «потік з `connected_at_ms`», REST-звірка | нова звірка | — |
-| `FillUpdate` | `fills.ingest_fill(WS)`; `RECORDED` → `EquityRecorder.request()` і задача PPM символу | `exec_id UNIQUE` → `DUPLICATE` | `backfill_fills` з перекриттям від `last_ts_ms` |
-| `OrderUpdate` | `exchange_target` → `transition_order(WS)` з актуальним ref | застарілий статус — без переходу; `OrderConflict` — не помилка | REST-звірка ордерів |
+| `StreamConnected` | супервізор: **покоління + 1**, позначка «потік з `connected_at_ms`» (момент підтвердження підписок), REST-звірка | нова звірка | — |
+| `FillUpdate` | `fills.ingest_fill(WS)`; `RECORDED` → `EquityRecorder.request()` і задача PPM символу | `exec_id UNIQUE` → `DUPLICATE` | `backfill_fills` після кожного підключення — від REST-горизонту (час попереднього успішного дозавантаження; перший раз — останній fill акаунта в БД) з перекриттям 60 с; адресне — за символом, коли `OrderUpdate` показує більше виконаного, ніж fills у БД |
+| `OrderUpdate` | ордер акаунта за id біржі, далі за `clientOrderId`; `exchange_target` → `transition_order(WS)` з актуальним ref лише для `OPEN` і `CANCELED` (`SUBMITTING` + «Cancelled» — `OPEN → CANCELED`); `FILLED`/`PARTIALLY_FILLED` веде `fills`, `REJECTED` — `submission` (повтор виходу, сигнал). Біржа показує більше виконаного, ніж fills у БД (і для ордера біржі без `orderLinkId`), — адресне дозавантаження за символом; лаг лишився — тригер. Невідомий ордер бота; розбіжність символу/сторони/`reduceOnly`/id/`clientOrderId`; статус `UNKNOWN`; факт біржі про ордер у `CREATED`/`REJECTED` — тригер звірки й CRITICAL; ручний з власним id — пропуск | застарілий статус — без переходу; `OrderConflict` — перечитати й повторити | REST-звірка ордерів |
 | `PositionUpdate` | задача PPM символу (є `stop_loss`, розмір; `None` — закрито) | читання стану | `fetch_positions` у звірці |
 | `BalanceUpdate` | лише `EquityRecorder.request()` | — | `EquityRecorder` щохвилини |
 | `PrivateStreamLost` | супервізор: тригер звірки (розділ 4), реконект з backoff + jitter | — | — |
@@ -79,10 +79,18 @@
   `ORPHAN`.
 - **Після реконекту:**
   1. `ClockGuard.request_recheck(reason="private_ws_reconnect")`;
-  2. `backfill_fills` з перекриттям;
-  3. повна REST-звірка, яка стартує не раніше `connected_at_ms`.
+  2. `backfill_fills` з перекриттям від REST-горизонту;
+  3. повна REST-звірка, яка стартує не раніше `connected_at_ms` (`reconcile_requested`, T4.5).
 
-> Заплановано: T3.5 (потік, супервізор, диспетчер), T4.3 (PPM-задачі), T4.5 (звірка за тригером).
+  `reconcile_requested` ставиться вже на підключенні, тож звірка може стартувати раніше, ніж закінчиться
+  дозавантаження (п. 2): тому вона дозавантажує fills сама (розділ 6.3, крок 5).
+- **Реалізація (T3.5):** `app/reconcile/stream.py` — `AccountStream` (читач, FIFO-диспетчер, `EquityRecorder.run()`),
+  `begin_reconcile()` / `confirm_reconciled()` / `entries_confirmed` для T4.1, T4.4, T4.5, `ProtectionHooks` для T4.3,
+  `guard_clock` / `clock_jump_handler` для `ClockGuard.run`. Підключеність і покоління змінює читач синхронно (черга
+  диспетчера не відкладає блок входів), REST-дозавантаження — окрема черга, зупинка супервізора блокує входи.
+  Запуск у торговому процесі — T5.1.
+
+> Реалізовано: T3.5 (потік, супервізор, диспетчер). Заплановано: T4.3 (PPM-задачі), T4.5 (звірка за тригером).
 
 ## 4. Стани та їхні власники
 
@@ -123,8 +131,8 @@
 - **Хто переходить на модуль у T3.5:** `submission._bot_error` і `instrument_status.py`. T5.1 додає
   `STOPPED → STARTING`, ручні `PAUSED ⇄ RUNNING` і `→ STOPPED`.
 
-> Заплановано: T3.5 (модуль, покоління, тригери WS і `ClockGuard.run(on_jump=...)`; завершення `ClockGuard.run` —
-> блок входів), T4.4 (старт процесу, вихід зі `STARTING`), T4.5 (тригер `SUBMISSION_UNKNOWN`, вихід із `RECONCILING`),
+> Реалізовано: T3.5 (модуль статусів `app/trading/bot_status.py`, покоління, тригери WS і `ClockGuard.run(on_jump=...)`
+> через `guard_clock`; завершення `ClockGuard.run` — блок входів). Заплановано: T4.4 (старт процесу, вихід зі `STARTING`), T4.5 (тригер `SUBMISSION_UNKNOWN`, вихід із `RECONCILING`),
 > T4.2, T4.3, T4.6 (власні рядки таблиці).
 
 ## 5. `RiskGate`

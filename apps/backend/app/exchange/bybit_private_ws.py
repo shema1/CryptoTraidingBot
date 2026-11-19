@@ -13,6 +13,8 @@
   кадру). Режиму маржі в рядку позиції немає: його дає адаптер (`/v5/account/info` перед підпискою);
 - ping — `{"op": "ping"}`, відповідь `{"op": "pong", …}`; Bybit рекомендує ping кожні 20 с. TODO(verify-bybit): pong
   приватного каналу і той самий формат на Demo — T3.7.
+- кадр wallet розбирається як REST `wallet-balance` (без USDT — нульовий баланс). TODO(verify-bybit): чи несе кадр
+  усі монети, а не лише змінені (T3.7); до того значення `BalanceUpdate` — лише сигнал «перечитати баланс».
 
 **Потік ненадійний за контрактом** (`ExchangeAdapter.subscribe_private_stream`): події дублюються, губляться й
 приходять не по порядку; споживач дедуплікує й звіряє стан через REST. Тому модуль нічого не «лагодить»:
@@ -228,7 +230,7 @@ class BybitPrivateStream:
             raise PrivateStreamLost("private stream connect failed") from exc
         started = monotonic_ms()
         state = _State(last_rx_mono=started, deadline_mono=started + REPLY_TIMEOUT_MS)
-        watchdog = asyncio.create_task(self._watch(socket, state), name="bybit-private-ws-watch")
+        watchdog = asyncio.create_task(self._guarded_watch(socket, state), name="bybit-private-ws-watch")
         try:
             await self._handshake(socket, state, margin_mode=margin_mode)
             yield StreamConnected(connected_at_ms=now_ms())
@@ -289,6 +291,17 @@ class BybitPrivateStream:
         raw = await socket.receive_text()
         state.last_rx_mono = monotonic_ms()
         return raw
+
+    async def _guarded_watch(self, socket: PrivateSocket, state: _State) -> None:
+        """Сторож, чия смерть не лишає потік без нагляду: непередбачений збій — CRITICAL і закриття сокета (читач
+        отримає `PrivateStreamLost`), бо без ping і детектора «тиші» напіввідкрите TCP висіло б вічно."""
+        try:
+            await self._watch(socket, state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — потік без сторожа неприпустимий: закрити, реконект зробить супервізор
+            _LOG.critical("private_stream_watchdog_failed", error_type=type(exc).__name__)
+            await self._lose(socket, state, reason="watchdog failed")
 
     async def _watch(self, socket: PrivateSocket, state: _State) -> None:
         """Ping за розкладом; «тиша» довше `stale_ms` чи немає відповіді рукостискання — закрити сокет із причиною.

@@ -582,4 +582,42 @@ async def test_backfill_records_the_rest_and_reports_the_failed(world: World) ->
     with pytest.raises(FillIngestError) as raised:
         await backfill_fills(world.sessions, fake, account_id=world.account, start_ms=0)
     assert raised.value.failed == (bad_fill.exec_id,)
+    assert raised.value.earliest_ts_ms == bad_fill.ts_ms
     assert await _fill_count(world, exec_id=good_fill.exec_id) == 1
+
+
+async def test_backfill_counts_fills_that_contradict_their_order(world: World) -> None:
+    """T3.5: дозавантаження теж повідомляє про fill, що суперечить стану ордера (ордер у `REJECTED` виконався) —
+    супервізор акаунта переводить акаунт у звірку, як для WS-події (рішення 0031 п. 7)."""
+    fake = make_fake()
+    rejected = await _order(world, path=("SUBMISSION_UNKNOWN", "REJECTED"))
+    fine = await _order(world)
+    fills = [_fill(rejected), _fill(fine)]
+
+    async def executions(**_kwargs: Any) -> list[ExchangeFill]:
+        return fills
+
+    fake.fetch_executions = executions  # type: ignore[method-assign]
+    result = await backfill_fills(world.sessions, fake, account_id=world.account, start_ms=0)
+    assert (result.recorded, result.contradictions) == (2, 1)
+
+
+async def test_backfill_reports_each_new_fill_to_the_caller(world: World) -> None:
+    """T3.5: кожен записаний fill дозавантаження — викликачу (PPM символу, T4.3), дублі — ні."""
+    fake = make_fake()
+    ref = await _order(world)
+    fill = _fill(ref)
+
+    async def executions(**_kwargs: Any) -> list[ExchangeFill]:
+        return [fill, fill]
+
+    fake.fetch_executions = executions  # type: ignore[method-assign]
+    seen: list[tuple[str, FillOutcome]] = []
+    await backfill_fills(
+        world.sessions,
+        fake,
+        account_id=world.account,
+        start_ms=0,
+        on_result=lambda item, result: seen.append((item.exec_id, result.outcome)),
+    )
+    assert seen == [(fill.exec_id, FillOutcome.RECORDED)]
