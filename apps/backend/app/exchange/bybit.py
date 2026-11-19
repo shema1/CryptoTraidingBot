@@ -7,7 +7,8 @@ demo ринкові дані ті самі, що на mainnet). Приватни
 категорія — `AdapterConfigError` до будь-якого вводу-виводу.
 
 Клас реалізує весь протокол `ExchangeAdapter`; приватний WS — `bybit_private_ws.py` (T3.5). Конфігурацію
-акаунта (UTA 2.0, isolated, one-way) перевіряє `verify_account_config` — метод адаптера, не протоколу. Транспорт,
+акаунта (UTA 2.0 — на Demo статус 3 за поведінкою, рішення 0033; isolated, one-way) перевіряє `verify_account_config`
+— метод адаптера, не протоколу. Транспорт,
 коди й маршрути приватного API — `bybit_private.py`, `bybit_codes.py`; таблиці — `app/exchange/README.md`.
 
 Ціни й кількості беруться з рядків тіла Bybit (`Decimal(str)`). Unified-методи CCXT віддають `float` —
@@ -61,6 +62,7 @@ from app.core.db import SYMBOL_RE
 from app.core.logging import get_logger
 from app.exchange import bybit_codes
 from app.exchange.bybit_codes import (
+    DEMO_BEHAVIOUR_CHECKED_STATUS,
     PATH_ACCOUNT_INFO,
     PATH_API_KEY_INFO,
     PATH_EXECUTION_LIST,
@@ -1150,13 +1152,19 @@ class BybitAdapter:
     async def verify_account_config(self, symbols: Collection[str]) -> None:
         """Стартова перевірка акаунта (ТЗ §3, §9.1, §11.1 п. 3): UTA 2.0, режим маржі `ISOLATED_MARGIN` (UTA — на
         весь акаунт), one-way (`positionIdx = 0`) для кожного символу. Інакше — `AdapterConfigError`; адаптер нічого
-        не перемикає сам (перемкнути — `set_margin_mode`, рішення людини або старту бота)."""
+        не перемикає сам (перемкнути — `set_margin_mode`, рішення людини або старту бота).
+
+        UTA 2.0 — `unifiedMarginStatus` 5/6. Лише на Demo статус `3` перевіряється поведінкою (рішення 0033,
+        `_require_demo_uta2_behaviour`); збій цієї проби — виняток біржі, перевірка не проходить (fail-closed).
+        Викликач трактує **будь-який** виняток цього методу як «боти акаунта не стартують», не лише
+        `AdapterConfigError`."""
         requested = sorted({_canonical_symbol(symbol) for symbol in symbols})
         info = await self._account_info(priority=RequestPriority.RECONCILE)
         if info.unified_status not in SUPPORTED_UNIFIED_STATUSES:
-            raise AdapterConfigError(
-                f"акаунт Bybit має бути Unified Trading Account 2.0 (unifiedMarginStatus {info.unified_status})"
-            )
+            if self._mode is ExchangeMode.DEMO and info.unified_status == DEMO_BEHAVIOUR_CHECKED_STATUS:
+                await self._require_demo_uta2_behaviour()
+            else:
+                raise AdapterConfigError(_uta2_required(info.unified_status))
         if info.margin_mode is not MarginMode.ISOLATED:
             raise AdapterConfigError("режим маржі акаунта Bybit має бути ISOLATED_MARGIN")
         rows = await self._position_rows(priority=RequestPriority.RECONCILE, exchange_symbols=requested)
@@ -1368,6 +1376,32 @@ class BybitAdapter:
                 yield event
 
     # --- Приватний транспорт ---
+
+    async def _require_demo_uta2_behaviour(self) -> None:
+        """Demo зі статусом `3`: акаунт має поводитися як UTA 2.0 (рішення 0033), інакше `AdapterConfigError`.
+
+        Розрізняльна ознака документації v5 (`acct-mode`): UTA 2.0 не підтримує `wallet-balance?accountType=CONTRACT`
+        (інверсного рахунку немає), UTA 1.0 — підтримує. Проходить лише точна відмова UTA 2.0
+        (`bybit_codes.is_uta2_contract_refusal`); успіх чи інша відмова — `AdapterConfigError` з відповіддю біржі (код
+        і обрізаний `retMsg`, без секретів). Збій мережі, сервера чи ключа не ловиться: перевірка акаунта падає, боти
+        не стартують.
+        """
+        required = _uta2_required(DEMO_BEHAVIOUR_CHECKED_STATUS)
+        try:
+            await self._private_read(
+                path=PATH_WALLET_BALANCE,
+                params={"accountType": "CONTRACT"},
+                priority=RequestPriority.RECONCILE,
+                group=EndpointGroup.WALLET_BALANCE,
+            )
+        except RequestRejected as exc:
+            if bybit_codes.is_uta2_contract_refusal(exc.code, exc.reason):
+                _log.warning("bybit_demo_uta_status_by_behaviour", unified_status=DEMO_BEHAVIOUR_CHECKED_STATUS)
+                return
+            raise AdapterConfigError(
+                f"{required}; проба Demo wallet-balance accountType=CONTRACT: {exc.code}: {exc.reason}"
+            ) from exc
+        raise AdapterConfigError(f"{required}; проба Demo: accountType=CONTRACT підтримується (UTA 1.0)")
 
     async def _account_info(self, *, priority: RequestPriority) -> _AccountInfo:
         body = await self._private_read(
@@ -2411,6 +2445,10 @@ async def _default_sleep(ms: int) -> None:
 
 
 # --- Розбір приватних відповідей (T3.2) ---
+
+
+def _uta2_required(status: int) -> str:
+    return f"акаунт Bybit має бути Unified Trading Account 2.0 (unifiedMarginStatus {status})"
 
 
 @dataclass(frozen=True, slots=True)

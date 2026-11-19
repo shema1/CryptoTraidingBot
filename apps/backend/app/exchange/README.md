@@ -7,7 +7,8 @@
 Прямі виклики CCXT поза цим пакетом заборонені (AGENTS.md інваріант 4).
 
 > Припущення про Bybit перевірено в T3.7 (2026-11-19): результати й відтворення — `docs/bybit-assumptions.md`.
-> Demo: акаунт UTA 1.0 → `verify_account_config` відхиляє; власник оновлює акаунт до UTA 2.0.
+> Demo: акаунт повертає `unifiedMarginStatus` 3 (UTA 1.0), але поводиться як UTA 2.0 → `verify_account_config` на Demo
+> приймає `3` лише за пробою поведінки (рішення 0033).
 > Зараз є контракт, доменні типи, винятки, `FakeExchangeAdapter` (T1.1), rate limiter (T1.2),
 > публічні REST-методи Bybit і `fetch_time` (`bybit.py`, T1.3), моделі БД (T0.4), кеш `instruments`
 > і округлення (T1.7), приватний REST Bybit — читання, запис і перевірка акаунта (`bybit_private.py`,
@@ -290,7 +291,7 @@ fill; `Funding` — пропуск (funding — з журналу транзак
 | `fetch_order_by_client_id` | `order/realtime` → `ORDER_REALTIME`, потім `order/history` → `ORDER_HISTORY` | за `orderLinkId` realtime ігнорує `openOnly` і бачить активні та останні 500 закритих; `None` лише коли обидва відповіли без збігу; два рядки з одним `orderLinkId` — `MalformedResponse`. Кеш закритих очищається після рестарту сервісу Bybit, а history «може запізнюватися», тож `None` одразу після відправки — не доказ (T3.3) |
 | `fetch_executions` | `execution/list` (`limit=100`) → `EXECUTION_LIST` | вікна ≤ 7 діб (`endTime` = кінець вікна − 1), курсор; дубль `execId` — один fill, той самий `execId` з іншим змістом — `MalformedResponse`; за зростанням. `end_ms=None` — межа «локальне зараз + 5 с» (годинник може відставати від біржі), останнє вікно без `endTime` |
 | `fetch_transactions` | `account/transaction-log` (`accountType=UNIFIED`, `currency=USDT`, без `category`, `limit=50`) → `TRANSACTION_LOG` | вікна ≤ 7 діб, `endTime` — **завжди** (лише зі `startTime` журнал віддає 24 год; відкритий кінець — «локальне зараз + 5 с»); без `category`, бо перекази й бонуси не `linear`; `TRADE`/`SETTLEMENT` не лінійних контрактів → `TRANSFER` без символу (рух USDT поза перпетуалами бота); ключ `type:id:tradeId` (у документації той самий `id` у записів різних типів); валюта не USDT, невідомий тип, нерозбірне число — `MalformedResponse`; той самий ключ з іншим змістом — `MalformedResponse` |
-| `verify_account_config(symbols)` | `account/info`, `position/list` (пріоритет `RECONCILE`) | `unifiedMarginStatus` 5 або 6 (UTA 2.0), `marginMode = ISOLATED_MARGIN`, `positionIdx = 0` у кожному рядку символу; інакше `AdapterConfigError`; нічого не перемикає |
+| `verify_account_config(symbols)` | `account/info`, `position/list` (пріоритет `RECONCILE`); лише Demo зі статусом 3 — ще `wallet-balance?accountType=CONTRACT` → `WALLET_BALANCE` | `unifiedMarginStatus` 5 або 6 (UTA 2.0), `marginMode = ISOLATED_MARGIN`, `positionIdx = 0` у кожному рядку символу; інакше `AdapterConfigError`; нічого не перемикає. Demo, статус 3: приймається, лише якщо `CONTRACT` відхилено точно як в UTA 2.0 (`10001` і рівно «accountType only support UNIFIED[.]», лог `bybit_demo_uta_status_by_behaviour`); успіх проби чи інша відмова — `AdapterConfigError` з відповіддю біржі в тексті, збій — виняток біржі; будь-який виняток — боти акаунта не стартують (рішення 0033) |
 
 | Метод запису | Ендпоінт → група, повтор лімітером | Поведінка |
 | --- | --- | --- |
@@ -609,8 +610,8 @@ ping і «тиша», fail-closed, секрети, склейка з адапт�
 — передумови, зміна часу/результату/дозволів під час відповіді, запис іншого `actor`), `test_keys_cli_unit.py`
 (без БД: TTY, текст запиту без ключа й керівних символів, аргументи, `run`/`main`, коди виходу), `test_key_check_network.py` (`-m testnet`, `-m demo`:
 дозволи реального ключа, без ордерів; немає ключа — тест падає з інструкцією). Contract-набір на Demo —
-`test_bybit_demo_contract.py` (`-m demo`, T3.7; до оновлення акаунта Demo до UTA 2.0 падає у фікстурі на
-`verify_account_config`). Експерименти T3.7 над біржею — `apps/backend/experiments/` (`docs/bybit-assumptions.md`).
+`test_bybit_demo_contract.py` (`-m demo`, T3.7; акаунт Demo зі статусом 3 проходить `verify_account_config` за
+пробою поведінки, рішення 0033). Експерименти T3.7 над біржею — `apps/backend/experiments/` (`docs/bybit-assumptions.md`).
 
 ## Стан реалізації
 

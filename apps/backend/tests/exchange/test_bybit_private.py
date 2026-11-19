@@ -14,7 +14,14 @@ import pytest
 from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
-from app.exchange.bybit import EXECUTION_WINDOW_MS, BybitAdapter, BybitRawResponse, ExchangeMode, PrivateValue
+from app.exchange.bybit import (
+    EXECUTION_WINDOW_MS,
+    PRIVATE_HOSTS,
+    BybitAdapter,
+    BybitRawResponse,
+    ExchangeMode,
+    PrivateValue,
+)
 from app.exchange.bybit_codes import (
     PATH_ACCOUNT_INFO,
     PATH_EXECUTION_LIST,
@@ -27,6 +34,7 @@ from app.exchange.errors import (
     AdapterConfigError,
     ExchangeAuthError,
     ExchangeOutcomeUnknown,
+    ExchangeTimeout,
     ExchangeUnavailable,
     MalformedResponse,
     RequestRejected,
@@ -79,11 +87,13 @@ async def _open(
     *,
     read_attempts: int = 3,
     on_recv_window_rejected: Callable[[], None] | None = None,
+    mode: ExchangeMode = ExchangeMode.TESTNET,
 ) -> AsyncIterator[tuple[BybitAdapter, SpyLimiter, ScriptedPrivateClient]]:
     private = ScriptedPrivateClient(handler)
+    private.private_origin = f"https://{PRIVATE_HOSTS[mode]}"
     limiter = SpyLimiter(clock, role=ProcessRole.TRADING)
     adapter = BybitAdapter(
-        mode=ExchangeMode.TESTNET,
+        mode=mode,
         limiter=limiter,
         client=ScriptedClient(_no_public),
         private_client=private,
@@ -648,6 +658,208 @@ async def test_account_config_refuses_everything_else(
     async with _open(fake_clock, _verify_handler(**kwargs)) as (adapter, _limiter, _private):  # type: ignore[arg-type]
         with pytest.raises(AdapterConfigError, match=match):
             await adapter.verify_account_config(["BTC/USDT:USDT"])
+
+
+# --- Demo: UTA 2.0 за поведінкою (рішення 0033) ---
+
+# Відповідь Bybit Demo 2026-11-19 (T3.7) на `wallet-balance?accountType=CONTRACT` при `unifiedMarginStatus` 3; Testnet
+# (UTA 2.0, статус 5) відповідає так само. UTA 1.0 за документацією v5 (`acct-mode`) підтримує `CONTRACT`.
+_DEMO_CONTRACT_REFUSAL: dict[str, object] = {
+    "retCode": 10001,
+    "retMsg": "accountType only support UNIFIED.",
+    "result": [],
+    "retExtInfo": {},
+    "time": SERVER,
+}
+_CONTRACT_PROBE: tuple[str, Params] = (PATH_WALLET_BALANCE, {"accountType": "CONTRACT"})
+
+
+def _demo_handler(
+    *, status: int = 3, contract: dict[str, object] | None = None, margin: str = "ISOLATED_MARGIN"
+) -> Handler:
+    def handler(path: str, params: Params) -> BybitRawResponse:
+        if path == PATH_ACCOUNT_INFO:
+            return _raw(_account(margin, status))
+        if path == PATH_WALLET_BALANCE:
+            assert params == {"accountType": "CONTRACT"}
+            return _raw(_DEMO_CONTRACT_REFUSAL if contract is None else contract)
+        return _raw(_list([_position_row(size="0", side="", avgPrice="0")]))
+
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_demo_status_3_passes_when_the_account_behaves_as_uta2(fake_clock: FakeClock) -> None:
+    with capture_logs() as logs:
+        async with _open(fake_clock, _demo_handler(), mode=ExchangeMode.DEMO) as (adapter, limiter, private):
+            await adapter.verify_account_config(["BTC/USDT:USDT"])
+    assert private.calls[0][0] == PATH_ACCOUNT_INFO
+    assert private.calls[1] == _CONTRACT_PROBE
+    assert [path for path, _ in private.calls] == [PATH_ACCOUNT_INFO, PATH_WALLET_BALANCE, PATH_POSITION_LIST]
+    assert set(limiter.priorities) == {RequestPriority.RECONCILE}
+    assert limiter.groups == [EndpointGroup.ACCOUNT_INFO, EndpointGroup.WALLET_BALANCE, EndpointGroup.POSITION_LIST]
+    accepted = [entry for entry in logs if entry["event"] == "bybit_demo_uta_status_by_behaviour"]
+    assert len(accepted) == 1
+    assert accepted[0]["unified_status"] == 3
+    assert accepted[0]["log_level"] == "warning"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("contract", "detail"),
+    [
+        # Справжній UTA 1.0: окремий інверсний рахунок існує, запит успішний.
+        (_ok({"list": [{"accountType": "CONTRACT", "coin": []}]}), "UTA 1.0"),
+        (_ok({"list": []}), "UTA 1.0"),
+        # Інша помилка параметрів — не ознака UTA 2.0; у винятку — що саме відповіла біржа.
+        (_err(10001, "Missing some parameters that must be filled in"), "10001: Missing some parameters"),
+        (_err(10001, "accountType only support unified."), "10001: accountType only support unified."),
+        (
+            _err(10001, "accountType only support UNIFIED, CONTRACT"),
+            "10001: accountType only support UNIFIED, CONTRACT",
+        ),
+        (_err(10001, ""), "10001"),
+    ],
+    ids=["contract-account-exists", "empty-success", "other-10001", "lowercase-text", "suffix", "empty-text"],
+)
+async def test_demo_status_3_is_refused_unless_contract_is_refused_as_uta2(
+    fake_clock: FakeClock, contract: dict[str, object], detail: str
+) -> None:
+    handler = _demo_handler(contract=contract)
+    async with _open(fake_clock, handler, mode=ExchangeMode.DEMO) as (adapter, _limiter, private):
+        with pytest.raises(AdapterConfigError, match=r"Unified Trading Account 2\.0") as caught:
+            await adapter.verify_account_config(["BTC/USDT:USDT"])
+    assert detail in str(caught.value)
+    assert [path for path, _ in private.calls] == [PATH_ACCOUNT_INFO, PATH_WALLET_BALANCE]
+
+
+def _probe_raises(exc: Exception) -> Handler:
+    def handler(path: str, params: Params) -> BybitRawResponse:
+        if path == PATH_WALLET_BALANCE:
+            raise exc
+        return _demo_handler()(path, params)
+
+    return handler
+
+
+def _probe_answers(response: BybitRawResponse) -> Handler:
+    def handler(path: str, params: Params) -> BybitRawResponse:
+        if path == PATH_WALLET_BALANCE:
+            return response
+        return _demo_handler()(path, params)
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handler", "error"),
+    [
+        (_demo_handler(contract=_err(10016, "Internal System Error.")), ExchangeUnavailable),
+        (_demo_handler(contract=_err(10005, "Permission denied")), ExchangeAuthError),
+        (_demo_handler(contract=_err(99999, "unknown")), ExchangeOutcomeUnknown),
+        (_demo_handler(contract=_err(10017, "route not found")), AdapterConfigError),
+        (_probe_raises(ExchangeTimeout("timeout")), ExchangeTimeout),
+        (_probe_answers(_raw(_DEMO_CONTRACT_REFUSAL, status=503)), ExchangeUnavailable),
+        (_probe_answers(_raw(_DEMO_CONTRACT_REFUSAL, status=401)), ExchangeAuthError),
+        (_probe_answers(_raw(["not", "an", "object"])), MalformedResponse),
+        (_probe_answers(_raw({"retMsg": "accountType only support UNIFIED.", "result": []})), MalformedResponse),
+    ],
+    ids=[
+        "10016",
+        "auth-10005",
+        "unknown-code",
+        "route-10017",
+        "timeout",
+        "http-503",
+        "http-401",
+        "not-object",
+        "no-retcode",
+    ],
+)
+async def test_demo_probe_failure_fails_the_check_closed(
+    fake_clock: FakeClock, handler: Handler, error: type[Exception]
+) -> None:
+    with capture_logs() as logs:
+        async with _open(fake_clock, handler, mode=ExchangeMode.DEMO, read_attempts=1) as (adapter, _limiter, private):
+            with pytest.raises(error):
+                await adapter.verify_account_config(["BTC/USDT:USDT"])
+    assert PATH_POSITION_LIST not in [path for path, _ in private.calls]
+    assert not [entry for entry in logs if entry["event"] == "bybit_demo_uta_status_by_behaviour"]
+
+
+@pytest.mark.asyncio
+async def test_demo_probe_is_retried_after_a_server_error_like_any_read(fake_clock: FakeClock) -> None:
+    answers = [_raw(_err(10016, "Internal System Error.")), _raw(_DEMO_CONTRACT_REFUSAL)]
+
+    def handler(path: str, params: Params) -> BybitRawResponse:
+        if path == PATH_WALLET_BALANCE:
+            return answers.pop(0)
+        return _demo_handler()(path, params)
+
+    async with _open(fake_clock, handler, mode=ExchangeMode.DEMO, read_attempts=3) as (adapter, _limiter, private):
+        await adapter.verify_account_config(["BTC/USDT:USDT"])
+    assert [path for path, _ in private.calls] == [
+        PATH_ACCOUNT_INFO,
+        PATH_WALLET_BALANCE,
+        PATH_WALLET_BALANCE,
+        PATH_POSITION_LIST,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_demo_probe_that_keeps_failing_fails_the_check(fake_clock: FakeClock) -> None:
+    handler = _demo_handler(contract=_err(10016, "Internal System Error."))
+    async with _open(fake_clock, handler, mode=ExchangeMode.DEMO, read_attempts=3) as (adapter, _limiter, private):
+        with pytest.raises(ExchangeUnavailable):
+            await adapter.verify_account_config(["BTC/USDT:USDT"])
+    assert [path for path, _ in private.calls] == [PATH_ACCOUNT_INFO] + [PATH_WALLET_BALANCE] * 3
+
+
+@pytest.mark.asyncio
+async def test_demo_behaviour_check_does_not_relax_margin_mode(fake_clock: FakeClock) -> None:
+    handler = _demo_handler(margin="REGULAR_MARGIN")
+    async with _open(fake_clock, handler, mode=ExchangeMode.DEMO) as (adapter, _limiter, _private):
+        with pytest.raises(AdapterConfigError, match="ISOLATED"):
+            await adapter.verify_account_config(["BTC/USDT:USDT"])
+
+
+@pytest.mark.asyncio
+async def test_demo_behaviour_check_does_not_relax_one_way(fake_clock: FakeClock) -> None:
+    def handler(path: str, params: Params) -> BybitRawResponse:
+        if path == PATH_POSITION_LIST:
+            return _raw(_list([_position_row(positionIdx=1, size="0", side="", avgPrice="0")]))
+        return _demo_handler()(path, params)
+
+    async with _open(fake_clock, handler, mode=ExchangeMode.DEMO) as (adapter, _limiter, _private):
+        with pytest.raises(AdapterConfigError, match="hedge"):
+            await adapter.verify_account_config(["BTC/USDT:USDT"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [1, 4, 0, 2, 7])
+async def test_demo_other_statuses_are_refused_without_probe(fake_clock: FakeClock, status: int) -> None:
+    async with _open(fake_clock, _demo_handler(status=status), mode=ExchangeMode.DEMO) as (adapter, _limiter, private):
+        with pytest.raises(AdapterConfigError, match="Unified"):
+            await adapter.verify_account_config(["BTC/USDT:USDT"])
+    assert [path for path, _ in private.calls] == [PATH_ACCOUNT_INFO]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [ExchangeMode.TESTNET, ExchangeMode.LIVE])
+async def test_status_3_outside_demo_is_refused_without_probe(fake_clock: FakeClock, mode: ExchangeMode) -> None:
+    async with _open(fake_clock, _demo_handler(), mode=mode) as (adapter, _limiter, private):
+        with pytest.raises(AdapterConfigError, match="Unified"):
+            await adapter.verify_account_config(["BTC/USDT:USDT"])
+    assert [path for path, _ in private.calls] == [PATH_ACCOUNT_INFO]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [5, 6])
+async def test_demo_uta2_status_needs_no_probe(fake_clock: FakeClock, status: int) -> None:
+    async with _open(fake_clock, _demo_handler(status=status), mode=ExchangeMode.DEMO) as (adapter, _limiter, private):
+        await adapter.verify_account_config(["BTC/USDT:USDT"])
+    assert [path for path, _ in private.calls] == [PATH_ACCOUNT_INFO, PATH_POSITION_LIST]
 
 
 @pytest.mark.asyncio

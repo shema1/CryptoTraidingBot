@@ -90,8 +90,9 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 
 Для кожного ключа: лише читання й торгівля контрактами, **без** виведення (Withdraw); IP whitelist — якщо IP статичний.
 Акаунт кожного режиму має бути **Unified Trading Account 2.0** (`unifiedMarginStatus` 5 або 6): з UTA 1.0 і
-класичним акаунтом адаптер не працює (`verify_account_config`). Демо-акаунт Bybit станом на 2026-11-19 був UTA 1.0 —
-оновіть акаунт до UTA 2.0 в інтерфейсі Bybit (налаштування акаунта → Unified Trading Account), T3.7.
+класичним акаунтом адаптер не працює (`verify_account_config`). Виняток — Demo: демо-акаунти Bybit повертають
+статус 3 (UTA 1.0), хоча поводяться як UTA 2.0; адаптер приймає їх за пробою поведінки й пише в лог `warning`
+`bybit_demo_uta_status_by_behaviour` (рішення 0033, T3.7). Нічого оновлювати в Demo не потрібно.
 При старті торговий процес запитує в Bybit дозволи кожного ключа (`GET /v5/user/query-api`) і пише результат в
 `exchange_accounts`. Боти режиму **не стартують**, якщо ключа немає, у нього є право виводу, він лише на читання,
 біржа його не прийняла, перевірка не вдалася або відповідь біржі не дозволяє вирішити (`UNVERIFIABLE`). Останнє
@@ -323,7 +324,7 @@ cd apps/backend && uv run pytest -q -m "testnet or demo" tests/exchange/test_key
 Тест очікує результат `OK`: немає Withdraw, лише відомі безпечні дозволи, є право торгівлі контрактами.
 
 Contract-набір на Demo (той самий, що на Testnet; відкриває й закриває мінімальну позицію BTC на віртуальних коштах
-Demo; потрібен акаунт Demo UTA 2.0):
+Demo; статус Demo 3 приймається за поведінкою, рішення 0033):
 
 ```bash
 cd apps/backend && uv run pytest -q -m demo tests/exchange/test_bybit_demo_contract.py
@@ -387,7 +388,8 @@ cd apps/web && npm run dev    # http://127.0.0.1:5173
 | testnet-набір → `bybit retCode 10002` | годинник комп'ютера розходиться з біржею | увімкнути синхронізацію часу ОС |
 | testnet-набір → `InsufficientMargin` / `110007` | мало тестових USDT | поповнити тестовий баланс, крок 5Б |
 | testnet-набір → `передумова: позиції за символом немає` | на Testnet уже відкрита позиція BTCUSDT | закрити її вручну на testnet.bybit.com |
-| demo-набір → `AdapterConfigError: акаунт Bybit має бути Unified Trading Account 2.0 (unifiedMarginStatus 3)` | демо-акаунт — UTA 1.0 | оновити акаунт до UTA 2.0 в інтерфейсі Bybit |
+| demo-набір → `AdapterConfigError: акаунт Bybit має бути Unified Trading Account 2.0 (unifiedMarginStatus 3)` | демо-акаунт відповів на пробу `wallet-balance?accountType=CONTRACT` не так, як UTA 2.0 (Bybit змінив поведінку Demo або текст відповіді), рішення 0033 | перевірити пробу вручну (`docs/bybit-assumptions.md`, розділ 1) і повідомити розробника; Live це не зачіпає |
+| demo-набір чи старт Demo → `AdapterConfigError: … (unifiedMarginStatus 1/4/…)` | демо-акаунт не UTA (класичний) або UTA 1.0 pro | виняток діє лише для статусу 3; звернутися в підтримку Bybit |
 | лог `key_withdraw_enabled` (CRITICAL), `/system/keys` → `WITHDRAW_ENABLED` | у ключа режиму увімкнено виведення | видалити ключ у Bybit, створити новий без Withdraw, оновити `.env`, перезапустити |
 | лог `key_unverifiable` (CRITICAL), `/system/keys` → `UNVERIFIABLE` | біржа не дала однозначно перевірити право виводу (невідомий дозвіл, незрозуміла відповідь) | перевірити ключ у кабінеті Bybit і `python -m app.keys confirm` (крок 5) |
 | `/system/keys` → `KEY_MISSING` (`key_not_configured`, `key_incomplete`, `key_set_mismatch`) | немає пари ключів режиму в `.env` або `env_key_set` акаунта не `BYBIT_<MODE>` | крок 2 |

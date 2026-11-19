@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, Literal
@@ -273,6 +274,24 @@ def margin_mode(raw: str) -> MarginMode:
 # `unifiedMarginStatus`: 5 / 6 — UTA 2.0 (pro). Інші (класичний акаунт, UTA 1.0) мають іншу семантику маржі й
 # ордерів (`switch-isolated`, `openOnly`), тож адаптер їх не підтримує. Акаунт Bybit Testnet (2026-11-11) — 5.
 SUPPORTED_UNIFIED_STATUSES: Final = frozenset({5, 6})
+
+# Виняток лише для режиму Demo (рішення 0033): демо-акаунти Bybit повертають `3` (UTA 1.0), але за розрізняльними
+# ознаками документації v5 (`acct-mode`) поводяться як UTA 2.0 (T3.7, 2026-11-19). Цей статус на Demo приймається,
+# тільки якщо `wallet-balance?accountType=CONTRACT` відхилено як в UTA 2.0 (`is_uta2_contract_refusal`).
+DEMO_BEHAVIOUR_CHECKED_STATUS: Final = 3
+_UTA2_CONTRACT_REFUSAL_CODE: Final = "10001"
+# `retMsg` Bybit Demo і Testnet (UTA 2.0) 2026-11-19: «accountType only support UNIFIED.» Лише весь текст (крапка
+# необов'язкова): суфікс на кшталт «UNIFIED, CONTRACT» означав би протилежне.
+_UTA2_CONTRACT_REFUSAL_TEXT: Final = re.compile(r"accountType only support UNIFIED\.?")
+
+
+def is_uta2_contract_refusal(code: str, reason: str) -> bool:
+    """Відмова на `wallet-balance?accountType=CONTRACT` така, як в UTA 2.0 (інверсного рахунку немає).
+
+    `reason` — `retMsg`, нормалізований адаптером. Збіг точний (код і весь текст з урахуванням регістру): будь-яка
+    інша відповідь — не доказ UTA 2.0, і перевірка акаунта не проходить (fail-closed).
+    """
+    return code == _UTA2_CONTRACT_REFUSAL_CODE and _UTA2_CONTRACT_REFUSAL_TEXT.fullmatch(reason) is not None
 
 
 # --- Значення запиту (домен → Bybit v5) ---

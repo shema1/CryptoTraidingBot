@@ -19,7 +19,8 @@
 
 Конфігурацію акаунта (category = linear, one-way, isolated) реальний адаптер перевіряє при старті й не стартує з
 іншою (`AdapterConfigError`, ТЗ §3, §9.1, §11.1 п. 3). `category` — у конструкторі; акаунт — метод самого адаптера
-Bybit `BybitAdapter.verify_account_config(symbols)` (UTA 2.0, `ISOLATED_MARGIN`, `positionIdx = 0`), а не протоколу:
+Bybit `BybitAdapter.verify_account_config(symbols)` (UTA 2.0 — на Demo за поведінкою, рішення 0033;
+`ISOLATED_MARGIN`, `positionIdx = 0`), а не протоколу:
 у фейка конфігурації акаунта немає. Викликає його старт торгового процесу (T3.6) до звірки при старті (T4.4).
 Адаптер не вирішує, чи можна збільшувати експозицію: вхід — лише після `RiskGate` (AGENTS.md інваріант 5, T4.1).
 

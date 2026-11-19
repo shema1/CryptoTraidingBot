@@ -12,10 +12,13 @@ from typing import get_args
 import pytest
 
 from app.exchange.bybit_codes import (
+    DEMO_BEHAVIOUR_CHECKED_STATUS,
     MARGIN_MODE_REQUEST,
+    SUPPORTED_UNIFIED_STATUSES,
     Operation,
     error_for,
     exec_type,
+    is_uta2_contract_refusal,
     margin_mode,
     order_status,
     stop_order_type,
@@ -210,3 +213,36 @@ def test_unknown_margin_mode_is_malformed(raw: str) -> None:
 
 def test_margin_mode_request_values() -> None:
     assert dict(MARGIN_MODE_REQUEST) == {MarginMode.ISOLATED: "ISOLATED_MARGIN", MarginMode.CROSS: "REGULAR_MARGIN"}
+
+
+# --- Demo: UTA 2.0 за поведінкою (рішення 0033) ---
+
+
+def test_only_uta2_statuses_are_supported_and_only_demo_status_3_is_checked_by_behaviour() -> None:
+    assert frozenset({5, 6}) == SUPPORTED_UNIFIED_STATUSES
+    assert DEMO_BEHAVIOUR_CHECKED_STATUS == 3
+
+
+@pytest.mark.parametrize(
+    ("code", "reason", "expected"),
+    [
+        # Відповідь Bybit Demo і Testnet (UTA 2.0) 2026-11-19 на `wallet-balance?accountType=CONTRACT`.
+        ("10001", "accountType only support UNIFIED.", True),
+        ("10001", "accountType only support UNIFIED", True),
+        # Інша помилка параметрів — не ознака UTA 2.0.
+        ("10001", "Missing some parameters that must be filled in, symbol or settleCoin or baseCoin", False),
+        ("10001", "", False),
+        ("10001", "accountType only support unified.", False),
+        ("10001", "the accountType only support UNIFIED.", False),
+        # Суфікс міг би означати протилежне («UNIFIED, CONTRACT» — CONTRACT підтримується): лише точний текст.
+        ("10001", "accountType only support UNIFIED, CONTRACT", False),
+        ("10001", "accountType only support UNIFIED. CONTRACT", False),
+        ("10001", "accountType only support UNIFIED..", False),
+        ("10001", " accountType only support UNIFIED.", False),
+        # Той самий текст з іншим кодом — не та відповідь.
+        ("10016", "accountType only support UNIFIED.", False),
+        ("10005", "accountType only support UNIFIED.", False),
+    ],
+)
+def test_uta2_contract_refusal_is_recognised_exactly(code: str, reason: str, expected: bool) -> None:
+    assert is_uta2_contract_refusal(code, reason) is expected
