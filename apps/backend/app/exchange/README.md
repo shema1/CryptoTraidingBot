@@ -6,7 +6,8 @@
 (live / demo / testnet — один код), `FakeExchangeAdapter` з ін'єкцією збоїв для тестів, централізований rate limiter.
 Прямі виклики CCXT поза цим пакетом заборонені (AGENTS.md інваріант 4).
 
-> Заплановано: T3.7 — contract-набір на Demo і решта `TODO(verify-bybit)`.
+> Припущення про Bybit перевірено в T3.7 (2026-11-19): результати й відтворення — `docs/bybit-assumptions.md`.
+> Demo: акаунт UTA 1.0 → `verify_account_config` відхиляє; власник оновлює акаунт до UTA 2.0.
 > Зараз є контракт, доменні типи, винятки, `FakeExchangeAdapter` (T1.1), rate limiter (T1.2),
 > публічні REST-методи Bybit і `fetch_time` (`bybit.py`, T1.3), моделі БД (T0.4), кеш `instruments`
 > і округлення (T1.7), приватний REST Bybit — читання, запис і перевірка акаунта (`bybit_private.py`,
@@ -17,7 +18,8 @@
 > рішення для захисту відкрите (`docs/ai/tasks/T1.6.md`; повтор із виправленим часом — T3.3/T4).
 > T3.3 (з T1.6): біржа може прийняти запит до `recv_window` + ~1 с після відправки, тож «не знайдено» за
 > `clientOrderId` раніше за `submit + recv_window_ms + CLOCK_DRIFT_LIMIT_MS` не доводить, що ордера не буде.
-> TODO(verify-bybit): де саме Bybit перевіряє `recvWindow` — на шлюзі при отриманні чи в matching engine.
+> T3.7 (Testnet): запит поза `recvWindow` (±30 с) відхиляє шлюз із `10002`, ордер не створюється; код усе одно
+> лишається невизначеністю (`SUBMISSION_UNKNOWN`), бо один експеримент не доводить «завжди».
 
 ## Розділи ТЗ
 
@@ -142,11 +144,12 @@ ExchangeError
   `priority: RequestPriority`. `subscribe_private_stream` — не REST. Новий вхід рекомендовано як `DATA`
   (може почекати); закриття і SL — `PROTECTION`; звірка і розв'язання `SUBMISSION_UNKNOWN` — `RECONCILE`.
 
-**TODO(verify-bybit)** (T3.2/T3.7, і kline — лишається з T1.3): вікно унікальності `orderLinkId`; reduceOnly-ордер більший
-за позицію; чи діє `minNotional` на reduceOnly; яку `qty` мають TP/SL позиції в режимі `Full` і чи видно їх у списку
-відкритих ордерів; Demo зберігає ордери 7 днів; код «not modified» для
-`trading-stop`; чи вистачає запасу остаточності kline на mainnet; чи MARKET уже `Filled` одразу після відповіді на Demo
-(на Testnet — так, 2026-11-11).
+**Перевірено в T3.7** (Testnet/Demo 2026-11-19, `docs/bybit-assumptions.md`): повторний `orderLinkId` — `110072` і
+після скасування, і після виконання; reduceOnly більший за позицію — біржа урізає `qty` ордера до позиції (`Filled`);
+reduceOnly без позиції — `110017`, ордер не створено; `minNotional` на reduceOnly не діє; TP/SL позиції `Full` —
+окремі умовні ордери з `qty` = позиція, видні в `fetch_open_orders` без фільтра, після закриття — `Deactivated`;
+Demo зберігає ордери 7 днів (документація); `trading-stop` з тим самим SL — `retCode 0`; MARKET на Demo `Filled`
+одразу після відповіді. Наслідки для розв'язання й фейку — T3.10.
 
 ## Публічний Bybit (`bybit.py`, T1.3)
 
@@ -219,7 +222,8 @@ ExchangeError
 **Запас остаточності kline** — `KLINE_FINALITY_MARGIN_MS` = 500 мс, рішення власника (T1.3, 2026-10-29). Він повністю
 додається до затримки сигналу, тож має вкладатися в бюджет ТЗ §5.5 (ціль < 1 с від відкриття свічки входу, межа
 `max_signal_age_ms` = 5 с). Замір на Testnet того ж дня (5 меж M1): свічка вже остаточна через 0,22–0,69 с після межі
-за часом біржі. **TODO(verify-bybit):** чи вистачає запасу на mainnet (Testnet малоліквідний). Перевірка на Testnet —
+за часом біржі. Mainnet (T3.7, 2026-11-19): 40 свічок M1 чотирьох символів, віддані одразу після запасу, не змінились
+ні через 5, ні через 60 с — запасу вистачає (`docs/bybit-assumptions.md`, розділ 12). Перевірка на Testnet —
 `test_kline_returned_right_after_the_finality_margin_does_not_change_later` (`-m testnet`, `slow`, до ~85 с).
 
 ## Приватний Bybit (`bybit_private.py`, `bybit_codes.py`, T3.2)
@@ -303,14 +307,15 @@ fill; `Funding` — пропуск (funding — з журналу транзак
 (5/s) додано консервативно: ліміту `/v5/account/info` у таблиці Bybit не знайдено. Так само `TRANSACTION_LOG`
 (10/s; CCXT 4.5.91 рахує 30/s).
 
-**TODO(verify-bybit)** → T3.7: формула доступної маржі; чи бачить `order/realtime` умовні ордери без `orderFilter`;
-скільки закритий ордер видно в realtime; `endTime` у `execution/list` включний і `settleCoin` без символу;
-`feeCurrency` linear (порожнє → `USDT`); ліміт `ACCOUNT_INFO`; чи `110072` діє й для вже закритого ордера (для
-активного — так, Testnet); `10002` — чи міг запит дійти; код «not modified» для `trading-stop` (`34040` у v5 не
-задокументовано) і чи `trading-stop` з тими самими цінами змінює тип тригера; коди «вже встановлено» для
-`set-margin-mode`. Журнал транзакцій: унікальність ключа `type:id:tradeId`, `endTime` включний, затримка журналу;
-`LIQUIDATION`/`ADL` мають ті самі поля, що `TRADE`; чи входять бонуси в `equity` гаманця і в `change`; ліміт
-`TRANSACTION_LOG`.
+**Перевірено в T3.7** (2026-11-19, `docs/bybit-assumptions.md`): формула доступної маржі збігається з полями
+`wallet-balance`; `order/realtime` без `orderFilter` бачить умовні ордери; `endTime` у `execution/list` включний;
+`feeCurrency` linear — `USDT`; ліміти `ACCOUNT_INFO` 50/s і `TRANSACTION_LOG` 25/s (документація; групи лімітера
+нижчі); `110072` — і для закритого ордера; `10002` — шлюз, ордер не створено (код лишається невизначеністю);
+`trading-stop` з тим самим SL — `retCode 0`, поле тригера без значення біржа скидає на `LastPrice` (адаптер передає
+його завжди); `set-margin-mode` тим самим режимом — `retCode 0`. Журнал: затримка Testnet < 1 с, Demo до ~10 с;
+`cashBalance` = `walletBalance`, коли журнал наздогнав; `execution/list` на Demo — 5–9 с.
+**TODO(verify-bybit)**: поля `LIQUIDATION`/`ADL` — T7.1; бонуси в `equity` і `change` — T7.2; скільки закритий
+ордер видно в realtime — T7.2.
 
 **Перевірено на Bybit Testnet** (2026-11-11, `test_bybit_testnet_contract.py`, два прогони — 14 пройдено, приватний
 потік — очікувана відмова до T3.5): підпис і автентифікація; акаунт UTA 2.0 (`unifiedMarginStatus` 5), перемикання
@@ -352,7 +357,8 @@ fill; `Funding` — пропуск (funding — з журналу транзак
 `-k private_stream`, 3 пройдено; кадри — лише набори ключів): поля відповідей auth/subscribe (`success`, `ret_msg`,
 `conn_id`, `req_id`), кадр теми (`id`, `topic`, `creationTime` ціле, `data`), `category = "linear"` у рядках
 order/execution/position (у wallet — немає), `entryPrice` і `updatedTime` у позиції; після набору — 0 ордерів і 0
-позицій. TODO(verify-bybit): pong приватного каналу й формат Demo — T3.7.
+позицій. T3.7 (2026-11-19): pong — `{"op": "pong", "req_id", "args", "conn_id"}` без `success`; формат Demo той
+самий; кадр `wallet` несе лише змінені монети; `execution` приходить разом з `order` (order — ордер + TP + SL).
 
 ## Публічний потік ліквідацій (`liquidations.py`, T1.10)
 
@@ -543,7 +549,7 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
 - **Перевірено на Testnet і Demo** (2026-11-19, `tests/exchange/test_key_check_network.py`): `query-api` доступний
   в обох режимах; відповідь містить і порожні категорії (Demo — менший перелік); ключі ботів мають
   `ContractTrade: Order, Position` і `Derivatives: DerivativesTrade` → `OK`. TODO(verify-bybit): обов'язкова для
-  linear пара дозволів — T3.7.
+  linear пара дозволів — T3.9.
 
 ## Таблиці БД
 
@@ -602,7 +608,9 @@ ping і «тиша», fail-closed, секрети, склейка з адапт�
 `account_trading_block` за кожним результатом, відповідь API без відбитка), `test_keys_cli.py` (integration: `python -m app.keys confirm`
 — передумови, зміна часу/результату/дозволів під час відповіді, запис іншого `actor`), `test_keys_cli_unit.py`
 (без БД: TTY, текст запиту без ключа й керівних символів, аргументи, `run`/`main`, коди виходу), `test_key_check_network.py` (`-m testnet`, `-m demo`:
-дозволи реального ключа, без ордерів; немає ключа — тест падає з інструкцією). Contract-набір на Demo — T3.7.
+дозволи реального ключа, без ордерів; немає ключа — тест падає з інструкцією). Contract-набір на Demo —
+`test_bybit_demo_contract.py` (`-m demo`, T3.7; до оновлення акаунта Demo до UTA 2.0 падає у фікстурі на
+`verify_account_config`). Експерименти T3.7 над біржею — `apps/backend/experiments/` (`docs/bybit-assumptions.md`).
 
 ## Стан реалізації
 

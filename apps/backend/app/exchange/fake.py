@@ -15,12 +15,14 @@
   `InsufficientMargin`;
 - повторний `clientOrderId` (прийнятого раніше ордера) → `DuplicateClientOrderId`;
 - reduceOnly без позиції потрібного боку → `OrderRejected`; reduceOnly більший за позицію виконується лише на
-  розмір позиції, залишок скасовується (TODO(verify-bybit), T3.7);
+  розмір позиції, залишок скасовується. **Bybit інакше** (Testnet 2026-11-19, T3.7): урізає саму `qty` ордера до
+  позиції і дає `FILLED`; узгодження фейку — T3.10;
 - нативні SL/TP вхідного ордера ставляться на позицію (режим `Full`); `set_price()` перевіряє тригери (SL — за ціною
   `sl_trigger_by`, TP — `tp_trigger_by`; INDEX трактується як mark) і закриває позицію біржовим ордером
   (`client_order_id=None`, `StopOrderType.STOP_LOSS`/`TAKE_PROFIT`) за last-ціною; якщо спрацювали обидва — SL;
-- TP/SL позиції зберігаються як поля позиції й **не** показуються окремими ордерами в `fetch_open_orders`
-  (TODO(verify-bybit): чи показує їх Bybit умовними ордерами, T3.7);
+- TP/SL позиції зберігаються як поля позиції й **не** показуються окремими ордерами в `fetch_open_orders`.
+  **Bybit їх показує** умовними ордерами (`client_order_id=None`, `stop_order_type`, `qty` = позиція,
+  `UNTRIGGERED`; після закриття позиції — `Deactivated`; Testnet 2026-11-19, T3.7); узгодження фейку — T3.10;
 - `liq_price` позицій — `None` (біржа не розраховується);
 - журнал транзакцій (`fetch_transactions`): кожен fill дає `TRADE` (комісія і реалізований PnL), тестові дії
   `transfer()` (переказ на рахунок / з рахунку) і `settle_funding()` змінюють гаманець і пишуть `TRANSFER` / `FUNDING`;

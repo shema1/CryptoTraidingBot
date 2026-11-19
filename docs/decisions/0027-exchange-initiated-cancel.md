@@ -63,5 +63,8 @@
 - ТЗ §7.1 — три рядки таблиці й абзац про джерело події.
 - Код і тести: `app/trading/order_state.py`, `tests/trading/test_order_state.py` (таблиця ТЗ записана в тесті
   літералом), `tests/trading/test_order_state_db.py`.
-- TODO(verify-bybit), T3.7: точні назви й умови статусів Bybit для самоскасування (`PartiallyFilledCanceled`,
-  `Deactivated`) перевіряються на Testnet. Мапінг адаптера в `ExchangeOrderStatus` — T3.2.
+- T3.7 (Testnet 2026-11-19, `docs/bybit-assumptions.md`): IOC без виконання — `Cancelled`
+  (`EC_NoImmediateQtyToFill`); PostOnly, що забрав би ліквідність, — `Cancelled` (`EC_PostOnlyWillTakeLiquidity`);
+  TP/SL позиції після її закриття — `Deactivated` (`CancelByTpSlTsClear`); reduceOnly без позиції — відмова `110017`
+  при створенні, а більший за позицію — урізання `qty`, а не самоскасування. `PartiallyFilledCanceled` не
+  відтворився (тонкий стакан) — TODO(verify-bybit), T7.1. Мапінг адаптера в `ExchangeOrderStatus` — T3.2.

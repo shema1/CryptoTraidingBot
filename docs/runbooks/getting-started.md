@@ -89,6 +89,9 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 | `BYBIT_LIVE_API_KEY`, `BYBIT_LIVE_API_SECRET` | Live — лише етап 8 | основний акаунт Bybit, бажано окремий субакаунт |
 
 Для кожного ключа: лише читання й торгівля контрактами, **без** виведення (Withdraw); IP whitelist — якщо IP статичний.
+Акаунт кожного режиму має бути **Unified Trading Account 2.0** (`unifiedMarginStatus` 5 або 6): з UTA 1.0 і
+класичним акаунтом адаптер не працює (`verify_account_config`). Демо-акаунт Bybit станом на 2026-11-19 був UTA 1.0 —
+оновіть акаунт до UTA 2.0 в інтерфейсі Bybit (налаштування акаунта → Unified Trading Account), T3.7.
 При старті торговий процес запитує в Bybit дозволи кожного ключа (`GET /v5/user/query-api`) і пише результат в
 `exchange_accounts`. Боти режиму **не стартують**, якщо ключа немає, у нього є право виводу, він лише на читання,
 біржа його не прийняла, перевірка не вдалася або відповідь біржі не дозволяє вирішити (`UNVERIFIABLE`). Останнє
@@ -318,6 +321,17 @@ cd apps/backend && uv run pytest -q -m "testnet or demo" tests/exchange/test_key
 ```
 
 Тест очікує результат `OK`: немає Withdraw, лише відомі безпечні дозволи, є право торгівлі контрактами.
+
+Contract-набір на Demo (той самий, що на Testnet; відкриває й закриває мінімальну позицію BTC на віртуальних коштах
+Demo; потрібен акаунт Demo UTA 2.0):
+
+```bash
+cd apps/backend && uv run pytest -q -m demo tests/exchange/test_bybit_demo_contract.py
+```
+
+Мережеві тести (`testnet`, `demo`) запускаються лише тоді, коли маркер явно названо в `-m`: звичайні
+`uv run pytest -q -n auto` і `-m "not slow"` у Bybit не ходять. Експерименти T3.7 з перевірки припущень про Bybit —
+`apps/backend/experiments/` (`docs/bybit-assumptions.md`).
 ## 5В. Запуск тестів
 
 З `apps/backend`, БД запущена (`docker compose up -d timescaledb`). Для тестів нічого додатково заповнювати не треба: окремі БД для кожного паралельного воркера (`<POSTGRES_DB>_test_gw0`, …) створюються й видаляються самі, роль `POSTGRES_USER` має це право.
@@ -373,6 +387,7 @@ cd apps/web && npm run dev    # http://127.0.0.1:5173
 | testnet-набір → `bybit retCode 10002` | годинник комп'ютера розходиться з біржею | увімкнути синхронізацію часу ОС |
 | testnet-набір → `InsufficientMargin` / `110007` | мало тестових USDT | поповнити тестовий баланс, крок 5Б |
 | testnet-набір → `передумова: позиції за символом немає` | на Testnet уже відкрита позиція BTCUSDT | закрити її вручну на testnet.bybit.com |
+| demo-набір → `AdapterConfigError: акаунт Bybit має бути Unified Trading Account 2.0 (unifiedMarginStatus 3)` | демо-акаунт — UTA 1.0 | оновити акаунт до UTA 2.0 в інтерфейсі Bybit |
 | лог `key_withdraw_enabled` (CRITICAL), `/system/keys` → `WITHDRAW_ENABLED` | у ключа режиму увімкнено виведення | видалити ключ у Bybit, створити новий без Withdraw, оновити `.env`, перезапустити |
 | лог `key_unverifiable` (CRITICAL), `/system/keys` → `UNVERIFIABLE` | біржа не дала однозначно перевірити право виводу (невідомий дозвіл, незрозуміла відповідь) | перевірити ключ у кабінеті Bybit і `python -m app.keys confirm` (крок 5) |
 | `/system/keys` → `KEY_MISSING` (`key_not_configured`, `key_incomplete`, `key_set_mismatch`) | немає пари ключів режиму в `.env` або `env_key_set` акаунта не `BYBIT_<MODE>` | крок 2 |

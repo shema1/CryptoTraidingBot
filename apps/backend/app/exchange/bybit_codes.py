@@ -1,7 +1,7 @@
 """Словник приватного API Bybit v5: шляхи, маршрути CCXT, мапінг кодів відповіді й статусів (ТЗ §3, §7; T3.2).
 
-Факти — з офіційної документації v5 (context7, 2026-11-10) і коду CCXT 4.5.91; непідтверджене позначено
-`TODO(verify-bybit)` і перевіряється на Testnet (T3.7).
+Факти — з офіційної документації v5 (context7, 2026-11-10) і коду CCXT 4.5.91; перевірені на Testnet/Demo
+2026-11-19 (T3.7) — `docs/bybit-assumptions.md`.
 
 **Коди — allowlist** (`app/exchange/errors.py`): `RequestRejected` і підкласи — лише для кодів, що за документацією
 означають «запит не виконано» для цієї операції. Будь-який інший код, зокрема «внутрішня помилка», —
@@ -103,7 +103,7 @@ _REJECTIONS: Final[Mapping[Operation, Mapping[str, type[RequestRejected]]]] = Ma
                 "10027": OrderRejected,  # торгівлю заборонено
                 "10029": OrderRejected,  # символ не в білому списку ключа
                 "110003": OrderRejected,  # ціна поза дозволеним діапазоном
-                "110017": OrderRejected,  # кількість округлюється до нуля (v5; у CCXT 4.5.91 — правило reduce-only)
+                "110017": OrderRejected,  # reduceOnly без позиції; ордер не створено (Testnet 2026-11-19, T3.7)
                 "110020": OrderRejected,  # понад 500 активних ордерів
                 "110094": OrderRejected,  # номінал нижче мінімуму
                 "110004": InsufficientMargin,  # брак балансу гаманця
@@ -150,7 +150,8 @@ def error_for(op: Operation, code: str, message: str, *, client_order_id: str | 
         return RateLimited(f"bybit {code}")
     if code in _SERVER:
         return ExchangeUnavailable(f"bybit {code}: {message}")
-    # Зокрема 10002 (recvWindow): де саме Bybit його перевіряє, не підтверджено — запит міг дійти (T3.7).
+    # Зокрема 10002 (recvWindow): на Testnet 2026-11-19 шлюз відхиляв запит до matching engine (ордер не створено,
+    # T3.7), але один експеримент не доводить «завжди» — лишається невизначеністю (рішення 0028 п. 11).
     return ExchangeOutcomeUnknown(f"bybit retCode {code}: {message}")
 
 
@@ -218,8 +219,9 @@ def exec_type(raw: str) -> ExecType | None:
 # `/v5/account/transaction-log` `type` (UTA, enum `type(uta-translog)` документації v5, context7 2026-11-17) → вид
 # запису. Лише явно перелічені типи: невідомий — `MalformedResponse` для всієї відповіді (рух гаманця не губиться
 # мовчки, T0.4). `LIQUIDATION` і `ADL` — виконання позиції: ті самі поля `fee` / `cashFlow`, що й `TRADE`
-# (TODO(verify-bybit), T3.7). Бонуси й airdrop — зовнішні для торгівлі потоки: чи входять вони в `equity` гаманця і
-# в `change` — TODO(verify-bybit), T3.7. `DELIVERY`, `INTEREST`, `BORROW`, конвертації тощо в акаунті бота (лише
+# (TODO(verify-bybit), T7.1: ліквідація мінімальної позиції на Testnet). Бонуси й airdrop — зовнішні для торгівлі
+# потоки: чи входять вони в `equity` гаманця і в `change` — TODO(verify-bybit), T7.2 (на Testnet бонусів немає).
+# `DELIVERY`, `INTEREST`, `BORROW`, конвертації тощо в акаунті бота (лише
 # USDT-перпетуали, ТЗ §0) бути не мають — вони не в переліку.
 _TRANSACTION_KIND: Final[Mapping[str, TransactionKind]] = MappingProxyType(
     {

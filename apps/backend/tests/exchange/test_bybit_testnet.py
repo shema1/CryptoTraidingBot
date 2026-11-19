@@ -108,10 +108,11 @@ async def test_public_market_data_on_testnet(testnet_adapter: BybitAdapter) -> N
 async def test_kline_returned_right_after_the_finality_margin_does_not_change_later(
     testnet_adapter: BybitAdapter,
 ) -> None:
-    """TODO(verify-bybit) остаточності kline: свічка, віддана одразу після запасу, пізніше не змінюється.
+    """Остаточність kline: свічка, віддана одразу після запасу, пізніше не змінюється.
 
     Запас — `KLINE_FINALITY_MARGIN_MS`. Реальне очікування тут неминуче: перевіряється поведінка біржі на межі
-    хвилини (до ~85 с). Testnet малоліквідний, тож це перевірка механіки; для mainnet питання лишається відкритим.
+    хвилини (до ~85 с). Testnet малоліквідний, тож це перевірка механіки; mainnet перевірено в T3.7
+    (`experiments/kline_finality_mainnet.py`, `docs/bybit-assumptions.md`).
     """
     adapter = testnet_adapter
     step = Timeframe.M1.duration_ms

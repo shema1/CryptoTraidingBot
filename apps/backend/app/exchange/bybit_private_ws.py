@@ -11,10 +11,11 @@
 - рядки мають ті самі поля, що REST (`order/realtime`, `execution/list`, `wallet-balance`), крім позиції: середня
   ціна — `entryPrice` (у REST — `avgPrice`; запасний варіант лишено), `updatedTime` на Testnet є (без нього — час
   кадру). Режиму маржі в рядку позиції немає: його дає адаптер (`/v5/account/info` перед підпискою);
-- ping — `{"op": "ping"}`, відповідь `{"op": "pong", …}`; Bybit рекомендує ping кожні 20 с. TODO(verify-bybit): pong
-  приватного каналу і той самий формат на Demo — T3.7.
-- кадр wallet розбирається як REST `wallet-balance` (без USDT — нульовий баланс). TODO(verify-bybit): чи несе кадр
-  усі монети, а не лише змінені (T3.7); до того значення `BalanceUpdate` — лише сигнал «перечитати баланс».
+- ping — `{"op": "ping"}`, відповідь `{"op": "pong", "req_id", "args", "conn_id"}` без `success` (Testnet і Demo
+  2026-11-19, T3.7); Bybit рекомендує ping кожні 20 с. Формат кадрів `stream-demo` той самий, що на Testnet.
+- кадр wallet розбирається як REST `wallet-balance` (без USDT — нульовий баланс). Кадр несе **лише змінені монети**
+  (Demo 2026-11-19: REST — BTC, ETH, USDC, USDT; кадр — лише USDT, T3.7), тож значення `BalanceUpdate` — лише сигнал
+  «перечитати баланс» і як баланс не використовується.
 
 **Потік ненадійний за контрактом** (`ExchangeAdapter.subscribe_private_stream`): події дублюються, губляться й
 приходять не по порядку; споживач дедуплікує й звіряє стан через REST. Тому модуль нічого не «лагодить»:

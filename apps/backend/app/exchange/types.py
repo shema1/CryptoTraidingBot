@@ -99,7 +99,8 @@ class ExchangeOrderStatus(StrEnum):
     - `CANCELED` у деривативах може мати `filled_qty > 0` (частковий fill, далі скасування залишку, ТЗ §7.1).
     - `TRIGGERED` — миттєвий перехід умовного ордера з `UNTRIGGERED` у звичайний. Bybit відносить його до закритих
       статусів, але за документацією це перехід до `New` — ордер ще може виконатися, тож тут він **не** термінальний
-      (fail-safe). TODO(verify-bybit): чи той самий `orderId` переходить у `New` і як це видно в WS/REST (T3.7).
+      (fail-safe). На Testnet (T3.7) SL перейшов `Untriggered` → `Filled` без видимого `Triggered` в опитуванні раз на
+      секунду; TODO(verify-bybit): чи той самий `orderId` переходить у `New` і як це видно у WS — T7.1.
     - `UNKNOWN` — статус, якого адаптер не знає (синоніми на кшталт Bybit `Created` адаптер мапить явно, T3.2).
       Не термінальний: ордер ще може виконатися. Один такий ордер не робить увесь список нерозбірним
       (`MalformedResponse` засліпив би звірку); машина станів не робить за ним переходів, звірка — CRITICAL.
@@ -276,8 +277,8 @@ class Order(_Model):
 
     `client_order_id` — будь-який рядок або `None` (ордер створила біржа: спрацювання TP/SL, ліквідація; або ручний
     без id); чий це ордер — `client_order_id_origin()`. `qty = 0` допустимий лише для умовних ордерів
-    (`stop_order_type`): TP/SL позиції в режимі `Full` закривають усю позицію — TODO(verify-bybit): яку `qty`
-    повертає Bybit для таких ордерів (T3.7). `time_in_force=None` — TIF, якого немає в домені (напр. PostOnly
+    (`stop_order_type`): TP/SL позиції в режимі `Full` закривають усю позицію; Bybit повертає для них `qty` =
+    розмір позиції (Testnet 2026-11-19, T3.7). `time_in_force=None` — TIF, якого немає в домені (напр. PostOnly
     ручного ордера). Інваріанти заповнення для статусів `NEW`/`UNTRIGGERED`/`PARTIALLY_FILLED`/`FILLED` — нижче;
     для `UNKNOWN` перевіряється лише `filled_qty ≤ qty` і узгодженість `avg_fill_price`.
     """

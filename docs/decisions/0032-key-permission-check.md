@@ -71,7 +71,7 @@
   перевірено на Testnet.
 - Testnet і Demo (2026-11-19, `tests/exchange/test_key_check_network.py`): `GET /v5/user/query-api` доступний в обох
   режимах і повертає категорії дозволів, зокрема порожні (на Demo — менший перелік), поле `readOnly` і `note`. Ключі
-  ботів обох режимів класифікуються як `OK`. Яка пара дозволів обов'язкова для linear — `TODO(verify-bybit)`, T3.7.
+  ботів обох режимів класифікуються як `OK`. Яка пара дозволів обов'язкова для linear — `TODO(verify-bybit)`, T3.9 (власник 2026-11-19: окремою задачею).
 - Якщо Bybit колись перестане віддавати `query-api` або віддасть незрозумілу відповідь, боти режиму стоятимуть
   (`UNVERIFIABLE_NOT_CONFIRMED`), доки людина не підтвердить ключ. Це навмисна поведінка fail-closed.
 - `GET /system/keys` чекає БД не довше `KEYS_DB_TIMEOUT_MS` = 5000 мс, інакше 503 `DATABASE_UNAVAILABLE`.

@@ -43,7 +43,8 @@ from app.risk.limits import RiskLimits, check_entry_limits, check_min_equity
 from app.risk.numbers import FrozenModel, div_down, div_up, fixed_context, require_decimal
 from app.risk.reasons import RiskReason
 
-# TODO(verify-bybit) T3.7: крок set_leverage для linear USDT. 0.01 — крок у бік меншого плеча.
+# Крок set_leverage для linear USDT — 0.01 (Testnet 2026-11-19, T3.7: `1.23` приймається, третій знак біржа
+# відкидає); округлення — у бік меншого плеча.
 LEVERAGE_STEP = Decimal("0.01")
 _ONE = Decimal(1)
 

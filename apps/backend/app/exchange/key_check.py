@@ -64,8 +64,8 @@ SAFE_PERMISSIONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
 WITHDRAW_PERMISSION: Final = "Withdraw"
 # Дозволи, з якими ключ торгує USDT-perpetual. Testnet і Demo UTA (2026-11-19, `test_key_check_network.py`):
 # ключі ботів мають обидва (`ContractTrade: Order, Position` і `Derivatives: DerivativesTrade`); відповідь містить і
-# порожні категорії (Demo — менший перелік, ніж Testnet). TODO(verify-bybit): яка з двох обов'язкова для linear — T3.7
-# (ключ лише з однією); поки відсутність обох — лише попередження.
+# порожні категорії (Demo — менший перелік, ніж Testnet). TODO(verify-bybit): яка з двох обов'язкова для linear — T3.9
+# (ключ лише з однією; створює людина); поки відсутність обох — лише попередження.
 TRADE_PERMISSIONS: Final[frozenset[tuple[str, str]]] = frozenset(
     {("ContractTrade", "Order"), ("Derivatives", "DerivativesTrade")}
 )

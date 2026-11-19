@@ -93,7 +93,7 @@ class ExchangeAdapter(Protocol):
         пропуск на біржі — пропуск у результаті (ТЗ §4.2). `limit` — не більше стількох найраніших свічок діапазону;
         `None` — усі (адаптер пагінує сам). Реалізація може тримати запас остаточності після закриття (Bybit —
         `KLINE_FINALITY_MARGIN_MS`, 500 мс; фейк — без запасу): свічка в межах запасу ще не повертається, і це не
-        пропуск. TODO(verify-bybit): чи вистачає запасу на mainnet (T1.3).
+        пропуск. Запасу вистачає й на mainnet (T3.7, `docs/bybit-assumptions.md`).
         Пріоритет фіксований: `DATA`.
         """
         ...
@@ -116,8 +116,10 @@ class ExchangeAdapter(Protocol):
         перелічені коди відмов; невідомий код — `ExchangeOutcomeUnknown`. Адаптер **не** повторює `place_order`.
         Нативні SL/TP запиту ставляться на позицію в режимі `Full` (ТЗ §9.1); позиція — one-way (`positionIdx=0`).
 
-        TODO(verify-bybit): чи відхиляє Bybit повторний `orderLinkId` назавжди чи лише серед активних (ТЗ §19, T3.7);
-        як біржа обробляє reduceOnly-ордер, більший за позицію; чи діє `minNotional` на reduceOnly-ордери.
+        Bybit (Testnet 2026-11-19, T3.7, `docs/bybit-assumptions.md`): повторний `orderLinkId` — `110072` і для
+        активного, і для скасованого, і для виконаного ордера; reduceOnly більший за позицію — біржа урізає `qty`
+        ордера до позиції (статус `Filled`); reduceOnly без позиції — `110017`, ордер не створено; `minNotional` на
+        reduceOnly не діє.
 
         `priority`: закриття й аварійний вихід — `PROTECTION`; новий вхід — `DATA` (може зачекати за захистом і
         звіркою). Адаптер цей виклик не повторює після ліміту (`NON_RETRYABLE_METHODS`).
@@ -147,7 +149,7 @@ class ExchangeAdapter(Protocol):
 
         `None` — лише коли біржа підтвердила, що такого ордера немає (з урахуванням історії ордерів, а не лише
         активних). Помилка мережі/біржі — виняток, ніколи не `None` (на цьому тримається розв'язання
-        `SUBMISSION_UNKNOWN`, ТЗ §7.2). TODO(verify-bybit): Demo зберігає ордери 7 днів (ТЗ §13).
+        `SUBMISSION_UNKNOWN`, ТЗ §7.2). Demo зберігає ордери 7 днів (документація v5 «Demo Trading Service»).
         `priority`: розв'язання невідомого й звірка — `RECONCILE`; читання заради рішення про закриття — `PROTECTION`.
         """
         ...
@@ -178,8 +180,8 @@ class ExchangeAdapter(Protocol):
         `stop_loss`, ТЗ §9.2), а не з результату чи типу винятку цього виклику: `RequestRejected` — цей запит не
         застосовано (попередній SL міг лишитися), `ExchangeOutcomeUnknown` — невідомо. Рух SL лише в бік зменшення
         ризику перевіряє Position Protection Manager, а не адаптер.
-        Bybit: ідемпотентність — читанням позиції перед записом (код «not modified» для `trading-stop` у документації
-        v5 немає, TODO(verify-bybit) — T3.7); немає позиції чи інша сторона — `RequestRejected` без запису.
+        Bybit: ідемпотентність — читанням позиції перед записом (`trading-stop` з тим самим SL на Testnet повертає
+        `retCode 0`, T3.7); немає позиції чи інша сторона — `RequestRejected` без запису.
         Пріоритет фіксований: `PROTECTION` — зняти його аргументом неможливо.
         """
         ...

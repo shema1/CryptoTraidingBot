@@ -602,8 +602,8 @@ def _exit_retry(row: Order, positions: list[Position]) -> NewOrder | None:
 
 
 def _matches_intent(found: ExchangeOrder, row: Order) -> bool:
-    # TODO(verify-bybit), T3.7: чи урізає Bybit кількість reduceOnly до розміру позиції — тоді виконаний вихід
-    # ескалюватиметься як `intent_mismatch` (безпечно, але потребує людини).
+    # Bybit урізає `qty` reduceOnly-ордера до розміру позиції (Testnet 2026-11-19, T3.7): такий вихід зараз
+    # ескалюється як `intent_mismatch` (безпечно, але потребує людини). Чи приймати `found.qty ≤ row.qty` — T3.10.
     return (
         found.client_order_id == row.client_order_id
         and (row.exchange_order_id is None or found.exchange_order_id == row.exchange_order_id)

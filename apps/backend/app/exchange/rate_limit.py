@@ -135,10 +135,11 @@ class EndpointGroup(StrEnum):
     SET_LEVERAGE = "SET_LEVERAGE"  # POST /v5/position/set-leverage — 10/s
     WALLET_BALANCE = "WALLET_BALANCE"  # GET /v5/account/wallet-balance — 50/s
     SET_MARGIN_MODE = "SET_MARGIN_MODE"  # POST /v5/account/set-margin-mode — 5/s
-    ACCOUNT_INFO = "ACCOUNT_INFO"  # GET /v5/account/info — TODO(verify-bybit): ліміт; консервативно 5/s
-    # GET /v5/account/transaction-log — TODO(verify-bybit): ліміт (CCXT 4.5.91 рахує 30/s); консервативно 10/s
+    ACCOUNT_INFO = "ACCOUNT_INFO"  # GET /v5/account/info — Bybit 50/s (документація v5, T3.7); консервативно 5/s
+    # GET /v5/account/transaction-log — Bybit 25/s (документація v5, T3.7); консервативно 10/s
     TRANSACTION_LOG = "TRANSACTION_LOG"
-    API_KEY_INFO = "API_KEY_INFO"  # GET /v5/user/query-api — TODO(verify-bybit): ліміт; консервативно 5/s
+    # GET /v5/user/query-api — у таблиці лімітів Bybit немає (T3.7); консервативно 5/s
+    API_KEY_INFO = "API_KEY_INFO"
 
 
 class RateLimiterError(RuntimeError):

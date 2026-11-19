@@ -23,7 +23,8 @@ demo ринкові дані ті самі, що на mainnet). Приватни
   біржа віддає й неторговані), курсор `nextPageCursor`;
 - `GET /v5/market/funding/history`: `startTime`/`endTime` включні, список від новіших до старіших, сторінка ≤ 200.
 Свічка віддається з запасом остаточності `KLINE_FINALITY_MARGIN_MS` після закриття за часом біржі.
-TODO(verify-bybit): чи вистачає цього запасу на mainnet (Testnet: остаточна вже через 0,22–0,69 с).
+Testnet: остаточна вже через 0,22–0,69 с. Mainnet 2026-11-19 (T3.7): 40 свічок M1 (BTC, ETH, SOL, DOGE), віддані
+через 0,55–1,5 с після межі, не змінились ні через 5, ні через 60 с.
 
 Дані деривативів (T1.9, документація v5 і Testnet 2026-10-30, глибина — `docs/data/derivatives-history.md`):
 - `GET /v5/market/open-interest`: `intervalTime` (`1h`, не `60`), сторінка ≤ 200, курсор, список від новіших;
@@ -160,7 +161,8 @@ RATIO_PAGE: Final = 500
 _CURSOR_PAGE_CAP: Final = 8
 # Запас остаточності kline: свічка віддається, лише коли `close_time_ms + запас ≤ time` відповіді біржі.
 # Рішення власника (T1.3, 2026-10-29): 500 мс укладаються в бюджет ТЗ §5.5 (ціль < 1 с, `max_signal_age_ms` 5 с).
-# Testnet того ж дня: свічка вже остаточна через 0,22–0,69 с після межі. Mainnet — TODO(verify-bybit).
+# Testnet того ж дня: свічка вже остаточна через 0,22–0,69 с після межі. Mainnet 2026-11-19 (T3.7): 40 свічок M1,
+# віддані одразу після запасу, пізніше не змінились (`docs/bybit-assumptions.md`, розділ 12).
 KLINE_FINALITY_MARGIN_MS: Final = 500
 # Захист від курсора, що ніколи не закінчується. 50 × 1000 інструментів — з запасом проти ~1 тис. linear.
 _INSTRUMENT_PAGE_CAP: Final = 50
@@ -470,7 +472,7 @@ class BybitAdapter:
         остаточності: `close_time_ms + KLINE_FINALITY_MARGIN_MS ≤ time`. Свічка в межах запасу ще не віддається —
         це не пропуск. `end_ms=None` — до `fetch_time()` (виключно). Пропуски біржі не заповнюються.
         `limit` — не більше стількох найраніших свічок. Пріоритет `DATA`.
-        TODO(verify-bybit): чи вистачає запасу на mainnet.
+        Запасу вистачає й на mainnet (T3.7, `docs/bybit-assumptions.md`, розділ 12).
         """
         exchange_id = _canonical_symbol(symbol)
         if type(timeframe) is not Timeframe:
@@ -982,7 +984,8 @@ class BybitAdapter:
         """Баланс USDT акаунта UTA (`/v5/account/wallet-balance`, `accountType=UNIFIED`).
 
         Доступна маржа — формула документації для isolated: `walletBalance − totalPositionIM − totalOrderIM −
-        locked − bonus` (`availableToWithdraw` застарів для UNIFIED). TODO(verify-bybit): звірити з Testnet (T3.7).
+        locked − bonus` (`availableToWithdraw` застарів для UNIFIED). Testnet 2026-11-19 (T3.7): `totalAvailableBalance`
+        і `availableToWithdraw` в isolated порожні, формула збігається з полями відповіді (`docs/bybit-assumptions.md`).
         """
         body = await self._private_read(
             path=PATH_WALLET_BALANCE,
@@ -1009,7 +1012,8 @@ class BybitAdapter:
     async def fetch_open_orders(self, *, priority: RequestPriority, symbol: str | None = None) -> list[Order]:
         """Активні ордери (`/v5/order/realtime`, `openOnly=0`) за символом або всі USDT; курсор пагінує адаптер.
 
-        TODO(verify-bybit): чи потрапляють умовні ордери без `orderFilter` (T3.7).
+        Без `orderFilter` Bybit повертає й умовні ордери, зокрема TP/SL позиції режиму `Full`: `client_order_id=None`,
+        `stop_order_type`, `qty` = розмір позиції, статус `UNTRIGGERED` (Testnet 2026-11-19, T3.7).
         """
         params = {"category": LINEAR_CATEGORY, "openOnly": "0", "limit": str(ORDER_PAGE)}
         params.update(_symbol_or_settle(symbol))
@@ -1029,7 +1033,8 @@ class BybitAdapter:
         Обмеження (документація v5): кеш закритих у realtime очищається після рестарту сервісу Bybit, а history
         «може запізнюватися». Тож `None` одразу після відправки — ще не доказ відсутності: розв'язання
         `SUBMISSION_UNKNOWN` (T3.3) перевіряє кілька разів із паузами. Testnet 2026-11-11: MARKET-ордер знайдено
-        `Filled` у realtime одразу після відповіді; Demo — T3.7.
+        `Filled` у realtime одразу після відповіді; Demo 2026-11-19 — так само (T3.7). Новий ордер з'являється в
+        realtime за `orderLinkId` через 0,3–0,9 с після відповіді разом із RTT запиту (Testnet, T3.7).
         """
         exchange_id = _canonical_symbol(symbol)
         if type(client_order_id) is not str or not 0 < len(client_order_id) <= CLIENT_ORDER_ID_LEN:
@@ -1058,8 +1063,8 @@ class BybitAdapter:
         Дубль `execId` у різних вікнах — один fill; той самий `execId` з іншим змістом — `MalformedResponse`.
         `end_ms=None` — до «зараз» біржі: локальний годинник може відставати (до `CLOCK_DRIFT_LIMIT_MS`, ТЗ §4.3), тож
         межа — локальне «зараз» плюс `_EXECUTION_CLOCK_SLACK_MS`, а останнє вікно йде без `endTime` (біржа сама бере
-        `startTime + 7 діб`; Testnet 2026-11-11 — свіжі виконання повертаються). TODO(verify-bybit): `endTime`
-        включний; `settleCoin` без символу.
+        `startTime + 7 діб`; Testnet 2026-11-11 — свіжі виконання повертаються). `endTime` включний (Testnet
+        2026-11-19, T3.7). На Demo виконання з'являються тут через 5–9 с після угоди (Testnet — < 0,5 с).
         """
         start = _require_ms("start_ms", start_ms)
         open_ended = end_ms is None
@@ -1105,8 +1110,9 @@ class BybitAdapter:
         той самий `id` трапляється в записів різних типів. Дубль ключа — один запис, той самий ключ з іншим змістом —
         `MalformedResponse`. `endTime` передається **завжди**: лише зі `startTime` журнал віддає 24 год, а не вікно
         (документація v5; рев'ю T3.4) — інакше записи пізніше за 24 год від початку мовчки випали б. `end_ms=None` —
-        «локальне зараз + 5 с» (годинник може відставати від біржі). TODO(verify-bybit): унікальність ключа,
-        `endTime` включний, затримка журналу (T3.7). Testnet 2026-11-17: `tradeId` = `execId`.
+        «локальне зараз + 5 с» (годинник може відставати від біржі). Testnet 2026-11-17: `tradeId` = `execId`.
+        Затримка журналу відносно `execTime` (T3.7, 2026-11-19): Testnet < 1 с, Demo до ~10 с; `cashBalance`
+        останнього запису = `walletBalance`, коли журнал наздогнав (`docs/bybit-assumptions.md`).
         """
         start = _require_ms("start_ms", start_ms)
         end = now_ms() + _EXECUTION_CLOCK_SLACK_MS if end_ms is None else _require_ms("end_ms", end_ms)
@@ -1299,8 +1305,9 @@ class BybitAdapter:
         """SL (і TP, якщо заданий) позиції `/v5/position/trading-stop`, `tpslMode=Full`, `positionIdx=0`.
 
         Ідемпотентність — **читанням** позиції (`position/list` за символом, пріоритет `PROTECTION`): ті самі SL і TP
-        уже стоять — успіх без запису (код «not modified» для `trading-stop` у документації v5 не підтверджено,
-        `TODO(verify-bybit)`; тип тригера в `position/list` не видно). Немає позиції — `RequestRejected`
+        уже стоять — успіх без запису (Testnet 2026-11-19: `trading-stop` з тим самим SL — `retCode 0`, не `34040`;
+        поле тригера, не передане в запиті, біржа скидає на `LastPrice`, тож тригер передається завжди — T3.7). Тип
+        тригера в `position/list` не видно. Немає позиції — `RequestRejected`
         (`ZERO_POSITION`), інша сторона — `RequestRejected` (`POSITION_SIDE_MISMATCH`), без запису. Читання
         повторюється після збою, запис — ні. Висновок «SL є» робить викликач лише з позиції (ТЗ §9.2).
         """
@@ -2666,7 +2673,7 @@ def _parse_fill(row: dict[str, object]) -> Fill | None:
     side = _SIDES.get(_optional_text(row, "side"))
     if side is None:
         raise MalformedResponse("bybit: side виконання невідомий")
-    # TODO(verify-bybit): `feeCurrency` для linear (T3.7). Комісія USDT-перпетуала — у валюті розрахунку.
+    # `feeCurrency` linear — `USDT` (Testnet і Demo 2026-11-19, T3.7); порожнє поле — валюта розрахунку.
     currency = _optional_text(row, "feeCurrency") or SETTLE_COIN
     link = _optional_text(row, "orderLinkId")
     return _build(

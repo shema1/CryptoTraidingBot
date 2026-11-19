@@ -23,10 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
-from typing import Literal
+from typing import Literal, TypeVar
 
 import pytest
 
@@ -144,7 +144,8 @@ async def _close_own_long_quietly(adapter: ExchangeAdapter, market: ContractMark
             )
 
 
-# Скільки чекати подію приватного потоку після дії (Testnet 2026-11-18 — TODO(verify-bybit): реальна затримка, T3.7).
+# Скільки чекати подію приватного потоку після дії. Спостережено 0,25–1,4 с (Testnet і Demo 2026-11-19, T3.7);
+# 30 с — межа тесту, а не очікувана затримка.
 _STREAM_WAIT_S = 30.0
 
 
@@ -165,6 +166,25 @@ async def _until(
         pytest.fail(
             f"приватний потік не доставив очікуваних подій за {_STREAM_WAIT_S} с: {[type(e).__name__ for e in seen]}"
         )
+
+
+# Скільки чекати, поки REST наздожене подію (T3.7, 2026-11-19): `execution/list` і журнал транзакцій на Demo
+# відстають від угоди на 5–10 с, на Testnet — < 1 с. На фейку все готове з першого запиту.
+_REST_CATCH_UP_S = 30.0
+_T = TypeVar("_T")
+
+
+async def _poll(fetch: Callable[[], Awaitable[_T]], ready: Callable[[_T], bool], what: str) -> _T:
+    """Повторювати REST-читання раз на секунду, доки `ready`; довше `_REST_CATCH_UP_S` — падіння тесту."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _REST_CATCH_UP_S
+    while True:
+        value = await fetch()
+        if ready(value):
+            return value
+        if loop.time() >= deadline:
+            pytest.fail(f"{what}: REST не наздогнав за {_REST_CATCH_UP_S} с")
+        await asyncio.sleep(1)
 
 
 class ExchangeAdapterContract:
@@ -476,10 +496,15 @@ class ExchangeAdapterContract:
             await adapter.place_order(exit_, priority=RequestPriority.RECONCILE)
             assert await adapter.fetch_positions(symbols=[symbol], priority=RequestPriority.RECONCILE) == []
 
-            executions = await adapter.fetch_executions(
-                start_ms=started_ms, symbol=symbol, priority=RequestPriority.RECONCILE
+            own_ids = (entry.client_order_id, exit_.client_order_id)
+            executions = await _poll(
+                lambda: adapter.fetch_executions(
+                    start_ms=started_ms, symbol=symbol, priority=RequestPriority.RECONCILE
+                ),
+                lambda found: {f.client_order_id for f in found} >= set(own_ids),
+                "виконання входу й виходу",
             )
-            ours = [f for f in executions if f.client_order_id in (entry.client_order_id, exit_.client_order_id)]
+            ours = [f for f in executions if f.client_order_id in own_ids]
             assert len({f.exec_id for f in ours}) == len(ours)
             by_order = {
                 cid: sum((f.qty for f in ours if f.client_order_id == cid), Decimal(0))
@@ -489,7 +514,11 @@ class ExchangeAdapterContract:
             assert [f.ts_ms for f in executions] == sorted(f.ts_ms for f in executions)
 
             # Журнал транзакцій (T3.4): кожне наше виконання — запис `TRADE` з тим самим id виконання й комісією.
-            journal = await adapter.fetch_transactions(start_ms=started_ms, priority=RequestPriority.RECONCILE)
+            journal = await _poll(
+                lambda: adapter.fetch_transactions(start_ms=started_ms, priority=RequestPriority.RECONCILE),
+                lambda rows: {f.exec_id for f in ours} <= {t.exec_id for t in rows},
+                "журнал транзакцій",
+            )
             trades = {t.exec_id: t for t in journal if t.kind is TransactionKind.TRADE}
             for fill in ours:
                 assert fill.exec_id in trades, f"виконання {fill.exec_id} немає в журналі транзакцій"

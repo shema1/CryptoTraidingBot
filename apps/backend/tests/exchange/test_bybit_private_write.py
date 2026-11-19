@@ -586,7 +586,8 @@ async def test_hedge_mode_row_is_a_config_error(fake_clock: FakeClock) -> None:
     ("answer", "error"),
     [
         (_err(10001, "StopLoss for Buy position should lower than base_price"), RequestRejected),
-        (_err(34040, "not modified"), ExchangeOutcomeUnknown),  # TODO(verify-bybit): у документації v5 коду немає
+        # 34040 у документації v5 немає; на Testnet той самий SL — retCode 0 (T3.7), тож код лишається невідомим.
+        (_err(34040, "not modified"), ExchangeOutcomeUnknown),
         (_err(10016, "internal error"), ExchangeUnavailable),
     ],
 )

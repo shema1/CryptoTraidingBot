@@ -173,9 +173,9 @@ def test_documented_bybit_limits_are_the_single_source() -> None:
     assert groups[EndpointGroup.SET_LEVERAGE] == GroupLimit(10, 1_000)
     assert groups[EndpointGroup.WALLET_BALANCE] == GroupLimit(50, 1_000)
     assert groups[EndpointGroup.SET_MARGIN_MODE] == GroupLimit(5, 1_000)
-    # Ліміту `/v5/account/info` у таблиці Bybit не знайдено: консервативні 5/s, TODO(verify-bybit) — T3.7.
+    # `/v5/account/info` — Bybit 50/s (документація v5, T3.7): консервативні 5/s.
     assert groups[EndpointGroup.ACCOUNT_INFO] == GroupLimit(5, 1_000)
-    # `/v5/account/transaction-log`: CCXT 4.5.91 рахує 30/s, у таблиці Bybit не знайдено — консервативні 10/s (T3.7).
+    # `/v5/account/transaction-log` — Bybit 25/s (документація v5, T3.7): консервативні 10/s.
     assert groups[EndpointGroup.TRANSACTION_LOG] == GroupLimit(10, 1_000)
     assert EndpointGroup.MARKET not in groups
 
