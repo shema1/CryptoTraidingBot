@@ -132,6 +132,19 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
 
+    # 0009 (T3.6): нові результати перевірки ключа. Відкат повертає старий перелік.
+    key_check_sql = (
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_exchange_accounts_key_check_result'"
+    )
+    definition = str((await _scalars(migrated_db, key_check_sql))[0])
+    for value in ("KEY_INVALID", "READ_ONLY", "CHECK_FAILED"):
+        assert value in definition
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0008"]
+    definition = str((await _scalars(migrated_db, key_check_sql))[0])
+    assert "UNVERIFIABLE" in definition
+    assert "CHECK_FAILED" not in definition
+
     # 0008 (T2.18): ліміт відкриттів hold-out — на відрізок для всіх ліній. Відкат повертає `UNIQUE` на лінію.
     assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
     await run_alembic(migrated_db, "downgrade", "-1")
@@ -223,7 +236,9 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
 
     await run_alembic(migrated_db, "upgrade", "head")
     assert await _public_tables(migrated_db) == expected
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0008"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0009"]
+    definition = str((await _scalars(migrated_db, key_check_sql))[0])
+    assert "CHECK_FAILED" in definition
     assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
     assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == [
         "fk_equity_snapshots_ledger_cursor",

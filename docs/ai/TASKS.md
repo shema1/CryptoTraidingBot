@@ -395,7 +395,7 @@
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §5.5, §11.2
 - **Опис і примітки:** [`docs/ai/tasks/T3.5.md`](tasks/T3.5.md)
 
-#### T3.6 · Ключі з `.env` і перевірка дозволів при старті `[ ]`
+#### T3.6 · Ключі з `.env` і перевірка дозволів при старті `[~]`
 - **Ризик:** R2 · **Модель:** Opus 5.5 (`opus`, `high`) · **ТЗ:** §14, §19 · рішення `docs/decisions/0002-keys-in-env.md`
 - **Зробити:** читання `BYBIT_<MODE>_API_KEY/SECRET` з `.env` як `SecretStr` (через конфіг T0.3); `HOST_ID` комп'ютера в `.env` і `allowed_host_id` акаунта (ТЗ §6.4); `.env.example` з усіма змінними без значень; при старті — запит дозволів кожного ключа через API Bybit; ключ із правом виводу → боти цього режиму не стартують + CRITICAL; результат і час перевірки — в `exchange_accounts`; статус (без ключів) — в `/system`; якщо API не дозволяє перевірити — `[!]` і ручне підтвердження.
 - **Готово, коли:** тести з фейковими відповідями (є право виводу → відмова; немає ключа → зрозуміла помилка; ключ не потрапляє в логи/відповіді); перевірено на Testnet- і Demo-ключах.
@@ -407,6 +407,7 @@
   - (T3.2) ключ адаптера — `bybit_private.BybitCredentials` (`SecretStr`); поля ключів у `Settings` — щоб маскер логів знав значення (`secret_values()`). На старті — `BybitAdapter.verify_account_config(symbols)` до звірки (T4.4); `AdapterConfigError` — боти акаунта не стартують.
   - (T3.1) `create_order(host_id=...)` бере `HOST_ID` від викликача: після T3.6 — лише з конфігу й звірений з `exchange_accounts.allowed_host_id` (інваріант 13).
   - (T3.3) `submit_order`/`resolve_unknown` не звіряють адаптер з `account_id`/`mode` ордера (протокол адаптера не несе ідентичності акаунта): прив'язку «адаптер ↔ акаунт ↔ режим» забезпечує той, хто створює адаптер (тест: адаптер іншого режиму не потрапляє до ботів акаунта).
+- **Примітки (2026-11-19, частина 1/2):** рішення власника: `UNVERIFIABLE` знімається CLI-підтвердженням з `audit_log`, прив'язаним до відбитка ключа; набір ключів — строго `BYBIT_<MODE>` режиму акаунта; нові результати `KEY_INVALID`/`READ_ONLY`/`CHECK_FAILED` (міграція 0009); без `HOST_ID` процес не стартує (код 15). Зроблено: `Settings.host_id` + ключі demo/testnet/live; `BybitAdapter.fetch_api_key_info()` (`GET /v5/user/query-api`, група лімітера `API_KEY_INFO`); `app/exchange/key_check.py` (класифікація fail-closed: `Withdraw` → `WITHDRAW_ENABLED`, дозвіл поза `SAFE_PERMISSIONS` → `UNVERIFIABLE`, попередження без блоку); `app/exchange/accounts.py` (`run_startup_key_checks`, `account_trading_block` з `checked_since_ms`, `startup_key_checks` у `python -m app` паралельно з API); `create_order` відмовляє, якщо `host_id ≠ allowed_host_id` акаунта. Лишилось (частина 2/2): `GET /system/keys`, CLI `python -m app.keys confirm`, contract-тести Testnet/Demo, рішення 0029 і ТЗ §14/§15, README модулів, `/safety-check`.
 
 #### T3.7 · Перевірка припущень про Bybit на Testnet і Demo `[ ]`
 - **Ризик:** R2 · **Модель:** Opus 5.5 (`opus`, `high`) · skill `chaos-scenario` · **ТЗ:** §19

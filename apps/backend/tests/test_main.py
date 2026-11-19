@@ -47,6 +47,7 @@ def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("POSTGRES_PASSWORD", "unit-test-only")
     monkeypatch.setenv("LOCK_WAIT_S", "7")
     monkeypatch.setenv("API_TOKEN", secrets.token_urlsafe(32))
+    monkeypatch.setenv("HOST_ID", "zq")
 
 
 class FakeLock:
@@ -173,11 +174,28 @@ def test_api_bind_failure_maps_to_exit_code_and_releases(
     assert fake_lock.instances[0].released is True
 
 
-def test_work_under_lock_is_the_api_server(fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_missing_host_id_refuses_start_before_lock(fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch) -> None:
+    """T3.6: без HOST_ID не зібрати жодного clientOrderId і не звірити `allowed_host_id` — процес не стартує."""
+    monkeypatch.delenv("HOST_ID")
+    monkeypatch.setattr(backend, "Settings", lambda: Settings(_env_file=None))
+    assert backend.main([]) == backend.EXIT_CONFIG_INVALID
+    assert fake_lock.instances == []
+
+
+def test_work_under_lock_is_the_api_server_and_the_key_check(
+    fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch
+) -> None:
     served: list[tuple[Settings, object]] = []
+    checked: list[Settings] = []
+
+    async def fake_key_checks(settings: Settings) -> None:
+        checked.append(settings)
 
     async def fake_serve_api(settings: Settings, lock: object) -> None:
+        await asyncio.sleep(0)  # перевірка ключів іде паралельно з API, а не замість нього
         served.append((settings, lock))
+
+    monkeypatch.setattr(backend, "startup_key_checks", fake_key_checks)
 
     async def run_exclusive(lock: object, body: Callable[[], Coroutine[Any, Any, None]], **kwargs: object) -> None:
         await body()
@@ -188,6 +206,32 @@ def test_work_under_lock_is_the_api_server(fake_lock: type[FakeLock], monkeypatc
     ((settings, lock),) = served
     assert lock is fake_lock.instances[0]
     assert settings.api_token is not None
+    assert checked == [settings]
+
+
+def test_hanging_key_check_is_cancelled_when_the_api_stops(
+    fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cancelled: list[bool] = []
+
+    async def hanging_key_checks(settings: Settings) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    async def fake_serve_api(settings: Settings, lock: object) -> None:
+        await asyncio.sleep(0)
+
+    async def run_exclusive(lock: object, body: Callable[[], Coroutine[Any, Any, None]], **kwargs: object) -> None:
+        await body()
+
+    monkeypatch.setattr(backend, "startup_key_checks", hanging_key_checks)
+    monkeypatch.setattr(backend, "serve_api", fake_serve_api)
+    monkeypatch.setattr(backend, "run_exclusive", run_exclusive)
+    assert backend.main([]) == backend.EXIT_OK
+    assert cancelled == [True]
 
 
 # --- підтвердження --force-takeover ---

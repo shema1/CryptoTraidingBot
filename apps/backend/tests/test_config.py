@@ -469,3 +469,32 @@ def test_ws_stale_bounds(value: int) -> None:
 @pytest.mark.parametrize("value", [10, 120])
 def test_ws_stale_boundaries_are_accepted(value: int) -> None:
     assert _settings(ws_stale_s=value).ws_stale_s == value
+
+
+# --- T3.6: HOST_ID і ключі всіх режимів ---
+
+
+def test_host_id_defaults_to_none_and_is_read_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _settings().host_id is None
+    monkeypatch.setenv("HOST_ID", "m1")
+    assert _settings().host_id == "m1"
+
+
+@pytest.mark.parametrize("value", ["M1", "m", "abc", "m-", "м1", " m1", "m1 "], ids=repr)
+def test_malformed_host_id_is_rejected(value: str) -> None:
+    with pytest.raises(ValidationError, match="HOST_ID"):
+        _settings(host_id=value)
+
+
+@pytest.mark.parametrize("mode", ["demo", "testnet", "live"])
+def test_keys_of_every_mode_are_secrets(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    key, secret = f"{mode.upper()}key0123456789", f"{mode.upper()}secret0123456789abc"
+    monkeypatch.setenv(f"BYBIT_{mode.upper()}_API_KEY", key)
+    monkeypatch.setenv(f"BYBIT_{mode.upper()}_API_SECRET", secret)
+    settings = _settings()
+    assert type(getattr(settings, f"bybit_{mode}_api_key")) is SecretStr
+    assert type(getattr(settings, f"bybit_{mode}_api_secret")) is SecretStr
+    assert sorted(settings.secret_values()) == sorted([key, secret])
+    for text in (repr(settings), str(settings), settings.model_dump_json()):
+        assert key not in text
+        assert secret not in text

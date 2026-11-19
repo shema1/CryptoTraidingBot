@@ -82,13 +82,26 @@ async def _walk(session: AsyncSession, ref: OrderRef, state: str) -> OrderRef:
     return ref
 
 
+async def test_create_order_refuses_a_host_other_than_the_accounts(conn: AsyncConnection) -> None:
+    """Інваріант 13 (ТЗ §6.4): ордер акаунта створює лише комп'ютер з його `allowed_host_id` — і вхід, і вихід."""
+    account = await make_account(conn, host_id="k7")
+    bot = await make_bot(conn, account)
+    async with AsyncSession(bind=conn) as session:
+        with pytest.raises(InvariantViolation, match="HOST_ID"):
+            await create_order(session, _order(account, bot), host_id="zz")
+        with pytest.raises(InvariantViolation, match="акаунт"):
+            await create_order(session, _order(uuid.uuid4(), bot), host_id="k7")
+        count = await session.scalar(select(func.count()).select_from(Order).where(Order.account_id == account))
+        assert count == 0
+
+
 async def _events(session: AsyncSession, order_id: uuid.UUID) -> list[OrderEvent]:
     stmt = select(OrderEvent).where(OrderEvent.order_id == order_id).order_by(OrderEvent.id)
     return list((await session.execute(stmt)).scalars())
 
 
 async def test_create_order_writes_created_with_a_fresh_bot_id_and_one_event(conn: AsyncConnection) -> None:
-    account = await make_account(conn)
+    account = await make_account(conn, host_id="k7")
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
         first = await create_order(session, _order(account, bot), host_id="k7")

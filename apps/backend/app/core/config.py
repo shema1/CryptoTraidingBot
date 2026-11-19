@@ -90,6 +90,8 @@ DEFAULT_WS_STALE_S: Final = 30
 WS_STALE_MIN_S: Final = 10
 WS_STALE_MAX_S: Final = 120
 _SYMBOL: Final = re.compile(SYMBOL_RE)
+# HOST_ID комп'ютера (ТЗ §6.4): той самий формат, що CHECK `allowed_host_id_format` у `exchange_accounts`.
+HOST_ID_RE: Final = re.compile(r"[a-z0-9]{2}")
 
 
 class Settings(BaseSettings):
@@ -181,10 +183,21 @@ class Settings(BaseSettings):
     # `BybitAdapter(ws_stale_ms=ws_stale_s * 1000)`.
     ws_stale_s: Annotated[int, Field(ge=WS_STALE_MIN_S, le=WS_STALE_MAX_S)] = DEFAULT_WS_STALE_S
 
-    # --- Ключ Bybit Testnet (ТЗ §14): лише право торгівлі, без права виводу ---
-    # Поки читає лише contract-набір `-m testnet` (T3.2); набори ключів усіх режимів і перевірка дозволів — T3.6.
+    # --- Комп'ютер (ТЗ §6.4, T3.6) ---
+    # HOST_ID: 2 символи [a-z0-9], унікальний для кожного комп'ютера; входить у кожен clientOrderId. Без нього
+    # торговий процес не стартує; акаунт з іншим `allowed_host_id` цей комп'ютер не торгує.
+    host_id: str | None = None
+
+    # --- Ключі Bybit (ТЗ §14, рішення 0002, 0029): лише право торгівлі, БЕЗ права виводу ---
+    # Набір `BYBIT_<MODE>` належить акаунту з тим самим режимом (`exchange_accounts.env_key_set`); дозволи кожного
+    # ключа перевіряються при старті торгового процесу (`app/exchange/accounts.py`). Testnet-ключ читає й
+    # contract-набір `-m testnet`.
+    bybit_demo_api_key: SecretStr | None = None
+    bybit_demo_api_secret: SecretStr | None = None
     bybit_testnet_api_key: SecretStr | None = None
     bybit_testnet_api_secret: SecretStr | None = None
+    bybit_live_api_key: SecretStr | None = None
+    bybit_live_api_secret: SecretStr | None = None
 
     @field_validator("log_dir")
     @classmethod
@@ -238,6 +251,13 @@ class Settings(BaseSettings):
             if normalized not in origins:
                 origins.append(normalized)
         return tuple(origins)
+
+    @field_validator("host_id")
+    @classmethod
+    def _host_id_format(cls, value: str | None) -> str | None:
+        if value is not None and HOST_ID_RE.fullmatch(value) is None:
+            raise ValueError("HOST_ID: рівно 2 символи [a-z0-9], унікальні для кожного комп'ютера")
+        return value
 
     @field_validator("trading_symbol")
     @classmethod

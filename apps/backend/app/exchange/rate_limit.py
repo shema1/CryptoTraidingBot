@@ -138,6 +138,7 @@ class EndpointGroup(StrEnum):
     ACCOUNT_INFO = "ACCOUNT_INFO"  # GET /v5/account/info — TODO(verify-bybit): ліміт; консервативно 5/s
     # GET /v5/account/transaction-log — TODO(verify-bybit): ліміт (CCXT 4.5.91 рахує 30/s); консервативно 10/s
     TRANSACTION_LOG = "TRANSACTION_LOG"
+    API_KEY_INFO = "API_KEY_INFO"  # GET /v5/user/query-api — TODO(verify-bybit): ліміт; консервативно 5/s
 
 
 class RateLimiterError(RuntimeError):
@@ -193,6 +194,7 @@ def default_group_limits() -> Mapping[EndpointGroup, GroupLimit]:
             EndpointGroup.SET_MARGIN_MODE: GroupLimit(5, per_second),
             EndpointGroup.ACCOUNT_INFO: GroupLimit(5, per_second),
             EndpointGroup.TRANSACTION_LOG: GroupLimit(10, per_second),
+            EndpointGroup.API_KEY_INFO: GroupLimit(5, per_second),
         }
     )
 

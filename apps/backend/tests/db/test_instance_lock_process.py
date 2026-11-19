@@ -99,6 +99,15 @@ async def start_backend(test_db_url: URL, tmp_path: Path) -> AsyncIterator[Any]:
                 # T0.7: без токена процес не стартує; порт — вільний ефемерний, не 8000 розробника.
                 "API_TOKEN": secrets.token_urlsafe(32),
                 "API_PORT": str(_free_port()),
+                # T3.6: HOST_ID обов'язковий; цього значення немає в жодному акаунті тестової БД, тож процес нічого
+                # не перевіряє на біржі. Ключі — явні заглушки: порожня змінна не перекриває значення з `.env`
+                # розробника (`env_ignore_empty`), а справжній ключ не повинен потрапити в дочірній процес тесту.
+                "HOST_ID": "zp",
+                **{
+                    f"BYBIT_{mode}_API_{part}": "process-test-placeholder"
+                    for mode in ("DEMO", "TESTNET", "LIVE")
+                    for part in ("KEY", "SECRET")
+                },
             }
         )
         proc = await asyncio.create_subprocess_exec(

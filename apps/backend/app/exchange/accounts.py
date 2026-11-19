@@ -1,0 +1,372 @@
+"""Акаунти біржі: прив'язка «акаунт ↔ режим ↔ ключ ↔ комп'ютер» і перевірка ключів при старті (ТЗ §6.4, §14, T3.6).
+
+Правила (рішення 0029):
+- набір ключів акаунта — лише `BYBIT_<MODE>` його режиму (`expected_key_set`): ключ demo не потрапить до live-акаунта,
+  а адаптер іншого режиму — до ботів акаунта. Інший набір → `KEY_MISSING` (`key_set_mismatch`) без мережі;
+- акаунт із `allowed_host_id ≠ HOST_ID` цей комп'ютер не торгує й не перевіряє (його веде інший комп'ютер);
+- перевірка — при кожному старті торгового процесу; результат, час і деталі (без ключа) — в `exchange_accounts`;
+- допуск до торгівлі (`account_trading_block`) вимагає перевірки **цим** процесом (`checked_since_ms`), результату
+  `OK` або `UNVERIFIABLE` з ручним підтвердженням саме цього ключа (`audit_log`, `UNVERIFIABLE_CONFIRM_ACTION`,
+  `target` = відбиток ключа). `WITHDRAW_ENABLED` і решту не знімає ніщо, крім іншого ключа й перезапуску.
+
+Мережеві виклики — поза транзакціями: спершу читання акаунтів, потім запити до біржі, потім короткий запис на акаунт.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Final
+
+from pydantic import SecretStr, ValidationError
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.api.models import AuditLog
+from app.core.clock import now_ms
+from app.core.config import Settings
+from app.core.db import create_engine, session_factory
+from app.core.logging import get_logger
+from app.exchange.bybit import BybitAdapter, ExchangeMode
+from app.exchange.bybit_private import BybitCredentials
+from app.exchange.key_check import (
+    ApiKeyInfoSource,
+    KeyCheckOutcome,
+    KeyCheckResult,
+    check_key,
+    failed,
+    key_fingerprint,
+)
+from app.exchange.models import ExchangeAccount
+from app.exchange.rate_limit import ProcessRole, RateLimiter
+
+_log = get_logger("app.exchange.accounts")
+
+# Дія `audit_log`: людина підтвердила, що в ключа, який біржа не дала перевірити, немає права виводу.
+UNVERIFIABLE_CONFIRM_ACTION: Final = "keys.unverifiable_confirmed"
+
+SourceFactory = Callable[[ExchangeMode, BybitCredentials], AbstractAsyncContextManager[ApiKeyInfoSource]]
+
+
+class TradingBlock(StrEnum):
+    """Чому боти акаунта не можуть стартувати на цьому комп'ютері (fail-closed)."""
+
+    ACCOUNT_NOT_FOUND = "ACCOUNT_NOT_FOUND"
+    HOST_ID_MISMATCH = "HOST_ID_MISMATCH"  # `allowed_host_id` акаунта ≠ `HOST_ID` (ТЗ §6.4)
+    KEY_SET_MISMATCH = "KEY_SET_MISMATCH"  # `env_key_set` ≠ `BYBIT_<MODE>` режиму акаунта
+    KEY_NOT_CHECKED = "KEY_NOT_CHECKED"  # цей процес ще не перевіряв ключ
+    UNVERIFIABLE_NOT_CONFIRMED = "UNVERIFIABLE_NOT_CONFIRMED"  # біржа не дала перевірити, людина не підтвердила
+    KEY_CHECK = "KEY_CHECK"  # результат перевірки не `OK` (вивід, лише читання, недійсний, немає, збій)
+
+
+@dataclass(frozen=True, slots=True)
+class AccountKeyStatus:
+    """Стан ключа акаунта для старту й `GET /system/keys` — без ключів."""
+
+    account_id: uuid.UUID
+    name: str
+    mode: str
+    allowed_host_id: str
+    key_check_result: str | None
+    key_check_at_ms: int | None
+    reason: str | None
+    warnings: tuple[str, ...]
+    unverifiable_confirmed: bool
+    block: TradingBlock | None
+
+
+def expected_key_set(mode: ExchangeMode) -> str:
+    """Набір змінних `.env` для режиму: `BYBIT_DEMO`, `BYBIT_TESTNET`, `BYBIT_LIVE`."""
+    return f"BYBIT_{ExchangeMode(mode).value.upper()}"
+
+
+def credentials_for(settings: Settings, mode: ExchangeMode) -> tuple[BybitCredentials | None, str | None]:
+    """Ключ режиму з `Settings`: `(ключ, None)` або `(None, причина)`. Значення в причину й логи не потрапляють."""
+    mode = ExchangeMode(mode)
+    key: SecretStr | None = getattr(settings, f"bybit_{mode.value}_api_key")
+    secret: SecretStr | None = getattr(settings, f"bybit_{mode.value}_api_secret")
+    if key is None and secret is None:
+        return None, "key_not_configured"
+    if key is None or secret is None:
+        return None, "key_incomplete"
+    try:
+        return BybitCredentials(api_key=key, api_secret=secret), None
+    except ValidationError:
+        # Текст помилки pydantic може містити введення — не логуємо й не передаємо далі.
+        return None, "key_malformed"
+
+
+@asynccontextmanager
+async def bybit_key_source(
+    mode: ExchangeMode, credentials: BybitCredentials, *, limiter: RateLimiter, recv_window_ms: int
+) -> AsyncIterator[ApiKeyInfoSource]:
+    """Адаптер Bybit режиму `mode` лише для запиту дозволів; закривається після перевірки."""
+    adapter = BybitAdapter(mode=mode, limiter=limiter, credentials=credentials, recv_window_ms=recv_window_ms)
+    try:
+        yield adapter
+    finally:
+        await adapter.aclose()
+
+
+def bybit_source_factory(limiter: RateLimiter, settings: Settings) -> SourceFactory:
+    def factory(mode: ExchangeMode, credentials: BybitCredentials) -> AbstractAsyncContextManager[ApiKeyInfoSource]:
+        return bybit_key_source(mode, credentials, limiter=limiter, recv_window_ms=settings.recv_window_ms)
+
+    return factory
+
+
+async def run_startup_key_checks(
+    sessions: async_sessionmaker[AsyncSession], settings: Settings, *, source_factory: SourceFactory
+) -> list[AccountKeyStatus]:
+    """Перевірити ключі всіх акаунтів цього комп'ютера й записати результат. Повертає їхній стан (без чужих).
+
+    Збій одного акаунта не зупиняє інших: будь-який виняток дає `CHECK_FAILED`. Виняток БД — назовні (старт не
+    продовжується без запису результату).
+    """
+    host_id = _require_host(settings)
+    async with sessions() as session:
+        accounts = list((await session.execute(select(ExchangeAccount).order_by(ExchangeAccount.name))).scalars())
+    statuses: list[AccountKeyStatus] = []
+    for account in accounts:
+        if account.allowed_host_id != host_id:
+            _log.info(
+                "key_check_skipped_foreign_host",
+                account_id=str(account.id),
+                allowed_host_id=account.allowed_host_id,
+                host_id=host_id,
+            )
+            continue
+        outcome, fingerprint = await _check_account(account, settings, source_factory)
+        details = dict(outcome.details)
+        if fingerprint is not None:
+            details["key_fingerprint"] = fingerprint
+        checked_at = now_ms()
+        async with sessions() as session, session.begin():
+            await session.execute(
+                update(ExchangeAccount)
+                .where(ExchangeAccount.id == account.id)
+                .values(
+                    key_check_result=outcome.result.value,
+                    key_check_at_ms=checked_at,
+                    key_check_details=details,
+                    updated_at_ms=checked_at,
+                )
+            )
+        async with sessions() as session:
+            confirmed = await _unverifiable_confirmed(session, account.id, details)
+        status = _status(
+            account,
+            result=outcome.result.value,
+            checked_at=checked_at,
+            details=details,
+            confirmed=confirmed,
+            block=_block_for(account, outcome.result.value, confirmed),
+        )
+        _log_outcome(account, outcome, confirmed=confirmed)
+        statuses.append(status)
+    return statuses
+
+
+async def startup_key_checks(settings: Settings) -> None:
+    """Точка входу торгового процесу (`app/__main__.py`): свій engine і лімітер торгового процесу на час перевірки.
+
+    Ніколи не кидає (крім скасування): будь-який збій — CRITICAL `startup_key_check_failed`, а боти лишаються
+    заблокованими (`account_trading_block` вимагає перевірки цим процесом). Текст винятку не логується (DSN, URL).
+    """
+    engine = create_engine(settings.database_url())
+    limiter = RateLimiter.from_settings(settings, role=ProcessRole.TRADING)
+    try:
+        statuses = await run_startup_key_checks(
+            session_factory(engine), settings, source_factory=bybit_source_factory(limiter, settings)
+        )
+        _log.info(
+            "startup_key_checks_done",
+            accounts=len(statuses),
+            blocked=[str(status.account_id) for status in statuses if status.block is not None],
+        )
+    except Exception as exc:  # noqa: BLE001 — fail-closed: без результату перевірки боти не стартують
+        _log.critical("startup_key_check_failed", error_type=type(exc).__name__)
+    finally:
+        await limiter.aclose()
+        await engine.dispose()
+
+
+async def account_trading_block(
+    session: AsyncSession, account_id: uuid.UUID, *, host_id: str, checked_since_ms: int
+) -> TradingBlock | None:
+    """`None` — ключ акаунта перевірено цим процесом (не раніше `checked_since_ms`) і торгувати можна (T5.1, T4.4)."""
+    account = (
+        await session.execute(select(ExchangeAccount).where(ExchangeAccount.id == account_id))
+    ).scalar_one_or_none()
+    if account is None:
+        return TradingBlock.ACCOUNT_NOT_FOUND
+    if account.allowed_host_id != host_id:
+        return TradingBlock.HOST_ID_MISMATCH
+    if (
+        account.key_check_result is None
+        or account.key_check_at_ms is None
+        or account.key_check_at_ms < checked_since_ms
+    ):
+        return _static_block(account) or TradingBlock.KEY_NOT_CHECKED
+    confirmed = await _unverifiable_confirmed(session, account.id, account.key_check_details)
+    return _block_for(account, account.key_check_result, confirmed)
+
+
+async def key_statuses(session: AsyncSession, *, host_id: str) -> list[AccountKeyStatus]:
+    """Стан ключів усіх акаунтів (і чужих — з `HOST_ID_MISMATCH`) для `GET /system/keys`."""
+    accounts = list((await session.execute(select(ExchangeAccount).order_by(ExchangeAccount.name))).scalars())
+    statuses: list[AccountKeyStatus] = []
+    for account in accounts:
+        confirmed = await _unverifiable_confirmed(session, account.id, account.key_check_details)
+        if account.allowed_host_id != host_id:
+            block: TradingBlock | None = TradingBlock.HOST_ID_MISMATCH
+        elif account.key_check_result is None:
+            block = _static_block(account) or TradingBlock.KEY_NOT_CHECKED
+        else:
+            block = _block_for(account, account.key_check_result, confirmed)
+        statuses.append(
+            _status(
+                account,
+                result=account.key_check_result,
+                checked_at=account.key_check_at_ms,
+                details=account.key_check_details or {},
+                confirmed=confirmed,
+                block=block,
+            )
+        )
+    return statuses
+
+
+async def _check_account(
+    account: ExchangeAccount, settings: Settings, source_factory: SourceFactory
+) -> tuple[KeyCheckOutcome, str | None]:
+    try:
+        mode = ExchangeMode(account.mode)
+    except ValueError:
+        return failed(KeyCheckResult.KEY_MISSING, "unknown_mode"), None
+    if account.env_key_set != expected_key_set(mode):
+        return failed(KeyCheckResult.KEY_MISSING, "key_set_mismatch"), None
+    credentials, reason = credentials_for(settings, mode)
+    if credentials is None:
+        return failed(KeyCheckResult.KEY_MISSING, reason or "key_not_configured"), None
+    fingerprint = key_fingerprint(credentials.api_key)
+    try:
+        async with source_factory(mode, credentials) as source:
+            outcome = await check_key(source)
+    except Exception as exc:  # noqa: BLE001 — fail-closed: збій створення/закриття адаптера = CHECK_FAILED
+        _log.error("key_check_source_failed", account_id=str(account.id), error_type=type(exc).__name__)
+        outcome = failed(KeyCheckResult.CHECK_FAILED, f"source_failed:{type(exc).__name__}")
+    return outcome, fingerprint
+
+
+def _static_block(account: ExchangeAccount) -> TradingBlock | None:
+    try:
+        mode = ExchangeMode(account.mode)
+    except ValueError:
+        return TradingBlock.KEY_SET_MISMATCH
+    if account.env_key_set != expected_key_set(mode):
+        return TradingBlock.KEY_SET_MISMATCH
+    return None
+
+
+def _block_for(account: ExchangeAccount, result: str, confirmed: bool) -> TradingBlock | None:
+    static = _static_block(account)
+    if static is not None:
+        return static
+    if result == KeyCheckResult.OK:
+        return None
+    if result == KeyCheckResult.UNVERIFIABLE:
+        return None if confirmed else TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    return TradingBlock.KEY_CHECK
+
+
+async def _unverifiable_confirmed(session: AsyncSession, account_id: uuid.UUID, details: dict[str, Any] | None) -> bool:
+    fingerprint = None if details is None else details.get("key_fingerprint")
+    if not isinstance(fingerprint, str):
+        return False
+    found = await session.execute(
+        select(AuditLog.id)
+        .where(
+            AuditLog.action == UNVERIFIABLE_CONFIRM_ACTION,
+            AuditLog.account_id == account_id,
+            AuditLog.target == fingerprint,
+            AuditLog.confirmed.is_(True),
+        )
+        .limit(1)
+    )
+    return found.first() is not None
+
+
+def _status(
+    account: ExchangeAccount,
+    *,
+    result: str | None,
+    checked_at: int | None,
+    details: dict[str, Any],
+    confirmed: bool,
+    block: TradingBlock | None,
+) -> AccountKeyStatus:
+    reason = details.get("reason")
+    warnings = details.get("warnings")
+    return AccountKeyStatus(
+        account_id=account.id,
+        name=account.name,
+        mode=account.mode,
+        allowed_host_id=account.allowed_host_id,
+        key_check_result=result,
+        key_check_at_ms=checked_at,
+        reason=reason if isinstance(reason, str) else None,
+        warnings=tuple(str(item) for item in warnings) if isinstance(warnings, list) else (),
+        unverifiable_confirmed=confirmed,
+        block=block,
+    )
+
+
+def _log_outcome(account: ExchangeAccount, outcome: KeyCheckOutcome, *, confirmed: bool) -> None:
+    context = {
+        "account_id": str(account.id),
+        "mode": account.mode,
+        "result": outcome.result.value,
+        "reason": outcome.reason,
+        "warnings": list(outcome.warnings),
+    }
+    if outcome.result is KeyCheckResult.OK:
+        _log.info("key_check_ok", **context)
+    elif outcome.result is KeyCheckResult.WITHDRAW_ENABLED:
+        _log.critical("key_withdraw_enabled", **context, hint="ключ має право виводу: боти режиму не стартують")
+    elif outcome.result is KeyCheckResult.UNVERIFIABLE and not confirmed:
+        _log.critical(
+            "key_unverifiable",
+            **context,
+            hint="біржа не дала перевірити право виводу: python -m app.keys confirm --account <назва>",
+        )
+    elif outcome.result is KeyCheckResult.UNVERIFIABLE:
+        _log.warning("key_unverifiable_confirmed", **context)
+    else:
+        _log.error("key_check_blocked", **context)
+    if outcome.warnings:
+        _log.warning("key_check_warnings", **context)
+
+
+def _require_host(settings: Settings) -> str:
+    if settings.host_id is None:
+        raise ValueError("HOST_ID не задано: перевірка ключів і торгівля неможливі (ТЗ §6.4)")
+    return settings.host_id
+
+
+__all__: Sequence[str] = (
+    "UNVERIFIABLE_CONFIRM_ACTION",
+    "AccountKeyStatus",
+    "SourceFactory",
+    "TradingBlock",
+    "account_trading_block",
+    "bybit_source_factory",
+    "credentials_for",
+    "expected_key_set",
+    "key_statuses",
+    "run_startup_key_checks",
+    "startup_key_checks",
+)

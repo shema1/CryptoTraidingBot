@@ -54,6 +54,8 @@ PATH_SET_LEVERAGE: Final = "v5/position/set-leverage"
 PATH_TRADING_STOP: Final = "v5/position/trading-stop"
 PATH_SET_MARGIN_MODE: Final = "v5/account/set-margin-mode"
 PATH_TRANSACTION_LOG: Final = "v5/account/transaction-log"
+# Дозволи ключа, яким підписано запит (ТЗ §14, T3.6); доступний ключу з будь-якими правами.
+PATH_API_KEY_INFO: Final = "v5/user/query-api"
 
 HttpMethod = Literal["GET", "POST"]
 
@@ -72,6 +74,7 @@ PRIVATE_ROUTES: Final[Mapping[str, tuple[HttpMethod, str]]] = MappingProxyType(
         PATH_TRADING_STOP: ("POST", "privatePostV5PositionTradingStop"),
         PATH_SET_MARGIN_MODE: ("POST", "privatePostV5AccountSetMarginMode"),
         PATH_TRANSACTION_LOG: ("GET", "privateGetV5AccountTransactionLog"),
+        PATH_API_KEY_INFO: ("GET", "privateGetV5UserQueryApi"),
     }
 )
 

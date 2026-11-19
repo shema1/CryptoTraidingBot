@@ -141,5 +141,5 @@ def test_getting_started_describes_every_variable(name: str) -> None:
 def test_getting_started_lists_required_variables_as_required() -> None:
     text = GETTING_STARTED.read_text(encoding="utf-8")
     required = text.split("### Обов'язкові", 1)[1].split("###", 1)[0]
-    for name in ("POSTGRES_PASSWORD", "POSTGRES_READONLY_PASSWORD", "API_TOKEN"):
+    for name in ("POSTGRES_PASSWORD", "POSTGRES_READONLY_PASSWORD", "API_TOKEN", "HOST_ID"):
         assert f"`{name}`" in required, f"{name} має бути в розділі обов'язкових змінних"

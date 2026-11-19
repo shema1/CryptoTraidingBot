@@ -48,6 +48,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, TypeAlias, TypeVar, cast
 from urllib.parse import quote, unquote
 
@@ -60,6 +61,7 @@ from app.core.logging import get_logger
 from app.exchange import bybit_codes
 from app.exchange.bybit_codes import (
     PATH_ACCOUNT_INFO,
+    PATH_API_KEY_INFO,
     PATH_EXECUTION_LIST,
     PATH_ORDER_CANCEL,
     PATH_ORDER_CREATE,
@@ -88,6 +90,7 @@ from app.exchange.errors import (
     RateLimited,
     RequestRejected,
 )
+from app.exchange.key_check import ApiKeyInfo
 from app.exchange.rate_limit import (
     FIXED_METHOD_PRIORITY as _FIXED_PRIORITY,
 )
@@ -1153,6 +1156,17 @@ class BybitAdapter:
         rows = await self._position_rows(priority=RequestPriority.RECONCILE, exchange_symbols=requested)
         for row in rows:
             _require_one_way(row)
+
+    async def fetch_api_key_info(self) -> ApiKeyInfo:
+        """Дозволи ключа, яким підписано запит (`GET /v5/user/query-api`, ТЗ §14, T3.6). Пріоритет — звірка.
+
+        Повертає лише білий список полів (без `apiKey`, `userID`, IP). Незрозуміла відповідь — `MalformedResponse`:
+        `app/exchange/key_check.py` трактує її як `UNVERIFIABLE`, а не як «права виводу немає».
+        """
+        body = await self._private_read(
+            path=PATH_API_KEY_INFO, params={}, priority=RequestPriority.RECONCILE, group=EndpointGroup.API_KEY_INFO
+        )
+        return _parse_api_key_info(_result(body))
 
     # --- Приватні методи: запис (T3.2) ---
 
@@ -2704,3 +2718,44 @@ def _parse_transaction(row: dict[str, object]) -> AccountTransaction:
             ts_ms=_ms(row.get("transactionTime"), what="transactionTime"),
         )
     )
+
+
+def _parse_api_key_info(result: dict[str, object]) -> ApiKeyInfo:
+    read_only = result.get("readOnly")
+    if type(read_only) is not int or read_only not in (0, 1):
+        raise MalformedResponse("bybit: readOnly не є 0 або 1")
+    raw_permissions = _obj(result, "permissions")
+    permissions: dict[str, tuple[str, ...]] = {}
+    for category, items in raw_permissions.items():
+        if type(items) is not list or any(type(item) is not str for item in items):
+            raise MalformedResponse("bybit: permissions — не об'єкт списків рядків")
+        permissions[category] = tuple(cast("list[str]", items))
+    ips = result.get("ips")
+    if type(ips) is not list or any(type(ip) is not str for ip in ips):
+        raise MalformedResponse("bybit: ips не є списком рядків")
+    is_master = result.get("isMaster")
+    if is_master is not None and type(is_master) is not bool:
+        raise MalformedResponse("bybit: isMaster не є bool")
+    deadline_day = _optional_int(result, "deadlineDay")
+    uta = _optional_int(result, "uta")
+    expired_at = result.get("expiredAt")
+    if expired_at is not None and type(expired_at) is not str:
+        raise MalformedResponse("bybit: expiredAt не є рядком")
+    return ApiKeyInfo(
+        read_only=read_only == 1,
+        permissions=MappingProxyType(permissions),
+        ip_bound=any(ip not in ("", "*") for ip in cast("list[str]", ips)),
+        is_master=is_master,
+        deadline_day=deadline_day,
+        expired_at=expired_at or None,
+        uta=uta,
+    )
+
+
+def _optional_int(row: dict[str, object], key: str) -> int | None:
+    value = row.get(key)
+    if value is None:
+        return None
+    if type(value) is not int:
+        raise MalformedResponse(f"bybit: {key} не є цілим")
+    return value

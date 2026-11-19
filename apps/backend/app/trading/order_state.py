@@ -43,6 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import now_ms
 from app.core.logging import get_logger
+from app.exchange.models import ExchangeAccount
 from app.exchange.types import ExchangeOrderStatus, new_client_order_id
 from app.trading.models import EVENT_SOURCES, ORDER_STATES, ORDER_TERMINAL_STATES, Bot, Fill, Order, OrderEvent
 
@@ -301,12 +302,33 @@ async def create_order(session: AsyncSession, order: NewOrder, *, host_id: str) 
     """Новий ордер у `CREATED` з новим `clientOrderId` (`tb` + `HOST_ID` + uuid4 hex) і подією `None → CREATED`.
 
     Пише в сесію викликача і не комітить. Відправка — лише через `begin_submission`.
+
+    `host_id` — `HOST_ID` цього комп'ютера з `Settings` (T3.6). Він має дорівнювати `allowed_host_id` акаунта ордера,
+    інакше `InvariantViolation` і нічого не записано (ТЗ §6.4, AGENTS.md інваріант 13): акаунт торгує лише один
+    комп'ютер — і входи, і виходи (виходи чужого акаунта веде його комп'ютер).
     """
     if type(order) is not NewOrder:
         raise ValueError("order має бути NewOrder")
     _require_decimal("qty", order.qty, optional=False)
     for name in ("price", "sl_price", "tp_price"):
         _require_decimal(name, getattr(order, name), optional=True)
+    allowed_host = await session.scalar(
+        select(ExchangeAccount.allowed_host_id).where(ExchangeAccount.id == order.account_id)
+    )
+    if allowed_host is None:
+        raise InvariantViolation(
+            f"акаунт {order.account_id} не знайдено: ордер не створено",
+            from_state="",
+            to_state="CREATED",
+            source="LOCAL",
+        )
+    if allowed_host != host_id:
+        raise InvariantViolation(
+            f"HOST_ID {host_id!r} ≠ allowed_host_id {allowed_host!r} акаунта {order.account_id}: ордер не створено",
+            from_state="",
+            to_state="CREATED",
+            source="LOCAL",
+        )
     client_order_id = new_client_order_id(host_id)
     now = now_ms()
     # Ордер і його перша подія — одне ціле: savepoint відкочує обидва, якщо друга вставка впала.

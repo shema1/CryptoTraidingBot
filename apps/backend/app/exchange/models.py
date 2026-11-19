@@ -15,8 +15,18 @@ EXCHANGES: tuple[str, ...] = ("bybit",)
 
 # Результат перевірки дозволів ключа при старті (ТЗ §14, T3.6):
 # OK — права виводу немає; WITHDRAW_ENABLED — є право виводу (боти режиму не стартують);
-# KEY_MISSING — змінних ключа немає в .env; UNVERIFIABLE — API не дозволяє перевірити (ручне підтвердження).
-KEY_CHECK_RESULTS: tuple[str, ...] = ("OK", "WITHDRAW_ENABLED", "KEY_MISSING", "UNVERIFIABLE")
+# KEY_MISSING — змінних ключа немає в .env; UNVERIFIABLE — API не дозволяє перевірити (ручне підтвердження);
+# KEY_INVALID — біржа не прийняла ключ; READ_ONLY — ключ не торгує; CHECK_FAILED — збій мережі/сервера (міграція 0009).
+# Той самий перелік — `app.exchange.key_check.KeyCheckResult` (тест).
+KEY_CHECK_RESULTS: tuple[str, ...] = (
+    "OK",
+    "WITHDRAW_ENABLED",
+    "KEY_MISSING",
+    "UNVERIFIABLE",
+    "KEY_INVALID",
+    "READ_ONLY",
+    "CHECK_FAILED",
+)
 
 
 class ExchangeAccount(Base):

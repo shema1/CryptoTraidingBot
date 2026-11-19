@@ -36,12 +36,14 @@ def coid(host: str = "aa") -> str:
     return "tb" + host + uuid.uuid4().hex
 
 
-async def make_account(conn: AsyncConnection, mode: str = "demo") -> uuid.UUID:
+async def make_account(conn: AsyncConnection, mode: str = "demo", *, host_id: str = "aa") -> uuid.UUID:
     suffix = uuid.uuid4().hex[:8].upper()
     return await ok(  # type: ignore[no-any-return]
         conn,
         insert(ExchangeAccount)
-        .values(name=f"acc-{suffix}", exchange="bybit", mode=mode, env_key_set=f"BYBIT_{suffix}", allowed_host_id="aa")
+        .values(
+            name=f"acc-{suffix}", exchange="bybit", mode=mode, env_key_set=f"BYBIT_{suffix}", allowed_host_id=host_id
+        )
         .returning(ExchangeAccount.id),
     )
 
