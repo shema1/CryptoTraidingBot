@@ -5,9 +5,9 @@
 Немає ключа — тест **падає** з інструкцією, а не пропускається (як contract-набір Testnet).
 
 Що перевіряється (припущення ТЗ §19): `GET /v5/user/query-api` доступний у режимі, відповідь розбирається, ключ
-бота класифікується як `OK` (немає `Withdraw`, усі дозволи з `SAFE_PERMISSIONS`, не лише читання) і має дозвіл
-торгівлі linear з `TRADE_PERMISSIONS`. Приватний хост звіряється до першого запиту — ніколи mainnet. Лише читання:
-жодного ордера. Ключ і секрет у вивід тесту не потрапляють (лише білий список полів `details`).
+бота класифікується як `OK` (немає `Withdraw`, усі дозволи з `SAFE_PERMISSIONS`, не лише читання) і має обидва
+дозволи торгівлі linear з `TRADE_PERMISSIONS` (T3.9). Приватний хост звіряється до першого запиту — ніколи mainnet.
+Лише читання: жодного ордера. Ключ і секрет у вивід тесту не потрапляють (лише білий список полів `details`).
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ async def _check(mode: ExchangeMode) -> None:
     )
     assert ("Wallet", "Withdraw") not in granted, "ключ бота має право виводу — замініть ключ"
     assert outcome.result is KeyCheckResult.OK, outcome.details
-    assert TRADE_PERMISSIONS & granted, f"немає дозволу торгівлі linear: {sorted(granted)}"
+    assert granted >= TRADE_PERMISSIONS, f"немає обох дозволів торгівлі linear (T3.9): {sorted(granted)}"
 
 
 @pytest.mark.testnet

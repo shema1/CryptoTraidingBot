@@ -85,7 +85,12 @@ def _key_body(**overrides: object) -> dict[str, object]:
 def _info(**overrides: object) -> ApiKeyInfo:
     values: dict[str, object] = {
         "read_only": False,
-        "permissions": {"ContractTrade": ("Order", "Position"), "Wallet": ("AccountTransfer",)},
+        # Як ключ бота з кабінету Testnet (T3.9): галочка «Контракт: Ордери» дає і `Derivatives: DerivativesTrade`.
+        "permissions": {
+            "ContractTrade": ("Order", "Position"),
+            "Derivatives": ("DerivativesTrade",),
+            "Wallet": ("AccountTransfer",),
+        },
         "ip_bound": True,
         "is_master": False,
         "deadline_day": None,
@@ -269,7 +274,44 @@ def test_details_are_a_json_whitelist_without_the_key() -> None:
         "warnings",
         "reason",
     }
-    assert outcome.details["permissions"] == {"ContractTrade": ["Order", "Position"], "Wallet": ["AccountTransfer"]}
+    assert outcome.details["permissions"] == {
+        "ContractTrade": ["Order", "Position"],
+        "Derivatives": ["DerivativesTrade"],
+        "Wallet": ["AccountTransfer"],
+    }
+
+
+# --- Пара дозволів торгівлі linear (T3.9) ---
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [
+        {"ContractTrade": ("Order", "Position")},
+        {"ContractTrade": ("Position",), "Derivatives": ("DerivativesTrade",)},
+        {"ContractTrade": ("Position",), "Derivatives": ()},
+        {"Spot": ("SpotTrade",), "Options": ("OptionsTrade",)},
+        # Без «Позицій» вхід пройде, а SL (`trading-stop`) і плече — ні (рев'ю T3.9).
+        {"ContractTrade": ("Order",), "Derivatives": ("DerivativesTrade",)},
+    ],
+    ids=["no-derivatives", "no-contract-order", "position-only", "other-trade-only", "no-position"],
+)
+def test_key_without_both_linear_pairs_warns(permissions: dict[str, tuple[str, ...]]) -> None:
+    """Обидві пари обов'язкові для попередження: кабінет Bybit видає їх разом (Testnet, 2026-11-20, T3.9).
+
+    Ключ лише з однією парою можна отримати тільки через API керування ключами; чи торгує він linear — не
+    перевірено, тому попередження (не блок: біржа відхилить ордер, коштам це не загрожує).
+    """
+    outcome = classify_key_info(_info(permissions=permissions))
+    assert outcome.result is KeyCheckResult.OK
+    assert "no_trade_permission" in outcome.warnings
+
+
+def test_key_with_all_linear_permissions_has_no_trade_warning() -> None:
+    permissions = {"ContractTrade": ("Order", "Position"), "Derivatives": ("DerivativesTrade",)}
+    outcome = classify_key_info(_info(permissions=permissions))
+    assert outcome.result is KeyCheckResult.OK
+    assert outcome.warnings == ()
 
 
 # --- Збої перевірки ---

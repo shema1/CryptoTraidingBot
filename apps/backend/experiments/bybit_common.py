@@ -3,7 +3,8 @@
 Експерименти — не тести й не прод: вони фіксують фактичну поведінку біржі, а висновки записуються в
 `docs/bybit-assumptions.md`. Запуск — з `apps/backend`: `PYTHONPATH=. uv run python -m experiments.<модуль>`.
 
-Безпека: лише режими `testnet` і `demo`, ключ — з `.env` через `Settings`; приватний хост звіряється з
+Безпека: лише режими `testnet` і `demo`, ключ — з `.env` (`BYBIT_<MODE>` через `Settings` або інший ключ того самого
+режиму, переданий у `session(credentials=…)`, T3.9); приватний хост звіряється з
 `PRIVATE_HOSTS` до першого запиту (ключ ніколи не піде на mainnet). Вивід — лише поля відповідей біржі без ключа,
 секрету й UID. Кожен експеримент, що відкриває позицію, закриває її у `finally` (reduceOnly).
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sys
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,7 +23,7 @@ from app.core.clock import now_ms
 from app.core.config import Settings
 from app.exchange.accounts import credentials_for
 from app.exchange.bybit import PRIVATE_HOSTS, BybitAdapter, BybitRawResponse, ExchangeMode, PrivateValue
-from app.exchange.bybit_private import CcxtBybitPrivateClient
+from app.exchange.bybit_private import BybitCredentials, CcxtBybitPrivateClient
 from app.exchange.rate_limit import ProcessRole, RateLimitConfig, RateLimiter, RequestPriority
 from app.exchange.types import Instrument, Timeframe
 
@@ -40,18 +42,21 @@ class Session:
 
 
 @asynccontextmanager
-async def session(mode: ExchangeMode) -> AsyncIterator[Session]:
+async def session(mode: ExchangeMode, credentials: BybitCredentials | None = None) -> AsyncIterator[Session]:
+    """Сесія режиму. `credentials` — інший ключ того самого режиму (T3.9), інакше `BYBIT_<MODE>` з `.env`."""
     if mode not in (ExchangeMode.TESTNET, ExchangeMode.DEMO):
         raise SystemExit("експерименти — лише testnet або demo")
     settings = Settings()
-    credentials, reason = credentials_for(settings, mode)
     if credentials is None:
-        raise SystemExit(f"немає ключа {mode.value}: {reason}")
+        credentials, reason = credentials_for(settings, mode)
+        if credentials is None:
+            raise SystemExit(f"немає ключа {mode.value}: {reason}")
     expected = f"https://{PRIVATE_HOSTS[mode]}"
     limiter = RateLimiter(RateLimitConfig(role=ProcessRole.TRADING, share_pct=settings.rate_limit_share_trading_pct))
+    # Після T3.8 адаптер із ключем бере чергу свого акаунта; акаунта в БД в експерименту немає — разовий id.
     adapter = BybitAdapter(
         mode=mode,
-        limiter=limiter,
+        limiter=limiter.for_account(uuid.uuid4()),
         credentials=credentials,
         recv_window_ms=settings.recv_window_ms,
         ws_stale_ms=settings.ws_stale_s * 1000,

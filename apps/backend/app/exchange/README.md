@@ -545,7 +545,9 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   будь-який непорожній дозвіл поза `SAFE_PERMISSIONS` → `UNVERIFIABLE` (`unknown_permission:…`); лише читання →
   `READ_ONLY`; інакше `OK`. Збій відповіді: auth → `KEY_INVALID`, незрозуміла відповідь / маршрут недоступний /
   відмова → `UNVERIFIABLE`, мережа / 5xx / ліміт / інше → `CHECK_FAILED`. Попередження без блоку:
-  `master_account_key`, `no_ip_whitelist`, `expires_soon` (≤ `EXPIRY_WARNING_DAYS` = 7 днів), `no_trade_permission`.
+  `master_account_key`, `no_ip_whitelist`, `expires_soon` (≤ `EXPIRY_WARNING_DAYS` = 7 днів), `no_trade_permission`
+  (бракує хоча б одного з `TRADE_PERMISSIONS`: `ContractTrade: Order`, `ContractTrade: Position`,
+  `Derivatives: DerivativesTrade`, T3.9).
 - **Допуск ботів** (`account_trading_block(session, account_id, *, settings, checked_since_ms)`, етап 5 / T4.4; та
   сама функція `_block` у `key_statuses` і в стартовому статусі): `None` лише якщо акаунт цього комп'ютера, набір
   ключів режиму, перевірку зроблено **цим** процесом (`key_check_at_ms ≥ checked_since_ms`), перевірено саме ключ із
@@ -567,8 +569,13 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
 - **Статус** — `GET /system/keys` (`key_statuses`, без ключів і відбитка; `app/api/README.md`).
 - **Перевірено на Testnet і Demo** (2026-11-19, `tests/exchange/test_key_check_network.py`): `query-api` доступний
   в обох режимах; відповідь містить і порожні категорії (Demo — менший перелік); ключі ботів мають
-  `ContractTrade: Order, Position` і `Derivatives: DerivativesTrade` → `OK`. TODO(verify-bybit): обов'язкова для
-  linear пара дозволів — T3.9.
+  `ContractTrade: Order, Position` і `Derivatives: DerivativesTrade` → `OK`.
+- **Пара дозволів linear** (Testnet, 2026-11-20, T3.9, `experiments/key_permission_pairs.py`): у кабінеті Bybit
+  окремої галочки `DerivativesTrade` немає — ключ лише з «Контракт: Ордери, Позиції» біржа повертає з
+  `Derivatives: DerivativesTrade`, і він ставить і скасовує LIMIT linear. Ключа лише з однією парою в кабінеті не
+  створити (чи можна через API керування ключами — не перевірялось). `ContractTrade: Position` — окрема галочка: без
+  неї SL (`trading-stop`) і плече, ймовірно, не пройдуть (не перевірялось). Тому `TRADE_PERMISSIONS` вимагає всі три
+  дозволи; бракує хоча б одного → `no_trade_permission` (попередження, не блок; блокувати — питання власнику).
 
 ## Таблиці БД
 

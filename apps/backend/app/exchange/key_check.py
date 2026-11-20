@@ -62,12 +62,15 @@ SAFE_PERMISSIONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     }
 )
 WITHDRAW_PERMISSION: Final = "Withdraw"
-# Дозволи, з якими ключ торгує USDT-perpetual. Testnet і Demo UTA (2026-11-19, `test_key_check_network.py`):
-# ключі ботів мають обидва (`ContractTrade: Order, Position` і `Derivatives: DerivativesTrade`); відповідь містить і
-# порожні категорії (Demo — менший перелік, ніж Testnet). TODO(verify-bybit): яка з двох обов'язкова для linear — T3.9
-# (ключ лише з однією; створює людина); поки відсутність обох — лише попередження.
+# Дозволи, без яких бот не торгує й не захищає позицію USDT-perpetual на UTA — потрібні **усі**. Перевірено на Testnet
+# (2026-11-20, T3.9, `experiments/key_permission_pairs.py`, рішення 0032): у кабінеті Bybit окремої галочки
+# `DerivativesTrade` немає — ключ, створений лише з «Контракт: Ордери, Позиції», біржа повертає з
+# `Derivatives: DerivativesTrade`, і він ставить і скасовує LIMIT linear. Ключа лише з однією парою в кабінеті не
+# створити; як він поводиться — не перевірялось. `ContractTrade: Position` — окрема галочка: без неї вхід може пройти,
+# а SL (`trading-stop`) і плече — ні (рев'ю T3.9; не перевірялось на біржі). Бракує хоча б одного — попередження
+# `no_trade_permission`, не блок (чи блокувати ботів — питання власнику, TASKS.md розділ 5).
 TRADE_PERMISSIONS: Final[frozenset[tuple[str, str]]] = frozenset(
-    {("ContractTrade", "Order"), ("Derivatives", "DerivativesTrade")}
+    {("ContractTrade", "Order"), ("ContractTrade", "Position"), ("Derivatives", "DerivativesTrade")}
 )
 # Скільки днів до завершення дії ключа — уже попередження (ключ без IP whitelist живе 90 днів).
 EXPIRY_WARNING_DAYS: Final = 7
@@ -130,7 +133,7 @@ def classify_key_info(info: ApiKeyInfo) -> KeyCheckOutcome:
         warnings.append("no_ip_whitelist")
     if info.deadline_day is not None and 0 <= info.deadline_day <= EXPIRY_WARNING_DAYS:
         warnings.append("expires_soon")
-    if not TRADE_PERMISSIONS.intersection(granted):
+    if not TRADE_PERMISSIONS.issubset(granted):
         warnings.append("no_trade_permission")
     details: dict[str, Any] = {
         "read_only": info.read_only,

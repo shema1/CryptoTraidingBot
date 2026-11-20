@@ -15,6 +15,7 @@ Contract-набір на Demo — `uv run pytest -q -m demo tests/exchange/test_
 | `journal_lag` | затримка `execution/list` і журналу транзакцій | Testnet, Demo |
 | `funding_settlement` | запис `SETTLEMENT` (funding) у журналі | Testnet |
 | `kline_finality_mainnet` | остаточність свічки після `KLINE_FINALITY_MARGIN_MS` | mainnet, лише публічні дані без ключа |
+| `key_permission_pairs` | яка пара дозволів ключа потрібна для linear (T3.9, розділ 15) | Testnet, окремі ключі `BYBIT_TESTNET_PROBE_*` |
 
 Testnet не є mainnet: стакан тонкий, комісії інші (див. нижче), mark і last ціни розходяться сильніше. Тому
 комісії й slippage на стопах тут перевірені лише як механіка. Реальні значення дадуть Demo-прогін (T5.11) і
@@ -264,9 +265,25 @@ Testnet, LONG `ETHUSDT` 0.01 (вхід 2026-11-19 ~16:15 UTC, закриття �
 «not upgradable»). Консервативні групи `RateLimiter` (`ACCOUNT_INFO` 5/с, `TRANSACTION_LOG` 10/с) нижчі за ці
 ліміти, тож лишаються. Для `/v5/user/query-api` ліміту в таблиці немає, лишається 5/с.
 
+## 15. Пара дозволів ключа для linear (T3.9, Testnet, 2026-11-20)
+
+Ключ створено в кабінеті Testnet (API трансакція, «Читання і запис») лише з галочками «Єдиний торговий акаунт →
+Контракт: Ордери, Позиції». Окремої галочки для `Derivatives: DerivativesTrade` у формі немає: у розділі єдиного
+торгового акаунта є лише «Контракт», «Контракти USDC» (за документацією — `Options: OptionsTrade`) і SPOT.
+
+- `query-api` повертає `ContractTrade: Order, Position` **і** `Derivatives: DerivativesTrade`, `uta: 1`; класифікація —
+  `OK`.
+- `position/list` — `0`; LIMIT `PostOnly` Buy `BTCUSDT` 0.001 на ≈ 50% нижче ринку — `0`; скасування — `0`; відкритих
+  ордерів після прогону немає.
+- Ключі ботів Testnet і Demo (`test_key_check_network.py`) теж мають обидві пари.
+
+Наслідок: у кабінеті пари не розділяються; ключ «лише `DerivativesTrade`» там створити неможливо, а чи можна
+розділити пари через API керування ключами — не перевірялось. `TRADE_PERMISSIONS` вимагає обидві пари й
+`ContractTrade: Position` (окрема галочка; без неї SL через `trading-stop`, ймовірно, не пройде — не перевірялось),
+бракує хоча б одного — попередження `no_trade_permission` (рішення 0032, без блоку ботів).
+
 ## Не перевірено і куди передано
 
-- Яка пара дозволів ключа обов'язкова для linear → **T3.9** (потрібні два окремі ключі, створює людина).
 - Поля записів `LIQUIDATION` / `ADL` у журналі та чи входять бонуси й airdrop у `equity` і `change` → **T7.1**
   (chaos на Testnet: ліквідація мінімальної позиції) і **T7.2**. До того невідомий тип запису й далі дає
   `MalformedResponse` (fail-closed).

@@ -321,7 +321,13 @@ contract-тести: час, інструменти, свічки, баланс,
 cd apps/backend && uv run pytest -q -m "testnet or demo" tests/exchange/test_key_check_network.py
 ```
 
-Тест очікує результат `OK`: немає Withdraw, лише відомі безпечні дозволи, є право торгівлі контрактами.
+Тест очікує результат `OK`: немає Withdraw, лише відомі безпечні дозволи, є обидва дозволи торгівлі linear
+(`ContractTrade: Order, Position` і `Derivatives: DerivativesTrade`; у кабінеті Bybit останній додається сам разом із
+галочкою «Контракт: Ордери», T3.9). Без «Позицій» бот не поставить SL — увімкніть обидві галочки «Контракт».
+
+Необов'язкові змінні `BYBIT_TESTNET_PROBE_CONTRACT_API_KEY` / `_SECRET` і `BYBIT_TESTNET_PROBE_DERIV_API_KEY` /
+`_SECRET` (у `.env.example` закоментовані) потрібні лише експерименту `experiments/key_permission_pairs.py` (T3.9) —
+окремі тестові ключі Testnet; торговий процес і тести їх не читають.
 
 Contract-набір на Demo (той самий, що на Testnet; відкриває й закриває мінімальну позицію BTC на віртуальних коштах
 Demo; статус Demo 3 приймається за поведінкою, рішення 0033):

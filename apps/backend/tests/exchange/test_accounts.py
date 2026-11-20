@@ -59,7 +59,8 @@ def _demo_keys() -> dict[str, str]:
 def _info(**overrides: object) -> ApiKeyInfo:
     values: dict[str, object] = {
         "read_only": False,
-        "permissions": {"ContractTrade": ("Order", "Position")},
+        # Як реальний ключ бота (T3.9): «Контракт: Ордери» в кабінеті дає і `Derivatives: DerivativesTrade`.
+        "permissions": {"ContractTrade": ("Order", "Position"), "Derivatives": ("DerivativesTrade",)},
         "ip_bound": True,
         "is_master": False,
         "deadline_day": None,
@@ -205,7 +206,10 @@ async def test_ok_key_is_stored_with_time_details_and_fingerprint(conn: AsyncCon
     assert row.key_check_at_ms == FAKE_NOW_MS
     assert row.key_check_details is not None
     assert row.key_check_details["key_fingerprint"] == key_fingerprint(SecretStr(KEY))
-    assert row.key_check_details["permissions"] == {"ContractTrade": ["Order", "Position"]}
+    assert row.key_check_details["permissions"] == {
+        "ContractTrade": ["Order", "Position"],
+        "Derivatives": ["DerivativesTrade"],
+    }
     text = repr(row.key_check_details)
     assert KEY not in text
     assert SECRET not in text

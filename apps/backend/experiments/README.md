@@ -13,6 +13,7 @@ PYTHONPATH=. uv run python -m experiments.private_ws testnet|demo
 PYTHONPATH=. uv run python -m experiments.journal_lag testnet|demo
 PYTHONPATH=. caffeinate -i uv run python -m experiments.funding_settlement            # Testnet, до 8 год
 PYTHONPATH=. uv run python -m experiments.kline_finality_mainnet                      # mainnet, лише публічні дані
+PYTHONPATH=. uv run python -m experiments.key_permission_pairs                        # Testnet, ключі BYBIT_TESTNET_PROBE_* (T3.9)
 ```
 
 Безпека (`bybit_common.py`):
@@ -21,5 +22,10 @@ PYTHONPATH=. uv run python -m experiments.kline_finality_mainnet                
 - `HOST_ID` експериментів — `ex`, окремий від ботів і contract-наборів;
 - перед відкриттям позиції за символом перевіряється, що її немає. Відкрите закривається reduceOnly у `finally`;
 - вивід — JSON з полями відповідей біржі, без ключа, секрету, UID і `conn_id`.
+- `key_permission_pairs` (T3.9) бере не ключ бота, а окремі ключі `BYBIT_TESTNET_PROBE_CONTRACT_*` /
+  `BYBIT_TESTNET_PROBE_DERIV_*` (читає їх сам, не `Settings`; перевіряє ті, що є). Ключ із `Withdraw` для ордерів не
+  використовується — ордери лише для ключа з класифікацією `OK`; ордер — далекий LIMIT `PostOnly`, скасовується одразу
+  і ще раз у `finally` (якщо зняти не вдалось — вихід з помилкою й `orderLinkId` для ручного скасування);
+- адаптер із ключем бере чергу акаунта (`limiter.for_account`, T3.8): у експерименту акаунта в БД немає — разовий id.
 
 Перевірка коду: `uv run ruff check experiments && uv run mypy --strict experiments`.
