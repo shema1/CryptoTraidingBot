@@ -9,7 +9,7 @@
 > Припущення про Bybit перевірено в T3.7 (2026-11-19): результати й відтворення — `docs/bybit-assumptions.md`.
 > Demo: акаунт повертає `unifiedMarginStatus` 3 (UTA 1.0), але поводиться як UTA 2.0 → `verify_account_config` на Demo
 > приймає `3` лише за пробою поведінки (рішення 0033).
-> Зараз є контракт, доменні типи, винятки, `FakeExchangeAdapter` (T1.1), rate limiter (T1.2),
+> Зараз є контракт, доменні типи, винятки, `FakeExchangeAdapter` (T1.1), rate limiter (T1.2; черга на акаунт — T3.8),
 > публічні REST-методи Bybit і `fetch_time` (`bybit.py`, T1.3), моделі БД (T0.4), кеш `instruments`
 > і округлення (T1.7), приватний REST Bybit — читання, запис і перевірка акаунта (`bybit_private.py`,
 > `bybit_codes.py`, T3.2).
@@ -45,7 +45,7 @@
 | `ClientOrderIdOrigin`, `client_order_id_origin(id)` | `types.py` | класифікація для звірки (ТЗ §11.4): `BOT` / `BOT_PREFIX_MALFORMED` (префікс `tb`, формат не наш — трактується як чужий комп'ютер) / `NOT_BOT` (ручний, біржовий) |
 | `ExchangeError` і підкласи, `is_definite_rejection(exc)` | `errors.py` | ієрархія винятків (нижче) |
 | `FakeExchangeAdapter`, `Fault`, `FaultKind`, `FakeCall` | `fake.py` | in-memory біржа для тестів (нижче); **імпортується лише з `tests/`**; `FakeCall.priority` |
-| `RateLimiter`, `RequestPriority`, `ProcessRole`, `EndpointGroup` | `rate_limit.py` | черга REST одного процесу (нижче); числа лімітів — константи модуля |
+| `RateLimiter`, `AccountRateLimiter`, `RequestPriority`, `ProcessRole`, `EndpointGroup` | `rate_limit.py` | черга REST одного процесу і черги його акаунтів (`for_account`, T3.8; нижче); числа лімітів — константи модуля |
 | `BybitAdapter`, `ExchangeMode`, `BybitPublicClient`, `exchange_symbol` | `bybit.py` | публічні REST і `fetch_time` (нижче); `exchange_symbol` — `BTC/USDT:USDT` → `BTCUSDT` без мережі; імпорт `from app.exchange.bybit import …` (пакет `app.exchange` CCXT не тягне) |
 | `liquidation_stream_url`, `liquidation_topic`, `parse_liquidation_message`, `read_liquidation_session`, `AiohttpLiquidationConnector` | `liquidations.py` | публічний WS ліквідацій (нижче); сирий aiohttp за модуль не виходить |
 | `BybitPrivateStream`, `private_stream_url`, `auth_signature`, `ping_interval_ms`, `PRIVATE_TOPICS`, `PRIVATE_WS_URLS`, `AiohttpPrivateConnector`, `PrivateConnector`, `PrivateSocket` | `bybit_private_ws.py` | приватний WS Bybit (T3.5, нижче): auth, підписка order/execution/position/wallet, розбір у `PrivateStreamEvent`, ping і «тиша» (`ws_stale_s`) |
@@ -231,7 +231,8 @@ Demo зберігає ордери 7 днів (документація); `tradi
 
 **Ключі й транспорт.** `BybitAdapter(..., credentials=BybitCredentials(api_key=SecretStr(...), api_secret=SecretStr(...)),
 recv_window_ms=..., on_recv_window_rejected=...)`. Без `credentials` (у тестах — без `private_client`) будь-який
-приватний метод — `AdapterConfigError` до мережі. Звідки ключі (`.env`, `Settings`) і перевірка їхніх дозволів — T3.6;
+приватний метод — `AdapterConfigError` до мережі. Адаптер із ключами бере чергу лімітера свого акаунта
+(`limiter=process_limiter.for_account(account_id)`, T3.8), інакше — `AdapterConfigError` до мережі. Звідки ключі (`.env`, `Settings`) і перевірка їхніх дозволів — T3.6;
 до того їх передає викликач (contract-набір Testnet — з оточення, `docs/runbooks/getting-started.md`).
 `CcxtBybitPrivateClient` — окремий екземпляр CCXT з ключем. Хост — за режимом, точним збігом (`bybit.PRIVATE_HOSTS`):
 testnet — `api-testnet.bybit.com` (`set_sandbox_mode`), demo — `api-demo.bybit.com` (`enable_demo_trading`), live —
@@ -247,7 +248,7 @@ testnet — `api-testnet.bybit.com` (`set_sandbox_mode`), demo — `api-demo.byb
 підписом) приватний клієнт не пише взагалі.
 
 **Відповідь.** Кожен запит — `RateLimiter.call` у групі методу (таблиця нижче), заголовки — в `observe`, 429 /
-`10006` / HTTP 403 «access too frequent» — пауза лімітера, як у публічних. Далі: HTTP 5xx — `ExchangeUnavailable`;
+`10006` / HTTP 403 «access too frequent» — пауза черги цього акаунта (IP-бан — усього процесу). Далі: HTTP 5xx — `ExchangeUnavailable`;
 401 і інший 403 — `ExchangeAuthError`; 404 — `AdapterConfigError`; інший не-200 — `ExchangeOutcomeUnknown`;
 `retCode ≠ 0` — `bybit_codes.error_for(операція, код, ...)` і лог `bybit_private_error` (шлях, операція, код, тип
 винятку; без тіла запиту). Читання: ліміт повторює лімітер (`retry=True`), транспортний збій і `ExchangeUnavailable` —
@@ -394,7 +395,8 @@ order/execution/position (у wallet — немає), `entryPrice` і `updatedTim
 ## Rate limiter (`rate_limit.py`, ТЗ §6.5)
 
 Один `RateLimiter` на процес. Публічні методи `BybitAdapter` ідуть через `call` (група `MARKET`, `retry=True`).
-Приватні (T3.2) — теж через `call`, у групі свого ендпоінта (розділ «Приватний Bybit»).
+Приватні (T3.2) — теж через `call`, у групі свого ендпоінта (розділ «Приватний Bybit»), але лише в черзі свого
+акаунта: `limiter.for_account(account_id)` → `AccountRateLimiter` (T3.8, рішення 0034).
 `RateLimiter.from_settings(settings, role=...)` бере частку з `Settings`, а роль — від точки входу процесу
 (`python -m app` — `TRADING`, воркер — `WORKER`, колектор — `COLLECTOR`). З `.env` роль не читається: файл спільний
 для трьох процесів, і роль звідти дала б воркеру частку торгового (сума часток понад 100% — бан IP).
@@ -410,12 +412,13 @@ order/execution/position (у wallet — немає), `entryPrice` і `updatedTim
   слот попереду вже поставлених даних і звірки. Якщо не-захисний запит чекає довше за `STARVATION_MS`, найстаріший
   такий отримує слот попереду вищого не-захисного. `DATA` захист не обганяє. Однаковий пріоритет — FIFO.
 - **Заголовки** `X-Bapi-Limit`, `X-Bapi-Limit-Status`, `X-Bapi-Limit-Reset-Timestamp` лише стискають групу
-  (`observe`). Публічні market-ендпоінти в таблиці UID відсутні: `MARKET` спершу лише IP, окремий bucket
+  того акаунта, якому прийшла відповідь (`observe`). Публічні market-ендпоінти в таблиці UID відсутні: `MARKET` спершу лише IP, окремий bucket
   з'являється ліниво після перших заголовків. При нульовому залишку група чекає reset, але не довше за своє вікно
   (UID — 1 с): reset — час біржі, і зсув годинника чи сміття в заголовку інакше заморозили б SL у `TRADING_STOP`.
   Reset далі за вікно пишеться в лог як `rate_limit_reset_beyond_window`.
-- **429, retCode `10006`, HTTP 403 «access too frequent»** (`limit_breach_from_response`) ставлять на паузу всю
-  чергу цього процесу, включно із захистом. Backoff експоненційний із jitter; підлога — `retry_after_ms`, для
+- **429, retCode `10006`, HTTP 403 «access too frequent»** (`limit_breach_from_response`): 429 і `10006` ставлять на
+  паузу всю чергу свого акаунта (публічного запиту — публічну чергу), включно із захистом цього акаунта; IP-бан —
+  усі черги процесу. Backoff експоненційний із jitter; підлога — `retry_after_ms`, для
   IP-бану ще `IP_BAN_MS`. І підлога, і сходинка не довші за `BACKOFF_CAP_MS`. Сходинка росте раз на епізод паузи:
   пачка 429, що прийшла, поки черга вже стоїть, її не розганяє. `call(..., retry=True)` повторює до `MAX_ATTEMPTS`.
   `place_order` і `cancel_order`
@@ -427,9 +430,20 @@ order/execution/position (у wallet — немає), `entryPrice` і `updatedTim
   ордерів). Якщо IP-вікно процесу не менше за `IP_RESERVE_MIN_CAPACITY`, не-захисні запити лишають
   `ceiling // IP_RESERVE_DIVISOR` слотів (щонайменше один) під `PROTECTION`. Заголовок, що знизив стелю групи,
   не піднімає її назад до рестарту процесу. Час вікон і пауз — `monotonic_ms()` (`app.core.clock`).
-- Одна черга на процес, не на акаунт. Поки торговий процес не веде Demo і Live одночасно, це збігається з ТЗ §6.5.
-  Якщо обидва режими опиняться в одному процесі, пауза одного UID зупинить SL іншого — розвести до запуску ботів
-  (T3.8, ТЗ §8.1).
+- **Черга на акаунт** (T3.8, ТЗ §6.5, §8.1, `docs/decisions/0034-rate-limit-per-account.md`). `for_account(account_id)`
+  (UUID `exchange_accounts.id`, лише роль `trading`) повертає `AccountRateLimiter` з тим самим інтерфейсом (`acquire`,
+  `call`, `observe`, а також `penalize`/`note_success` з необов'язковою `group`; маршрут черги завжди вирішує група).
+  Своє в кожного акаунта: UID-групи (і їхнє стискання заголовками),
+  пауза на 429 / `10006`, сходинка backoff і її скидання успіхом. Спільне для процесу: IP-вікно частки, резерв під
+  `PROTECTION`, відбір за пріоритетом серед усіх черг (`PROTECTION` акаунта B обганяє `DATA` акаунта A) і пауза
+  IP-бану — вона зупиняє всі черги (і між хостами Bybit: бан від Testnet/Demo зупиняє й Live — `TODO(verify-bybit)`,
+  T3.11). `MARKET` і з черги акаунта йде в публічну чергу процесу (публічні ендпоінти Bybit
+  рахуються на IP): її 429 SL акаунтів не зупиняє, а пауза акаунта не зупиняє його публічні дані. Стан черги живе в
+  `RateLimiter`, тож два `AccountRateLimiter` одного `account_id` — одна черга; окремого `aclose` у черги акаунта
+  немає. Приватна група в черзі процесу (`RateLimiter.acquire/observe`) — `ValueError`; `BybitAdapter` із ключами
+  (`credentials` чи `private_client`) без `AccountRateLimiter` — `AdapterConfigError` до мережі. Торговий процес
+  створює один лімітер на всю роботу (`app/__main__.py`), стартова перевірка ключів бере чергу кожного акаунта
+  (`accounts.bybit_source_factory`).
 
 Числа лімітів, вікон, backoff і часток — константи `rate_limit.py` (єдине джерело; тест
 `test_documented_bybit_limits_are_the_single_source` фіксує їх). Звірені з документацією Bybit v5 2026-10-29.
@@ -631,4 +645,5 @@ ping і «тиша», fail-closed, секрети, склейка з адапт�
 | T3.4 | `[x]` | `fetch_transactions` (журнал транзакцій акаунта для `ledger`): тип, Bybit, фейк, contract-набір (Testnet) |
 | T3.5 | `[x]` | приватний WS Bybit (`bybit_private_ws.py`): auth, підписки, розбір, ping/`ws_stale_s`; contract-набір потоку пройдено на Testnet |
 | T3.6 | `[x]` | ключі всіх режимів, `HOST_ID`, перевірка дозволів при старті (`key_check.py`, `accounts.py`), `GET /system/keys`, `python -m app.keys confirm`; перевірено на Testnet і Demo |
-| T3.8 | `[ ]` | Черга лімітера на акаунт: UID окремо, IP спільний |
+| T3.8 | `[x]` | черга лімітера на акаунт (`AccountRateLimiter`): UID-групи, пауза 429 / `10006` і backoff — свої; IP, резерв, пріоритети й IP-бан — спільні; адаптер із ключами вимагає черги акаунта |
+| T3.11 | `[ ]` | область IP-бану за хостом Bybit (бан від Testnet/Demo не зупиняє Live), публічна черга Testnet, `retCode 10018` |

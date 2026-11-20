@@ -45,7 +45,7 @@ from app.exchange.key_check import (
     key_fingerprint,
 )
 from app.exchange.models import ExchangeAccount
-from app.exchange.rate_limit import ProcessRole, RateLimiter
+from app.exchange.rate_limit import AccountRateLimiter, RateLimiter
 
 _log = get_logger("app.exchange.accounts")
 
@@ -55,7 +55,8 @@ UNVERIFIABLE_CONFIRM_ACTION: Final = "keys.unverifiable_confirmed"
 UNVERIFIABLE_CONFIRM_ACTOR: Final = "cli"
 _SCOPE_HEX: Final = 16
 
-SourceFactory = Callable[[ExchangeMode, BybitCredentials], AbstractAsyncContextManager[ApiKeyInfoSource]]
+# (акаунт, режим, ключ) → джерело дозволів. Акаунт — щоб запит ішов у чергу лімітера саме цього UID (T3.8).
+SourceFactory = Callable[[uuid.UUID, ExchangeMode, BybitCredentials], AbstractAsyncContextManager[ApiKeyInfoSource]]
 
 
 class TradingBlock(StrEnum):
@@ -108,9 +109,12 @@ def credentials_for(settings: Settings, mode: ExchangeMode) -> tuple[BybitCreden
 
 @asynccontextmanager
 async def bybit_key_source(
-    mode: ExchangeMode, credentials: BybitCredentials, *, limiter: RateLimiter, recv_window_ms: int
+    mode: ExchangeMode, credentials: BybitCredentials, *, limiter: AccountRateLimiter, recv_window_ms: int
 ) -> AsyncIterator[ApiKeyInfoSource]:
-    """Адаптер Bybit режиму `mode` лише для запиту дозволів; закривається після перевірки."""
+    """Адаптер Bybit режиму `mode` лише для запиту дозволів; закривається після перевірки.
+
+    `limiter` — черга акаунта (`RateLimiter.for_account`): 429 перевірки одного ключа не затримує інші акаунти.
+    """
     adapter = BybitAdapter(mode=mode, limiter=limiter, credentials=credentials, recv_window_ms=recv_window_ms)
     try:
         yield adapter
@@ -119,8 +123,14 @@ async def bybit_key_source(
 
 
 def bybit_source_factory(limiter: RateLimiter, settings: Settings) -> SourceFactory:
-    def factory(mode: ExchangeMode, credentials: BybitCredentials) -> AbstractAsyncContextManager[ApiKeyInfoSource]:
-        return bybit_key_source(mode, credentials, limiter=limiter, recv_window_ms=settings.recv_window_ms)
+    """Джерела дозволів на лімітері торгового процесу: кожен акаунт — у своїй черзі (`for_account`)."""
+
+    def factory(
+        account_id: uuid.UUID, mode: ExchangeMode, credentials: BybitCredentials
+    ) -> AbstractAsyncContextManager[ApiKeyInfoSource]:
+        return bybit_key_source(
+            mode, credentials, limiter=limiter.for_account(account_id), recv_window_ms=settings.recv_window_ms
+        )
 
     return factory
 
@@ -185,14 +195,14 @@ async def run_startup_key_checks(
     return statuses
 
 
-async def startup_key_checks(settings: Settings) -> None:
-    """Точка входу торгового процесу (`app/__main__.py`): свій engine і лімітер торгового процесу на час перевірки.
+async def startup_key_checks(settings: Settings, *, limiter: RateLimiter) -> None:
+    """Точка входу торгового процесу (`app/__main__.py`): свій engine на час перевірки; `limiter` — лімітер торгового
+    процесу (один на процес, ним же користуватимуться боти; закриває його викликач).
 
     Ніколи не кидає (крім скасування): будь-який збій — CRITICAL `startup_key_check_failed`, а боти лишаються
     заблокованими (`account_trading_block` вимагає перевірки цим процесом). Текст винятку не логується (DSN, URL).
     """
     engine = create_engine(settings.database_url())
-    limiter = RateLimiter.from_settings(settings, role=ProcessRole.TRADING)
     try:
         statuses = await run_startup_key_checks(
             session_factory(engine), settings, source_factory=bybit_source_factory(limiter, settings)
@@ -205,7 +215,6 @@ async def startup_key_checks(settings: Settings) -> None:
     except Exception as exc:  # noqa: BLE001 — fail-closed: без результату перевірки боти не стартують
         _log.critical("startup_key_check_failed", error_type=type(exc).__name__)
     finally:
-        await limiter.aclose()
         await engine.dispose()
 
 
@@ -280,7 +289,7 @@ async def _check_account(
         return failed(KeyCheckResult.KEY_MISSING, reason or "key_not_configured"), None
     fingerprint = key_fingerprint(credentials.api_key)
     try:
-        async with source_factory(mode, credentials) as source:
+        async with source_factory(account.id, mode, credentials) as source:
             outcome = await check_key(source)
     except Exception as exc:  # noqa: BLE001 — fail-closed: збій створення/закриття адаптера = CHECK_FAILED
         _log.error("key_check_source_failed", account_id=str(account.id), error_type=type(exc).__name__)

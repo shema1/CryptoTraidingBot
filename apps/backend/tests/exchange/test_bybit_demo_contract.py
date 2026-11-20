@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator, Iterator
 
 import pytest
@@ -59,7 +60,7 @@ async def adapter() -> AsyncIterator[ExchangeAdapter]:
     limiter = RateLimiter(RateLimitConfig(role=ProcessRole.TRADING, share_pct=settings.rate_limit_share_trading_pct))
     bybit = BybitAdapter(
         mode=ExchangeMode.DEMO,
-        limiter=limiter,
+        limiter=limiter.for_account(uuid.uuid4()),
         credentials=credentials,
         recv_window_ms=settings.recv_window_ms,
         ws_stale_ms=settings.ws_stale_s * 1000,

@@ -7,6 +7,7 @@ kline і funding від новіших до старіших, `start`/`end` вк
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -35,6 +36,7 @@ from app.exchange.errors import (
     MalformedResponse,
 )
 from app.exchange.rate_limit import (
+    AccountRateLimiter,
     EndpointGroup,
     Jitter,
     LimitSnapshot,
@@ -120,6 +122,42 @@ class SpyLimiter(RateLimiter):
     def observe(self, group: EndpointGroup, snapshot: LimitSnapshot) -> None:
         self.observed.append((group, snapshot))
         super().observe(group, snapshot)
+
+
+SPY_ACCOUNT_ID = uuid.UUID("00000000-0000-4000-8000-0000000000a1")
+
+
+class SpyAccountLimiter(AccountRateLimiter):
+    """Черга акаунта (T3.8) зі своїм лімітером процесу `trading` і тим самим журналом, що в `SpyLimiter`."""
+
+    def __init__(self, clock: FakeClock, *, account_id: uuid.UUID = SPY_ACCOUNT_ID) -> None:
+        self.core = SpyLimiter(clock, role=ProcessRole.TRADING)
+        super().__init__(self.core, account_id)
+        self.priorities: list[RequestPriority] = []
+        self.groups: list[EndpointGroup] = []
+        self.retries: list[bool] = []
+        self.observed: list[tuple[EndpointGroup, LimitSnapshot]] = []
+
+    async def call(
+        self,
+        *,
+        priority: RequestPriority,
+        group: EndpointGroup,
+        operation: Callable[[], Awaitable[_R]],
+        retry: bool,
+        weight: int = 1,
+    ) -> _R:
+        self.priorities.append(priority)
+        self.groups.append(group)
+        self.retries.append(retry)
+        return await super().call(priority=priority, group=group, operation=operation, retry=retry, weight=weight)
+
+    def observe(self, group: EndpointGroup, snapshot: LimitSnapshot) -> None:
+        self.observed.append((group, snapshot))
+        super().observe(group, snapshot)
+
+    async def aclose(self) -> None:
+        await self.core.aclose()
 
 
 class ScriptedClient:

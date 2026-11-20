@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import sys
+import uuid
 from collections.abc import Iterator
 
 import pytest
@@ -46,7 +47,12 @@ async def _check(mode: ExchangeMode) -> None:
             f"{_HINT[mode]} у .env (docs/runbooks/getting-started.md)"
         )
     limiter = RateLimiter(RateLimitConfig(role=ProcessRole.TRADING, share_pct=settings.rate_limit_share_trading_pct))
-    adapter = BybitAdapter(mode=mode, limiter=limiter, credentials=credentials, recv_window_ms=settings.recv_window_ms)
+    adapter = BybitAdapter(
+        mode=mode,
+        limiter=limiter.for_account(uuid.uuid4()),
+        credentials=credentials,
+        recv_window_ms=settings.recv_window_ms,
+    )
     try:
         # До першого запиту: приватний хост — рівно хост режиму, ніколи mainnet.
         if adapter.private_origin != f"https://{PRIVATE_HOSTS[mode]}":

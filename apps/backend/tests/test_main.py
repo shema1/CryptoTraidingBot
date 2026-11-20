@@ -26,6 +26,15 @@ from app.core.instance_lock import (
     LockHolder,
     TakeoverRefused,
 )
+from app.exchange.rate_limit import (
+    IP_REQUESTS,
+    EndpointGroup,
+    ProcessRole,
+    RateLimiter,
+    RateLimiterError,
+    RequestPriority,
+    share_capacity,
+)
 from tests.conftest import FAKE_NOW_MS
 
 HOLDER = LockHolder(
@@ -189,9 +198,11 @@ def test_work_under_lock_is_the_api_server_and_the_key_check(
     served: list[tuple[Settings, object]] = []
     checked: list[Settings] = []
     since: list[object] = []
+    limiters: list[RateLimiter] = []
 
-    async def fake_key_checks(settings: Settings) -> None:
+    async def fake_key_checks(settings: Settings, *, limiter: RateLimiter) -> None:
         checked.append(settings)
+        limiters.append(limiter)
 
     async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
         await asyncio.sleep(0)  # перевірка ключів іде паралельно з API, а не замість нього
@@ -212,6 +223,16 @@ def test_work_under_lock_is_the_api_server_and_the_key_check(
     assert checked == [settings]
     # Межа «перевірено цим процесом» для `/system/keys` — час старту роботи (фіксований годинник тестів).
     assert since == [FAKE_NOW_MS]
+    # Один лімітер торгового процесу (частка `trading`) на всю роботу; закривається разом із нею (T3.8).
+    ((limiter,),) = [limiters]
+    assert limiter.role is ProcessRole.TRADING
+    assert limiter.ip_capacity == share_capacity(IP_REQUESTS, settings.rate_limit_share_trading_pct)
+
+    async def acquire_after_stop() -> None:
+        await limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET)
+
+    with pytest.raises(RateLimiterError, match="закрито"):
+        asyncio.run(acquire_after_stop())
 
 
 def test_hanging_key_check_is_cancelled_when_the_api_stops(
@@ -219,7 +240,7 @@ def test_hanging_key_check_is_cancelled_when_the_api_stops(
 ) -> None:
     cancelled: list[bool] = []
 
-    async def hanging_key_checks(settings: Settings) -> None:
+    async def hanging_key_checks(settings: Settings, *, limiter: RateLimiter) -> None:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:

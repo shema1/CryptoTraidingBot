@@ -12,7 +12,8 @@ demo ринкові дані ті самі, що на mainnet). Приватни
 коди й маршрути приватного API — `bybit_private.py`, `bybit_codes.py`; таблиці — `app/exchange/README.md`.
 
 Ціни й кількості беруться з рядків тіла Bybit (`Decimal(str)`). Unified-методи CCXT віддають `float` —
-їх не використовуємо. Усі REST-виклики йдуть через `RateLimiter` (група `MARKET`).
+їх не використовуємо. Усі REST-виклики йдуть через `RateLimiter` (група `MARKET`); приватні — через чергу
+акаунта `AccountRateLimiter` (T3.8).
 
 Поля звірені з документацією v5 (context7, 2026-10-29) і відповідями Testnet того ж дня:
 - `GET /v5/market/time`: `time` (мс) і `result.timeNano`;
@@ -99,6 +100,7 @@ from app.exchange.rate_limit import (
 )
 from app.exchange.rate_limit import (
     NON_RETRYABLE_METHODS,
+    AccountRateLimiter,
     EndpointGroup,
     Jitter,
     RateLimiter,
@@ -307,7 +309,7 @@ class BybitAdapter:
         self,
         *,
         mode: ExchangeMode,
-        limiter: RateLimiter,
+        limiter: RateLimiter | AccountRateLimiter,
         category: str = LINEAR_CATEGORY,
         client: BybitPublicClient | None = None,
         sleeper: Sleep | None = None,
@@ -327,6 +329,10 @@ class BybitAdapter:
         клієнта має точно збігатися з `PRIVATE_HOSTS[mode]`, інакше `AdapterConfigError`: demo-бот не торгуватиме
         на mainnet через помилку зв'язування.
 
+        `limiter`: адаптер із ключами (`credentials` або `private_client`) бере чергу свого акаунта
+        `RateLimiter.for_account(account_id)` (T3.8), інакше `AdapterConfigError`; лише публічним даним досить
+        лімітера процесу. Публічні запити адаптера акаунта однаково йдуть у публічну чергу процесу.
+
         `on_recv_window_rejected` — що робити на `retCode 10002` (час підпису поза вікном біржі): у торговому процесі —
         `ClockGuard.request_recheck` (T1.6, ТЗ §4.3). Його збій лише логується.
 
@@ -339,8 +345,12 @@ class BybitAdapter:
             raise AdapterConfigError(f"category має бути {LINEAR_CATEGORY!r}, отримано {category!r}")
         if type(mode) is not ExchangeMode:
             raise AdapterConfigError("mode має бути ExchangeMode: demo, testnet або live")
-        if not isinstance(limiter, RateLimiter):
-            raise TypeError("limiter має бути RateLimiter")
+        if not isinstance(limiter, (RateLimiter, AccountRateLimiter)):
+            raise TypeError("limiter має бути RateLimiter або AccountRateLimiter")
+        if (credentials is not None or private_client is not None) and not isinstance(limiter, AccountRateLimiter):
+            # Приватні запити в черзі процесу ділили б одну паузу з іншими акаунтами: 429 одного UID зупинив би
+            # SL іншого (ТЗ §8.1, T3.8). Відмова — до створення клієнта й мережі.
+            raise AdapterConfigError("адаптер із ключами бере чергу свого акаунта: limiter.for_account(account_id)")
         if type(read_attempts) is not int or isinstance(read_attempts, bool) or read_attempts < 1:
             raise ValueError("read_attempts має бути int ≥ 1")
         self._mode = mode

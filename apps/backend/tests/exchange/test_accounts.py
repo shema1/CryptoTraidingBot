@@ -20,10 +20,12 @@ from structlog.testing import capture_logs
 from app.api.models import AuditLog
 from app.core.clock import FakeClock
 from app.core.config import Settings
+from app.exchange import accounts as accounts_module
 from app.exchange.accounts import (
     UNVERIFIABLE_CONFIRM_ACTION,
     TradingBlock,
     account_trading_block,
+    bybit_source_factory,
     confirmation_target,
     credentials_for,
     expected_key_set,
@@ -35,6 +37,7 @@ from app.exchange.bybit_private import BybitCredentials
 from app.exchange.errors import ExchangeTimeout, MalformedResponse
 from app.exchange.key_check import ApiKeyInfo, key_fingerprint
 from app.exchange.models import ExchangeAccount
+from app.exchange.rate_limit import AccountRateLimiter, ProcessRole, RateLimiter
 from tests.exchange.factories import FAKE_NOW_MS
 
 KEY = "AAkeyForAccountsTest1"
@@ -83,10 +86,14 @@ class _Factory:
     def __init__(self, answer: ApiKeyInfo | BaseException) -> None:
         self.answer = answer
         self.opened: list[tuple[ExchangeMode, str]] = []
+        self.account_ids: list[uuid.UUID] = []
         self.closed = 0
 
     @asynccontextmanager
-    async def __call__(self, mode: ExchangeMode, credentials: BybitCredentials) -> AsyncIterator[_Source]:
+    async def __call__(
+        self, account_id: uuid.UUID, mode: ExchangeMode, credentials: BybitCredentials
+    ) -> AsyncIterator[_Source]:
+        self.account_ids.append(account_id)
         self.opened.append((mode, credentials.api_key.get_secret_value()))
         try:
             yield _Source(self.answer)
@@ -190,6 +197,8 @@ async def test_ok_key_is_stored_with_time_details_and_fingerprint(conn: AsyncCon
     assert [status.account_id for status in statuses] == [account]
     assert statuses[0].block is None
     assert factory.opened == [(ExchangeMode.DEMO, KEY)]
+    # Перевірка йде через чергу лімітера саме цього акаунта (T3.8).
+    assert factory.account_ids == [account]
     assert factory.closed == 1
     row = await _row(conn, account)
     assert row.key_check_result == "OK"
@@ -277,10 +286,12 @@ async def test_one_account_failing_does_not_stop_the_others(conn: AsyncConnectio
 
     class _BrokenForDemo(_Factory):
         @asynccontextmanager
-        async def __call__(self, mode: ExchangeMode, credentials: BybitCredentials) -> AsyncIterator[_Source]:
+        async def __call__(
+            self, account_id: uuid.UUID, mode: ExchangeMode, credentials: BybitCredentials
+        ) -> AsyncIterator[_Source]:
             if mode is ExchangeMode.DEMO:
                 raise RuntimeError("adapter construction failed")
-            async with super().__call__(mode, credentials) as source:
+            async with super().__call__(account_id, mode, credentials) as source:
                 yield source
 
     keys = {**_demo_keys(), "bybit_testnet_api_key": KEY + "T", "bybit_testnet_api_secret": SECRET + "T"}
@@ -520,3 +531,35 @@ async def test_malformed_answer_confirmation_lasts_only_until_the_next_check(
     statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
     assert statuses[0].block == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
     assert await _block(conn, account, settings, since=FAKE_NOW_MS + 1_000) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+
+
+# --- Черга лімітера акаунта (T3.8) ---
+
+
+@pytest.mark.asyncio
+async def test_bybit_key_source_uses_the_queue_of_its_account(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[dict[str, Any]] = []
+
+    class _RecordingAdapter:
+        def __init__(self, **kwargs: Any) -> None:
+            built.append(kwargs)
+
+        async def aclose(self) -> None:
+            built.append({"closed": True})
+
+    monkeypatch.setattr(accounts_module, "BybitAdapter", _RecordingAdapter)
+    settings = _settings("t1", **_demo_keys())
+    limiter = RateLimiter.from_settings(settings, role=ProcessRole.TRADING)
+    account_id = uuid.UUID("00000000-0000-4000-8000-0000000000c1")
+    credentials = BybitCredentials(api_key=SecretStr(KEY), api_secret=SecretStr(SECRET))
+    try:
+        factory = bybit_source_factory(limiter, settings)
+        async with factory(account_id, ExchangeMode.DEMO, credentials):
+            pass
+    finally:
+        await limiter.aclose()
+    queue = built[0]["limiter"]
+    assert isinstance(queue, AccountRateLimiter)
+    assert queue.account_id == account_id
+    assert built[0]["mode"] is ExchangeMode.DEMO
+    assert built[-1] == {"closed": True}

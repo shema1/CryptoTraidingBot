@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from decimal import Decimal
@@ -13,7 +14,7 @@ from decimal import Decimal
 import pytest
 from structlog.testing import capture_logs
 
-from app.core.clock import FakeClock
+from app.core.clock import FakeClock, monotonic_ms
 from app.exchange.bybit import (
     EXECUTION_WINDOW_MS,
     PRIVATE_HOSTS,
@@ -37,6 +38,7 @@ from app.exchange.errors import (
     ExchangeTimeout,
     ExchangeUnavailable,
     MalformedResponse,
+    RateLimited,
     RequestRejected,
 )
 from app.exchange.rate_limit import EndpointGroup, ProcessRole, RequestPriority
@@ -51,7 +53,16 @@ from app.exchange.types import (
     TimeInForce,
 )
 from tests.exchange.factories import FAKE_NOW_MS, VALID_CLIENT_ORDER_ID
-from tests.exchange.test_bybit_public import _JITTER, SERVER, ScriptedClient, SpyLimiter, _ok, _raw, _sleep_for
+from tests.exchange.test_bybit_public import (
+    _JITTER,
+    SERVER,
+    ScriptedClient,
+    SpyAccountLimiter,
+    SpyLimiter,
+    _ok,
+    _raw,
+    _sleep_for,
+)
 
 Params = dict[str, PrivateValue]
 Handler = Callable[[str, Params], BybitRawResponse]
@@ -88,10 +99,10 @@ async def _open(
     read_attempts: int = 3,
     on_recv_window_rejected: Callable[[], None] | None = None,
     mode: ExchangeMode = ExchangeMode.TESTNET,
-) -> AsyncIterator[tuple[BybitAdapter, SpyLimiter, ScriptedPrivateClient]]:
+) -> AsyncIterator[tuple[BybitAdapter, SpyAccountLimiter, ScriptedPrivateClient]]:
     private = ScriptedPrivateClient(handler)
     private.private_origin = f"https://{PRIVATE_HOSTS[mode]}"
-    limiter = SpyLimiter(clock, role=ProcessRole.TRADING)
+    limiter = SpyAccountLimiter(clock)
     adapter = BybitAdapter(
         mode=mode,
         limiter=limiter,
@@ -208,7 +219,7 @@ def _usdt(**overrides: object) -> dict[str, object]:
 
 @pytest.mark.asyncio
 async def test_without_keys_private_methods_refuse_before_the_network(fake_clock: FakeClock) -> None:
-    limiter = SpyLimiter(fake_clock, role=ProcessRole.TRADING)
+    limiter = SpyAccountLimiter(fake_clock)
     adapter = BybitAdapter(mode=ExchangeMode.TESTNET, limiter=limiter, client=ScriptedClient(_no_public))
     try:
         assert adapter.private_origin is None
@@ -886,7 +897,7 @@ def test_private_client_of_another_mode_is_refused(fake_clock: FakeClock, mode: 
     with pytest.raises(AdapterConfigError, match="приватний URL"):
         BybitAdapter(
             mode=mode,
-            limiter=SpyLimiter(fake_clock, role=ProcessRole.TRADING),
+            limiter=SpyAccountLimiter(fake_clock),
             client=ScriptedClient(_no_public),
             private_client=private,
         )
@@ -902,7 +913,7 @@ def test_private_client_does_not_combine_with_credentials_or_recv_window(fake_cl
         with pytest.raises(AdapterConfigError):
             BybitAdapter(
                 mode=ExchangeMode.TESTNET,
-                limiter=SpyLimiter(fake_clock, role=ProcessRole.TRADING),
+                limiter=SpyAccountLimiter(fake_clock),
                 client=ScriptedClient(_no_public),
                 private_client=ScriptedPrivateClient(lambda _p, _q: _raw(_ok({}))),
                 **extra,  # type: ignore[arg-type]
@@ -910,7 +921,7 @@ def test_private_client_does_not_combine_with_credentials_or_recv_window(fake_cl
     with pytest.raises(AdapterConfigError, match="recv_window_ms"):
         BybitAdapter(
             mode=ExchangeMode.TESTNET,
-            limiter=SpyLimiter(fake_clock, role=ProcessRole.TRADING),
+            limiter=SpyAccountLimiter(fake_clock),
             client=ScriptedClient(_no_public),
             recv_window_ms=5_000,
         )
@@ -973,3 +984,92 @@ async def test_envelope_time_that_is_not_milliseconds_is_malformed(fake_clock: F
     async with _open(fake_clock, lambda _p, _q: _raw(body)) as (adapter, _limiter, _private):
         with pytest.raises(MalformedResponse, match="time"):
             await adapter.verify_account_config(["BTC/USDT:USDT"])
+
+
+# --- Черга лімітера акаунта (T3.8) ---
+
+
+@pytest.mark.asyncio
+async def test_private_adapter_requires_the_queue_of_its_account(fake_clock: FakeClock) -> None:
+    # Лімітер процесу замість черги акаунта поставив би приватні запити різних акаунтів в одну паузу:
+    # 429 одного UID зупинив би SL іншого (ТЗ §8.1). Відмова — до мережі.
+    from pydantic import SecretStr
+
+    from app.exchange.bybit_private import BybitCredentials
+
+    process = SpyLimiter(fake_clock, role=ProcessRole.TRADING)
+    private = ScriptedPrivateClient(lambda _p, _q: _raw(_ok({})))
+    private.private_origin = f"https://{PRIVATE_HOSTS[ExchangeMode.TESTNET]}"
+    credentials = BybitCredentials(api_key=SecretStr("TESTKEYtestkey0123"), api_secret=SecretStr("TESTSECRET0123"))
+    try:
+        for extra in ({"private_client": private}, {"credentials": credentials}):
+            with pytest.raises(AdapterConfigError, match="for_account"):
+                BybitAdapter(
+                    mode=ExchangeMode.TESTNET,
+                    limiter=process,
+                    client=ScriptedClient(_no_public),
+                    **extra,  # type: ignore[arg-type]
+                )
+        assert private.calls == []
+        # Без ключів (лише публічні дані) лімітер процесу — достатньо.
+        public_only = BybitAdapter(mode=ExchangeMode.TESTNET, limiter=process, client=ScriptedClient(_no_public))
+        await public_only.aclose()
+    finally:
+        await process.aclose()
+
+
+@pytest.mark.asyncio
+async def test_private_requests_go_to_the_queue_of_the_adapter_account(fake_clock: FakeClock) -> None:
+    calls: list[str] = []
+
+    def handler(path: str, _params: Mapping[str, PrivateValue]) -> BybitRawResponse:
+        calls.append(path)
+        return _raw({"retCode": 10006, "retMsg": "Too many visits", "result": {}, "time": SERVER})
+
+    async with _open(fake_clock, handler) as (adapter, limiter, _private):
+        with pytest.raises(RateLimited):
+            await adapter.fetch_positions(priority=RequestPriority.PROTECTION)
+        # Відповідь 10006 прийшла на приватний запит (перший — режим акаунта перед позиціями).
+        assert calls[:1] == [PATH_ACCOUNT_INFO]
+        assert limiter.groups[:1] == [EndpointGroup.ACCOUNT_INFO]
+        # Пауза — лише черги цього акаунта: інший акаунт того самого процесу шле SL одразу.
+        other = limiter.core.for_account(uuid.UUID("00000000-0000-4000-8000-0000000000b2"))
+        before = monotonic_ms()
+        await other.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert monotonic_ms() == before
+        assert limiter.account_id != other.account_id
+        # Сам акаунт після 10006 стоїть на паузі (сон лімітера зрушує `FakeClock`).
+        await limiter.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert monotonic_ms() > before
+
+
+@pytest.mark.asyncio
+async def test_public_rate_limit_of_an_account_adapter_does_not_pause_its_private_requests(
+    fake_clock: FakeClock,
+) -> None:
+    def limited_public(_path: str, _query: Mapping[str, str]) -> BybitRawResponse:
+        return _raw({"retCode": 10006, "retMsg": "Too many visits", "result": {}, "time": SERVER})
+
+    limiter = SpyAccountLimiter(fake_clock)
+    private = ScriptedPrivateClient(lambda _p, _q: _raw(_ok({})))
+    private.private_origin = f"https://{PRIVATE_HOSTS[ExchangeMode.TESTNET]}"
+    adapter = BybitAdapter(
+        mode=ExchangeMode.TESTNET,
+        limiter=limiter,
+        client=ScriptedClient(limited_public),
+        private_client=private,
+        sleeper=_sleep_for(fake_clock),
+        jitter=_JITTER,
+    )
+    try:
+        with pytest.raises(RateLimited):
+            await adapter.fetch_time()
+        assert limiter.groups[:1] == [EndpointGroup.MARKET]
+        before = monotonic_ms()
+        await limiter.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert monotonic_ms() == before
+        await limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET)
+        assert monotonic_ms() > before
+    finally:
+        await adapter.aclose()
+        await limiter.aclose()

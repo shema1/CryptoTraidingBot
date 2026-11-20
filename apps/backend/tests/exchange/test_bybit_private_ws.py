@@ -36,7 +36,6 @@ from app.exchange.bybit_private_ws import (
     private_stream_url,
 )
 from app.exchange.errors import AdapterConfigError, ExchangeUnavailable, PrivateStreamLost
-from app.exchange.rate_limit import ProcessRole
 from app.exchange.types import (
     BalanceUpdate,
     ExchangeOrderStatus,
@@ -52,7 +51,7 @@ from app.exchange.types import (
 )
 from tests.exchange.factories import FAKE_NOW_MS, VALID_CLIENT_ORDER_ID
 from tests.exchange.test_bybit_private import ScriptedPrivateClient, _account, _no_public
-from tests.exchange.test_bybit_public import ScriptedClient, SpyLimiter, _raw
+from tests.exchange.test_bybit_public import ScriptedClient, SpyAccountLimiter, _raw
 
 API_KEY = "test-key-0123456789"
 API_SECRET = "test-secret-abcdefghijklmnopqrstuvwxyz"  # noqa: S105 — фіктивний секрет тесту
@@ -614,7 +613,7 @@ async def test_each_open_is_a_new_connection(fake_clock: FakeClock) -> None:
 @pytest.mark.asyncio
 async def test_adapter_without_keys_refuses_the_stream(fake_clock: FakeClock) -> None:
 
-    limiter = SpyLimiter(fake_clock, role=ProcessRole.TRADING)
+    limiter = SpyAccountLimiter(fake_clock)
     adapter = BybitAdapter(mode=ExchangeMode.TESTNET, limiter=limiter, client=ScriptedClient(_no_public))
     try:
         with pytest.raises(AdapterConfigError, match="ключ"):
@@ -637,7 +636,7 @@ async def test_adapter_reads_the_margin_mode_then_opens_the_stream(fake_clock: F
         return _raw(_account("REGULAR_MARGIN"))
 
     private = ScriptedPrivateClient(handler)  # type: ignore[arg-type]
-    limiter = SpyLimiter(fake_clock, role=ProcessRole.TRADING)
+    limiter = SpyAccountLimiter(fake_clock)
     adapter = BybitAdapter(
         mode=ExchangeMode.TESTNET,
         limiter=limiter,
@@ -666,7 +665,7 @@ async def test_adapter_turns_an_unavailable_account_read_into_a_lost_stream(fake
         raise ExchangeUnavailable("down")
 
     stream = BybitPrivateStream(ExchangeMode.TESTNET, CREDS, connector=_Connector())
-    limiter = SpyLimiter(fake_clock, role=ProcessRole.TRADING)
+    limiter = SpyAccountLimiter(fake_clock)
     adapter = BybitAdapter(
         mode=ExchangeMode.TESTNET,
         limiter=limiter,
@@ -689,7 +688,7 @@ def test_private_stream_does_not_combine_with_credentials(fake_clock: FakeClock)
     with pytest.raises(AdapterConfigError, match="private_stream"):
         BybitAdapter(
             mode=ExchangeMode.TESTNET,
-            limiter=SpyLimiter(fake_clock, role=ProcessRole.TRADING),
+            limiter=SpyAccountLimiter(fake_clock),
             client=ScriptedClient(_no_public),
             credentials=CREDS,
             private_stream=stream,
@@ -702,7 +701,7 @@ def test_private_stream_of_another_mode_is_refused(fake_clock: FakeClock) -> Non
     with pytest.raises(AdapterConfigError, match="режим"):
         BybitAdapter(
             mode=ExchangeMode.TESTNET,
-            limiter=SpyLimiter(fake_clock, role=ProcessRole.TRADING),
+            limiter=SpyAccountLimiter(fake_clock),
             client=ScriptedClient(_no_public),
             private_stream=stream,
         )

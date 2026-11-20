@@ -67,7 +67,8 @@ class RateLimited(ExchangeError):
     """Перевищено ліміт запитів.
 
     `retry_after_ms` — через скільки мс можна повторити (якщо біржа повідомила). `ip_ban=True` — бан IP
-    Bybit (HTTP 403 «access too frequent»): черга процесу стоїть щонайменше 10 хв (`rate_limit.IP_BAN_MS`).
+    Bybit (HTTP 403 «access too frequent»): усі черги процесу (всіх акаунтів) стоять щонайменше 10 хв
+    (`rate_limit.IP_BAN_MS`).
     Для `place_order` це не відмова: ордер міг бути створений, розв'язання — `SUBMISSION_UNKNOWN`.
     """
 

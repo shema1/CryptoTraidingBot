@@ -1,6 +1,8 @@
-"""Централізований rate limiter процесу (ТЗ §6.5, T1.2).
+"""Централізований rate limiter процесу (ТЗ §6.5, §8.1, T1.2, T3.8).
 
 Усі REST-виклики біржі (адаптер Bybit, T1.3/T3.2) проходять через один `RateLimiter` процесу.
+Публічні запити — його власна черга; приватні — черга акаунта `limiter.for_account(account_id)`
+(`AccountRateLimiter`, лише торговий процес).
 `FakeExchangeAdapter` лімітер не викликає: тести мають лишатися детермінованими й без очікування;
 пріоритет у фейку лише записується в журнал викликів.
 
@@ -19,12 +21,18 @@
   він отримує слот попереду вищого, але не попереду `PROTECTION`.
 - **Роль процесу** задає точка входу (`from_settings(settings, role=...)`), а не `.env`: файл спільний для трьох
   процесів, і роль звідти дала б воркеру частку торгового процесу.
+- **Черга на акаунт (T3.8).** У кожного акаунта біржі (UID) свої UID-групи, своя пауза на 429 / `10006` і своя
+  сходинка backoff; IP-вікно частки процесу, резерв під `PROTECTION` і пріоритети — спільні для всіх акаунтів і
+  публічних даних. Тож 429 акаунта A не затримує SL акаунта B, а разом акаунти не перевищують частку IP процесу.
+  Приватна група без акаунта — `ValueError` (інакше акаунти ділили б одну паузу).
 - **Заголовки Bybit** (`X-Bapi-Limit`, `X-Bapi-Limit-Status`, `X-Bapi-Limit-Reset-Timestamp`) лише
-  зменшують місткість групи або доступний залишок. Підняти стелю вище задокументованого ліміту вони не можуть.
+  зменшують місткість групи свого акаунта або доступний залишок. Підняти стелю вище задокументованого ліміту
+  вони не можуть.
   Очікування reset при нульовому залишку не довше за вікно групи (reset — час біржі; зсув годинника не заморожує SL).
-- **429, retCode 10006 і IP-бан** ставлять на паузу всю чергу (включно із захистом — нові виклики під час
-  бану лише подовжують його) і вмикають експоненційний backoff із jitter. Сходинка росте раз на епізод паузи,
-  а `retry_after_ms` не довший за `BACKOFF_CAP_MS`. Повтор — лише якщо викликач
+- **429 і retCode 10006** ставлять на паузу всю чергу свого акаунта (включно з його захистом) або, для публічного
+  запиту, публічну чергу процесу. **IP-бан** (HTTP 403 «access too frequent») — паузу всіх черг процесу: нові
+  виклики під час бану лише подовжують його. Пауза — експоненційний backoff із jitter. Сходинка росте раз на
+  епізод паузи, а `retry_after_ms` не довший за `BACKOFF_CAP_MS`. Повтор — лише якщо викликач
   передав `retry=True`. `place_order` і `cancel_order` не повторюються (`NON_RETRYABLE_METHODS`):
   `RateLimited` для них — не відмова, а `SUBMISSION_UNKNOWN` (`errors.py`).
 
@@ -40,6 +48,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import random
+import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -313,11 +322,25 @@ class _Window:
             self._held_until = None
 
 
+@dataclass(slots=True, eq=False)
+class _Lane:
+    """Черга одного UID (акаунта біржі) або публічних запитів процесу (`account_id is None`).
+
+    UID-групи, пауза на 429 / `10006` і сходинка backoff — свої в кожної черги. IP-вікно — спільне (у лімітері).
+    """
+
+    account_id: uuid.UUID | None
+    buckets: dict[EndpointGroup, _Window]
+    paused_until: int = 0
+    strikes: int = 0
+
+
 @dataclass(slots=True)
 class _Waiter:
     priority: RequestPriority
     group: EndpointGroup
     weight: int
+    lane: _Lane
     enqueued_mono_ms: int
     seq: int
     future: asyncio.Future[None]
@@ -381,7 +404,12 @@ def limit_breach_from_response(
 
 
 class RateLimiter:
-    """Черга одного процесу. Створюється в робочому циклі подій; `aclose()` зупиняє фонову задачу."""
+    """Черга одного процесу. Створюється в робочому циклі подій; `aclose()` зупиняє фонову задачу.
+
+    Сам лімітер — публічна черга процесу (`MARKET`). Приватні UID-групи — лише через `for_account(account_id)`:
+    у кожного акаунта біржі свої UID-групи, своя пауза на 429 / `10006` і своя сходинка backoff. IP-вікно частки
+    процесу, резерв під `PROTECTION`, пріоритети й пауза IP-бану — спільні для всіх черг (ТЗ §6.5, §8.1, T3.8).
+    """
 
     def __init__(
         self,
@@ -398,14 +426,13 @@ class RateLimiter:
             window_ms=config.ip_window_ms,
             ceiling=share_capacity(config.ip_requests, config.share_pct),
         )
-        self._buckets: dict[EndpointGroup, _Window] = {
-            group: _Window(capacity=limit.requests, window_ms=limit.window_ms, ceiling=limit.requests)
-            for group, limit in config.groups.items()
-        }
+        # Публічна черга: лише `MARKET`, bucket з'являється після перших заголовків.
+        self._public = _Lane(account_id=None, buckets={})
+        self._accounts: dict[uuid.UUID, _Lane] = {}
         self._waiters: list[_Waiter] = []
         self._seq = 0
-        self._strikes = 0
-        self._paused_until = 0
+        # Пауза IP-бану — для всіх черг процесу (HTTP 403 «access too frequent»).
+        self._ip_paused_until = 0
         self._wake = asyncio.Event()
         self._drain_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -416,7 +443,7 @@ class RateLimiter:
 
     @property
     def ip_capacity(self) -> int:
-        """Скільки запитів цей процес може тримати у своєму IP-вікні."""
+        """Скільки запитів цей процес (усі акаунти й публічні дані разом) може тримати у своєму IP-вікні."""
         return self._ip.ceiling
 
     @classmethod
@@ -447,6 +474,13 @@ class RateLimiter:
         }
         return cls(RateLimitConfig(role=role, share_pct=shares[role]), sleeper=sleeper, jitter=jitter)
 
+    def for_account(self, account_id: uuid.UUID) -> AccountRateLimiter:
+        """Черга акаунта біржі (UID) у цьому лімітері. Лише в торговому процесі (ключі є лише в нього).
+
+        Той самий `account_id` — та сама черга: два адаптери одного акаунта ділять його UID-групи й паузу.
+        """
+        return AccountRateLimiter(self, account_id)
+
     async def acquire(
         self,
         *,
@@ -454,109 +488,23 @@ class RateLimiter:
         group: EndpointGroup,
         weight: int = 1,
     ) -> None:
-        """Дочекатися права відправити один REST-виклик. Сам виклик і повтор — на боці `call` або адаптера.
+        """Дочекатися права відправити один публічний REST-виклик (`MARKET`). Приватні — `for_account(...)`.
 
         IP коштує 1 (один HTTP-запит). `weight` списується з UID-групи (batch Bybit — кількість ордерів).
         """
-        if self._closed:
-            raise RateLimiterError("лімітер закрито")
-        if not isinstance(priority, RequestPriority):
-            raise ValueError("priority має бути RequestPriority")
-        if not isinstance(group, EndpointGroup):
-            raise ValueError("group має бути EndpointGroup")
-        self._check_role(group)
-        self._check_weight(group, weight)
-        loop = asyncio.get_running_loop()
-        future: asyncio.Future[None] = loop.create_future()
-        waiter = _Waiter(
-            priority=priority,
-            group=group,
-            weight=weight,
-            enqueued_mono_ms=monotonic_ms(),
-            seq=self._seq,
-            future=future,
-        )
-        self._seq += 1
-        self._waiters.append(waiter)
-        self._wake.set()
-        self._ensure_drain()
-        try:
-            await future
-        except asyncio.CancelledError:
-            self._discard(waiter)
-            self._wake.set()
-            raise
+        await self._acquire(self._public, priority=priority, group=group, weight=weight)
 
     def observe(self, group: EndpointGroup, snapshot: LimitSnapshot) -> None:
-        """Підкрутити групу за заголовками відповіді. Стеля не росте; залишок може лише зменшитись."""
-        self._check_role(group)
-        if not isinstance(snapshot, LimitSnapshot):
-            raise TypeError("snapshot має бути LimitSnapshot")
-        bucket = self._buckets.get(group)
-        if bucket is None:
-            if group is not EndpointGroup.MARKET:
-                raise ValueError(f"невідома група {group}")
-            cap = min(snapshot.limit, self._ip.ceiling)
-            bucket = _Window(capacity=cap, window_ms=UID_WINDOW_MS, ceiling=cap)
-            self._buckets[group] = bucket
-        now = monotonic_ms()
-        hold: int | None = None
-        if snapshot.remaining == 0:
-            # Reset — час біржі, а не локальний: зсув годинника чи сміття в заголовку не тримає групу (а з нею
-            # і SL у `TRADING_STOP`) довше за одне вікно. Якщо біржа справді ще не готова, прийде 10006 → backoff.
-            delay = snapshot.reset_ts_ms - now_ms()
-            if delay > bucket.window_ms:
-                _logger().warning(
-                    "rate_limit_reset_beyond_window",
-                    role=self._config.role.value,
-                    group=group.value,
-                    reset_in_ms=delay,
-                    window_ms=bucket.window_ms,
-                )
-            if delay > 0:
-                hold = now + min(delay, bucket.window_ms)
-        lowered = bucket.clamp(now, limit=snapshot.limit, remaining=snapshot.remaining, hold_until=hold)
-        if lowered:
-            _logger().warning(
-                "rate_limit_capacity_lowered",
-                role=self._config.role.value,
-                group=group.value,
-                limit=bucket.capacity,
-            )
-        self._fail_impossible()
-        self._wake.set()
+        """Підкрутити публічну групу за заголовками відповіді. Стеля не росте; залишок може лише зменшитись."""
+        self._observe(self._public, group, snapshot)
 
     def penalize(self, *, retry_after_ms: int | None = None, ip_ban: bool = False) -> None:
-        """Пауза всієї черги: 429 / 10006 / бан IP. Наступні `acquire` чекають кінця паузи.
-
-        На закритому лімітері — нічого не робить: запит уже був у мережі, і `RateLimited` викликача не можна
-        підміняти на `RateLimiterError` («запит не відправлявся»).
-        """
-        if retry_after_ms is not None and (type(retry_after_ms) is not int or retry_after_ms < 0):
-            raise ValueError("retry_after_ms має бути int мс ≥ 0")
-        if type(ip_ban) is not bool:
-            raise ValueError("ip_ban має бути bool")
-        if self._closed:
-            return
-        # Одна сходинка на епізод паузи. Пачка відповідей 429, що прийшли, поки черга вже стоїть,
-        # не розганяє backoff і не заморожує SL на хвилини.
-        if monotonic_ms() >= self._paused_until:
-            self._strikes += 1
-        pause = self._pause_ms(retry_after_ms=retry_after_ms, ip_ban=ip_ban)
-        self._paused_until = max(self._paused_until, monotonic_ms() + pause)
-        _logger().warning(
-            "rate_limit_paused",
-            role=self._config.role.value,
-            pause_ms=pause,
-            strikes=self._strikes,
-            ip_ban=ip_ban,
-            retry_after_ms=retry_after_ms,
-        )
-        self._wake.set()
+        """Пауза публічної черги (429 / 10006); IP-бан — пауза всіх черг процесу. Див. `_penalize`."""
+        self._penalize(self._public, retry_after_ms=retry_after_ms, ip_ban=ip_ban)
 
     def note_success(self) -> None:
-        """Успішна відповідь скидає сходинку backoff. Поточну паузу не скорочує."""
-        self._strikes = 0
+        """Успішна публічна відповідь скидає сходинку backoff публічної черги. Поточну паузу не скорочує."""
+        self._public.strikes = 0
 
     async def call(
         self,
@@ -572,25 +520,12 @@ class RateLimiter:
         `place_order` / `cancel_order` передають `retry=False` (`NON_RETRYABLE_METHODS`).
         Інші винятки не ховаються і backoff не чіпають.
         """
-        if type(retry) is not bool:
-            raise ValueError("retry має бути bool")
-        attempts = 0
-        while True:
-            await self.acquire(priority=priority, group=group, weight=weight)
-            try:
-                result = await operation()
-            except RateLimited as exc:
-                attempts += 1
-                self.penalize(retry_after_ms=exc.retry_after_ms, ip_ban=exc.ip_ban)
-                # Закритий лімітер — не повторювати: викликач має отримати саме `RateLimited`.
-                if not retry or self._closed or attempts >= self._config.max_attempts:
-                    raise
-                continue
-            self.note_success()
-            return result
+        return await self._call(
+            self._public, priority=priority, group=group, operation=operation, retry=retry, weight=weight
+        )
 
     async def aclose(self) -> None:
-        """Зупинити чергу. Ті, хто ще чекає слот, отримують `CancelledError`."""
+        """Зупинити чергу (усі акаунти). Ті, хто ще чекає слот, отримують `CancelledError`."""
         self._closed = True
         self._wake.set()
         task = self._drain_task
@@ -610,14 +545,182 @@ class RateLimiter:
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
-    def _check_role(self, group: EndpointGroup) -> None:
-        if group is EndpointGroup.MARKET or self._config.role is ProcessRole.TRADING:
-            return
-        raise ValueError(f"{self._config.role.value}: приватна група {group.value} лише для торгового процесу")
+    # --- черги (публічна й акаунтів) ---
 
-    def _check_weight(self, group: EndpointGroup, weight: int) -> None:
+    def _account_lane(self, account_id: uuid.UUID) -> _Lane:
+        if not isinstance(account_id, uuid.UUID):
+            raise TypeError("account_id має бути UUID акаунта біржі")
+        if self._config.role is not ProcessRole.TRADING:
+            raise ValueError(f"{self._config.role.value}: черги акаунтів лише для торгового процесу")
+        lane = self._accounts.get(account_id)
+        if lane is None:
+            lane = _Lane(
+                account_id=account_id,
+                buckets={
+                    group: _Window(capacity=limit.requests, window_ms=limit.window_ms, ceiling=limit.requests)
+                    for group, limit in self._config.groups.items()
+                },
+            )
+            self._accounts[account_id] = lane
+        return lane
+
+    def _route(self, owner: _Lane, group: EndpointGroup) -> _Lane:
+        """Черга, що відповідає за групу: публічні ендпоінти Bybit рахуються на IP, не на UID акаунта."""
+        if not isinstance(group, EndpointGroup):
+            raise ValueError("group має бути EndpointGroup")
+        if group is EndpointGroup.MARKET:
+            return self._public
+        if self._config.role is not ProcessRole.TRADING:
+            raise ValueError(f"{self._config.role.value}: приватна група {group.value} лише для торгового процесу")
+        if owner.account_id is None:
+            raise ValueError(
+                f"приватна група {group.value} — лише через for_account(account_id): у кожного акаунта своя черга UID"
+            )
+        return owner
+
+    async def _acquire(
+        self,
+        owner: _Lane,
+        *,
+        priority: RequestPriority,
+        group: EndpointGroup,
+        weight: int,
+    ) -> None:
+        if self._closed:
+            raise RateLimiterError("лімітер закрито")
+        if not isinstance(priority, RequestPriority):
+            raise ValueError("priority має бути RequestPriority")
+        lane = self._route(owner, group)
+        self._check_weight(lane, group, weight)
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[None] = loop.create_future()
+        waiter = _Waiter(
+            priority=priority,
+            group=group,
+            weight=weight,
+            lane=lane,
+            enqueued_mono_ms=monotonic_ms(),
+            seq=self._seq,
+            future=future,
+        )
+        self._seq += 1
+        self._waiters.append(waiter)
+        self._wake.set()
+        self._ensure_drain()
+        try:
+            await future
+        except asyncio.CancelledError:
+            self._discard(waiter)
+            self._wake.set()
+            raise
+
+    def _observe(self, owner: _Lane, group: EndpointGroup, snapshot: LimitSnapshot) -> None:
+        lane = self._route(owner, group)
+        if not isinstance(snapshot, LimitSnapshot):
+            raise TypeError("snapshot має бути LimitSnapshot")
+        bucket = lane.buckets.get(group)
+        if bucket is None:
+            if group is not EndpointGroup.MARKET:
+                raise ValueError(f"невідома група {group}")
+            cap = min(snapshot.limit, self._ip.ceiling)
+            bucket = _Window(capacity=cap, window_ms=UID_WINDOW_MS, ceiling=cap)
+            lane.buckets[group] = bucket
+        now = monotonic_ms()
+        hold: int | None = None
+        if snapshot.remaining == 0:
+            # Reset — час біржі, а не локальний: зсув годинника чи сміття в заголовку не тримає групу (а з нею
+            # і SL у `TRADING_STOP`) довше за одне вікно. Якщо біржа справді ще не готова, прийде 10006 → backoff.
+            delay = snapshot.reset_ts_ms - now_ms()
+            if delay > bucket.window_ms:
+                _logger().warning(
+                    "rate_limit_reset_beyond_window",
+                    role=self._config.role.value,
+                    account_id=_account_log(lane),
+                    group=group.value,
+                    reset_in_ms=delay,
+                    window_ms=bucket.window_ms,
+                )
+            if delay > 0:
+                hold = now + min(delay, bucket.window_ms)
+        lowered = bucket.clamp(now, limit=snapshot.limit, remaining=snapshot.remaining, hold_until=hold)
+        if lowered:
+            _logger().warning(
+                "rate_limit_capacity_lowered",
+                role=self._config.role.value,
+                account_id=_account_log(lane),
+                group=group.value,
+                limit=bucket.capacity,
+            )
+        self._fail_impossible()
+        self._wake.set()
+
+    def _penalize(self, lane: _Lane, *, retry_after_ms: int | None, ip_ban: bool) -> None:
+        """Пауза черги `lane`: 429 / 10006 — лише цієї черги (свій UID), IP-бан — усіх черг процесу.
+
+        На закритому лімітері — нічого не робить: запит уже був у мережі, і `RateLimited` викликача не можна
+        підміняти на `RateLimiterError` («запит не відправлявся»).
+        """
+        if retry_after_ms is not None and (type(retry_after_ms) is not int or retry_after_ms < 0):
+            raise ValueError("retry_after_ms має бути int мс ≥ 0")
+        if type(ip_ban) is not bool:
+            raise ValueError("ip_ban має бути bool")
+        if self._closed:
+            return
+        now = monotonic_ms()
+        # Одна сходинка на епізод паузи черги. Пачка відповідей 429, що прийшли, поки черга вже стоїть,
+        # не розганяє backoff і не заморожує SL на хвилини.
+        if now >= max(lane.paused_until, self._ip_paused_until):
+            lane.strikes += 1
+        pause = self._pause_ms(lane.strikes, retry_after_ms=retry_after_ms, ip_ban=ip_ban)
+        lane.paused_until = max(lane.paused_until, now + pause)
+        if ip_ban:
+            # TODO(verify-bybit): IP-ліміт v5 — для `api.bybit.com` і регіональних хостів; `api-testnet` (і,
+            # ймовірно, `api-demo`) у переліку немає. Бан від Testnet/Demo зупиняє тут і SL Live того самого процесу.
+            # Область паузи за хостом — T3.11 (рішення 0034, «Наслідки»).
+            self._ip_paused_until = max(self._ip_paused_until, now + pause)
+        _logger().warning(
+            "rate_limit_paused",
+            role=self._config.role.value,
+            account_id=_account_log(lane),
+            scope="process" if ip_ban else ("public" if lane.account_id is None else "account"),
+            pause_ms=pause,
+            strikes=lane.strikes,
+            ip_ban=ip_ban,
+            retry_after_ms=retry_after_ms,
+        )
+        self._wake.set()
+
+    async def _call(
+        self,
+        owner: _Lane,
+        *,
+        priority: RequestPriority,
+        group: EndpointGroup,
+        operation: Callable[[], Awaitable[_T]],
+        retry: bool,
+        weight: int,
+    ) -> _T:
+        if type(retry) is not bool:
+            raise ValueError("retry має бути bool")
+        lane = self._route(owner, group)
+        attempts = 0
+        while True:
+            await self._acquire(owner, priority=priority, group=group, weight=weight)
+            try:
+                result = await operation()
+            except RateLimited as exc:
+                attempts += 1
+                self._penalize(lane, retry_after_ms=exc.retry_after_ms, ip_ban=exc.ip_ban)
+                # Закритий лімітер — не повторювати: викликач має отримати саме `RateLimited`.
+                if not retry or self._closed or attempts >= self._config.max_attempts:
+                    raise
+                continue
+            lane.strikes = 0
+            return result
+
+    def _check_weight(self, lane: _Lane, group: EndpointGroup, weight: int) -> None:
         _require_int("weight", weight, minimum=1, maximum=MAX_WEIGHT)
-        bucket = self._buckets.get(group)
+        bucket = lane.buckets.get(group)
         if bucket is None:
             if group is not EndpointGroup.MARKET:
                 raise ValueError(f"невідома група {group.value}")
@@ -626,6 +729,8 @@ class RateLimiter:
             return
         if weight > bucket.capacity:
             raise ValueError(f"вага {weight} більша за місткість {group.value} ({bucket.capacity})")
+
+    # --- спільний відбір ---
 
     def _ensure_drain(self) -> None:
         task = self._drain_task
@@ -670,9 +775,14 @@ class RateLimiter:
                         waiter.future.set_exception(error)
 
     def _select(self, now: int) -> _Waiter | None:
-        if now < self._paused_until:
+        """Наступний запит серед усіх черг. Пауза акаунта виключає лише його запити; IP-бан — усі."""
+        if now < self._ip_paused_until:
             return None
-        affordable = [waiter for waiter in self._waiters if not waiter.future.done() and self._fits(waiter, now)]
+        affordable = [
+            waiter
+            for waiter in self._waiters
+            if not waiter.future.done() and now >= waiter.lane.paused_until and self._fits(waiter, now)
+        ]
         if not affordable:
             return None
         protection = [waiter for waiter in affordable if waiter.priority is RequestPriority.PROTECTION]
@@ -691,7 +801,7 @@ class RateLimiter:
     def _fits(self, waiter: _Waiter, now: int) -> bool:
         if self._ip.available(now) < self._ip_needed(waiter):
             return False
-        bucket = self._buckets.get(waiter.group)
+        bucket = waiter.lane.buckets.get(waiter.group)
         return bucket is None or bucket.available(now) >= waiter.weight
 
     def _protection_ip_reserve(self) -> int:
@@ -706,27 +816,33 @@ class RateLimiter:
 
     def _spend(self, waiter: _Waiter, now: int) -> None:
         self._ip.spend(now, 1)
-        bucket = self._buckets.get(waiter.group)
+        bucket = waiter.lane.buckets.get(waiter.group)
         if bucket is not None:
             bucket.spend(now, waiter.weight)
 
     def _delay_ms(self, now: int) -> int | None:
         if not self._waiters:
             return None
-        pause = self._paused_until - now if self._paused_until > now else 0
-        soonest = min(self._waiter_delay(waiter, now) for waiter in self._waiters)
-        return max(pause, soonest)
+        ip_pause = self._ip_paused_until - now if self._ip_paused_until > now else 0
+        return min(
+            max(
+                ip_pause,
+                waiter.lane.paused_until - now if waiter.lane.paused_until > now else 0,
+                self._waiter_delay(waiter, now),
+            )
+            for waiter in self._waiters
+        )
 
     def _waiter_delay(self, waiter: _Waiter, now: int) -> int:
         waits = [self._ip.ms_until(now, self._ip_needed(waiter))]
-        bucket = self._buckets.get(waiter.group)
+        bucket = waiter.lane.buckets.get(waiter.group)
         if bucket is not None:
             waits.append(bucket.ms_until(now, waiter.weight))
         return max(waits)
 
-    def _pause_ms(self, *, retry_after_ms: int | None, ip_ban: bool) -> int:
+    def _pause_ms(self, strikes: int, *, retry_after_ms: int | None, ip_ban: bool) -> int:
         # `int ** int` у typeshed — Any (від'ємний степінь дає float). Зсув лишає результат int.
-        shift = min(max(self._strikes - 1, 0), 16)
+        shift = min(max(strikes - 1, 0), 16)
         exp = min(self._config.backoff_cap_ms, self._config.backoff_base_ms * (1 << shift))
         # `Retry-After` і reset не довші за стелю backoff: хибні добу не зупиняють захист.
         reported = 0 if retry_after_ms is None else retry_after_ms
@@ -744,7 +860,7 @@ class RateLimiter:
 
     def _fail_impossible(self) -> None:
         for waiter in list(self._waiters):
-            bucket = self._buckets.get(waiter.group)
+            bucket = waiter.lane.buckets.get(waiter.group)
             if bucket is not None and waiter.weight > bucket.capacity:
                 self._discard(waiter)
                 if not waiter.future.done():
@@ -780,6 +896,88 @@ class RateLimiter:
 
     async def _await_sleep(self, delay_ms: int) -> None:
         await self._sleep(delay_ms)
+
+
+class AccountRateLimiter:
+    """Черга одного акаунта біржі (UID) у лімітері торгового процесу (ТЗ §8.1, T3.8).
+
+    Той самий інтерфейс, що й `RateLimiter` (`acquire`, `call`, `observe`, `penalize`, `note_success`), але приватні
+    UID-групи, пауза на 429 / `10006` і сходинка backoff — свої для акаунта: 429 акаунта A не затримує SL акаунта B.
+    Спільні з процесом: IP-вікно частки процесу, резерв під `PROTECTION`, пріоритети, пауза IP-бану.
+    `MARKET` іде в публічну чергу процесу (публічні ендпоінти Bybit рахуються на IP, не на UID).
+
+    Стан черги живе в `RateLimiter`, дескриптор його не має: два дескриптори одного `account_id` — одна черга.
+    Закривається разом із лімітером процесу (`RateLimiter.aclose`), окремого `aclose` немає.
+    """
+
+    __slots__ = ("_account_id", "_core", "_lane")
+
+    def __init__(self, core: RateLimiter, account_id: uuid.UUID) -> None:
+        if not isinstance(core, RateLimiter):
+            raise TypeError("core має бути RateLimiter")
+        self._core = core
+        self._lane = core._account_lane(account_id)
+        self._account_id = account_id
+
+    @property
+    def account_id(self) -> uuid.UUID:
+        return self._account_id
+
+    @property
+    def role(self) -> ProcessRole:
+        return self._core.role
+
+    @property
+    def ip_capacity(self) -> int:
+        """IP-вікно процесу — спільне для всіх акаунтів, не частка акаунта."""
+        return self._core.ip_capacity
+
+    async def acquire(
+        self,
+        *,
+        priority: RequestPriority,
+        group: EndpointGroup,
+        weight: int = 1,
+    ) -> None:
+        await self._core._acquire(self._lane, priority=priority, group=group, weight=weight)
+
+    def observe(self, group: EndpointGroup, snapshot: LimitSnapshot) -> None:
+        """Заголовки `X-Bapi-Limit*` стискають групу лише цього акаунта (`MARKET` — публічну)."""
+        self._core._observe(self._lane, group, snapshot)
+
+    def penalize(
+        self, *, group: EndpointGroup | None = None, retry_after_ms: int | None = None, ip_ban: bool = False
+    ) -> None:
+        """Пауза черги, що відповідає за `group` (429 / 10006); IP-бан — пауза всіх черг процесу.
+
+        `group=MARKET` — публічна черга процесу (публічний 429 не зупиняє SL акаунта); `None` або приватна група —
+        черга акаунта. Як і в `acquire`/`call`/`observe`, маршрут вирішує група.
+        """
+        lane = self._lane if group is None else self._core._route(self._lane, group)
+        self._core._penalize(lane, retry_after_ms=retry_after_ms, ip_ban=ip_ban)
+
+    def note_success(self, *, group: EndpointGroup | None = None) -> None:
+        """Успіх скидає сходинку backoff черги, що відповідає за `group` (`None` — черга акаунта)."""
+        lane = self._lane if group is None else self._core._route(self._lane, group)
+        lane.strikes = 0
+
+    async def call(
+        self,
+        *,
+        priority: RequestPriority,
+        group: EndpointGroup,
+        operation: Callable[[], Awaitable[_T]],
+        retry: bool,
+        weight: int = 1,
+    ) -> _T:
+        """Як `RateLimiter.call`, але `RateLimited` приватної групи ставить на паузу лише цей акаунт."""
+        return await self._core._call(
+            self._lane, priority=priority, group=group, operation=operation, retry=retry, weight=weight
+        )
+
+
+def _account_log(lane: _Lane) -> str | None:
+    return None if lane.account_id is None else str(lane.account_id)
 
 
 async def _consume(task: asyncio.Task[_T]) -> None:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import uuid
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 
@@ -27,6 +28,7 @@ from app.exchange.rate_limit import (
     IP_WINDOW_MS,
     STARVATION_MS,
     UID_WINDOW_MS,
+    AccountRateLimiter,
     EndpointGroup,
     GroupLimit,
     Jitter,
@@ -42,6 +44,9 @@ from app.exchange.rate_limit import (
     retry_after_ms_from,
     share_capacity,
 )
+
+ACCOUNT_A = uuid.UUID("00000000-0000-4000-8000-00000000000a")
+ACCOUNT_B = uuid.UUID("00000000-0000-4000-8000-00000000000b")
 
 
 def _min_jitter(low: int, _high: int) -> int:
@@ -228,10 +233,11 @@ async def test_protection_does_not_wait_for_a_full_data_group(fake_clock: FakeCl
     }
     config = make_config(ip_requests=200, share_pct=50, groups=groups)
     async with opened(sleeper, config) as limiter:
-        await limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
-        waiting = asyncio.create_task(limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE))
+        account = limiter.for_account(ACCOUNT_A)
+        await account.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
+        waiting = asyncio.create_task(account.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE))
         await until_parked(sleeper)
-        await limiter.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        await account.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
         assert waiting.done() is False
         await _cancel(waiting)
 
@@ -596,13 +602,14 @@ async def test_headers_can_only_tighten_the_bucket(fake_clock: FakeClock) -> Non
     groups = {EndpointGroup.ORDER_CREATE: GroupLimit(2, 60_000)}
     config = make_config(groups=groups)
     async with opened(sleeper, config) as limiter:
-        limiter.observe(
+        account = limiter.for_account(ACCOUNT_A)
+        account.observe(
             EndpointGroup.ORDER_CREATE,
             LimitSnapshot(limit=100, remaining=100, reset_ts_ms=now_ms()),
         )
-        await limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
-        await limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
-        extra = asyncio.create_task(limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE))
+        await account.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
+        await account.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
+        extra = asyncio.create_task(account.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE))
         await until_parked(sleeper)
         assert extra.done() is False
         await _cancel(extra)
@@ -614,12 +621,13 @@ async def test_headers_remaining_blocks_until_reset(fake_clock: FakeClock) -> No
     groups = {EndpointGroup.ORDER_CREATE: GroupLimit(5, 60_000)}
     config = make_config(groups=groups)
     async with opened(sleeper, config) as limiter:
-        limiter.observe(
+        account = limiter.for_account(ACCOUNT_A)
+        account.observe(
             EndpointGroup.ORDER_CREATE,
             LimitSnapshot(limit=5, remaining=0, reset_ts_ms=now_ms() + 4_000),
         )
         waiting = asyncio.create_task(
-            limiter.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.ORDER_CREATE)
+            account.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.ORDER_CREATE)
         )
         await until_parked(sleeper)
         assert sleeper.pending_ms is not None
@@ -704,8 +712,9 @@ async def test_header_reset_beyond_the_window_holds_the_group_at_most_one_window
     # UID-вікно 1 с. Reset на 45 с уперед — зсув годинника біржі або сміття в заголовку: SL не чекає 45 с.
     groups = {EndpointGroup.TRADING_STOP: GroupLimit(10, UID_WINDOW_MS)}
     async with opened(sleeper, make_config(groups=groups)) as limiter:
+        account = limiter.for_account(ACCOUNT_A)
         with capture_logs() as logs:
-            limiter.observe(
+            account.observe(
                 EndpointGroup.TRADING_STOP,
                 LimitSnapshot(limit=10, remaining=0, reset_ts_ms=now_ms() + 45_000),
             )
@@ -714,7 +723,7 @@ async def test_header_reset_beyond_the_window_holds_the_group_at_most_one_window
         ]
         start = monotonic_ms()
         waiting = asyncio.create_task(
-            limiter.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+            account.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
         )
         await until_parked(sleeper)
         assert sleeper.pending_ms == UID_WINDOW_MS
@@ -769,3 +778,406 @@ async def test_retry_after_is_capped_by_backoff(fake_clock: FakeClock) -> None:
         await until_parked(sleeper)
         assert sleeper.pending_ms == 60_000
         await _cancel(waiting)
+
+
+# ---------------------------------------------------------------- черга на акаунт (T3.8, ТЗ §6.5, §8.1)
+
+_PRIVATE_GROUPS: Mapping[EndpointGroup, GroupLimit] = {
+    EndpointGroup.TRADING_STOP: GroupLimit(10, 1_000),
+    EndpointGroup.ORDER_CREATE: GroupLimit(10, 1_000),
+    EndpointGroup.ORDER_REALTIME: GroupLimit(50, 1_000),
+}
+
+
+def _limited_by(kind: str) -> RateLimited:
+    if kind == "http_429":
+        breach = limit_breach_from_response(http_status=429)
+    else:
+        breach = limit_breach_from_response(http_status=200, ret_code="10006", ret_msg="Too many visits")
+    assert breach is not None
+    assert breach.ip_ban is False
+    return breach
+
+
+async def _call_limited(lane: RateLimiter | AccountRateLimiter, group: EndpointGroup, exc: RateLimited) -> None:
+    async def operation() -> None:
+        raise exc
+
+    with pytest.raises(RateLimited):
+        await lane.call(priority=RequestPriority.PROTECTION, group=group, operation=operation, retry=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["http_429", "ret_code_10006"])
+async def test_rate_limit_of_one_account_does_not_hold_protection_of_another(fake_clock: FakeClock, kind: str) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_b = limiter.for_account(ACCOUNT_B)
+        await _call_limited(account_a, EndpointGroup.ORDER_CREATE, _limited_by(kind))
+        held = asyncio.create_task(
+            account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        # Пауза акаунта A — уся його черга, включно з його SL (ТЗ §6.5).
+        assert sleeper.pending_ms == 100
+        # SL акаунта B і публічні дані не чекають паузи A.
+        await account_b.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        await limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET)
+        assert held.done() is False
+        await _cancel(held)
+
+
+@pytest.mark.asyncio
+async def test_ip_ban_of_one_account_stops_every_account_and_public_data(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    config = make_config(groups=_PRIVATE_GROUPS, ip_ban_ms=5_000, backoff_cap_ms=60_000)
+    async with opened(sleeper, config) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_b = limiter.for_account(ACCOUNT_B)
+        await _call_limited(
+            account_a, EndpointGroup.ORDER_CREATE, RateLimited("403 access too frequent", retry_after_ms=0, ip_ban=True)
+        )
+        for lane, group in (
+            (account_b, EndpointGroup.TRADING_STOP),
+            (limiter, EndpointGroup.MARKET),
+            (account_a, EndpointGroup.TRADING_STOP),
+        ):
+            waiting = asyncio.create_task(lane.acquire(priority=RequestPriority.PROTECTION, group=group))
+            await until_parked(sleeper)
+            assert sleeper.pending_ms is not None
+            assert sleeper.pending_ms >= 5_000
+            assert waiting.done() is False
+            await _cancel(waiting)
+
+
+@pytest.mark.asyncio
+async def test_ip_ban_from_public_data_stops_accounts(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    config = make_config(groups=_PRIVATE_GROUPS, ip_ban_ms=5_000, backoff_cap_ms=60_000)
+    async with opened(sleeper, config) as limiter:
+        await _call_limited(limiter, EndpointGroup.MARKET, RateLimited("403", retry_after_ms=None, ip_ban=True))
+        waiting = asyncio.create_task(
+            limiter.for_account(ACCOUNT_A).acquire(
+                priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP
+            )
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms is not None
+        assert sleeper.pending_ms >= 5_000
+        await _cancel(waiting)
+
+
+@pytest.mark.asyncio
+async def test_public_rate_limit_does_not_pause_accounts(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        await _call_limited(limiter, EndpointGroup.MARKET, _limited_by("http_429"))
+        public = asyncio.create_task(limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET))
+        await until_parked(sleeper)
+        await limiter.for_account(ACCOUNT_A).acquire(
+            priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP
+        )
+        assert public.done() is False
+        await _cancel(public)
+
+
+@pytest.mark.asyncio
+async def test_public_data_of_an_account_adapter_uses_the_public_queue(fake_clock: FakeClock) -> None:
+    # Публічні ендпоінти Bybit рахуються на IP, не на UID: 429 на свічках через адаптер акаунта
+    # не зупиняє SL цього акаунта, а пауза акаунта не зупиняє його публічні дані.
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        await _call_limited(account_a, EndpointGroup.MARKET, _limited_by("http_429"))
+        public = asyncio.create_task(limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET))
+        await until_parked(sleeper)
+        await account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert public.done() is False
+        await _cancel(public)
+
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        await _call_limited(account_a, EndpointGroup.ORDER_CREATE, _limited_by("ret_code_10006"))
+        await account_a.acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET)
+
+
+@pytest.mark.asyncio
+async def test_backoff_steps_are_counted_per_account(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_b = limiter.for_account(ACCOUNT_B)
+        account_a.penalize()
+        first = asyncio.create_task(
+            account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 100
+        await sleeper.release()
+        await first
+        # Другий епізод A — сходинка росте (200), поки A стоїть, B отримує свою першу сходинку (100).
+        account_a.penalize()
+        account_b.penalize()
+        waiting_b = asyncio.create_task(
+            account_b.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 100
+        await sleeper.release()
+        await waiting_b
+        waiting_a = asyncio.create_task(
+            account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 100  # 200 мс паузи A, 100 з них уже минули
+        await _cancel(waiting_a)
+
+
+@pytest.mark.asyncio
+async def test_success_of_one_account_does_not_reset_the_backoff_of_another(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_b = limiter.for_account(ACCOUNT_B)
+        account_a.penalize()
+        first = asyncio.create_task(
+            account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        await sleeper.release()
+        await first
+
+        async def ok() -> int:
+            return 1
+
+        assert (
+            await account_b.call(
+                priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP, operation=ok, retry=False
+            )
+            == 1
+        )
+        account_a.penalize()
+        second = asyncio.create_task(
+            account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 200
+        await _cancel(second)
+
+
+@pytest.mark.asyncio
+async def test_protection_of_one_account_beats_queued_data_of_another(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    # IP-місткість процесу 1: обидва акаунти ділять одне вікно, порядок вирішує пріоритет.
+    config = make_config(ip_requests=2, share_pct=50, ip_window_ms=1_000, groups=_PRIVATE_GROUPS)
+    order: list[str] = []
+    async with opened(sleeper, config) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_b = limiter.for_account(ACCOUNT_B)
+        await account_a.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_REALTIME)
+
+        async def grab(lane: AccountRateLimiter, name: str, priority: RequestPriority, group: EndpointGroup) -> None:
+            await lane.acquire(priority=priority, group=group)
+            order.append(name)
+
+        data_a = asyncio.create_task(grab(account_a, "A-data", RequestPriority.DATA, EndpointGroup.ORDER_REALTIME))
+        await until_parked(sleeper)
+        protection_b = asyncio.create_task(
+            grab(account_b, "B-protection", RequestPriority.PROTECTION, EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        await sleeper.release()
+        await protection_b
+        assert order == ["B-protection"]
+        assert data_a.done() is False
+        await _cancel(data_a)
+
+
+@pytest.mark.asyncio
+async def test_accounts_together_never_exceed_the_process_ip_share(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    window = 1_000
+    config = make_config(ip_requests=10, share_pct=50, ip_window_ms=window, groups=_PRIVATE_GROUPS)
+    grants: list[int] = []
+    async with opened(sleeper, config) as limiter:
+        assert limiter.ip_capacity == 5
+        lanes: list[tuple[RateLimiter | AccountRateLimiter, EndpointGroup]] = [
+            (limiter.for_account(ACCOUNT_A), EndpointGroup.ORDER_REALTIME),
+            (limiter.for_account(ACCOUNT_B), EndpointGroup.ORDER_REALTIME),
+            (limiter, EndpointGroup.MARKET),
+        ]
+        for index in range(15):
+            lane, group = lanes[index % len(lanes)]
+            task = asyncio.create_task(lane.acquire(priority=RequestPriority.DATA, group=group))
+            completed = False
+            for _ in range(30):
+                await asyncio.sleep(0)
+                if task.done():
+                    completed = True
+                    break
+                if sleeper.is_parked():
+                    break
+            if not completed:
+                await sleeper.release()
+            await task
+            grants.append(monotonic_ms())
+    for moment in grants:
+        in_window = [grant for grant in grants if moment - window < grant <= moment]
+        assert len(in_window) <= 5
+
+
+@pytest.mark.asyncio
+async def test_limit_headers_tighten_only_the_group_of_their_account(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    groups = {EndpointGroup.TRADING_STOP: GroupLimit(10, 60_000)}
+    async with opened(sleeper, make_config(groups=groups)) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_b = limiter.for_account(ACCOUNT_B)
+        account_a.observe(EndpointGroup.TRADING_STOP, LimitSnapshot(limit=1, remaining=0, reset_ts_ms=now_ms() + 500))
+        held = asyncio.create_task(
+            account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        # Стеля 1 і нульовий залишок — лише в A; у B лишаються всі 10 слотів.
+        for _ in range(10):
+            await account_b.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert held.done() is False
+        await _cancel(held)
+
+
+@pytest.mark.asyncio
+async def test_handles_of_the_same_account_share_one_queue(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    groups = {EndpointGroup.ORDER_CREATE: GroupLimit(1, 60_000), EndpointGroup.TRADING_STOP: GroupLimit(10, 1_000)}
+    async with opened(sleeper, make_config(groups=groups)) as limiter:
+        first = limiter.for_account(ACCOUNT_A)
+        second = limiter.for_account(uuid.UUID(str(ACCOUNT_A)))
+        assert first.account_id == ACCOUNT_A
+        await first.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
+        waiting = asyncio.create_task(second.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE))
+        await until_parked(sleeper)
+        assert waiting.done() is False
+        await limiter.for_account(ACCOUNT_B).acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
+        await _cancel(waiting)
+        # Пауза через один дескриптор — пауза акаунта, а не дескриптора.
+        second.penalize()
+        paused = asyncio.create_task(
+            first.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 100
+        assert paused.done() is False
+        await _cancel(paused)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", [ProcessRole.WORKER, ProcessRole.COLLECTOR])
+async def test_only_the_trading_process_has_account_queues(fake_clock: FakeClock, role: ProcessRole) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(role=role, share_pct=20)) as limiter:
+        with pytest.raises(ValueError, match="торгового процесу"):
+            limiter.for_account(ACCOUNT_A)
+
+
+@pytest.mark.asyncio
+async def test_account_id_must_be_a_uuid(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper) as limiter:
+        with pytest.raises(TypeError, match="UUID"):
+            limiter.for_account(str(ACCOUNT_A))  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_process_queue_refuses_private_groups_without_an_account(fake_clock: FakeClock) -> None:
+    # Приватний запит без акаунта став би в спільну чергу: 429 одного UID зупинив би SL іншого.
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        with pytest.raises(ValueError, match="for_account"):
+            await limiter.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        with pytest.raises(ValueError, match="for_account"):
+            limiter.observe(EndpointGroup.TRADING_STOP, LimitSnapshot(limit=10, remaining=1, reset_ts_ms=now_ms()))
+
+
+@pytest.mark.asyncio
+async def test_account_queue_of_a_closed_limiter_refuses(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    limiter = RateLimiter(make_config(groups=_PRIVATE_GROUPS), sleeper=sleeper.sleep, jitter=_min_jitter)
+    account = limiter.for_account(ACCOUNT_A)
+    await limiter.aclose()
+    with pytest.raises(RateLimiterError):
+        await account.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+    account.penalize(retry_after_ms=1_000)
+
+
+@pytest.mark.asyncio
+async def test_account_penalize_routes_public_group_to_the_public_queue(fake_clock: FakeClock) -> None:
+    # Шаблон `acquire(MARKET)` → 429 → `account.penalize(group=MARKET)` не зупиняє SL акаунта.
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_a.penalize(group=EndpointGroup.MARKET)
+        public = asyncio.create_task(account_a.acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET))
+        await until_parked(sleeper)
+        await account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert public.done() is False
+        await _cancel(public)
+        account_a.penalize(group=EndpointGroup.TRADING_STOP)
+        held = asyncio.create_task(
+            account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.ORDER_CREATE)
+        )
+        await until_parked(sleeper)
+        assert held.done() is False
+        await _cancel(held)
+
+
+@pytest.mark.asyncio
+async def test_two_paused_accounts_wake_on_the_shorter_pause(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    async with opened(sleeper, make_config(groups=_PRIVATE_GROUPS)) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_b = limiter.for_account(ACCOUNT_B)
+        account_a.penalize(retry_after_ms=3_000)
+        account_b.penalize(retry_after_ms=200)
+        waiting_a = asyncio.create_task(
+            account_a.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        waiting_b = asyncio.create_task(
+            account_b.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 200
+        await sleeper.release()
+        await waiting_b
+        assert waiting_a.done() is False
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 2_800
+        await _cancel(waiting_a)
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_of_another_account_during_an_ip_ban_does_not_escalate(fake_clock: FakeClock) -> None:
+    sleeper = ManualSleeper(fake_clock)
+    config = make_config(groups=_PRIVATE_GROUPS, ip_ban_ms=5_000, backoff_cap_ms=60_000)
+    async with opened(sleeper, config) as limiter:
+        account_a = limiter.for_account(ACCOUNT_A)
+        account_b = limiter.for_account(ACCOUNT_B)
+        account_a.penalize(ip_ban=True)
+        # 429 акаунта B, що прийшов під час бану, — той самий епізод: сходинка B не росте.
+        account_b.penalize()
+        account_b.penalize()
+        waiting_b = asyncio.create_task(
+            account_b.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 5_000
+        await sleeper.release()
+        await waiting_b
+        account_b.penalize()
+        again = asyncio.create_task(
+            account_b.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await until_parked(sleeper)
+        assert sleeper.pending_ms == 100
+        await _cancel(again)

@@ -5,6 +5,7 @@ single-instance lock (`app/core/instance_lock.py`) → робота під lock 
 звільнення lock.
 «Робота» — локальний API (`app/api/server.py`, T0.7) на `127.0.0.1:API_PORT` і, паралельно з ним, перевірка дозволів
 ключів біржі акаунтів цього комп'ютера (`app/exchange/accounts.py`, ТЗ §14, T3.6); цикли ботів — етап 5.
+Лімітер REST торгового процесу (`RateLimiter`, роль `trading`) — один на всю роботу; черга UID — на акаунт (T3.8).
 
 `--force-takeover` — лише людиною з інтерактивного терміналу після перевірки, що старий процес не працює:
 без TTY процес відмовляє ще до підключення до БД (прапорець у конфігу служби launchd/systemd вбивав би робочий
@@ -41,6 +42,7 @@ from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.core.tty import interactive_terminal as _interactive_terminal
 from app.core.tty import read_stdin_line as _read_stdin_line
 from app.exchange.accounts import startup_key_checks
+from app.exchange.rate_limit import ProcessRole, RateLimiter
 
 EXIT_OK: Final = 0  # завершення за сигналом
 EXIT_LOCK_HELD: Final = 10  # lock тримає інший процес весь `LOCK_WAIT_S` — другий екземпляр не стартує
@@ -176,13 +178,17 @@ async def _work(settings: Settings, lock: InstanceLock) -> None:
     """
     # Межа «перевірено цим процесом»: і для `GET /system/keys`, і (етап 5) для допуску ботів.
     work_started_ms = now_ms()
-    checks = asyncio.create_task(startup_key_checks(settings), name="startup_key_checks")
+    # Один лімітер на процес (частка IP `trading`, ТЗ §6.5): кожен акаунт — у своїй черзі `for_account` (T3.8).
+    # Другий лімітер у тому самому процесі подвоїв би частку IP.
+    limiter = RateLimiter.from_settings(settings, role=ProcessRole.TRADING)
+    checks = asyncio.create_task(startup_key_checks(settings, limiter=limiter), name="startup_key_checks")
     try:
         await serve_api(settings, lock, keys_checked_since_ms=work_started_ms)
     finally:
         checks.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await checks
+        await limiter.aclose()
 
 
 async def confirm_takeover_on_tty(
