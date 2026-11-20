@@ -314,7 +314,11 @@ fill; `Funding` — пропуск (funding — з журналу транзак
 нижчі); `110072` — і для закритого ордера; `10002` — шлюз, ордер не створено (код лишається невизначеністю);
 `trading-stop` з тим самим SL — `retCode 0`, поле тригера без значення біржа скидає на `LastPrice` (адаптер передає
 його завжди); `set-margin-mode` тим самим режимом — `retCode 0`. Журнал: затримка Testnet < 1 с, Demo до ~10 с;
-`cashBalance` = `walletBalance`, коли журнал наздогнав; `execution/list` на Demo — 5–9 с.
+`cashBalance` = `walletBalance`, коли журнал наздогнав; `execution/list` на Demo — 5–9 с. Funding (Testnet
+2026-11-20): `SETTLEMENT` з `transactionTime` = межі funding, у журналі за ≤ 7 с; `funding` зі знаком акаунта
+(LONG при додатній ставці — «−»), `change` = `funding`, `fee` 0, 8 знаків; `feeRate` запису — ставка, округлена до
+6 знаків (funding не перераховується). Інтервал funding — з інструмента: Testnet `ETHUSDT` 2 год, на mainnet є
+4 год і 1 год (`docs/bybit-assumptions.md`, розділ 13).
 **TODO(verify-bybit)**: поля `LIQUIDATION`/`ADL` — T7.1; бонуси в `equity` і `change` — T7.2; скільки закритий
 ордер видно в realtime — T7.2.
 
