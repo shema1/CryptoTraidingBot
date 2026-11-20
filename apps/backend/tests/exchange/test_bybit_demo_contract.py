@@ -27,7 +27,7 @@ from app.core.config import Settings
 from app.exchange.accounts import credentials_for
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import PRIVATE_HOSTS, BybitAdapter, ExchangeMode
-from app.exchange.rate_limit import ProcessRole, RateLimitConfig, RateLimiter, RequestPriority
+from app.exchange.rate_limit import BybitHost, ProcessRole, RateLimitConfig, RateLimiter, RequestPriority
 from app.exchange.types import MarginMode, Timeframe
 from tests.exchange.contract import ContractMarket, ExchangeAdapterContract
 
@@ -60,7 +60,7 @@ async def adapter() -> AsyncIterator[ExchangeAdapter]:
     limiter = RateLimiter(RateLimitConfig(role=ProcessRole.TRADING, share_pct=settings.rate_limit_share_trading_pct))
     bybit = BybitAdapter(
         mode=ExchangeMode.DEMO,
-        limiter=limiter.for_account(uuid.uuid4()),
+        limiter=limiter.for_account(uuid.uuid4(), host=BybitHost.DEMO),
         credentials=credentials,
         recv_window_ms=settings.recv_window_ms,
         ws_stale_ms=settings.ws_stale_s * 1000,

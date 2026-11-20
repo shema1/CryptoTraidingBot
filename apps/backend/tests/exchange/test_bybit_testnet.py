@@ -15,7 +15,7 @@ import pytest_asyncio
 
 from app.core.clock import SystemClock, now_ms, use_clock
 from app.exchange.bybit import KLINE_FINALITY_MARGIN_MS, BybitAdapter, ExchangeMode
-from app.exchange.rate_limit import ProcessRole, RateLimitConfig, RateLimiter
+from app.exchange.rate_limit import BybitHost, ProcessRole, RateLimitConfig, RateLimiter
 from app.exchange.types import Timeframe
 
 _SYMBOL = "BTC/USDT:USDT"
@@ -35,7 +35,7 @@ def fake_clock() -> Iterator[None]:
 @pytest_asyncio.fixture
 async def testnet_adapter() -> AsyncIterator[BybitAdapter]:
     limiter = RateLimiter(RateLimitConfig(role=ProcessRole.COLLECTOR, share_pct=20))
-    adapter = BybitAdapter(mode=ExchangeMode.TESTNET, limiter=limiter)
+    adapter = BybitAdapter(mode=ExchangeMode.TESTNET, limiter=limiter.for_public(BybitHost.TESTNET))
     origin = adapter.public_origin
     if "testnet" not in origin or "demo" in origin:
         await adapter.aclose()

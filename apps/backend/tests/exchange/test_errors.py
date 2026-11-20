@@ -137,6 +137,9 @@ NOT_REJECTIONS: list[BaseException] = [
     PrivateStreamLost("x"),
     MalformedResponse("x"),
     RateLimited(retry_after_ms=1_000),
+    # T3.11: IP-бан і 10018 для `place_order` — теж `SUBMISSION_UNKNOWN`, не відмова.
+    RateLimited("ip banned", ip_ban=True),
+    RateLimited("ip rate limited", ip_limit=True),
     DuplicateClientOrderId("tbaa0123456789abcdef0123456789abcdef"),
     OrderNotActive("x"),
     ExchangeAuthError("x"),
@@ -159,6 +162,14 @@ def test_definite_rejection_is_true_only_for_request_rejected_family(exc: BaseEx
 def test_everything_else_is_not_a_definite_rejection(exc: BaseException) -> None:
     # Fail-closed: усе, що не явна відмова біржі, — SUBMISSION_UNKNOWN (ТЗ §7.2).
     assert is_definite_rejection(exc) is False
+
+
+def test_rate_limited_ip_flags_are_exclusive_bools() -> None:
+    with pytest.raises(ValueError, match="взаємовиключні"):
+        RateLimited(ip_ban=True, ip_limit=True)
+    with pytest.raises(ValueError, match="ip_limit"):
+        RateLimited(ip_limit=1)  # type: ignore[arg-type]
+    assert RateLimited().ip_limit is False
 
 
 def test_every_exception_class_is_classified() -> None:

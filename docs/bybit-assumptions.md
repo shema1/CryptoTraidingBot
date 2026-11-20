@@ -268,6 +268,15 @@ Testnet, LONG `ETHUSDT` 0.01 (вхід 2026-11-19 ~16:15 UTC, закриття �
 «not upgradable»). Консервативні групи `RateLimiter` (`ACCOUNT_INFO` 5/с, `TRANSACTION_LOG` 10/с) нижчі за ці
 ліміти, тож лишаються. Для `/v5/user/query-api` ліміту в таблиці немає, лишається 5/с.
 
+**IP-ліміт за хостами (документація v5, 2026-11-20, T3.11).** `/docs/v5/rate-limit`: 600 запитів / 5 с на IP
+«applies to all traffic directed to `api.bybit.com`, `api.bybick.com`, and local site hostnames» (напр.
+`api.bybit.kz`); перевищення — HTTP 403 «access too frequent», чекати щонайменше 10 хв. `api-testnet` і `api-demo` на
+сторінці не згадано; сторінка Demo (`/docs/v5/demo`) — лише «Default rate limit, not upgradable». `/docs/v5/error`:
+`10018` — «Exceeded the IP Rate Limit» (HTTP-статус і тривалість паузи не вказано), `10006` — «Too many visits.
+Exceeded the API Rate Limit», HTTP 403 — серед причин «IP rate limit breached». Чи ділять `api-demo` / `api-testnet`
+лічильник IP з mainnet — неперевірюване без навмисного бану; лімітер ставить паузу IP-подій на хост, що їх повернув,
+а IP-вікно частки процесу тримає одне на всі хости (рішення 0034, «Доповнення T3.11»).
+
 ## 15. Пара дозволів ключа для linear (T3.9, Testnet, 2026-11-20)
 
 Ключ створено в кабінеті Testnet (API трансакція, «Читання і запис») лише з галочками «Єдиний торговий акаунт →

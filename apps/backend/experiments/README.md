@@ -26,6 +26,6 @@ PYTHONPATH=. uv run python -m experiments.key_permission_pairs                  
   `BYBIT_TESTNET_PROBE_DERIV_*` (читає їх сам, не `Settings`; перевіряє ті, що є). Ключ із `Withdraw` для ордерів не
   використовується — ордери лише для ключа з класифікацією `OK`; ордер — далекий LIMIT `PostOnly`, скасовується одразу
   і ще раз у `finally` (якщо зняти не вдалось — вихід з помилкою й `orderLinkId` для ручного скасування);
-- адаптер із ключем бере чергу акаунта (`limiter.for_account`, T3.8): у експерименту акаунта в БД немає — разовий id.
+- адаптер із ключем бере чергу акаунта на хості режиму (`limiter.for_account(id, host=PRIVATE_HOSTS[mode])`, T3.8, T3.11): у експерименту акаунта в БД немає — разовий id; лише публічні дані — `limiter.for_public(PUBLIC_HOSTS[mode])`.
 
 Перевірка коду: `uv run ruff check experiments && uv run mypy --strict experiments`.

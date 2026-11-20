@@ -14,7 +14,7 @@ from decimal import Decimal
 import pytest
 from structlog.testing import capture_logs
 
-from app.core.clock import FakeClock, monotonic_ms
+from app.core.clock import FakeClock, monotonic_ms, now_ms
 from app.exchange.bybit import (
     EXECUTION_WINDOW_MS,
     PRIVATE_HOSTS,
@@ -41,7 +41,7 @@ from app.exchange.errors import (
     RateLimited,
     RequestRejected,
 )
-from app.exchange.rate_limit import EndpointGroup, ProcessRole, RequestPriority
+from app.exchange.rate_limit import BybitHost, EndpointGroup, ProcessRole, RequestPriority
 from app.exchange.types import (
     ExchangeOrderStatus,
     ExecType,
@@ -102,7 +102,7 @@ async def _open(
 ) -> AsyncIterator[tuple[BybitAdapter, SpyAccountLimiter, ScriptedPrivateClient]]:
     private = ScriptedPrivateClient(handler)
     private.private_origin = f"https://{PRIVATE_HOSTS[mode]}"
-    limiter = SpyAccountLimiter(clock)
+    limiter = SpyAccountLimiter(clock, host=PRIVATE_HOSTS[mode])
     adapter = BybitAdapter(
         mode=mode,
         limiter=limiter,
@@ -897,7 +897,7 @@ def test_private_client_of_another_mode_is_refused(fake_clock: FakeClock, mode: 
     with pytest.raises(AdapterConfigError, match="приватний URL"):
         BybitAdapter(
             mode=mode,
-            limiter=SpyAccountLimiter(fake_clock),
+            limiter=SpyAccountLimiter(fake_clock, host=PRIVATE_HOSTS[mode]),
             client=ScriptedClient(_no_public),
             private_client=private,
         )
@@ -1033,7 +1033,7 @@ async def test_private_requests_go_to_the_queue_of_the_adapter_account(fake_cloc
         assert calls[:1] == [PATH_ACCOUNT_INFO]
         assert limiter.groups[:1] == [EndpointGroup.ACCOUNT_INFO]
         # Пауза — лише черги цього акаунта: інший акаунт того самого процесу шле SL одразу.
-        other = limiter.core.for_account(uuid.UUID("00000000-0000-4000-8000-0000000000b2"))
+        other = limiter.core.for_account(uuid.UUID("00000000-0000-4000-8000-0000000000b2"), host=BybitHost.TESTNET)
         before = monotonic_ms()
         await other.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
         assert monotonic_ms() == before
@@ -1073,3 +1073,128 @@ async def test_public_rate_limit_of_an_account_adapter_does_not_pause_its_privat
     finally:
         await adapter.aclose()
         await limiter.aclose()
+
+
+# --- Область IP за хостом Bybit (T3.11) ---
+
+
+def test_adapter_refuses_a_queue_of_another_host(fake_clock: FakeClock) -> None:
+    # Черга чужого хоста: бан Testnet зупинив би SL Live, а бан mainnet не зупинив би Live. Відмова — до мережі.
+    private = ScriptedPrivateClient(lambda _p, _q: _raw(_ok({})))
+    private.private_origin = f"https://{PRIVATE_HOSTS[ExchangeMode.LIVE]}"
+    with pytest.raises(AdapterConfigError, match="хості api-testnet"):
+        BybitAdapter(
+            mode=ExchangeMode.LIVE,
+            limiter=SpyAccountLimiter(fake_clock, host=BybitHost.TESTNET),
+            client=ScriptedClient(_no_public),
+            private_client=private,
+        )
+    # Demo-акаунт — свій приватний хост `api-demo`, не mainnet, хоча публічні дані Demo — з mainnet.
+    with pytest.raises(AdapterConfigError, match=r"хості api\.bybit\.com"):
+        BybitAdapter(
+            mode=ExchangeMode.DEMO,
+            limiter=SpyAccountLimiter(fake_clock, host=BybitHost.MAINNET),
+            client=ScriptedClient(_no_public),
+        )
+    for mode, host in ((ExchangeMode.LIVE, BybitHost.TESTNET), (ExchangeMode.TESTNET, BybitHost.MAINNET)):
+        with pytest.raises(AdapterConfigError, match="публічна черга"):
+            BybitAdapter(mode=mode, limiter=SpyLimiter(fake_clock, host=host), client=ScriptedClient(_no_public))
+    assert private.calls == []
+
+
+@pytest.mark.asyncio
+async def test_public_data_of_a_demo_account_go_to_the_mainnet_queue(fake_clock: FakeClock) -> None:
+    def limited_public(_path: str, _query: Mapping[str, str]) -> BybitRawResponse:
+        return _raw({"retCode": 10006, "retMsg": "Too many visits", "result": {}, "time": SERVER})
+
+    limiter = SpyAccountLimiter(fake_clock, host=BybitHost.DEMO)
+    private = ScriptedPrivateClient(lambda _p, _q: _raw(_ok({})))
+    private.private_origin = f"https://{PRIVATE_HOSTS[ExchangeMode.DEMO]}"
+    adapter = BybitAdapter(
+        mode=ExchangeMode.DEMO,
+        limiter=limiter,
+        client=ScriptedClient(limited_public),
+        private_client=private,
+        sleeper=_sleep_for(fake_clock),
+        jitter=_JITTER,
+    )
+    try:
+        with pytest.raises(RateLimited):
+            await adapter.fetch_time()
+        before = monotonic_ms()
+        # Публічний 429 / 10006 mainnet не зупиняє ні SL Demo, ні публічні дані Testnet.
+        await limiter.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        await limiter.core.for_public(BybitHost.TESTNET).acquire(
+            priority=RequestPriority.DATA, group=EndpointGroup.MARKET
+        )
+        assert monotonic_ms() == before
+        # Стоїть публічна черга mainnet — та сама, що в Live і воркера.
+        await limiter.core.for_public(BybitHost.MAINNET).acquire(
+            priority=RequestPriority.DATA, group=EndpointGroup.MARKET
+        )
+        assert monotonic_ms() > before
+    finally:
+        await adapter.aclose()
+        await limiter.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "ip_ban"),
+    [
+        (200, {"retCode": 10018, "retMsg": "Exceeded the IP Rate Limit", "result": {}, "time": SERVER}, False),
+        (403, "403, access too frequent", True),
+    ],
+    ids=["ret_code_10018", "http_403_ban"],
+)
+async def test_ip_event_of_a_private_answer_pauses_only_its_host(
+    fake_clock: FakeClock, status: int, body: object, ip_ban: bool
+) -> None:
+    # Сценарій рев'ю T3.8: Testnet-акаунт отримав IP-подію — SL Live-акаунта того самого процесу не чекає.
+    def handler(_path: str, _params: Mapping[str, PrivateValue]) -> BybitRawResponse:
+        return _raw(body, status=status)
+
+    async with _open(fake_clock, handler) as (adapter, limiter, _private):
+        with pytest.raises(RateLimited) as caught:
+            await adapter.fetch_positions(priority=RequestPriority.PROTECTION)
+        assert (caught.value.ip_ban, caught.value.ip_limit) == (ip_ban, not ip_ban)
+        live = limiter.core.for_account(uuid.UUID("00000000-0000-4000-8000-0000000000c3"), host=BybitHost.MAINNET)
+        before = monotonic_ms()
+        await live.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        await limiter.core.for_public(BybitHost.MAINNET).acquire(
+            priority=RequestPriority.DATA, group=EndpointGroup.MARKET
+        )
+        assert monotonic_ms() == before
+        # Інший акаунт того самого хоста й публічні дані Testnet стоять разом з ним.
+        testnet_other = limiter.core.for_account(
+            uuid.UUID("00000000-0000-4000-8000-0000000000c4"), host=BybitHost.TESTNET
+        )
+        await testnet_other.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert monotonic_ms() > before
+
+
+@pytest.mark.asyncio
+async def test_ip_event_pause_ignores_the_uid_reset_header(fake_clock: FakeClock) -> None:
+    # `X-Bapi-Limit-Reset-Timestamp` — reset UID-ліміту ендпоінта в часі біржі, а не IP: для 10018 / бану (пауза всіх
+    # черг хоста) він не підлога паузи. `Retry-After` — так (рев'ю T3.11).
+    far = now_ms() + 600_000
+    headers = {"X-Bapi-Limit": "50", "X-Bapi-Limit-Status": "0", "X-Bapi-Limit-Reset-Timestamp": str(far)}
+    body = {"retCode": 10018, "retMsg": "Exceeded the IP Rate Limit", "result": {}, "time": SERVER}
+    async with _open(fake_clock, lambda _p, _q: _raw(body, headers=headers)) as (adapter, _limiter, _private):
+        with pytest.raises(RateLimited) as caught:
+            await adapter.fetch_balance(priority=RequestPriority.RECONCILE)
+        assert caught.value.ip_limit is True
+        assert caught.value.retry_after_ms is None
+    with_retry = {**headers, "Retry-After": "3"}
+    async with _open(fake_clock, lambda _p, _q: _raw(body, headers=with_retry)) as (adapter, _limiter, _private):
+        with pytest.raises(RateLimited) as caught:
+            await adapter.fetch_balance(priority=RequestPriority.RECONCILE)
+        assert caught.value.retry_after_ms == 3_000
+    # UID-ліміт (10006) і далі бере reset заголовка.
+    limited = {"retCode": 10006, "retMsg": "Too many visits", "result": {}, "time": SERVER}
+    async with _open(fake_clock, lambda _p, _q: _raw(limited, headers=headers)) as (adapter, _limiter, _private):
+        with pytest.raises(RateLimited) as caught:
+            await adapter.fetch_balance(priority=RequestPriority.RECONCILE)
+        assert caught.value.ip_limit is False
+        assert caught.value.retry_after_ms is not None
+        assert caught.value.retry_after_ms > 500_000

@@ -51,7 +51,7 @@ from app.data.liquidations import (
     sync_liquidation_gaps,
 )
 from app.data.time_sync import ClockGuard, SleepMs
-from app.exchange.bybit import BybitAdapter, ExchangeMode
+from app.exchange.bybit import PUBLIC_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.errors import ExchangeError, ExchangeUnavailable
 from app.exchange.liquidations import (
     PING_INTERVAL_MS,
@@ -497,7 +497,7 @@ async def serve(
     sessions = session_factory(engine)
     limiter = RateLimiter.from_settings(settings, role=ProcessRole.COLLECTOR)
     # `fetch_time` (ТЗ §4.3) і деривативи (ТЗ §4.4); публічний mainnet, ключів у конструктор не передається.
-    market = BybitAdapter(mode=ExchangeMode.DEMO, limiter=limiter)
+    market = BybitAdapter(mode=ExchangeMode.DEMO, limiter=limiter.for_public(PUBLIC_HOSTS[ExchangeMode.DEMO]))
     clock = ClockGuard(market)
     book = LiquidationBook(settings.research_symbols, clock=clock)
     derivatives = DerivativesSync.from_settings(settings, sessions, market)

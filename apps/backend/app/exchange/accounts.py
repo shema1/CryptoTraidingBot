@@ -34,7 +34,7 @@ from app.core.clock import now_ms
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
 from app.core.logging import get_logger
-from app.exchange.bybit import BybitAdapter, ExchangeMode
+from app.exchange.bybit import PRIVATE_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
 from app.exchange.key_check import (
     ApiKeyInfoSource,
@@ -123,13 +123,17 @@ async def bybit_key_source(
 
 
 def bybit_source_factory(limiter: RateLimiter, settings: Settings) -> SourceFactory:
-    """Джерела дозволів на лімітері торгового процесу: кожен акаунт — у своїй черзі (`for_account`)."""
+    """Джерела дозволів на лімітері торгового процесу: кожен акаунт — у своїй черзі (`for_account`) на хості
+    свого режиму (`PRIVATE_HOSTS`): бан IP Testnet не зупиняє перевірку й SL Live (T3.11)."""
 
     def factory(
         account_id: uuid.UUID, mode: ExchangeMode, credentials: BybitCredentials
     ) -> AbstractAsyncContextManager[ApiKeyInfoSource]:
         return bybit_key_source(
-            mode, credentials, limiter=limiter.for_account(account_id), recv_window_ms=settings.recv_window_ms
+            mode,
+            credentials,
+            limiter=limiter.for_account(account_id, host=PRIVATE_HOSTS[mode]),
+            recv_window_ms=settings.recv_window_ms,
         )
 
     return factory

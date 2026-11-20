@@ -28,6 +28,7 @@ from app.core.instance_lock import (
 )
 from app.exchange.rate_limit import (
     IP_REQUESTS,
+    BybitHost,
     EndpointGroup,
     ProcessRole,
     RateLimiter,
@@ -229,7 +230,7 @@ def test_work_under_lock_is_the_api_server_and_the_key_check(
     assert limiter.ip_capacity == share_capacity(IP_REQUESTS, settings.rate_limit_share_trading_pct)
 
     async def acquire_after_stop() -> None:
-        await limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET)
+        await limiter.for_public(BybitHost.MAINNET).acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET)
 
     with pytest.raises(RateLimiterError, match="закрито"):
         asyncio.run(acquire_after_stop())

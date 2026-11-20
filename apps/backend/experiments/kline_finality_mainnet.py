@@ -14,7 +14,7 @@ import asyncio
 
 from app.core.clock import SystemClock, now_ms, use_clock
 from app.core.config import Settings
-from app.exchange.bybit import KLINE_FINALITY_MARGIN_MS, BybitAdapter, ExchangeMode
+from app.exchange.bybit import KLINE_FINALITY_MARGIN_MS, PUBLIC_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.rate_limit import ProcessRole, RateLimitConfig, RateLimiter
 from app.exchange.types import Candle, Timeframe
 from experiments.bybit_common import emit
@@ -34,7 +34,8 @@ async def _candle(adapter: BybitAdapter, symbol: str, open_ms: int) -> Candle | 
 async def main() -> None:
     settings = Settings()
     limiter = RateLimiter(RateLimitConfig(role=ProcessRole.TRADING, share_pct=settings.rate_limit_share_trading_pct))
-    adapter = BybitAdapter(mode=ExchangeMode.LIVE, limiter=limiter)  # без ключа: лише публічні дані
+    # Без ключа: лише публічні дані mainnet, черга свого хоста (T3.11).
+    adapter = BybitAdapter(mode=ExchangeMode.LIVE, limiter=limiter.for_public(PUBLIC_HOSTS[ExchangeMode.LIVE]))
     try:
         if adapter.private_origin is not None or adapter.public_origin != "https://api.bybit.com":
             raise SystemExit("очікується mainnet без ключа")

@@ -1,8 +1,8 @@
-"""Централізований rate limiter процесу (ТЗ §6.5, §8.1, T1.2, T3.8).
+"""Централізований rate limiter процесу (ТЗ §6.5, §8.1, T1.2, T3.8, T3.11).
 
 Усі REST-виклики біржі (адаптер Bybit, T1.3/T3.2) проходять через один `RateLimiter` процесу.
-Публічні запити — його власна черга; приватні — черга акаунта `limiter.for_account(account_id)`
-(`AccountRateLimiter`, лише торговий процес).
+Публічні запити — публічна черга хоста `limiter.for_public(host)` (`PublicRateLimiter`: mainnet або Testnet);
+приватні — черга акаунта `limiter.for_account(account_id, host=...)` (`AccountRateLimiter`, лише торговий процес).
 `FakeExchangeAdapter` лімітер не викликає: тести мають лишатися детермінованими й без очікування;
 пріоритет у фейку лише записується в журнал викликів.
 
@@ -30,9 +30,18 @@
   вони не можуть.
   Очікування reset при нульовому залишку не довше за вікно групи (reset — час біржі; зсув годинника не заморожує SL).
 - **429 і retCode 10006** ставлять на паузу всю чергу свого акаунта (включно з його захистом) або, для публічного
-  запиту, публічну чергу процесу. **IP-бан** (HTTP 403 «access too frequent») — паузу всіх черг процесу: нові
-  виклики під час бану лише подовжують його. Пауза — експоненційний backoff із jitter. Сходинка росте раз на
-  епізод паузи, а `retry_after_ms` не довший за `BACKOFF_CAP_MS`. Повтор — лише якщо викликач
+  запиту, публічну чергу свого хоста.
+- **Область IP за хостом Bybit (T3.11).** Кожна черга знає свій хост (`BybitHost`: `api.bybit.com` — приватний Live
+  і публічні дані Demo/Live; `api-testnet.bybit.com` — приватний і публічний Testnet; `api-demo.bybit.com` —
+  приватний Demo). **IP-бан** (HTTP 403 «access too frequent») і **retCode 10018** («Exceeded the IP Rate Limit») —
+  пауза всіх черг лише того хоста, що їх повернув: бан Testnet не зупиняє SL Live. Бан — щонайменше
+  `IP_BAN_MS` (нові виклики під час бану лише подовжують його); 10018 — експоненційний backoff хоста без цього
+  мінімуму (рішення власника 2026-11-20). IP-вікно частки процесу — одне на всі хости: що ліміти хостів окремі,
+  Bybit не підтверджує. Документація v5 називає IP-ліміт лише для `api.bybit.com` і регіональних хостів; чи ділять
+  `api-demo` / `api-testnet` лічильник з mainnet, без навмисного бану не перевірити. Якщо ділять, кожен хост після
+  бану отримає свій 403 на першому ж запиті й стане на паузу сам.
+- Пауза — експоненційний backoff із jitter. Сходинка (акаунта / публічної черги, а для IP-подій — хоста) росте раз
+  на епізод паузи, а `retry_after_ms` не довший за `BACKOFF_CAP_MS`. Повтор — лише якщо викликач
   передав `retry=True`. `place_order` і `cancel_order` не повторюються (`NON_RETRYABLE_METHODS`):
   `RateLimited` для них — не відмова, а `SUBMISSION_UNKNOWN` (`errors.py`).
 
@@ -93,8 +102,10 @@ DEFAULT_SHARE_TRADING_PCT: Final = 50
 DEFAULT_SHARE_WORKER_PCT: Final = 30
 DEFAULT_SHARE_COLLECTOR_PCT: Final = 20
 
-# retCode перевищення API rate limit (не IP-бан).
+# retCode перевищення API rate limit (UID, не IP-бан).
 BYBIT_RATE_LIMIT_RET_CODE: Final = "10006"
+# retCode «Exceeded the IP Rate Limit» (документація v5, таблиця кодів UTA; T3.11) — подія IP свого хоста.
+BYBIT_IP_LIMIT_RET_CODE: Final = "10018"
 _IP_BAN_MARK: Final = "access too frequent"
 
 _HEADER_LIMIT: Final = "x-bapi-limit"
@@ -128,6 +139,27 @@ class ProcessRole(StrEnum):
     TRADING = "trading"
     WORKER = "worker"
     COLLECTOR = "collector"
+
+
+class BybitHost(StrEnum):
+    """Хост REST Bybit, на який іде запит черги. Значення — ім'я хоста (адаптер звіряє з ним URL клієнта).
+
+    Пауза IP-бану й retCode 10018 — лише для черг свого хоста (T3.11): кожен хост повертає свої 403 / 10018.
+    """
+
+    MAINNET = "api.bybit.com"  # приватний Live; публічні дані Demo і Live
+    TESTNET = "api-testnet.bybit.com"  # приватний і публічний Testnet
+    DEMO = "api-demo.bybit.com"  # приватний Demo Trading (публічні дані Demo — з mainnet, ТЗ §13)
+
+
+# Звідки беруться публічні дані акаунта приватного хоста: Demo — з mainnet (ТЗ §13), Testnet — свій ринок.
+PUBLIC_HOST_FOR: Final[Mapping[BybitHost, BybitHost]] = MappingProxyType(
+    {
+        BybitHost.MAINNET: BybitHost.MAINNET,
+        BybitHost.DEMO: BybitHost.MAINNET,
+        BybitHost.TESTNET: BybitHost.TESTNET,
+    }
+)
 
 
 class EndpointGroup(StrEnum):
@@ -324,15 +356,30 @@ class _Window:
 
 @dataclass(slots=True, eq=False)
 class _Lane:
-    """Черга одного UID (акаунта біржі) або публічних запитів процесу (`account_id is None`).
+    """Черга одного UID (акаунта біржі) або публічних запитів хоста (`account_id is None`).
 
-    UID-групи, пауза на 429 / `10006` і сходинка backoff — свої в кожної черги. IP-вікно — спільне (у лімітері).
+    UID-групи, пауза на 429 / `10006` і сходинка backoff — свої в кожної черги. IP-вікно — спільне (у лімітері),
+    пауза IP-бану / `10018` — спільна для черг одного хоста (`_HostState`).
     """
 
     account_id: uuid.UUID | None
+    host: BybitHost
     buckets: dict[EndpointGroup, _Window]
     paused_until: int = 0
     strikes: int = 0
+
+
+@dataclass(slots=True)
+class _HostState:
+    """IP-події одного хоста Bybit (403 «access too frequent», `10018`): пауза всіх його черг і своя сходинка.
+
+    `episode_started` — коли почався останній епізод (зросла сходинка): сходинку скидає лише успіх запиту, виданого
+    після цього моменту, а не відповідь, що була в польоті ще до 10018.
+    """
+
+    paused_until: int = 0
+    strikes: int = 0
+    episode_started: int = 0
 
 
 @dataclass(slots=True)
@@ -386,29 +433,35 @@ def limit_breach_from_response(
     """`RateLimited`, якщо відповідь — перевищення ліміту; інакше `None` (це не auth і не відмова ордера).
 
     - HTTP 429 — пауза черги (ТЗ §6.5);
-    - `retCode` 10006 — API rate limit Bybit;
-    - HTTP 403 із текстом «access too frequent» — бан IP, пауза не коротша за `IP_BAN_MS`.
+    - `retCode` 10006 — API rate limit Bybit (UID);
+    - `retCode` 10018 — «Exceeded the IP Rate Limit»: пауза всіх черг хоста з backoff (`ip_limit=True`, T3.11);
+    - HTTP 403 із текстом «access too frequent» — бан IP хоста, пауза не коротша за `IP_BAN_MS`. Якщо в такій
+      відповіді ще й 10018 — це бан (довша пауза), а не лише ліміт.
       Інший 403 сюди не потрапляє: це може бути авторизація (мапінг — T3.2).
     """
     code = _normalize_ret_code(ret_code)
     ip_ban = http_status == 403 and ret_msg is not None and _IP_BAN_MARK in ret_msg.lower()
-    if http_status != 429 and code != BYBIT_RATE_LIMIT_RET_CODE and not ip_ban:
+    ip_limit = code == BYBIT_IP_LIMIT_RET_CODE and not ip_ban
+    if http_status != 429 and code != BYBIT_RATE_LIMIT_RET_CODE and not ip_ban and not ip_limit:
         return None
     if retry_after_ms is not None and (type(retry_after_ms) is not int or retry_after_ms < 0):
         retry_after_ms = None
-    return RateLimited(
-        "ip banned" if ip_ban else "rate limited",
-        retry_after_ms=retry_after_ms,
-        ip_ban=ip_ban,
-    )
+    if ip_ban:
+        message = "ip banned"
+    elif ip_limit:
+        message = "ip rate limited"
+    else:
+        message = "rate limited"
+    return RateLimited(message, retry_after_ms=retry_after_ms, ip_ban=ip_ban, ip_limit=ip_limit)
 
 
 class RateLimiter:
     """Черга одного процесу. Створюється в робочому циклі подій; `aclose()` зупиняє фонову задачу.
 
-    Сам лімітер — публічна черга процесу (`MARKET`). Приватні UID-групи — лише через `for_account(account_id)`:
-    у кожного акаунта біржі свої UID-групи, своя пауза на 429 / `10006` і своя сходинка backoff. IP-вікно частки
-    процесу, резерв під `PROTECTION`, пріоритети й пауза IP-бану — спільні для всіх черг (ТЗ §6.5, §8.1, T3.8).
+    Запити йдуть лише через дескриптори черг із явним хостом Bybit: публічні (`MARKET`) — `for_public(host)`,
+    приватні UID-групи — `for_account(account_id, host=...)`. У кожного акаунта біржі свої UID-групи, своя пауза на
+    429 / `10006` і своя сходинка backoff; у кожного хоста — своя пауза IP-бану / `10018`. IP-вікно частки процесу,
+    резерв під `PROTECTION` і пріоритети — спільні для всіх черг (ТЗ §6.5, §8.1, T3.8, T3.11).
     """
 
     def __init__(
@@ -426,13 +479,13 @@ class RateLimiter:
             window_ms=config.ip_window_ms,
             ceiling=share_capacity(config.ip_requests, config.share_pct),
         )
-        # Публічна черга: лише `MARKET`, bucket з'являється після перших заголовків.
-        self._public = _Lane(account_id=None, buckets={})
+        # Публічні черги хостів: лише `MARKET`, bucket з'являється після перших заголовків.
+        self._public: dict[BybitHost, _Lane] = {}
         self._accounts: dict[uuid.UUID, _Lane] = {}
         self._waiters: list[_Waiter] = []
         self._seq = 0
-        # Пауза IP-бану — для всіх черг процесу (HTTP 403 «access too frequent»).
-        self._ip_paused_until = 0
+        # Пауза IP-бану / 10018 — для всіх черг свого хоста (T3.11).
+        self._hosts: dict[BybitHost, _HostState] = {host: _HostState() for host in BybitHost}
         self._wake = asyncio.Event()
         self._drain_task: asyncio.Task[None] | None = None
         self._closed = False
@@ -474,55 +527,21 @@ class RateLimiter:
         }
         return cls(RateLimitConfig(role=role, share_pct=shares[role]), sleeper=sleeper, jitter=jitter)
 
-    def for_account(self, account_id: uuid.UUID) -> AccountRateLimiter:
-        """Черга акаунта біржі (UID) у цьому лімітері. Лише в торговому процесі (ключі є лише в нього).
+    def for_public(self, host: BybitHost) -> PublicRateLimiter:
+        """Публічна черга хоста (`MARKET`): `BybitHost.MAINNET` (дані Demo і Live) або `BybitHost.TESTNET`.
 
-        Той самий `account_id` — та сама черга: два адаптери одного акаунта ділять його UID-групи й паузу.
+        Публічної черги `api-demo` немає: публічні дані Demo беруться з mainnet (ТЗ §13). Той самий хост — та сама
+        черга: публічний 429 / 10006 mainnet не зупиняє публічні дані Testnet і навпаки (T3.11).
         """
-        return AccountRateLimiter(self, account_id)
+        return PublicRateLimiter(self, host)
 
-    async def acquire(
-        self,
-        *,
-        priority: RequestPriority,
-        group: EndpointGroup,
-        weight: int = 1,
-    ) -> None:
-        """Дочекатися права відправити один публічний REST-виклик (`MARKET`). Приватні — `for_account(...)`.
+    def for_account(self, account_id: uuid.UUID, *, host: BybitHost) -> AccountRateLimiter:
+        """Черга акаунта біржі (UID) на його приватному хості. Лише в торговому процесі (ключі є лише в нього).
 
-        IP коштує 1 (один HTTP-запит). `weight` списується з UID-групи (batch Bybit — кількість ордерів).
+        Той самий `account_id` — та сама черга: два адаптери одного акаунта ділять його UID-групи й паузу. Акаунт
+        прив'язаний до одного хоста: інший хост для того самого `account_id` — `ValueError`.
         """
-        await self._acquire(self._public, priority=priority, group=group, weight=weight)
-
-    def observe(self, group: EndpointGroup, snapshot: LimitSnapshot) -> None:
-        """Підкрутити публічну групу за заголовками відповіді. Стеля не росте; залишок може лише зменшитись."""
-        self._observe(self._public, group, snapshot)
-
-    def penalize(self, *, retry_after_ms: int | None = None, ip_ban: bool = False) -> None:
-        """Пауза публічної черги (429 / 10006); IP-бан — пауза всіх черг процесу. Див. `_penalize`."""
-        self._penalize(self._public, retry_after_ms=retry_after_ms, ip_ban=ip_ban)
-
-    def note_success(self) -> None:
-        """Успішна публічна відповідь скидає сходинку backoff публічної черги. Поточну паузу не скорочує."""
-        self._public.strikes = 0
-
-    async def call(
-        self,
-        *,
-        priority: RequestPriority,
-        group: EndpointGroup,
-        operation: Callable[[], Awaitable[_T]],
-        retry: bool,
-        weight: int = 1,
-    ) -> _T:
-        """`acquire`, потім `operation`. `RateLimited` ставить паузу; повтор — лише за `retry=True`.
-
-        `place_order` / `cancel_order` передають `retry=False` (`NON_RETRYABLE_METHODS`).
-        Інші винятки не ховаються і backoff не чіпають.
-        """
-        return await self._call(
-            self._public, priority=priority, group=group, operation=operation, retry=retry, weight=weight
-        )
+        return AccountRateLimiter(self, account_id, host=host)
 
     async def aclose(self) -> None:
         """Зупинити чергу (усі акаунти). Ті, хто ще чекає слот, отримують `CancelledError`."""
@@ -545,36 +564,55 @@ class RateLimiter:
     async def __aexit__(self, *exc: object) -> None:
         await self.aclose()
 
-    # --- черги (публічна й акаунтів) ---
+    # --- черги (публічні хостів і акаунтів) ---
 
-    def _account_lane(self, account_id: uuid.UUID) -> _Lane:
+    def _account_lane(self, account_id: uuid.UUID, host: BybitHost) -> _Lane:
         if not isinstance(account_id, uuid.UUID):
             raise TypeError("account_id має бути UUID акаунта біржі")
+        _require_host(host)
         if self._config.role is not ProcessRole.TRADING:
             raise ValueError(f"{self._config.role.value}: черги акаунтів лише для торгового процесу")
         lane = self._accounts.get(account_id)
         if lane is None:
             lane = _Lane(
                 account_id=account_id,
+                host=host,
                 buckets={
                     group: _Window(capacity=limit.requests, window_ms=limit.window_ms, ceiling=limit.requests)
                     for group, limit in self._config.groups.items()
                 },
             )
             self._accounts[account_id] = lane
+        elif lane.host is not host:
+            # Один UID — один хост: інакше пауза IP-бану Testnet і Live потрапили б в одну чергу.
+            raise ValueError(f"акаунт {account_id} уже прив'язаний до хоста {lane.host.value}, не {host.value}")
+        return lane
+
+    def _public_lane(self, host: BybitHost) -> _Lane:
+        _require_host(host)
+        if host not in PUBLIC_HOST_FOR.values():
+            raise ValueError(f"{host.value}: публічної черги немає — публічні дані Demo беруться з mainnet (ТЗ §13)")
+        lane = self._public.get(host)
+        if lane is None:
+            lane = _Lane(account_id=None, host=host, buckets={})
+            self._public[host] = lane
         return lane
 
     def _route(self, owner: _Lane, group: EndpointGroup) -> _Lane:
-        """Черга, що відповідає за групу: публічні ендпоінти Bybit рахуються на IP, не на UID акаунта."""
+        """Черга, що відповідає за групу: публічні ендпоінти Bybit рахуються на IP, не на UID акаунта.
+
+        `MARKET` акаунта йде в публічну чергу того хоста, звідки беруться публічні дані його режиму (`PUBLIC_HOST_FOR`).
+        """
         if not isinstance(group, EndpointGroup):
             raise ValueError("group має бути EndpointGroup")
         if group is EndpointGroup.MARKET:
-            return self._public
+            return self._public_lane(PUBLIC_HOST_FOR[owner.host])
         if self._config.role is not ProcessRole.TRADING:
             raise ValueError(f"{self._config.role.value}: приватна група {group.value} лише для торгового процесу")
         if owner.account_id is None:
             raise ValueError(
-                f"приватна група {group.value} — лише через for_account(account_id): у кожного акаунта своя черга UID"
+                f"приватна група {group.value} — лише через for_account(account_id, host=...): "
+                "у кожного акаунта своя черга UID"
             )
         return owner
 
@@ -654,41 +692,74 @@ class RateLimiter:
         self._fail_impossible()
         self._wake.set()
 
-    def _penalize(self, lane: _Lane, *, retry_after_ms: int | None, ip_ban: bool) -> None:
-        """Пауза черги `lane`: 429 / 10006 — лише цієї черги (свій UID), IP-бан — усіх черг процесу.
+    def _penalize(self, lane: _Lane, *, retry_after_ms: int | None, ip_ban: bool, ip_limit: bool) -> None:
+        """Пауза: 429 / 10006 — лише черги `lane` (свій UID або публічна черга хоста); IP-бан і 10018 — усіх
+        черг хоста `lane` (T3.11). Бан — не коротше за `ip_ban_ms`, 10018 — backoff сходинки хоста.
 
         На закритому лімітері — нічого не робить: запит уже був у мережі, і `RateLimited` викликача не можна
         підміняти на `RateLimiterError` («запит не відправлявся»).
+
+        Область — хост, а не процес: документація v5 називає IP-ліміт лише для `api.bybit.com` і регіональних
+        хостів, про `api-testnet` і `api-demo` не каже нічого (перевірено 2026-11-20, T3.11). Чи ділять вони
+        лічильник з mainnet, без навмисного бану не перевірити (неперевірюване). Безпечно в обох випадках: хост,
+        чий IP теж забанено, сам поверне 403 на першому ж запиті й стане на паузу.
         """
         if retry_after_ms is not None and (type(retry_after_ms) is not int or retry_after_ms < 0):
             raise ValueError("retry_after_ms має бути int мс ≥ 0")
-        if type(ip_ban) is not bool:
-            raise ValueError("ip_ban має бути bool")
+        if type(ip_ban) is not bool or type(ip_limit) is not bool:
+            raise ValueError("ip_ban і ip_limit мають бути bool")
+        if ip_ban and ip_limit:
+            raise ValueError("ip_ban і ip_limit взаємовиключні: 403 «access too frequent» — бан")
         if self._closed:
             return
         now = monotonic_ms()
-        # Одна сходинка на епізод паузи черги. Пачка відповідей 429, що прийшли, поки черга вже стоїть,
+        host = self._hosts[lane.host]
+        # Одна сходинка на епізод паузи. Пачка відповідей, що прийшли, поки черга чи хост уже стоять,
         # не розганяє backoff і не заморожує SL на хвилини.
-        if now >= max(lane.paused_until, self._ip_paused_until):
-            lane.strikes += 1
-        pause = self._pause_ms(lane.strikes, retry_after_ms=retry_after_ms, ip_ban=ip_ban)
-        lane.paused_until = max(lane.paused_until, now + pause)
-        if ip_ban:
-            # TODO(verify-bybit): IP-ліміт v5 — для `api.bybit.com` і регіональних хостів; `api-testnet` (і,
-            # ймовірно, `api-demo`) у переліку немає. Бан від Testnet/Demo зупиняє тут і SL Live того самого процесу.
-            # Область паузи за хостом — T3.11 (рішення 0034, «Наслідки»).
-            self._ip_paused_until = max(self._ip_paused_until, now + pause)
+        if ip_ban or ip_limit:
+            if now >= host.paused_until:
+                host.strikes += 1
+                host.episode_started = now
+            strikes = host.strikes
+            pause = self._pause_ms(strikes, retry_after_ms=retry_after_ms, ip_ban=ip_ban)
+            host.paused_until = max(host.paused_until, now + pause)
+            scope = "host"
+        else:
+            if now >= max(lane.paused_until, host.paused_until):
+                lane.strikes += 1
+            strikes = lane.strikes
+            pause = self._pause_ms(strikes, retry_after_ms=retry_after_ms, ip_ban=False)
+            lane.paused_until = max(lane.paused_until, now + pause)
+            scope = "public" if lane.account_id is None else "account"
         _logger().warning(
             "rate_limit_paused",
             role=self._config.role.value,
             account_id=_account_log(lane),
-            scope="process" if ip_ban else ("public" if lane.account_id is None else "account"),
+            host=lane.host.value,
+            scope=scope,
             pause_ms=pause,
-            strikes=lane.strikes,
+            strikes=strikes,
             ip_ban=ip_ban,
+            ip_limit=ip_limit,
             retry_after_ms=retry_after_ms,
         )
         self._wake.set()
+
+    def _note_success(self, lane: _Lane, *, granted_ms: int | None) -> None:
+        """Успішна відповідь скидає сходинку черги; сходинку IP-подій хоста — лише поза паузою хоста і лише успіх
+        запиту, виданого (`granted_ms`, монотонний час слоту) після початку останнього епізоду. Без `granted_ms`
+        (ручний `note_success`) — лише поза паузою. Поточну паузу не скорочує.
+
+        Інакше відповідь, що була в польоті ще до 10018, скидала б сходинку, і backoff хоста ніколи б не ріс: хост
+        і далі слав би запити в перевантажений IP, ризикуючи бану (≥ 10 хв без SL усіх акаунтів хоста).
+        """
+        lane.strikes = 0
+        host = self._hosts[lane.host]
+        if monotonic_ms() < host.paused_until:
+            return
+        if granted_ms is not None and granted_ms <= host.episode_started:
+            return
+        host.strikes = 0
 
     async def _call(
         self,
@@ -706,16 +777,17 @@ class RateLimiter:
         attempts = 0
         while True:
             await self._acquire(owner, priority=priority, group=group, weight=weight)
+            granted = monotonic_ms()
             try:
                 result = await operation()
             except RateLimited as exc:
                 attempts += 1
-                self._penalize(lane, retry_after_ms=exc.retry_after_ms, ip_ban=exc.ip_ban)
+                self._penalize(lane, retry_after_ms=exc.retry_after_ms, ip_ban=exc.ip_ban, ip_limit=exc.ip_limit)
                 # Закритий лімітер — не повторювати: викликач має отримати саме `RateLimited`.
                 if not retry or self._closed or attempts >= self._config.max_attempts:
                     raise
                 continue
-            lane.strikes = 0
+            self._note_success(lane, granted_ms=granted)
             return result
 
     def _check_weight(self, lane: _Lane, group: EndpointGroup, weight: int) -> None:
@@ -775,13 +847,14 @@ class RateLimiter:
                         waiter.future.set_exception(error)
 
     def _select(self, now: int) -> _Waiter | None:
-        """Наступний запит серед усіх черг. Пауза акаунта виключає лише його запити; IP-бан — усі."""
-        if now < self._ip_paused_until:
-            return None
+        """Наступний запит серед усіх черг. Пауза черги виключає лише її запити; пауза хоста — запити його черг."""
         affordable = [
             waiter
             for waiter in self._waiters
-            if not waiter.future.done() and now >= waiter.lane.paused_until and self._fits(waiter, now)
+            if not waiter.future.done()
+            and now >= waiter.lane.paused_until
+            and now >= self._hosts[waiter.lane.host].paused_until
+            and self._fits(waiter, now)
         ]
         if not affordable:
             return None
@@ -823,12 +896,12 @@ class RateLimiter:
     def _delay_ms(self, now: int) -> int | None:
         if not self._waiters:
             return None
-        ip_pause = self._ip_paused_until - now if self._ip_paused_until > now else 0
         return min(
             max(
-                ip_pause,
-                waiter.lane.paused_until - now if waiter.lane.paused_until > now else 0,
+                self._hosts[waiter.lane.host].paused_until - now,
+                waiter.lane.paused_until - now,
                 self._waiter_delay(waiter, now),
+                0,
             )
             for waiter in self._waiters
         )
@@ -898,13 +971,88 @@ class RateLimiter:
         await self._sleep(delay_ms)
 
 
-class AccountRateLimiter:
-    """Черга одного акаунта біржі (UID) у лімітері торгового процесу (ТЗ §8.1, T3.8).
+class PublicRateLimiter:
+    """Публічна черга одного хоста Bybit (`MARKET`) у лімітері процесу (T3.11).
 
-    Той самий інтерфейс, що й `RateLimiter` (`acquire`, `call`, `observe`, `penalize`, `note_success`), але приватні
-    UID-групи, пауза на 429 / `10006` і сходинка backoff — свої для акаунта: 429 акаунта A не затримує SL акаунта B.
-    Спільні з процесом: IP-вікно частки процесу, резерв під `PROTECTION`, пріоритети, пауза IP-бану.
-    `MARKET` іде в публічну чергу процесу (публічні ендпоінти Bybit рахуються на IP, не на UID).
+    Публічний 429 / `10006` ставить на паузу лише публічну чергу свого хоста; IP-бан і `10018` — усі черги хоста
+    (і приватні черги акаунтів на ньому). Приватна група тут — `ValueError` (лише `RateLimiter.for_account`).
+    Стан черги живе в `RateLimiter`: два дескриптори одного хоста — одна черга. Закривається разом із лімітером.
+    """
+
+    __slots__ = ("_core", "_lane")
+
+    def __init__(self, core: RateLimiter, host: BybitHost) -> None:
+        if not isinstance(core, RateLimiter):
+            raise TypeError("core має бути RateLimiter")
+        self._core = core
+        self._lane = core._public_lane(host)
+
+    @property
+    def host(self) -> BybitHost:
+        return self._lane.host
+
+    @property
+    def role(self) -> ProcessRole:
+        return self._core.role
+
+    @property
+    def ip_capacity(self) -> int:
+        """IP-вікно процесу — спільне для всіх хостів і акаунтів."""
+        return self._core.ip_capacity
+
+    async def acquire(
+        self,
+        *,
+        priority: RequestPriority,
+        group: EndpointGroup,
+        weight: int = 1,
+    ) -> None:
+        """Дочекатися права відправити один публічний REST-виклик (`MARKET`).
+
+        IP коштує 1 (один HTTP-запит). `weight` списується з групи (публічна група без заголовків — лише вага 1).
+        """
+        await self._core._acquire(self._lane, priority=priority, group=group, weight=weight)
+
+    def observe(self, group: EndpointGroup, snapshot: LimitSnapshot) -> None:
+        """Підкрутити публічну групу хоста за заголовками відповіді. Стеля не росте; залишок може лише зменшитись."""
+        self._core._observe(self._lane, group, snapshot)
+
+    def penalize(self, *, retry_after_ms: int | None = None, ip_ban: bool = False, ip_limit: bool = False) -> None:
+        """Пауза публічної черги хоста (429 / 10006); IP-бан і 10018 — пауза всіх черг хоста."""
+        lane = self._core._route(self._lane, EndpointGroup.MARKET)
+        self._core._penalize(lane, retry_after_ms=retry_after_ms, ip_ban=ip_ban, ip_limit=ip_limit)
+
+    def note_success(self) -> None:
+        """Успішна публічна відповідь скидає сходинку черги, а поза паузою хоста — і його IP-подій (`_note_success`)."""
+        self._core._note_success(self._lane, granted_ms=None)
+
+    async def call(
+        self,
+        *,
+        priority: RequestPriority,
+        group: EndpointGroup,
+        operation: Callable[[], Awaitable[_T]],
+        retry: bool,
+        weight: int = 1,
+    ) -> _T:
+        """`acquire`, потім `operation`. `RateLimited` ставить паузу; повтор — лише за `retry=True`.
+
+        `place_order` / `cancel_order` передають `retry=False` (`NON_RETRYABLE_METHODS`).
+        Інші винятки не ховаються і backoff не чіпають.
+        """
+        return await self._core._call(
+            self._lane, priority=priority, group=group, operation=operation, retry=retry, weight=weight
+        )
+
+
+class AccountRateLimiter:
+    """Черга одного акаунта біржі (UID) на його приватному хості у лімітері торгового процесу (ТЗ §8.1, T3.8, T3.11).
+
+    Той самий інтерфейс, що й `PublicRateLimiter` (`acquire`, `call`, `observe`, `penalize`, `note_success`), але
+    приватні UID-групи, пауза на 429 / `10006` і сходинка backoff — свої для акаунта: 429 акаунта A не затримує SL
+    акаунта B. Пауза IP-бану / `10018` — спільна з чергами того самого хоста. Спільні з процесом: IP-вікно частки
+    процесу, резерв під `PROTECTION`, пріоритети. `MARKET` іде в публічну чергу хоста `PUBLIC_HOST_FOR[host]`
+    (публічні ендпоінти Bybit рахуються на IP, не на UID; дані Demo — з mainnet).
 
     Стан черги живе в `RateLimiter`, дескриптор його не має: два дескриптори одного `account_id` — одна черга.
     Закривається разом із лімітером процесу (`RateLimiter.aclose`), окремого `aclose` немає.
@@ -912,16 +1060,26 @@ class AccountRateLimiter:
 
     __slots__ = ("_account_id", "_core", "_lane")
 
-    def __init__(self, core: RateLimiter, account_id: uuid.UUID) -> None:
+    def __init__(self, core: RateLimiter, account_id: uuid.UUID, *, host: BybitHost) -> None:
         if not isinstance(core, RateLimiter):
             raise TypeError("core має бути RateLimiter")
         self._core = core
-        self._lane = core._account_lane(account_id)
+        self._lane = core._account_lane(account_id, host)
         self._account_id = account_id
 
     @property
     def account_id(self) -> uuid.UUID:
         return self._account_id
+
+    @property
+    def host(self) -> BybitHost:
+        """Приватний хост акаунта (режим біржі)."""
+        return self._lane.host
+
+    @property
+    def public_host(self) -> BybitHost:
+        """Хост, куди йдуть публічні дані цього акаунта (`MARKET`)."""
+        return PUBLIC_HOST_FOR[self._lane.host]
 
     @property
     def role(self) -> ProcessRole:
@@ -946,20 +1104,25 @@ class AccountRateLimiter:
         self._core._observe(self._lane, group, snapshot)
 
     def penalize(
-        self, *, group: EndpointGroup | None = None, retry_after_ms: int | None = None, ip_ban: bool = False
+        self,
+        *,
+        group: EndpointGroup | None = None,
+        retry_after_ms: int | None = None,
+        ip_ban: bool = False,
+        ip_limit: bool = False,
     ) -> None:
-        """Пауза черги, що відповідає за `group` (429 / 10006); IP-бан — пауза всіх черг процесу.
+        """Пауза черги, що відповідає за `group` (429 / 10006); IP-бан і 10018 — пауза всіх черг хоста цієї черги.
 
-        `group=MARKET` — публічна черга процесу (публічний 429 не зупиняє SL акаунта); `None` або приватна група —
-        черга акаунта. Як і в `acquire`/`call`/`observe`, маршрут вирішує група.
+        `group=MARKET` — публічна черга хоста публічних даних (публічний 429 не зупиняє SL акаунта); `None` або
+        приватна група — черга акаунта. Як і в `acquire`/`call`/`observe`, маршрут вирішує група.
         """
         lane = self._lane if group is None else self._core._route(self._lane, group)
-        self._core._penalize(lane, retry_after_ms=retry_after_ms, ip_ban=ip_ban)
+        self._core._penalize(lane, retry_after_ms=retry_after_ms, ip_ban=ip_ban, ip_limit=ip_limit)
 
     def note_success(self, *, group: EndpointGroup | None = None) -> None:
-        """Успіх скидає сходинку backoff черги, що відповідає за `group` (`None` — черга акаунта)."""
+        """Успіх скидає сходинку черги, що відповідає за `group` (`None` — черга акаунта), і IP-подій її хоста."""
         lane = self._lane if group is None else self._core._route(self._lane, group)
-        lane.strikes = 0
+        self._core._note_success(lane, granted_ms=None)
 
     async def call(
         self,
@@ -970,10 +1133,18 @@ class AccountRateLimiter:
         retry: bool,
         weight: int = 1,
     ) -> _T:
-        """Як `RateLimiter.call`, але `RateLimited` приватної групи ставить на паузу лише цей акаунт."""
+        """Як `PublicRateLimiter.call`, але `RateLimited` приватної групи ставить на паузу лише цей акаунт
+        (IP-бан і 10018 — усі черги його хоста)."""
         return await self._core._call(
             self._lane, priority=priority, group=group, operation=operation, retry=retry, weight=weight
         )
+
+
+def _require_host(host: object) -> BybitHost:
+    # Рядок з ім'ям хоста не підходить: пауза бану прив'язана до члена `BybitHost`, а не до тексту.
+    if type(host) is not BybitHost:
+        raise TypeError("host має бути BybitHost")
+    return host
 
 
 def _account_log(lane: _Lane) -> str | None:

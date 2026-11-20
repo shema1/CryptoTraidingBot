@@ -7,12 +7,13 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from decimal import Decimal
 
 import pytest
 
-from app.core.clock import FakeClock
+from app.core.clock import FakeClock, monotonic_ms
 from app.exchange.bybit import BybitAdapter, BybitRawResponse
 from app.exchange.bybit_codes import (
     PATH_ACCOUNT_INFO,
@@ -40,7 +41,7 @@ from app.exchange.errors import (
     RequestRejected,
     is_definite_rejection,
 )
-from app.exchange.rate_limit import EndpointGroup, RequestPriority
+from app.exchange.rate_limit import BybitHost, EndpointGroup, RequestPriority
 from app.exchange.types import (
     MarginMode,
     OrderAck,
@@ -652,6 +653,8 @@ _LIMITED = [
     _raw(_err(10006, "Too many visits")),
     _raw("Too Many Requests", status=429),
     _raw("Access too frequent. Please try again in 5 minutes.", status=403),
+    # T3.11: «Exceeded the IP Rate Limit» — пауза хоста, але для запису, як і решта, без повтору.
+    _raw(_err(10018, "Exceeded the IP Rate Limit")),
 ]
 
 
@@ -754,3 +757,25 @@ async def test_protection_does_not_guess_which_position_it_protects(
         with pytest.raises(MalformedResponse):
             await adapter.set_position_protection(_protection())
     assert [path for path, _params in private.calls] == [PATH_POSITION_LIST]
+
+
+@pytest.mark.asyncio
+async def test_place_order_with_ip_limit_pauses_its_host_and_is_not_repeated(fake_clock: FakeClock) -> None:
+    # 10018 на вхідному ордері: один запит, `RateLimited(ip_limit=True)` (→ `SUBMISSION_UNKNOWN`), пауза всіх черг
+    # хоста Testnet — але не Live (T3.11).
+    # `Retry-After` — щоб пауза spy-лімітера (backoff 1…10 мс) точно була ненульовою.
+    limited = _raw(_err(10018, "Exceeded the IP Rate Limit"), headers={"Retry-After": "1"})
+    async with _open(fake_clock, lambda _p, _q: limited) as (adapter, limiter, private):
+        with pytest.raises(RateLimited) as caught:
+            await adapter.place_order(_limit_entry(), priority=RequestPriority.DATA)
+        assert (caught.value.ip_limit, caught.value.ip_ban) == (True, False)
+        assert not is_definite_rejection(caught.value)
+        assert [path for path, _params in private.calls] == [PATH_ORDER_CREATE]
+        before = monotonic_ms()
+        live = limiter.core.for_account(uuid.UUID("00000000-0000-4000-8000-0000000000d1"), host=BybitHost.MAINNET)
+        await live.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert monotonic_ms() == before
+        await limiter.core.for_public(BybitHost.TESTNET).acquire(
+            priority=RequestPriority.DATA, group=EndpointGroup.MARKET
+        )
+        assert monotonic_ms() > before

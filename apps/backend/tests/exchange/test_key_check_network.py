@@ -49,7 +49,7 @@ async def _check(mode: ExchangeMode) -> None:
     limiter = RateLimiter(RateLimitConfig(role=ProcessRole.TRADING, share_pct=settings.rate_limit_share_trading_pct))
     adapter = BybitAdapter(
         mode=mode,
-        limiter=limiter.for_account(uuid.uuid4()),
+        limiter=limiter.for_account(uuid.uuid4(), host=PRIVATE_HOSTS[mode]),
         credentials=credentials,
         recv_window_ms=settings.recv_window_ms,
     )

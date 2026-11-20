@@ -10,7 +10,7 @@ ExchangeError
 │   ├── ExchangeUnavailable       5xx, обрив з'єднання
 │   │   └── PrivateStreamLost     приватний WS втрачено (ping/pong, `ws_stale_s`, обрив)
 │   └── MalformedResponse         відповідь не вдалося розібрати
-├── RateLimited(retry_after_ms, ip_ban)   429 / retCode 10006; ip_ban — HTTP 403 «access too frequent»
+├── RateLimited(retry_after_ms, ip_ban, ip_limit)   429 / 10006; ip_ban — 403 «access too frequent»; ip_limit — 10018
 ├── DuplicateClientOrderId        ордер з цим clientOrderId УЖЕ є на біржі — це НЕ відмова
 ├── RequestRejected               біржа точно не виконала запит (код і причина)
 │   └── OrderRejected
@@ -67,8 +67,9 @@ class RateLimited(ExchangeError):
     """Перевищено ліміт запитів.
 
     `retry_after_ms` — через скільки мс можна повторити (якщо біржа повідомила). `ip_ban=True` — бан IP
-    Bybit (HTTP 403 «access too frequent»): усі черги процесу (всіх акаунтів) стоять щонайменше 10 хв
-    (`rate_limit.IP_BAN_MS`).
+    Bybit (HTTP 403 «access too frequent»): усі черги того хоста Bybit, що повернув бан (усіх акаунтів на ньому),
+    стоять щонайменше 10 хв (`rate_limit.IP_BAN_MS`). `ip_limit=True` — retCode 10018 «Exceeded the IP Rate
+    Limit»: пауза всіх черг хоста з backoff (T3.11). Обидва прапорці разом — помилка.
     Для `place_order` це не відмова: ордер міг бути створений, розв'язання — `SUBMISSION_UNKNOWN`.
     """
 
@@ -78,14 +79,20 @@ class RateLimited(ExchangeError):
         *,
         retry_after_ms: int | None = None,
         ip_ban: bool = False,
+        ip_limit: bool = False,
     ) -> None:
         if retry_after_ms is not None and (type(retry_after_ms) is not int or retry_after_ms < 0):
             raise ValueError("retry_after_ms має бути int мс ≥ 0")
         if type(ip_ban) is not bool:
             raise ValueError("ip_ban має бути bool")
+        if type(ip_limit) is not bool:
+            raise ValueError("ip_limit має бути bool")
+        if ip_ban and ip_limit:
+            raise ValueError("ip_ban і ip_limit взаємовиключні")
         super().__init__(message)
         self.retry_after_ms = retry_after_ms
         self.ip_ban = ip_ban
+        self.ip_limit = ip_limit
 
 
 class DuplicateClientOrderId(ExchangeError):

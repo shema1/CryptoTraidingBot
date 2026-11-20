@@ -339,6 +339,10 @@ cd apps/backend && uv run pytest -q -m demo tests/exchange/test_bybit_demo_contr
 Мережеві тести (`testnet`, `demo`) запускаються лише тоді, коли маркер явно названо в `-m`: звичайні
 `uv run pytest -q -n auto` і `-m "not slow"` у Bybit не ходять. Експерименти T3.7 з перевірки припущень про Bybit —
 `apps/backend/experiments/` (`docs/bybit-assumptions.md`).
+
+> **Поки працює Live — мережеві тести й експерименти з того самого IP не запускати.** У них власні лімітери поза
+> частками IP трьох процесів бота. Чи рахує Bybit Testnet і Demo разом з mainnet, невідомо, тож їхній сплеск може дати
+> бан IP і зупинити запити Live (і постановку SL) щонайменше на 10 хв (рішення 0034, «Доповнення T3.11»).
 ## 5В. Запуск тестів
 
 З `apps/backend`, БД запущена (`docker compose up -d timescaledb`). Для тестів нічого додатково заповнювати не треба: окремі БД для кожного паралельного воркера (`<POSTGRES_DB>_test_gw0`, …) створюються й видаляються самі, роль `POSTGRES_USER` має це право.

@@ -2,8 +2,9 @@
 акаунта (ТЗ §3, §4, §7, §9; T3.2).
 
 Один клас на demo / testnet / live. Публічний хост: testnet — `set_sandbox_mode`, demo і live — mainnet (ТЗ §13: у
-demo ринкові дані ті самі, що на mainnet). Приватний хост — точним збігом за режимом (`PRIVATE_HOSTS`: testnet,
-`api-demo`, mainnet), перевіряється до першого запиту. `category=linear` підставляється в кожен запит; інша
+demo ринкові дані ті самі, що на mainnet; `PUBLIC_HOSTS`). Приватний хост — точним збігом за режимом (`PRIVATE_HOSTS`:
+testnet, `api-demo`, mainnet), перевіряється до першого запиту. Хост черги лімітера має збігатися з хостом режиму:
+пауза IP-бану й `10018` — лише для черг свого хоста (T3.11). `category=linear` підставляється в кожен запит; інша
 категорія — `AdapterConfigError` до будь-якого вводу-виводу.
 
 Клас реалізує весь протокол `ExchangeAdapter`; приватний WS — `bybit_private_ws.py` (T3.5). Конфігурацію
@@ -12,8 +13,8 @@ demo ринкові дані ті самі, що на mainnet). Приватни
 коди й маршрути приватного API — `bybit_private.py`, `bybit_codes.py`; таблиці — `app/exchange/README.md`.
 
 Ціни й кількості беруться з рядків тіла Bybit (`Decimal(str)`). Unified-методи CCXT віддають `float` —
-їх не використовуємо. Усі REST-виклики йдуть через `RateLimiter` (група `MARKET`); приватні — через чергу
-акаунта `AccountRateLimiter` (T3.8).
+їх не використовуємо. Усі REST-виклики йдуть через `RateLimiter`: публічні (група `MARKET`) — черга хоста
+`PublicRateLimiter` (T3.11), приватні — черга акаунта `AccountRateLimiter` (T3.8).
 
 Поля звірені з документацією v5 (context7, 2026-10-29) і відповідями Testnet того ж дня:
 - `GET /v5/market/time`: `time` (мс) і `result.timeNano`;
@@ -100,10 +101,12 @@ from app.exchange.rate_limit import (
 )
 from app.exchange.rate_limit import (
     NON_RETRYABLE_METHODS,
+    PUBLIC_HOST_FOR,
     AccountRateLimiter,
+    BybitHost,
     EndpointGroup,
     Jitter,
-    RateLimiter,
+    PublicRateLimiter,
     RequestPriority,
     Sleep,
     limit_breach_from_response,
@@ -258,16 +261,23 @@ class ExchangeMode(StrEnum):
 
 
 # Точний хост приватного REST для кожного режиму. Live — лише mainnet; demo — окремий хост Demo Trading.
-PRIVATE_HOSTS: Final[Mapping[ExchangeMode, str]] = {
-    ExchangeMode.TESTNET: "api-testnet.bybit.com",
-    ExchangeMode.DEMO: "api-demo.bybit.com",
-    ExchangeMode.LIVE: "api.bybit.com",
-}
+# Значення — `BybitHost`: той самий хост задає область паузи IP-бану в лімітері (T3.11).
+PRIVATE_HOSTS: Final[Mapping[ExchangeMode, BybitHost]] = MappingProxyType(
+    {
+        ExchangeMode.TESTNET: BybitHost.TESTNET,
+        ExchangeMode.DEMO: BybitHost.DEMO,
+        ExchangeMode.LIVE: BybitHost.MAINNET,
+    }
+)
+# Хост публічних даних режиму: demo і live — mainnet (ТЗ §13), testnet — свій ринок.
+PUBLIC_HOSTS: Final[Mapping[ExchangeMode, BybitHost]] = MappingProxyType(
+    {mode: PUBLIC_HOST_FOR[host] for mode, host in PRIVATE_HOSTS.items()}
+)
 
 
 def _assert_private_origin(mode: ExchangeMode, origin: object) -> None:
     """Приватний хост — рівно той, що для режиму: ключ demo чи testnet не піде на mainnet і навпаки."""
-    expected = f"https://{PRIVATE_HOSTS[mode]}"
+    expected = f"https://{PRIVATE_HOSTS[mode].value}"
     if origin != expected:
         raise AdapterConfigError(f"приватний URL Bybit для {mode.value} має бути {expected}")
 
@@ -309,7 +319,7 @@ class BybitAdapter:
         self,
         *,
         mode: ExchangeMode,
-        limiter: RateLimiter | AccountRateLimiter,
+        limiter: PublicRateLimiter | AccountRateLimiter,
         category: str = LINEAR_CATEGORY,
         client: BybitPublicClient | None = None,
         sleeper: Sleep | None = None,
@@ -330,8 +340,10 @@ class BybitAdapter:
         на mainnet через помилку зв'язування.
 
         `limiter`: адаптер із ключами (`credentials` або `private_client`) бере чергу свого акаунта
-        `RateLimiter.for_account(account_id)` (T3.8), інакше `AdapterConfigError`; лише публічним даним досить
-        лімітера процесу. Публічні запити адаптера акаунта однаково йдуть у публічну чергу процесу.
+        `RateLimiter.for_account(account_id, host=PRIVATE_HOSTS[mode])` (T3.8), інакше `AdapterConfigError`; лише
+        публічним даним досить публічної черги `RateLimiter.for_public(PUBLIC_HOSTS[mode])`. Хост черги має
+        збігатися з режимом, інакше `AdapterConfigError` до мережі: пауза IP-бану одного хоста не має зупиняти
+        інший (T3.11). Публічні запити адаптера акаунта йдуть у публічну чергу хоста `PUBLIC_HOSTS[mode]`.
 
         `on_recv_window_rejected` — що робити на `retCode 10002` (час підпису поза вікном біржі): у торговому процесі —
         `ClockGuard.request_recheck` (T1.6, ТЗ §4.3). Його збій лише логується.
@@ -345,12 +357,26 @@ class BybitAdapter:
             raise AdapterConfigError(f"category має бути {LINEAR_CATEGORY!r}, отримано {category!r}")
         if type(mode) is not ExchangeMode:
             raise AdapterConfigError("mode має бути ExchangeMode: demo, testnet або live")
-        if not isinstance(limiter, (RateLimiter, AccountRateLimiter)):
-            raise TypeError("limiter має бути RateLimiter або AccountRateLimiter")
+        if not isinstance(limiter, (PublicRateLimiter, AccountRateLimiter)):
+            raise TypeError(
+                "limiter має бути PublicRateLimiter або AccountRateLimiter: limiter.for_public(host) / for_account(...)"
+            )
         if (credentials is not None or private_client is not None) and not isinstance(limiter, AccountRateLimiter):
-            # Приватні запити в черзі процесу ділили б одну паузу з іншими акаунтами: 429 одного UID зупинив би
+            # Приватні запити в публічній черзі ділили б одну паузу з іншими акаунтами: 429 одного UID зупинив би
             # SL іншого (ТЗ §8.1, T3.8). Відмова — до створення клієнта й мережі.
-            raise AdapterConfigError("адаптер із ключами бере чергу свого акаунта: limiter.for_account(account_id)")
+            raise AdapterConfigError(
+                "адаптер із ключами бере чергу свого акаунта: limiter.for_account(account_id, host=...)"
+            )
+        if isinstance(limiter, AccountRateLimiter):
+            if limiter.host is not PRIVATE_HOSTS[mode]:
+                # Черга чужого хоста: бан Testnet зупинив би SL Live або бан mainnet не зупинив би Live (T3.11).
+                raise AdapterConfigError(
+                    f"черга акаунта на хості {limiter.host.value}, а режим {mode.value} — {PRIVATE_HOSTS[mode].value}"
+                )
+        elif limiter.host is not PUBLIC_HOSTS[mode]:
+            raise AdapterConfigError(
+                f"публічна черга хоста {limiter.host.value}, а дані режиму {mode.value} — з {PUBLIC_HOSTS[mode].value}"
+            )
         if type(read_attempts) is not int or isinstance(read_attempts, bool) or read_attempts < 1:
             raise ValueError("read_attempts має бути int ≥ 1")
         self._mode = mode
@@ -1651,16 +1677,27 @@ class BybitAdapter:
         snapshot = parse_limit_headers(response.headers)
         if snapshot is not None:
             self._limiter.observe(group, snapshot)
+        retry_after = _header(response.headers, "retry-after")
+        now = now_ms()
         breach = limit_breach_from_response(
             http_status=response.status,
             ret_code=_ret_code(response.body),
             ret_msg=_message(response.body),
             retry_after_ms=retry_after_ms_from(
-                retry_after=_header(response.headers, "retry-after"),
+                retry_after=retry_after,
                 reset_ts_ms=None if snapshot is None else snapshot.reset_ts_ms,
-                now=now_ms(),
+                now=now,
             ),
         )
+        if breach is not None and (breach.ip_ban or breach.ip_limit):
+            # `X-Bapi-Limit-Reset-Timestamp` — reset UID-ліміту ендпоінта, а не IP, і в часі біржі: для IP-події
+            # (пауза всіх черг хоста, з SL усіх його акаунтів) він не підлога. Лише `Retry-After` (T3.11, рев'ю).
+            breach = RateLimited(
+                str(breach),
+                retry_after_ms=retry_after_ms_from(retry_after=retry_after, reset_ts_ms=None, now=now),
+                ip_ban=breach.ip_ban,
+                ip_limit=breach.ip_limit,
+            )
         if breach is not None:
             raise breach
 
@@ -1862,9 +1899,11 @@ def _assert_origin(mode: ExchangeMode, origin: str) -> None:
     if mode is ExchangeMode.TESTNET:
         if "testnet" not in host:
             raise AdapterConfigError("testnet-клієнт зібрано не на testnet-хості")
-        return
-    if "testnet" in host or "demo" in host:
+    elif "testnet" in host or "demo" in host:
         raise AdapterConfigError("публічні дані demo і live беруться з mainnet, не з testnet і не з api-demo")
+    if host != PUBLIC_HOSTS[mode].value:
+        # Точний хост: на ньому тримається область паузи IP-бану публічної черги (T3.11).
+        raise AdapterConfigError(f"публічний хост Bybit для {mode.value} має бути {PUBLIC_HOSTS[mode].value}")
 
 
 async def _invoke(exchange: Any, method: str, params: dict[str, object]) -> None:

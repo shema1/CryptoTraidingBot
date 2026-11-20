@@ -23,6 +23,7 @@ from app.exchange.bybit import (
     PATH_INSTRUMENTS,
     PATH_KLINE,
     PATH_TIME,
+    PUBLIC_HOSTS,
     BybitAdapter,
     BybitPublicClient,
     BybitRawResponse,
@@ -37,10 +38,12 @@ from app.exchange.errors import (
 )
 from app.exchange.rate_limit import (
     AccountRateLimiter,
+    BybitHost,
     EndpointGroup,
     Jitter,
     LimitSnapshot,
     ProcessRole,
+    PublicRateLimiter,
     RateLimitConfig,
     RateLimiter,
     RequestPriority,
@@ -84,22 +87,29 @@ _JITTER: Jitter = _jitter
 _R = TypeVar("_R")
 
 
-class SpyLimiter(RateLimiter):
-    """Журнал пріоритету й заголовків поверх справжньої черги (час зрушує `FakeClock`)."""
+def _spy_core(clock: FakeClock, role: ProcessRole) -> RateLimiter:
+    return RateLimiter(
+        RateLimitConfig(
+            role=role,
+            share_pct=50,
+            ip_requests=10_000,
+            backoff_base_ms=1,
+            backoff_cap_ms=10,
+            ip_ban_ms=10,
+        ),
+        sleeper=_sleep_for(clock),
+        jitter=_JITTER,
+    )
 
-    def __init__(self, clock: FakeClock, *, role: ProcessRole = ProcessRole.COLLECTOR) -> None:
-        super().__init__(
-            RateLimitConfig(
-                role=role,
-                share_pct=50,
-                ip_requests=10_000,
-                backoff_base_ms=1,
-                backoff_cap_ms=10,
-                ip_ban_ms=10,
-            ),
-            sleeper=_sleep_for(clock),
-            jitter=_JITTER,
-        )
+
+class SpyLimiter(PublicRateLimiter):
+    """Публічна черга хоста (T3.11) з журналом пріоритету й заголовків поверх справжньої черги (час — `FakeClock`)."""
+
+    def __init__(
+        self, clock: FakeClock, *, role: ProcessRole = ProcessRole.COLLECTOR, host: BybitHost = BybitHost.TESTNET
+    ) -> None:
+        self.core = _spy_core(clock, role)
+        super().__init__(self.core, host)
         self.priorities: list[RequestPriority] = []
         self.groups: list[EndpointGroup] = []
         self.retries: list[bool] = []
@@ -123,16 +133,21 @@ class SpyLimiter(RateLimiter):
         self.observed.append((group, snapshot))
         super().observe(group, snapshot)
 
+    async def aclose(self) -> None:
+        await self.core.aclose()
+
 
 SPY_ACCOUNT_ID = uuid.UUID("00000000-0000-4000-8000-0000000000a1")
 
 
 class SpyAccountLimiter(AccountRateLimiter):
-    """Черга акаунта (T3.8) зі своїм лімітером процесу `trading` і тим самим журналом, що в `SpyLimiter`."""
+    """Черга акаунта (T3.8) на хості `host` (T3.11): свій лімітер процесу `trading`, журнал — як у `SpyLimiter`."""
 
-    def __init__(self, clock: FakeClock, *, account_id: uuid.UUID = SPY_ACCOUNT_ID) -> None:
-        self.core = SpyLimiter(clock, role=ProcessRole.TRADING)
-        super().__init__(self.core, account_id)
+    def __init__(
+        self, clock: FakeClock, *, account_id: uuid.UUID = SPY_ACCOUNT_ID, host: BybitHost = BybitHost.TESTNET
+    ) -> None:
+        self.core = _spy_core(clock, ProcessRole.TRADING)
+        super().__init__(self.core, account_id, host=host)
         self.priorities: list[RequestPriority] = []
         self.groups: list[EndpointGroup] = []
         self.retries: list[bool] = []
@@ -708,7 +723,7 @@ async def test_public_origin_is_mainnet_for_demo_and_live_and_testnet_host_for_t
     try:
         origins: dict[ExchangeMode, str] = {}
         for mode in (ExchangeMode.DEMO, ExchangeMode.LIVE, ExchangeMode.TESTNET):
-            limiter = SpyLimiter(fake_clock)
+            limiter = SpyLimiter(fake_clock, host=PUBLIC_HOSTS[mode])
             adapter = BybitAdapter(
                 mode=mode,
                 limiter=limiter,
@@ -723,6 +738,8 @@ async def test_public_origin_is_mainnet_for_demo_and_live_and_testnet_host_for_t
         assert origins[ExchangeMode.DEMO].startswith("https://")
         assert "testnet" in origins[ExchangeMode.TESTNET]
         assert origins[ExchangeMode.TESTNET] != origins[ExchangeMode.LIVE]
+        # Точний хост — на ньому тримається область паузи IP-бану публічної черги (T3.11).
+        assert origins == {mode: f"https://{host.value}" for mode, host in PUBLIC_HOSTS.items()}
     finally:
         for adapter, limiter in opened:
             await adapter.aclose()

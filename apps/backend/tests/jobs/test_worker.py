@@ -21,7 +21,7 @@ from app.core.instance_lock import (
 from app.exchange.bybit import ExchangeMode
 from app.exchange.fake import FakeExchangeAdapter
 from app.exchange.instruments import _LOCK_NAMESPACE as INSTRUMENT_LOCK_NAMESPACE
-from app.exchange.rate_limit import IP_REQUESTS, EndpointGroup, ProcessRole, RequestPriority, share_capacity
+from app.exchange.rate_limit import IP_REQUESTS, BybitHost, EndpointGroup, ProcessRole, RequestPriority, share_capacity
 from app.jobs import worker
 
 
@@ -128,8 +128,12 @@ async def test_worker_market_is_public_mainnet_with_the_worker_share(monkeypatch
         assert exchange is not None
         assert getattr(exchange, "apiKey", None) in (None, "")
         assert getattr(exchange, "secret", None) in (None, "")
+        # Публічні дані воркера — черга mainnet (T3.11): бан Testnet їх не зупиняє.
+        assert market.adapter.public_origin == f"https://{BybitHost.MAINNET.value}"
         with pytest.raises(ValueError, match="приватна група"):
-            await market.limiter.acquire(priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE)
+            await market.limiter.for_public(BybitHost.MAINNET).acquire(
+                priority=RequestPriority.DATA, group=EndpointGroup.ORDER_CREATE
+            )
     finally:
         await market.aclose()
 

@@ -56,7 +56,7 @@ async def session(mode: ExchangeMode, credentials: BybitCredentials | None = Non
     # Після T3.8 адаптер із ключем бере чергу свого акаунта; акаунта в БД в експерименту немає — разовий id.
     adapter = BybitAdapter(
         mode=mode,
-        limiter=limiter.for_account(uuid.uuid4()),
+        limiter=limiter.for_account(uuid.uuid4(), host=PRIVATE_HOSTS[mode]),
         credentials=credentials,
         recv_window_ms=settings.recv_window_ms,
         ws_stale_ms=settings.ws_stale_s * 1000,

@@ -66,7 +66,7 @@ from app.data.derivatives import (
     DerivativesSource,
     run_derivatives_job,
 )
-from app.exchange.bybit import BybitAdapter, ExchangeMode
+from app.exchange.bybit import PUBLIC_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.instruments import RESEARCH_INSTRUMENTS_MODE, InstrumentCache, InstrumentSource
 from app.exchange.rate_limit import ProcessRole, RateLimiter
 from app.jobs.models import Job
@@ -205,7 +205,7 @@ class WorkerMarket:
 def open_worker_market(settings: Settings) -> WorkerMarket:
     """Адаптер backfill. `ExchangeMode.DEMO` — публічний mainnet; секретів у конструктор не передається."""
     limiter = RateLimiter.from_settings(settings, role=ProcessRole.WORKER)
-    adapter = BybitAdapter(mode=ExchangeMode.DEMO, limiter=limiter)
+    adapter = BybitAdapter(mode=ExchangeMode.DEMO, limiter=limiter.for_public(PUBLIC_HOSTS[ExchangeMode.DEMO]))
     return WorkerMarket(limiter=limiter, adapter=adapter)
 
 
