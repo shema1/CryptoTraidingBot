@@ -924,6 +924,7 @@ def _exchange_order(
     filled_qty: Decimal = Decimal(0),
     exchange_order_id: str = "ex-seen",
     reject_reason: str | None = None,
+    qty: Decimal = QTY,
 ) -> ExchangeOrder:
     assert ref.client_order_id is not None
     return ExchangeOrder(
@@ -933,7 +934,7 @@ def _exchange_order(
         side=side,
         order_type=OrderType.MARKET,
         status=status,
-        qty=QTY,
+        qty=qty,
         filled_qty=filled_qty,
         avg_fill_price=Decimal("60000") if filled_qty > 0 else None,
         price=None,
@@ -1001,6 +1002,93 @@ async def _make_unknown(world: World, ref: OrderRef) -> OrderRef:
         ref = await transition_order(session, ref, "SUBMISSION_UNKNOWN", source="LOCAL", reason="timeout")
         await session.commit()
     return ref
+
+
+# --- T3.10: Bybit урізає `qty` reduceOnly до розміру позиції (`docs/bybit-assumptions.md`, розділ 3) ---
+
+
+def _lookup_returning(answer: ExchangeOrder) -> Callable[..., Awaitable[ExchangeOrder | None]]:
+    async def lookup(*, priority: RequestPriority, symbol: str, client_order_id: str) -> ExchangeOrder | None:
+        return answer
+
+    return lookup
+
+
+async def test_an_exit_truncated_by_the_exchange_is_resolved_without_escalation(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ref = await _make_unknown(world, await _create(world, _exit(world)))
+    truncated = Decimal("0.004")
+    found = _exchange_order(
+        ref, status=ExchangeOrderStatus.FILLED, side=Side.SELL, reduce_only=True, qty=truncated, filled_qty=truncated
+    )
+    monkeypatch.setattr(world.fake, "fetch_order_by_client_id", _lookup_returning(found))
+    with capture_logs() as logs:
+        resolution = await resolve_unknown(world.sessions, world.fake, ref.id, policy=POLICY, sleeper=world.sleep)
+    assert (resolution.outcome, resolution.retry) == (ResolutionOutcome.FOUND, None)
+    row = await _order(world, ref.id)
+    # `qty` наміру не змінюється (тригер БД): урізання видно з fills і з події.
+    assert (row.state, row.qty, row.exchange_order_id) == ("FILLED", QTY, "ex-seen")
+    assert [e for e in logs if e["event"] == "submission_unknown_escalated"] == []
+    assert await _bot_status(world) != "ERROR"
+    assert (await _last_payload(world, ref.id))["exchange_qty"] == str(truncated)
+
+
+async def _last_payload(world: World, order_id: uuid.UUID) -> dict[str, object]:
+    async with world.sessions() as session:
+        payload = (
+            await session.execute(
+                select(OrderEvent.payload)
+                .where(OrderEvent.order_id == order_id)
+                .order_by(OrderEvent.id.desc())
+                .limit(1)
+            )
+        ).scalar_one()
+    assert isinstance(payload, dict)
+    return payload
+
+
+async def test_an_exit_larger_than_the_position_whose_answer_was_lost_is_found_filled(world: World) -> None:
+    """Наскрізно на фейку (рев'ю T3.10): вихід 0,010 при позиції 0,004, відповідь втрачено — біржа урізала `qty`, ордер
+    знайдено `FILLED`, без ескалації й без повтору."""
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=Decimal("0.004"))
+    ref = await _create(world, _exit(world))
+    world.fake.fail_next("place_order", Fault.timeout(applied=True))
+    with capture_logs() as logs:
+        result = await _submit(world, ref, priority=RequestPriority.PROTECTION)
+    assert result.outcome is SubmitOutcome.FOUND
+    row = await _order(world, ref.id)
+    assert (row.state, row.qty) == ("FILLED", QTY)
+    assert (await _last_payload(world, ref.id))["exchange_qty"] == "0.004"
+    assert [e for e in logs if e["event"] == "submission_unknown_escalated"] == []
+    assert _places(world) == 1
+    assert await world.fake.fetch_positions(priority=RequestPriority.RECONCILE, symbols=[SYMBOL]) == []
+
+
+@pytest.mark.parametrize(
+    ("reduce_only", "found_qty"),
+    [(True, QTY + Decimal("0.001")), (False, Decimal("0.004")), (False, QTY + Decimal("0.001"))],
+    ids=["exit-larger", "entry-smaller", "entry-larger"],
+)
+async def test_a_found_order_with_another_qty_is_a_mismatch(
+    world: World, monkeypatch: pytest.MonkeyPatch, reduce_only: bool, found_qty: Decimal
+) -> None:
+    if reduce_only:
+        ref = await _create(world, _exit(world))
+        side = Side.SELL
+    else:
+        ref = await _create(world, _entry(world, await _signal(world)))
+        side = Side.BUY
+    ref = await _make_unknown(world, ref)
+    found = _exchange_order(
+        ref, status=ExchangeOrderStatus.FILLED, side=side, reduce_only=reduce_only, qty=found_qty, filled_qty=found_qty
+    )
+    monkeypatch.setattr(world.fake, "fetch_order_by_client_id", _lookup_returning(found))
+    with capture_logs() as logs:
+        resolution = await resolve_unknown(world.sessions, world.fake, ref.id, policy=POLICY, sleeper=world.sleep)
+    assert resolution.outcome is ResolutionOutcome.ESCALATED
+    assert (await _order(world, ref.id)).state == "SUBMISSION_UNKNOWN"
+    assert [e["reason"] for e in logs if e["event"] == "submission_unknown_escalated"] == ["intent_mismatch"]
 
 
 # --- Знахідки другого рев'ю T3.3 ---

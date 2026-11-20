@@ -64,7 +64,7 @@
 | --- | --- | --- | --- |
 | `StreamConnected` | супервізор: **покоління + 1**, позначка «потік з `connected_at_ms`» (момент підтвердження підписок), REST-звірка | нова звірка | — |
 | `FillUpdate` | `fills.ingest_fill(WS)`; `RECORDED` → `EquityRecorder.request()` і задача PPM символу | `exec_id UNIQUE` → `DUPLICATE` | `backfill_fills` після кожного підключення — від REST-горизонту (час попереднього успішного дозавантаження; перший раз — останній fill акаунта в БД) з перекриттям 60 с; адресне — за символом, коли `OrderUpdate` показує більше виконаного, ніж fills у БД |
-| `OrderUpdate` | ордер акаунта за id біржі, далі за `clientOrderId`; `exchange_target` → `transition_order(WS)` з актуальним ref лише для `OPEN` і `CANCELED` (`SUBMITTING` + «Cancelled» — `OPEN → CANCELED`); `FILLED`/`PARTIALLY_FILLED` веде `fills`, `REJECTED` — `submission` (повтор виходу, сигнал). Біржа показує більше виконаного, ніж fills у БД (і для ордера біржі без `orderLinkId`), — адресне дозавантаження за символом; лаг лишився — тригер. Невідомий ордер бота; розбіжність символу/сторони/`reduceOnly`/id/`clientOrderId`; статус `UNKNOWN`; факт біржі про ордер у `CREATED`/`REJECTED` — тригер звірки й CRITICAL; ручний з власним id — пропуск | застарілий статус — без переходу; `OrderConflict` — перечитати й повторити | REST-звірка ордерів |
+| `OrderUpdate` | ордер акаунта за id біржі, далі за `clientOrderId`; `exchange_target` → `transition_order(WS)` з актуальним ref лише для `OPEN` і `CANCELED` (`SUBMITTING` + «Cancelled» — `OPEN → CANCELED`); `FILLED`/`PARTIALLY_FILLED` веде `fills` (виняток — `Filled` reduceOnly-виходу, урізаного біржею до позиції: `→ FILLED`, коли fills досягли `qty` біржі, рішення 0035), `REJECTED` — `submission` (повтор виходу, сигнал). Біржа показує більше виконаного, ніж fills у БД (і для ордера біржі без `orderLinkId`), — адресне дозавантаження за символом; лаг лишився — тригер. Невідомий ордер бота; розбіжність символу/сторони/`reduceOnly`/id/`clientOrderId`; статус `UNKNOWN`; факт біржі про ордер у `CREATED`/`REJECTED` — тригер звірки й CRITICAL; ручний з власним id — пропуск | застарілий статус — без переходу; `OrderConflict` — перечитати й повторити | REST-звірка ордерів |
 | `PositionUpdate` | задача PPM символу (є `stop_loss`, розмір; `None` — закрито) | читання стану | `fetch_positions` у звірці |
 | `BalanceUpdate` | лише `EquityRecorder.request()` | — | `EquityRecorder` щохвилини |
 | `PrivateStreamLost` | супервізор: тригер звірки (розділ 4), реконект з backoff + jitter | — | — |
@@ -335,7 +335,9 @@
      `risk_status = HALTED`, розділ 6.1). Входи блокуються одразу:
      `RiskGate` п. 1 і повторна перевірка перед `place_order`. Далі окремо, з повторами, боти → `EMERGENCY_STOP`
      через модуль статусів (`STOPPED` не змінюються). Кроки 2–3 на ботів не чекають;
-  2. скасувати вхідні й ручні ордери, пріоритет `PROTECTION`;
+  2. скасувати вхідні й ручні ордери, пріоритет `PROTECTION`. TP/SL позиції Bybit показує умовними ордерами біржі
+     (`client_order_id` порожній, `stop_order_type`, `qty` = позиція; після закриття позиції — `Deactivated`, рішення
+     0035) — це не ручні ордери, крок 2 їх не скасовує;
   3. закрити позиції `reduceOnly` market (`submit_order(PROTECTION)`). SL/TP лишаються, PPM може їх відновити;
   4. REST-верифікація розміру 0. Інакше — повтор кроку 3 до `emergency_max_attempts`, далі агресивний limit IOC і
      CRITICAL. Цикл не завершується, поки не досягнуто цілі або не зроблено ручний release;

@@ -51,6 +51,7 @@ from app.exchange.types import (
     PositionUpdate,
     PrivateStreamEvent,
     Side,
+    StopOrderType,
     StreamConnected,
     Timeframe,
     TransactionKind,
@@ -344,7 +345,8 @@ class ExchangeAdapterContract:
     async def test_private_stream_delivers_a_protected_round_trip(
         self, adapter: ExchangeAdapter, contract_market: ContractMarket
     ) -> None:
-        """Підписка до дії → вхід із SL: fill і ордер входу, позиція з SL, баланс → вихід: fill виходу, позиції немає
+        """Підписка до дії → вхід із SL: fill і ордер входу, позиція з SL, баланс → вихід удвічі більший за позицію:
+        fill виходу, кадр ордера `FILLED` з урізаною `qty` = позиція (T3.10, рішення 0035), позиції немає
         (ТЗ §11.2: order, execution, position, wallet)."""
         symbol = contract_market.symbol
         instrument = await _instrument(adapter, symbol)
@@ -367,7 +369,7 @@ class ExchangeAdapterContract:
             client_order_id=new_client_order_id(contract_market.host_id),
             side=Side.SELL,
             order_type=OrderType.MARKET,
-            qty=qty,
+            qty=qty * 2,  # Bybit урізає `qty` reduceOnly до позиції: кадр `order` має прийти з урізаною `qty`
             reduce_only=True,
         )
         assert await adapter.fetch_positions(symbols=[symbol], priority=RequestPriority.RECONCILE) == [], (
@@ -415,8 +417,22 @@ class ExchangeAdapterContract:
                 lambda events: (
                     fills_of(exit_.client_order_id, events) == qty
                     and any(e == PositionUpdate(symbol=symbol, position=None) for e in events[mark:])
+                    and any(
+                        isinstance(e, OrderUpdate)
+                        and e.order.client_order_id == exit_.client_order_id
+                        and e.order.status is ExchangeOrderStatus.FILLED
+                        for e in events[mark:]
+                    )
                 ),
             )
+            exit_frames = [
+                e.order
+                for e in seen[mark:]
+                if isinstance(e, OrderUpdate)
+                and e.order.client_order_id == exit_.client_order_id
+                and e.order.status is ExchangeOrderStatus.FILLED
+            ]
+            assert {(o.qty, o.filled_qty) for o in exit_frames} == {(qty, qty)}
         finally:
             await stream.aclose()
             if entered:
@@ -428,8 +444,9 @@ class ExchangeAdapterContract:
     async def test_position_round_trip_with_protection(
         self, adapter: ExchangeAdapter, contract_market: ContractMarket
     ) -> None:
-        """Вхід з нативними SL/TP → SL видно на позиції → підтягування SL (і повтор — ідемпотентно) → плече тим самим
-        значенням → reduceOnly-вихід → позиції немає, обидва виконання є в `fetch_executions` (ТЗ §9.1, §9.2, §11.2)."""
+        """Вхід з нативними SL/TP → SL видно на позиції і умовними ордерами → підтягування SL (і повтор — ідемпотентно)
+        → плече тим самим значенням → reduceOnly-вихід удвічі більший за позицію (біржа урізає `qty`, T3.7/T3.10) →
+        позиції й умовних ордерів немає, обидва виконання є в `fetch_executions` (ТЗ §9.1, §9.2, §11.2)."""
         symbol = contract_market.symbol
         instrument = await _instrument(adapter, symbol)
         reference = await _last_close(adapter, contract_market)
@@ -453,7 +470,7 @@ class ExchangeAdapterContract:
             client_order_id=new_client_order_id(contract_market.host_id),
             side=Side.SELL,
             order_type=OrderType.MARKET,
-            qty=qty,
+            qty=qty * 2,  # більший за позицію: Bybit урізає `qty` reduceOnly до позиції і дає `Filled` (T3.7)
             reduce_only=True,
         )
         started_ms = await adapter.fetch_time() - 60_000
@@ -488,6 +505,23 @@ class ExchangeAdapterContract:
             await adapter.set_position_protection(tighter)  # той самий SL — успіх (повтор після втраченої відповіді)
             [protected] = await adapter.fetch_positions(symbols=[symbol], priority=RequestPriority.RECONCILE)
             assert (protected.stop_loss, protected.take_profit) == (tighter.stop_loss, take_profit)
+            # TP/SL позиції в режимі `Full` — умовні ордери біржі в `fetch_open_orders` (T3.7, T3.10).
+            stops = [
+                o
+                for o in await adapter.fetch_open_orders(symbol=symbol, priority=RequestPriority.RECONCILE)
+                if o.stop_order_type is not None
+            ]
+            assert sorted((o.stop_order_type, o.trigger_price) for o in stops) == [
+                (StopOrderType.STOP_LOSS, tighter.stop_loss),
+                (StopOrderType.TAKE_PROFIT, take_profit),
+            ]
+            for stop in stops:
+                assert (stop.client_order_id, stop.status, stop.side) == (
+                    None,
+                    ExchangeOrderStatus.UNTRIGGERED,
+                    Side.SELL,
+                )
+                assert (stop.reduce_only, stop.qty, stop.filled_qty) == (True, qty, Decimal(0))
 
             await adapter.set_leverage(
                 symbol=symbol, leverage=protected.leverage, priority=RequestPriority.RECONCILE
@@ -495,6 +529,16 @@ class ExchangeAdapterContract:
 
             await adapter.place_order(exit_, priority=RequestPriority.RECONCILE)
             assert await adapter.fetch_positions(symbols=[symbol], priority=RequestPriority.RECONCILE) == []
+            closed = await adapter.fetch_order_by_client_id(
+                symbol=symbol, client_order_id=exit_.client_order_id, priority=RequestPriority.RECONCILE
+            )
+            assert closed is not None
+            assert (closed.status, closed.qty, closed.filled_qty) == (ExchangeOrderStatus.FILLED, qty, qty)
+            await _poll(
+                lambda: adapter.fetch_open_orders(symbol=symbol, priority=RequestPriority.RECONCILE),
+                lambda found: all(o.stop_order_type is None for o in found),
+                "деактивація TP/SL позиції",
+            )
 
             own_ids = (entry.client_order_id, exit_.client_order_id)
             executions = await _poll(

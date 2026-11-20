@@ -880,13 +880,13 @@ async def test_reduce_only_same_side_as_position_is_rejected(fake: FakeExchangeA
 
 @pytest.mark.asyncio
 async def test_reduce_only_larger_than_position_is_capped(fake: FakeExchangeAdapter) -> None:
+    """Як Bybit (Testnet 2026-11-19, T3.7): біржа урізає саму `qty` ордера до позиції і дає `FILLED`."""
     await _open(fake, Side.BUY, "0.01")
     exit_ = market(Side.SELL, "0.05", reduce_only=True)
     await fake.place_order(exit_, priority=RequestPriority.RECONCILE)
     order = await _order(fake, exit_.client_order_id)
-    assert order.status is ExchangeOrderStatus.CANCELED
-    assert order.filled_qty == D("0.01")
-    assert order.qty == D("0.05")
+    assert order.status is ExchangeOrderStatus.FILLED
+    assert (order.qty, order.filled_qty) == (D("0.01"), D("0.01"))
     fills = [
         f
         for f in await fake.fetch_executions(start_ms=0, priority=RequestPriority.RECONCILE)
@@ -1015,7 +1015,86 @@ async def test_set_protection_on_short(fake: FakeExchangeAdapter) -> None:
 
 
 def _exchange_closes(orders: list[Order]) -> list[Order]:
-    return [o for o in orders if o.client_order_id is None]
+    """Виконані ордери біржі без `client_order_id` (спрацювання SL/TP); умовні ордери, що не виконались, — ні."""
+    return [o for o in orders if o.client_order_id is None and o.filled_qty > 0]
+
+
+def _position_stops(orders: list[Order]) -> list[tuple[StopOrderType | None, ExchangeOrderStatus, Decimal | None]]:
+    return [(o.stop_order_type, o.status, o.trigger_price) for o in orders if o.stop_order_type is not None]
+
+
+@pytest.mark.asyncio
+async def test_position_protection_is_shown_as_conditional_orders(fake: FakeExchangeAdapter) -> None:
+    """Як Bybit (T3.7): TP/SL позиції в режимі `Full` — умовні ордери в `fetch_open_orders` з `qty` = позиція."""
+    await _open(fake, Side.BUY, stop_loss="58000", take_profit="63000")
+    stops = await fake.fetch_open_orders(symbol=SYMBOL, priority=RequestPriority.RECONCILE)
+    assert sorted((o.stop_order_type, o.trigger_price) for o in stops) == [
+        (StopOrderType.STOP_LOSS, D("58000")),
+        (StopOrderType.TAKE_PROFIT, D("63000")),
+    ]
+    for order in stops:
+        assert (order.client_order_id, order.status, order.side) == (None, ExchangeOrderStatus.UNTRIGGERED, Side.SELL)
+        assert (order.order_type, order.time_in_force, order.reduce_only) == (OrderType.MARKET, TimeInForce.IOC, True)
+        assert (order.qty, order.filled_qty) == (D("0.01"), D(0))
+
+
+@pytest.mark.asyncio
+async def test_moving_the_stop_loss_updates_the_same_conditional_order(fake: FakeExchangeAdapter) -> None:
+    await _open(fake, Side.BUY, stop_loss="58000")
+    [before] = await fake.fetch_open_orders(symbol=SYMBOL, priority=RequestPriority.RECONCILE)
+    await fake.set_position_protection(
+        PositionProtection(symbol=SYMBOL, position_side=PositionSide.LONG, stop_loss=D("59000"))
+    )
+    [after] = await fake.fetch_open_orders(symbol=SYMBOL, priority=RequestPriority.RECONCILE)
+    assert after.exchange_order_id == before.exchange_order_id
+    assert (after.trigger_price, after.status) == (D("59000"), ExchangeOrderStatus.UNTRIGGERED)
+
+
+@pytest.mark.asyncio
+async def test_conditional_orders_follow_the_position_size(fake: FakeExchangeAdapter) -> None:
+    await _open(fake, Side.BUY, "0.02", stop_loss="58000")
+    await fake.place_order(market(Side.SELL, "0.01", reduce_only=True), priority=RequestPriority.RECONCILE)
+    [stop] = await fake.fetch_open_orders(symbol=SYMBOL, priority=RequestPriority.RECONCILE)
+    assert (stop.stop_order_type, stop.qty) == (StopOrderType.STOP_LOSS, D("0.01"))
+
+
+@pytest.mark.asyncio
+async def test_closing_the_position_deactivates_its_conditional_orders(fake: FakeExchangeAdapter) -> None:
+    await _open(fake, Side.BUY, stop_loss="58000", take_profit="63000")
+    await fake.place_order(market(Side.SELL, "0.01", reduce_only=True), priority=RequestPriority.RECONCILE)
+    assert await fake.fetch_open_orders(priority=RequestPriority.RECONCILE) == []
+    assert sorted(_position_stops(fake.all_orders())) == [
+        (StopOrderType.STOP_LOSS, ExchangeOrderStatus.DEACTIVATED, D("58000")),
+        (StopOrderType.TAKE_PROFIT, ExchangeOrderStatus.DEACTIVATED, D("63000")),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_triggered_stop_loss_fills_its_own_conditional_order(fake: FakeExchangeAdapter) -> None:
+    await _open(fake, Side.BUY, stop_loss="58000", take_profit="63000")
+    stops = await fake.fetch_open_orders(symbol=SYMBOL, priority=RequestPriority.RECONCILE)
+    [sl_id] = [o.exchange_order_id for o in stops if o.stop_order_type is StopOrderType.STOP_LOSS]
+    fake.set_price(SYMBOL, last=D("57990"), mark=D("58000"))
+    [close] = _exchange_closes(fake.all_orders())
+    assert (close.exchange_order_id, close.status) == (sl_id, ExchangeOrderStatus.FILLED)
+    assert sorted(_position_stops(fake.all_orders())) == [
+        (StopOrderType.STOP_LOSS, ExchangeOrderStatus.FILLED, D("58000")),
+        (StopOrderType.TAKE_PROFIT, ExchangeOrderStatus.DEACTIVATED, D("63000")),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_conditional_order_events_reach_the_private_stream(fake: FakeExchangeAdapter) -> None:
+    stream = await _subscribe(fake)
+    await _open(fake, Side.BUY, stop_loss="58000")
+    fake.set_price(SYMBOL, last=D("57990"), mark=D("58000"))
+    events = await drain(stream, fake.pending_stream_events()[0])
+    statuses = [
+        e.order.status
+        for e in events
+        if isinstance(e, OrderUpdate) and e.order.stop_order_type is StopOrderType.STOP_LOSS
+    ]
+    assert statuses == [ExchangeOrderStatus.UNTRIGGERED, ExchangeOrderStatus.TRIGGERED, ExchangeOrderStatus.FILLED]
 
 
 @pytest.mark.asyncio
@@ -1088,6 +1167,7 @@ async def test_both_triggers_at_once_stop_loss_wins(fake: FakeExchangeAdapter) -
 async def test_cleared_protection_does_not_trigger(fake: FakeExchangeAdapter) -> None:
     await _open(fake, Side.BUY, stop_loss="58000")
     fake.clear_position_protection(SYMBOL)
+    assert _position_stops(fake.all_orders()) == [(StopOrderType.STOP_LOSS, ExchangeOrderStatus.CANCELED, D("58000"))]
     fake.set_price(SYMBOL, last=D("50000"), mark=D("50000"))
     assert (await _position(fake)).qty == D("0.01")
     assert _exchange_closes(fake.all_orders()) == []

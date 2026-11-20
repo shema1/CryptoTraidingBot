@@ -102,8 +102,9 @@ CHECK_TIMEOUT_MIN_S: Final = 1.0
 # невизначеність, що розв'язується як завжди. Виходи цієї межі не мають.
 ENTRY_SEND_TIMEOUT_MS: Final = 15_000
 # Запас після вікна, в якому біржа ще може прийняти запит: Bybit створює ордер асинхронно, і пошук може його ще не
-# бачити в ту мить, коли вікно формально закрилось.
-FINAL_CHECK_MARGIN_MS: Final = 1_000
+# бачити в ту мить, коли вікно формально закрилось. Поява ордера в `order/realtime` після відповіді разом із RTT
+# доходила до 0,9 с (Testnet 2026-11-19, T3.7), тож 1 с → 2 с (рішення власника T3.10, рішення 0035).
+FINAL_CHECK_MARGIN_MS: Final = 2_000
 _SIGNAL_OPEN: Final = ("NEW", "EXECUTING")
 
 
@@ -489,7 +490,9 @@ async def _apply_found(
         reason="found_after_unknown",
         exchange_order_id=found.exchange_order_id,
         reject_code=(found.reject_reason or EXCHANGE_REJECTED_CODE) if rejected else None,
-        payload={"exchange_status": found.status.value, "filled_qty": found.filled_qty},
+        payload={"exchange_status": found.status.value, "filled_qty": found.filled_qty}
+        # Вихід, урізаний біржею до позиції (рішення 0035): `qty` наміру в БД не змінюється, урізана — у події.
+        | ({"exchange_qty": found.qty} if found.qty != row.qty else {}),
         expire_signal_of=row if rejected and not row.reduce_only else None,
     )
     if not applied:
@@ -602,15 +605,16 @@ def _exit_retry(row: Order, positions: list[Position]) -> NewOrder | None:
 
 
 def _matches_intent(found: ExchangeOrder, row: Order) -> bool:
-    # Bybit урізає `qty` reduceOnly-ордера до розміру позиції (Testnet 2026-11-19, T3.7): такий вихід зараз
-    # ескалюється як `intent_mismatch` (безпечно, але потребує людини). Чи приймати `found.qty ≤ row.qty` — T3.10.
+    """Знайдений ордер — той самий намір. Bybit урізає `qty` reduceOnly-ордера до розміру позиції (Testnet
+    2026-11-19, T3.7; рішення власника T3.10): для виходу `0 < found.qty ≤ row.qty`, для входу — точна рівність."""
+    qty_matches = 0 < found.qty <= row.qty if row.reduce_only else found.qty == row.qty
     return (
         found.client_order_id == row.client_order_id
         and (row.exchange_order_id is None or found.exchange_order_id == row.exchange_order_id)
         and found.symbol == row.symbol
         and found.side.value == row.side
         and found.reduce_only == row.reduce_only
-        and found.qty == row.qty
+        and qty_matches
     )
 
 

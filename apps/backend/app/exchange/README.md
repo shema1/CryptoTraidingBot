@@ -150,7 +150,9 @@ ExchangeError
 reduceOnly без позиції — `110017`, ордер не створено; `minNotional` на reduceOnly не діє; TP/SL позиції `Full` —
 окремі умовні ордери з `qty` = позиція, видні в `fetch_open_orders` без фільтра, після закриття — `Deactivated`;
 Demo зберігає ордери 7 днів (документація); `trading-stop` з тим самим SL — `retCode 0`; MARKET на Demo `Filled`
-одразу після відповіді. Наслідки для розв'язання й фейку — T3.10.
+одразу після відповіді. Наслідки (T3.10, рішення 0035): розв'язання `SUBMISSION_UNKNOWN` приймає урізаний вихід
+(`0 < qty біржі ≤ qty наміру`), приватний потік закриває його `FILLED` за статусом біржі, `FakeExchangeAdapter`
+урізає reduceOnly так само і показує TP/SL позиції умовними ордерами.
 
 ## Публічний Bybit (`bybit.py`, T1.3)
 
@@ -463,14 +465,18 @@ order/execution/position (у wallet — немає), `entryPrice` і `updatedTim
 - Виконання: MARKET і маркетабельний LIMIT — одразу за last (тейкер); немаркетабельний LIMIT GTC стоїть до
   `fill_order(...)` (мейкер) або скасування, немаркетабельний IOC/FOK — `CANCELED`. Свічки — лише закриті за часом
   біржі (`now_ms() + server_time_offset_ms`). Фільтри інструмента, SL/TP відносно ціни, спрощена маржа → `OrderRejected`/`InsufficientMargin`;
-  дубль id → `DuplicateClientOrderId`; reduceOnly без позиції → відмова, більший за позицію — обрізається.
+  дубль id → `DuplicateClientOrderId`; reduceOnly без позиції → відмова; більший за позицію, що виконується одразу, —
+  `qty` ордера урізається до позиції, `FILLED` (як Bybit, рішення 0035); LIMIT, що стоїть, — виконання не більше позиції.
   One-way неттінг: середня ціна, реалізований PnL і комісії в wallet balance.
 - Журнал транзакцій (`fetch_transactions`): кожен fill — `TRADE` (комісія, реалізований PnL, `exec_id` fill);
   `transfer(amount)` — переказ на рахунок (> 0) чи з рахунку (< 0), `settle_funding(symbol, amount)` — funding
   («+» отримано); обидва змінюють гаманець. Сума `change` журналу = зміна гаманця, `cash_balance` — гаманець після
   запису. `hold_journal()` / `release_journal()` — журнал відстає від балансу (записи видно лише після release).
-- Нативні SL/TP вхідного ордера переходять на позицію; спрацювання SL/TP закриває позицію біржовим ордером
-  (`client_order_id=None`, `StopOrderType`), обидва одразу — SL.
+- Нативні SL/TP вхідного ордера переходять на позицію і, як на Bybit, видні умовними ордерами біржі
+  (`client_order_id=None`, `StopOrderType`, `qty` = позиція, `UNTRIGGERED`) у `fetch_open_orders` і в потоці; зміна
+  SL/TP чи розміру позиції — той самий ордер з новими полями; закриття позиції — `DEACTIVATED`,
+  `clear_position_protection` — `CANCELED`. Спрацювання — сам умовний ордер `TRIGGERED → FILLED`, обидва одразу — SL
+  (рішення 0035).
 - Збої: `fail_next(method, Fault.timeout(applied=True), times=n)` тощо — `applied=True` означає «виконано, але
   відповідь втрачено»; `Fault.config_error()` — `AdapterConfigError`; зовнішній ордер можна створити й зі статусом
   `UNKNOWN` (`place_external_order(..., status=...)`); `partial_fill_next(*chunks)`; WS — `ws_drop_next`, `ws_duplicate_next`, `ws_disconnect`;

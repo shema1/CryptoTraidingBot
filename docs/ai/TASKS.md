@@ -414,12 +414,9 @@
 - **Ризик:** R2 · **Модель:** Opus 5.5 (`opus`, `high`) · skill `exchange-adapter` · **ТЗ:** §14, §19
 - **Опис і примітки:** [`docs/ai/tasks/T3.9.md`](tasks/T3.9.md)
 
-#### T3.10 · Розв'язання й фейк за фактами Bybit з T3.7 `[ ]`
+#### T3.10 · Розв'язання й фейк за фактами Bybit з T3.7 `[x]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `order-state-machine` · **ТЗ:** §7.2, §9.1
-- **Зробити:** за рішеннями власника — (1) `_matches_intent` (`app/trading/submission.py`): для reduceOnly приймати `found.qty ≤ row.qty`, бо Bybit урізає `qty` reduceOnly до позиції; (2) `FINAL_CHECK_MARGIN_MS` 1 с → 2 с (поява ордера в realtime разом із RTT — до 0,9 с); (3) `FakeExchangeAdapter`: reduceOnly більший за позицію — `qty` ордера = позиція і `FILLED`; TP/SL позиції — умовні ордери в `fetch_open_orders` (`UNTRIGGERED` → `Deactivated` після закриття), як на Bybit.
-- **Готово, коли:** тести на кожну зміну (вихід, урізаний біржею, після `SUBMISSION_UNKNOWN` → не ескалюється; вхід з іншою `qty` → ескалюється); contract-набір фейку зелений; рішення 0028 і `app/exchange/README.md` оновлено. Рев'ю `trading-safety-reviewer`.
-- **Передано з попередніх задач** (у дужках — задача, у примітці якої подробиці):
-  - (T3.7) **Рішення користувача:** пункти (1) і (2) — відкриті питання власнику з `docs/bybit-assumptions.md`; без рішення задача не починається. Факти — розділи 3, 5, 6 того самого документа.
+- **Опис і примітки:** [`docs/ai/tasks/T3.10.md`](tasks/T3.10.md)
 
 #### T3.11 · Область IP-бану за хостом Bybit, публічна черга Testnet, `retCode 10018` `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `exchange-adapter` · **ТЗ:** §6.5, §8.1, §13
@@ -482,6 +479,7 @@
   - (T3.5) події для PPM — `ProtectionHooks` супервізора (`app/reconcile/stream.py`): `fill_recorded(account_id, fill, result)` на кожен **новий** fill з WS і з дозавантаження (`backfill_fills(on_result=…)`), `position_updated(account_id, update)`; обидва синхронні — лише ставлять задачу в чергу символу, диспетчер не чекає. Виняток у хуку — CRITICAL і тригер звірки.
   - (T3.7) Bybit показує TP/SL позиції окремими умовними ордерами в `fetch_open_orders` (`client_order_id=None`, `stop_order_type`, `qty` = позиція, `UNTRIGGERED`; після закриття позиції — `Deactivated`, «залишкові умовні ордери» скасовувати не треба); `trading-stop` без поля тригера скидає його на `LastPrice` — адаптер передає завжди (`docs/bybit-assumptions.md`, розділ 5).
   - (T3.8) `PROTECTION` усіх акаунтів процесу обслуговується FIFO в одному IP-вікні: хвиля `PROTECTION` одного акаунта (Emergency Stop «Зупинити все», опитування позицій) затримує SL іншого (у рев'ю: 40 запитів при місткості 10/с — ~4 с, порівнянно з `protection_timeout_s`). Розглянути чергування акаунтів по колу всередині `PROTECTION` (`RateLimiter._select`). Пауза публічної черги (429 на `MARKET`) зупиняє і `MARKET`-запити з `PROTECTION`: захист і закриття не мають залежати від публічних ендпоінтів (тікер, інструменти) — дані з кешу чи WS.
+  - (T3.10) вихід `FILLED` може мати `filled_qty < qty`: Bybit урізає reduceOnly до позиції (рішення 0035) — «скільки закрито» брати з fills / `filled_qty`, не з `qty`. `FINAL_CHECK_MARGIN_MS` тепер 2 с: повтор примусового закриття, що потрапило в `SUBMISSION_UNKNOWN`, — не раніше `recv_window_ms + 3 с` від якоря; закласти в бюджет `protection_timeout_s`. TP/SL позиції в `fetch_open_orders` фейку тепер є, як на Bybit (`client_order_id=None`, `stop_order_type`).
 
 #### T4.4 · Звірка при старті та правила розбіжностей `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §6.4, §11.1, §11.3, §11.4
@@ -499,6 +497,7 @@
   - (T3.5) звірка бере квиток `AccountStream.begin_reconcile()` до першого запиту біржі й після успіху кличе `confirm_reconciled(token)` (відмовить, якщо покоління змінилось, потік не підключений або підключився пізніше старту звірки); вихід зі `STARTING` — `bot_status.resume_from_reconcile` за умовами розділу 4 документа блоку. Дозавантаження fills при старті — від останнього `ts_ms` акаунта в БД, але пропуск fill, старшого за перекриття, коли новіший fill уже записано, так не ловиться: вікно — від останнього успішного REST-дозавантаження (`AccountStream` тримає REST-горизонт лише в пам'яті процесу).
   - (T3.6) звірка при старті — лише для акаунтів з `account_trading_block(...) is None` (ключ перевірено цим процесом, саме ключ із `.env`); `BybitAdapter.verify_account_config(symbols)` до звірки, **будь-який** виняток (`AdapterConfigError`, а на Demo також збій проби — `ExchangeUnavailable`/`ExchangeAuthError`/`ExchangeOutcomeUnknown`/`MalformedResponse`, рішення 0033) — боти акаунта не стартують. Адаптер акаунта створювати лише з `credentials_for(settings, mode)` його режиму (набір `BYBIT_<MODE>`, рішення 0032).
   - (T3.7) на Demo `execution/list` відстає від угоди на 5–9 с, журнал — до ~10 с (WS приходить за ~0,3 с): звірка позиції з fills одразу після події має чекати REST, а не бачити розбіжність; біржові TP/SL у `fetch_open_orders` — не orphan-ордери (`docs/bybit-assumptions.md`, розділи 5–6).
+  - (T3.10) ордер бота в `OPEN`/`PARTIALLY_FILLED`/`PENDING_CANCEL`, якого біржа показує `Filled` з урізаною `qty` (reduceOnly-вихід, більший за позицію), закривається тим самим правилом, що й у потоці — `order_state.truncated_exit_filled` (без копії): `→ FILLED`, коли fills у БД ≥ `qty` біржі; інакше спершу дозавантаження fills (рішення 0035). Фейк тепер показує TP/SL позиції умовними ордерами, як Bybit.
 
 #### T4.5 · Періодична звірка і розрив WS `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §6.1, §6.6, §11.2
@@ -510,6 +509,7 @@
   - (T4.0) документ блоку `docs/architecture/b1-trading-loop.md`, розділи 4, 6.3: `RECONCILING` від `SUBMISSION_UNKNOWN`, умови виходу (покоління тригерів акаунта); `reconcile_interval_s`, `reconcile_escalation_s` у `Settings`.
   - (T4.0, рев'ю) тести: тригер між перевіркою покоління й записом виходу з `RECONCILING`; звірка, що почалась до `StreamConnected`; тригер під час `STARTING`.
   - (T3.5) звірка за тригером — `AccountStream.reconcile_requested` (`asyncio.Event`, ставить кожен тригер; знімає звірка перед стартом), квиток `begin_reconcile()` / `confirm_reconciled()`, вихід із `RECONCILING` — `bot_status.resume_from_reconcile`. `OrderUpdate` з `REJECTED` супервізор не застосовує (повтор виходу й сигнал — `submission`), а `FILLED`/`PARTIALLY_FILLED` веде `fills`: звірка ордерів закриває решту.
+  - (T3.10) виняток із «`FILLED` веде `fills`» — урізаний reduceOnly-вихід (`order_state.truncated_exit_filled`, рішення 0035): REST-звірка ордерів застосовує це саме правило (не копію), щоб урізаний вихід, чий кадр WS загубився, не лишився активним `PARTIALLY_FILLED`.
 
 #### T4.6 · Протокол Emergency Stop `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §10
@@ -523,6 +523,7 @@
   - (T4.0, рев'ю) тести: вхід у `SUBMITTING` у черзі лімітера + Emergency Stop → `COMPLETED` не настає, позицій 0; ордер чужого `HOST_ID` на символі не блокує `COMPLETED`; `STOPPED`- і активний бот на одному символі.
   - (T4.0, рев'ю) перевірку `emergency_run_id` у `submission` робити якомога ближче до відправки (запит у черзі лімітера ловить лише крок 6).
   - (T3.7) у списку відкритих ордерів символу будуть біржові TP/SL позиції (`client_order_id=None`, `stop_order_type`); після закриття позиції Bybit сам переводить їх у `Deactivated` (Testnet).
+  - (T3.10) `FakeExchangeAdapter` тепер моделює TP/SL позиції умовними ордерами так само (рішення 0035): крок 2 Emergency Stop («вхідні й ручні») не має їх скасовувати — документ блоку, розділ Emergency Stop.
 
 #### T4.7 · Chaos-тести на `FakeExchangeAdapter` `[ ]`
 - **Ризик:** R2 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · субагент `test-engineer`, skill `chaos-scenario` · **ТЗ:** §18.2

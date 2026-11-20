@@ -45,6 +45,7 @@ from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
 from app.exchange.types import ExchangeOrderStatus, new_client_order_id
+from app.exchange.types import Order as ExchangeOrder
 from app.trading.models import EVENT_SOURCES, ORDER_STATES, ORDER_TERMINAL_STATES, Bot, Fill, Order, OrderEvent
 
 _LOG = get_logger("app.trading.order_state")
@@ -243,6 +244,21 @@ def check_transition(
 def exchange_target(status: ExchangeOrderStatus) -> str | None:
     """Стан, у який веде статус ордера біржі; `None` — статус невідомий, переходу немає."""
     return _EXCHANGE_TARGETS[status]
+
+
+def truncated_exit_filled(row: Order, order: ExchangeOrder) -> bool:
+    """`Filled` reduceOnly-виходу бота, `qty` якого біржа урізала до розміру позиції (Bybit, Testnet 2026-11-19, T3.7):
+    fills ніколи не дійдуть до `qty` наміру, тож стан `FILLED` дає сам статус біржі — коли fills у БД уже не менші за
+    урізану `qty` біржі (рішення 0035). `qty` наміру не змінюється (тригер БД). Одне правило для потоку (T3.5) і
+    REST-звірки (T4.4/T4.5)."""
+    return (
+        order.status is ExchangeOrderStatus.FILLED
+        and row.origin != "EXCHANGE"
+        and row.reduce_only
+        and order.reduce_only
+        and order.qty < row.qty
+        and row.filled_qty >= order.qty
+    )
 
 
 def _require_decimal(name: str, value: Decimal | None, *, optional: bool) -> None:

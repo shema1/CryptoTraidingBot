@@ -23,10 +23,12 @@ from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
 from app.data.time_sync import ClockJump
+from app.exchange.errors import ExchangeUnavailable
 from app.exchange.fake import FakeExchangeAdapter, Fault
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import (
     ExchangeOrderStatus,
+    FillUpdate,
     OrderUpdate,
     PlaceOrderRequest,
     PositionProtection,
@@ -1025,3 +1027,194 @@ async def test_a_second_concurrent_run_is_refused(running: tuple[World, AccountS
     with pytest.raises(RuntimeError, match="уже працює"):
         await stream.run()
     assert stream.entries_confirmed or stream.connected_at_ms is not None  # перший run() далі працює
+
+
+# --- T3.10: вихід, урізаний біржею до розміру позиції (`docs/bybit-assumptions.md`, розділ 3) ---
+
+POSITION_QTY = Decimal("0.004")
+
+
+async def _truncated_exit(world: World) -> OrderRef:
+    """Позиція 0,004 (ручна, на біржі) і reduceOnly-вихід бота на 0,010 у `SUBMITTING`."""
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=POSITION_QTY)
+    order = NewOrder(
+        account_id=world.account,
+        mode="demo",
+        bot_id=world.bot,
+        origin="MANUAL_TEST",
+        symbol=SYMBOL,
+        side="SELL",
+        order_type="MARKET",
+        reduce_only=True,
+        qty=QTY,
+    )
+    async with world.sessions() as session:
+        ref = await create_order(session, order, host_id=HOST)
+        await session.commit()
+    return await begin_submission(world.sessions, ref)
+
+
+async def _send_exit(world: World, ref: OrderRef) -> None:
+    assert ref.client_order_id is not None
+    await world.fake.place_order(
+        market(Side.SELL, str(QTY), client_order_id=ref.client_order_id, reduce_only=True),
+        priority=RequestPriority.PROTECTION,
+    )
+
+
+async def _last_payload(world: World, order_id: uuid.UUID) -> dict[str, Any]:
+    async with world.sessions() as session:
+        payload = (
+            await session.execute(
+                select(OrderEvent.payload)
+                .where(OrderEvent.order_id == order_id)
+                .order_by(OrderEvent.id.desc())
+                .limit(1)
+            )
+        ).scalar_one()
+    assert isinstance(payload, dict)
+    return payload
+
+
+async def test_an_exit_truncated_by_the_exchange_is_filled(running: tuple[World, AccountStream]) -> None:
+    """Fill приходить раніше за статус: fills (0,004) < `qty` наміру (0,010) → `PARTIALLY_FILLED`; `Filled` біржі з
+    урізаною `qty` закриває ордер (`WS`), `qty` наміру лишається, урізання — у події."""
+    world, stream = running
+    ref = await _truncated_exit(world)
+    await _settled(world, stream)
+    generation = stream.generation
+    await _send_exit(world, ref)
+    await _settled(world, stream)
+    row = await _order(world, ref.id)
+    assert (row.state, row.qty, row.filled_qty) == ("FILLED", QTY, POSITION_QTY)
+    assert [state for state, _src in await _sources(world, ref.id)][-2:] == ["PARTIALLY_FILLED", "FILLED"]
+    assert (await _sources(world, ref.id))[-1] == ("FILLED", "WS")
+    assert (await _last_payload(world, ref.id))["exchange_qty"] == str(POSITION_QTY)
+    assert stream.generation == generation
+
+
+async def test_a_truncated_exit_whose_fill_was_lost_is_filled_after_the_backfill(
+    running: tuple[World, AccountStream],
+) -> None:
+    """Fill загубився: статус `Filled` приходить першим і ще нічого не закриває; дозавантаження fills за символом —
+    і той самий статус застосовується знову."""
+    world, stream = running
+    ref = await _truncated_exit(world)
+    await _settled(world, stream)
+    world.fake.ws_drop_next(1)  # FillUpdate виходу
+    await _send_exit(world, ref)
+    await _settled(world, stream)
+    await _until(lambda: _state_is(world, ref.id, "FILLED"), "закриття урізаного виходу")
+    row = await _order(world, ref.id)
+    assert (row.qty, row.filled_qty) == (QTY, POSITION_QTY)
+    assert (await _sources(world, ref.id))[-1] == ("FILLED", "WS")
+    assert await _fill_count(world) == 2  # ручний вхід і вихід
+
+
+async def _state_is(world: World, order_id: uuid.UUID, state: str) -> bool:
+    return (await _order(world, order_id)).state == state
+
+
+async def test_a_filled_entry_with_another_qty_is_left_to_fills(running: tuple[World, AccountStream]) -> None:
+    """Лише reduceOnly: `Filled` входу з меншою `qty`, ніж намір, стану не змінює (його веде fills / звірка)."""
+    world, stream = running
+    ref = await _entry_after_start(world)
+    await world.fake.place_order(
+        market(Side.BUY, "0.004", client_order_id=ref.client_order_id), priority=RequestPriority.RECONCILE
+    )
+    await _settled(world, stream)
+    row = await _order(world, ref.id)
+    assert (row.state, row.filled_qty) == ("PARTIALLY_FILLED", Decimal("0.004"))
+
+
+async def test_a_truncated_exit_is_not_filled_while_its_fills_never_arrive(
+    running: tuple[World, AccountStream],
+) -> None:
+    """Рев'ю T3.10: головна властивість правила — без fills статус біржі ордер не закриває; лаг — звірка."""
+    world, stream = running
+    ref = await _truncated_exit(world)
+    await _settled(world, stream)
+
+    async def empty(**_kwargs: Any) -> list[ExchangeFill]:
+        return []
+
+    world.fake.fetch_executions = empty  # type: ignore[method-assign]
+    world.fake.ws_drop_next(1)  # FillUpdate виходу
+    generation = stream.generation
+    with capture_logs() as logs:
+        await _send_exit(world, ref)
+        await _settled(world, stream)
+    row = await _order(world, ref.id)
+    assert (row.state, row.filled_qty) == ("SUBMITTING", Decimal(0))
+    assert stream.generation == generation + 1
+    assert [e["log_level"] for e in logs if e["event"] == "fills_lag_unresolved"] == ["error"]
+
+
+async def test_a_truncated_exit_is_filled_when_the_ws_fill_lands_while_rest_fails(
+    running: tuple[World, AccountStream],
+) -> None:
+    """Рев'ю T3.10, №1: статус `Filled` прийшов раніше за fill; адресне дозавантаження впало, але WS-fill тим часом
+    записано — статус застосовується ще раз, ордер не застрягає в `PARTIALLY_FILLED`."""
+    world, stream = running
+    ref = await _truncated_exit(world)
+    await _settled(world, stream)
+    world.fake.ws_drop_next(4)  # fill, ордер, позиція, баланс виходу — подаємо самі в потрібному порядку
+    await _send_exit(world, ref)
+    await _settled(world, stream)
+    [fill] = [
+        f
+        for f in await world.fake.fetch_executions(start_ms=0, priority=RequestPriority.RECONCILE)
+        if f.client_order_id == ref.client_order_id
+    ]
+    [snapshot] = [o for o in world.fake.all_orders() if o.client_order_id == ref.client_order_id]
+
+    async def ws_fill_then_failure(**_kwargs: Any) -> list[ExchangeFill]:
+        await stream.handle(FillUpdate(fill=fill))
+        raise ExchangeUnavailable("execution/list: 503")
+
+    world.fake.fetch_executions = ws_fill_then_failure  # type: ignore[method-assign]
+    await stream.handle(OrderUpdate(order=snapshot))
+    await _until(lambda: _state_is(world, ref.id, "FILLED"), "закриття урізаного виходу")
+    row = await _order(world, ref.id)
+    assert (row.qty, row.filled_qty) == (QTY, POSITION_QTY)
+
+
+async def test_a_duplicated_truncated_exit_is_filled_once(running: tuple[World, AccountStream]) -> None:
+    world, stream = running
+    ref = await _truncated_exit(world)
+    await _settled(world, stream)
+    generation = stream.generation
+    world.fake.ws_duplicate_next(4)
+    await _send_exit(world, ref)
+    await _settled(world, stream)
+    assert (await _order(world, ref.id)).state == "FILLED"
+    assert [state for state, _src in await _sources(world, ref.id)].count("FILLED") == 1
+    assert await _fill_count(world) == 2
+    assert stream.generation == generation
+
+
+async def test_a_truncated_exit_with_a_cancel_in_flight_is_filled(world: World) -> None:
+    """Скасування в польоті: `PENDING_CANCEL → PARTIALLY_FILLED → FILLED` (події подаються напряму, без гонки)."""
+    ref = await _truncated_exit(world)
+    assert ref.client_order_id is not None
+    ack = await world.fake.place_order(
+        market(Side.SELL, str(QTY), client_order_id=ref.client_order_id, reduce_only=True),
+        priority=RequestPriority.PROTECTION,
+    )
+    async with world.sessions() as session:
+        ref = await transition_order(
+            session, ref, "OPEN", source="REST", reason="ack", exchange_order_id=ack.exchange_order_id
+        )
+        ref = await transition_order(session, ref, "PENDING_CANCEL", source="LOCAL", reason="cancel")
+        await session.commit()
+    [fill] = [
+        f
+        for f in await world.fake.fetch_executions(start_ms=0, priority=RequestPriority.RECONCILE)
+        if f.client_order_id == ref.client_order_id
+    ]
+    [snapshot] = [o for o in world.fake.all_orders() if o.client_order_id == ref.client_order_id]
+    stream = world.stream()
+    await stream.handle(FillUpdate(fill=fill))
+    await stream.handle(OrderUpdate(order=snapshot))
+    states = [state for state, _src in await _sources(world, ref.id)]
+    assert states[-3:] == ["PENDING_CANCEL", "PARTIALLY_FILLED", "FILLED"]

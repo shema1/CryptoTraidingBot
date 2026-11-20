@@ -34,7 +34,10 @@
   - `OPEN`/`CANCELED` — `transition_order(WS)` з актуальним ref (на першому факті — той самий id біржі); `SUBMITTING`
     + «Cancelled» (IOC без виконання раніше за відповідь REST) — `SUBMITTING → OPEN → CANCELED`; програна гонка
     (`OrderConflict`) — перечитати рядок і повторити, застарілий статус — без переходу;
-  - `FILLED`/`PARTIALLY_FILLED` стан не змінюють (його ведуть fills); `REJECTED` лишається `submission`;
+  - `FILLED`/`PARTIALLY_FILLED` стан не змінюють (його ведуть fills), крім `Filled` reduceOnly-виходу, урізаного
+    біржею до позиції (`order_state.truncated_exit_filled`, рішення 0035): `→ FILLED`, коли fills у БД досягли
+    урізаної `qty`; інакше статус застосовується ще раз після адресного дозавантаження; `REJECTED` лишається
+    `submission`;
   - якщо біржа показує виконане, а fills у БД відстають (і для ордера біржі без `orderLinkId` — спрацювання SL/TP,
     ліквідація) — після вже чергових подій адресне дозавантаження за символом; лаг лишився — тригер;
   - невідомий ордер з префіксом `tb`, розбіжність символу/сторони/`reduceOnly`/id, статус `UNKNOWN`, факт біржі про
@@ -70,6 +73,7 @@ from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import (
     BalanceUpdate,
     ClientOrderIdOrigin,
+    ExchangeOrderStatus,
     FillUpdate,
     OrderUpdate,
     PositionUpdate,
@@ -90,6 +94,7 @@ from app.trading.order_state import (
     OrderRef,
     exchange_target,
     transition_order,
+    truncated_exit_filled,
 )
 
 __all__ = [
@@ -208,6 +213,9 @@ class _FillCheck:
     symbol: str
     exchange_filled_qty: Decimal
     since_ms: int
+    # `Filled` reduceOnly-виходу: біржа могла урізати його `qty` до позиції (T3.10). Коли fills у БД наздоженуть
+    # біржу, статус застосовується ще раз — тоді він закриває ордер (`order_state.truncated_exit_filled`).
+    reapply: ExchangeOrder | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -588,6 +596,8 @@ class AccountStream:
         elif isinstance(item, _FillCheck):
             if await self._fills_lag(item):
                 self._backfills.put_nowait(_SymbolBackfill(item))
+            elif item.reapply is not None:
+                await self._apply_order_retrying(item.reapply)
         else:  # pragma: no cover — тип черги закритий
             raise TypeError(f"невідома подія потоку: {type(item).__name__}")
 
@@ -637,9 +647,15 @@ class AccountStream:
 
     async def _symbol_backfill(self, check: _FillCheck) -> None:
         start = max(0, check.since_ms - FILL_BACKFILL_OVERLAP_MS)
-        if not (await self._backfill(start_ms=start, symbol=check.symbol)).reached:
-            return
-        if await self._fills_lag(check):
+        reached = (await self._backfill(start_ms=start, symbol=check.symbol)).reached
+        lagging = await self._fills_lag(check)
+        if not lagging and check.reapply is not None:
+            # Fills наздогнали (з REST чи з WS, поки REST падав): статус застосовує диспетчер (по черзі з подіями
+            # потоку), а не задача дозавантаження. Рев'ю T3.10, №1.
+            self._queue.put_nowait(check)
+        if not reached:
+            return  # тригер `backfill_failed` уже зроблено
+        if lagging:
             # REST ще не віддає виконання (або його немає): fail-closed — звірка, а не тихий warning.
             _LOG.error(
                 "fills_lag_unresolved",
@@ -714,6 +730,23 @@ class AccountStream:
             await self.trigger("fill_anomaly")
 
     async def _order(self, order: ExchangeOrder) -> None:
+        outcome = await self._apply_order_retrying(order)
+        if outcome is not _OrderOutcome.NOT_OURS and order.filled_qty > 0:
+            # І для аномалії: fills ордера, який вважали «не знайденим», — найцінніше для звірки.
+            # Після подій, що вже в черзі: FillUpdate цього ж пакета зазвичай іде поруч.
+            reapply = order if order.status is ExchangeOrderStatus.FILLED and order.reduce_only else None
+            self._queue.put_nowait(
+                _FillCheck(
+                    exchange_order_id=order.exchange_order_id,
+                    symbol=order.symbol,
+                    exchange_filled_qty=order.filled_qty,
+                    since_ms=order.created_at_ms,
+                    reapply=None if outcome is _OrderOutcome.ANOMALY else reapply,
+                )
+            )
+
+    async def _apply_order_retrying(self, order: ExchangeOrder) -> _OrderOutcome:
+        """`_apply_order` з повтором програної гонки; аномалія — тригер звірки."""
         outcome = _OrderOutcome.UNCHANGED
         for _attempt in range(_ORDER_UPDATE_ATTEMPTS):
             try:
@@ -726,17 +759,7 @@ class AccountStream:
             outcome = _OrderOutcome.ANOMALY
         if outcome is _OrderOutcome.ANOMALY:
             await self.trigger("order_anomaly")
-        if outcome is not _OrderOutcome.NOT_OURS and order.filled_qty > 0:
-            # І для аномалії: fills ордера, який вважали «не знайденим», — найцінніше для звірки.
-            # Після подій, що вже в черзі: FillUpdate цього ж пакета зазвичай іде поруч.
-            self._queue.put_nowait(
-                _FillCheck(
-                    exchange_order_id=order.exchange_order_id,
-                    symbol=order.symbol,
-                    exchange_filled_qty=order.filled_qty,
-                    since_ms=order.created_at_ms,
-                )
-            )
+        return outcome
 
     async def _apply_order(self, order: ExchangeOrder) -> _OrderOutcome:
         """Одна спроба застосувати `OrderUpdate`. Програна гонка — `OrderConflict` (викликач повторює)."""
@@ -773,8 +796,9 @@ class AccountStream:
                 # Ордер «не відправлено» / «не знайдено → REJECTED», а біржа його має: можлива подвійна позиція.
                 _LOG.critical("order_update_contradicts_state", order_id=str(row.id), state=row.state, **log)
                 return _OrderOutcome.ANOMALY
-            if target not in ("OPEN", "CANCELED"):
-                # FILLED / PARTIALLY_FILLED ведуть fills; REJECTED — `submission` (повтор виходу, сигнал).
+            truncated = target == "FILLED" and truncated_exit_filled(row, order)
+            if target not in ("OPEN", "CANCELED") and not truncated:
+                # FILLED / PARTIALLY_FILLED ведуть fills (крім урізаного виходу, рішення 0035); REJECTED — `submission`.
                 return _OrderOutcome.UNCHANGED
             path = [target]
             if row.state == "SUBMITTING" and target == "CANCELED":
@@ -794,7 +818,8 @@ class AccountStream:
                     source="WS",
                     reason="ws_order_update",
                     exchange_order_id=order.exchange_order_id if first_fact else None,
-                    payload={"exchange_status": order.status.value, "filled_qty": order.filled_qty},
+                    payload={"exchange_status": order.status.value, "filled_qty": order.filled_qty}
+                    | ({"exchange_qty": order.qty} if truncated else {}),
                 )
                 known_id = order.exchange_order_id
         _LOG.info("order_update_applied", order_id=str(row.id), state=ref.state, **log)

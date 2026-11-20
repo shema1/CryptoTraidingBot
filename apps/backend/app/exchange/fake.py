@@ -14,15 +14,17 @@
 - спрощена маржа: `qty × ціна / плече` для частини, що збільшує позицію, проти доступного балансу →
   `InsufficientMargin`;
 - повторний `clientOrderId` (прийнятого раніше ордера) → `DuplicateClientOrderId`;
-- reduceOnly без позиції потрібного боку → `OrderRejected`; reduceOnly більший за позицію виконується лише на
-  розмір позиції, залишок скасовується. **Bybit інакше** (Testnet 2026-11-19, T3.7): урізає саму `qty` ордера до
-  позиції і дає `FILLED`; узгодження фейку — T3.10;
-- нативні SL/TP вхідного ордера ставляться на позицію (режим `Full`); `set_price()` перевіряє тригери (SL — за ціною
-  `sl_trigger_by`, TP — `tp_trigger_by`; INDEX трактується як mark) і закриває позицію біржовим ордером
-  (`client_order_id=None`, `StopOrderType.STOP_LOSS`/`TAKE_PROFIT`) за last-ціною; якщо спрацювали обидва — SL;
-- TP/SL позиції зберігаються як поля позиції й **не** показуються окремими ордерами в `fetch_open_orders`.
-  **Bybit їх показує** умовними ордерами (`client_order_id=None`, `stop_order_type`, `qty` = позиція,
-  `UNTRIGGERED`; після закриття позиції — `Deactivated`; Testnet 2026-11-19, T3.7); узгодження фейку — T3.10;
+- reduceOnly без позиції потрібного боку → `OrderRejected`; reduceOnly більший за позицію, що виконується одразу
+  (MARKET, IOC, маркетабельний LIMIT), — як Bybit (Testnet 2026-11-19, T3.7): `qty` самого ордера урізається до
+  позиції, статус `FILLED` (рішення 0035). LIMIT, що стоїть, виконується не більше, ніж на розмір позиції (урізання
+  на Bybit для нього не перевірялось);
+- нативні SL/TP вхідного ордера ставляться на позицію (режим `Full`); як на Bybit (Testnet 2026-11-19, T3.7;
+  рішення 0035), TP/SL позиції — умовні ордери біржі в `fetch_open_orders` і в потоці: `client_order_id=None`,
+  `StopOrderType.STOP_LOSS`/`TAKE_PROFIT`, `MARKET`, IOC, reduceOnly, `qty` = позиція, `UNTRIGGERED`. Зміна SL/TP чи
+  розміру позиції — той самий ордер з новими полями; позицію закрито — `DEACTIVATED`; `clear_position_protection()` —
+  `CANCELED` (статус Bybit при знятті SL не перевірявся; для стану бота `Cancelled` і `Deactivated` однакові).
+  `set_price()` перевіряє тригери (SL — за ціною `sl_trigger_by`, TP — `tp_trigger_by`; INDEX трактується як mark):
+  сам умовний ордер стає `TRIGGERED` і виконується за last-ціною (`FILLED`); якщо спрацювали обидва — SL;
 - `liq_price` позицій — `None` (біржа не розраховується);
 - журнал транзакцій (`fetch_transactions`): кожен fill дає `TRADE` (комісія і реалізований PnL), тестові дії
   `transfer()` (переказ на рахунок / з рахунку) і `settle_funding()` змінюють гаманець і пишуть `TRANSFER` / `FUNDING`;
@@ -356,6 +358,8 @@ class FakeExchangeAdapter:
 
         self._orders: dict[str, _OrderState] = {}
         self._by_client_id: dict[str, str] = {}
+        # TP/SL позиції в режимі `Full` — умовні ордери біржі (як на Bybit, T3.7): (символ, тип) → id ордера.
+        self._position_stops: dict[tuple[str, StopOrderType], str] = {}
         self._positions: dict[str, _PositionState] = {}
         self._fills: list[Fill] = []
         self._transactions: list[AccountTransaction] = []
@@ -616,6 +620,7 @@ class FakeExchangeAdapter:
         position.stop_loss = None
         position.take_profit = None
         position.updated_at_ms = self._exchange_now()
+        self._sync_position_stops(symbol)
         self._emit_position(symbol)
 
     # ------------------------------------------------------------------ огляд стану (лише тести)
@@ -1051,6 +1056,12 @@ class FakeExchangeAdapter:
             self._finish(order, ExchangeOrderStatus.CANCELED)
             return
         last = self._last[order.symbol]
+        if order.reduce_only:
+            # Bybit урізає саму `qty` reduceOnly-ордера до розміру позиції і дає `FILLED` (Testnet 2026-11-19, T3.7;
+            # MARKET). Для LIMIT, що стоїть, урізання не перевірялось — там діє `_cap_reduce_only` при виконанні.
+            capped = self._cap_reduce_only(order, order.qty)
+            if _ZERO < capped < order.qty:
+                order.qty = capped
         chunks: tuple[Decimal, ...] = (order.qty,)
         if self._fill_plan is not None and order.time_in_force is TimeInForce.IOC:
             chunks, self._fill_plan = self._fill_plan, None
@@ -1111,6 +1122,7 @@ class FakeExchangeAdapter:
         )
         self._emit(FillUpdate(fill=fill))
         self._emit(OrderUpdate(order=order.snapshot()))
+        self._sync_position_stops(order.symbol)
         self._emit_position(order.symbol)
         self._emit(BalanceUpdate(balance=self._balance_snapshot()))
         return fill
@@ -1228,7 +1240,51 @@ class FakeExchangeAdapter:
             position.take_profit = request.take_profit
             position.tp_trigger_by = request.tp_trigger_by
         position.updated_at_ms = self._exchange_now()
+        self._sync_position_stops(request.symbol)
         self._emit_position(request.symbol)
+
+    def _sync_position_stops(self, symbol: str) -> None:
+        """Умовні ордери TP/SL позиції за її станом (Bybit, Testnet 2026-11-19, T3.7): `UNTRIGGERED`, `MARKET`, IOC,
+        reduceOnly, без `client_order_id`, `qty` = розмір позиції. Позицію закрито — `DEACTIVATED`; SL/TP знято з
+        позиції (`clear_position_protection`) — `CANCELED`. Зміна ціни чи розміру — той самий ордер з новими полями
+        (чи Bybit змінює id ордера при `trading-stop`, не перевірялось — споживачі не мають на це спиратись)."""
+        position = self._positions.get(symbol)
+        for stop_type in (StopOrderType.STOP_LOSS, StopOrderType.TAKE_PROFIT):
+            key = (symbol, stop_type)
+            price: Decimal | None = None
+            if position is not None:
+                price = position.stop_loss if stop_type is StopOrderType.STOP_LOSS else position.take_profit
+            order_id = self._position_stops.get(key)
+            if price is None or position is None:
+                if order_id is not None:
+                    del self._position_stops[key]
+                    gone = ExchangeOrderStatus.DEACTIVATED if position is None else ExchangeOrderStatus.CANCELED
+                    self._finish(self._orders[order_id], gone)
+                continue
+            side = Side.SELL if position.side is PositionSide.LONG else Side.BUY
+            if order_id is None:
+                order = self._new_order(
+                    symbol=symbol,
+                    client_order_id=None,
+                    side=side,
+                    order_type=OrderType.MARKET,
+                    qty=position.qty,
+                    price=None,
+                    time_in_force=TimeInForce.IOC,
+                    reduce_only=True,
+                    status=ExchangeOrderStatus.UNTRIGGERED,
+                    stop_order_type=stop_type,
+                    trigger_price=price,
+                )
+                self._position_stops[key] = order.exchange_order_id
+                self._emit(OrderUpdate(order=order.snapshot()))
+                continue
+            order = self._orders[order_id]
+            if (order.qty, order.trigger_price, order.side) == (position.qty, price, side):
+                continue
+            order.qty, order.trigger_price, order.side = position.qty, price, side
+            order.updated_at_ms = self._exchange_now()
+            self._emit(OrderUpdate(order=order.snapshot()))
 
     def _check_triggers(self, symbol: str) -> None:
         """Спрацювання SL/TP позиції за ціною їхнього тригера; обидва одразу — песимістично SL."""
@@ -1236,31 +1292,23 @@ class FakeExchangeAdapter:
         if position is None:
             return
         long = position.side is PositionSide.LONG
-        trigger: tuple[StopOrderType, Decimal] | None = None
+        trigger: StopOrderType | None = None
         if position.take_profit is not None:
             price = self._trigger_price(symbol, position.tp_trigger_by)
             if price >= position.take_profit if long else price <= position.take_profit:
-                trigger = (StopOrderType.TAKE_PROFIT, position.take_profit)
+                trigger = StopOrderType.TAKE_PROFIT
         if position.stop_loss is not None:
             price = self._trigger_price(symbol, position.sl_trigger_by)
             if price <= position.stop_loss if long else price >= position.stop_loss:
-                trigger = (StopOrderType.STOP_LOSS, position.stop_loss)
+                trigger = StopOrderType.STOP_LOSS
         if trigger is None:
             return
-        stop_order_type, trigger_price = trigger
-        order = self._new_order(
-            symbol=symbol,
-            client_order_id=None,
-            side=Side.SELL if long else Side.BUY,
-            order_type=OrderType.MARKET,
-            qty=position.qty,
-            price=None,
-            time_in_force=TimeInForce.IOC,
-            reduce_only=True,
-            status=ExchangeOrderStatus.TRIGGERED,
-            stop_order_type=stop_order_type,
-            trigger_price=trigger_price,
-        )
+        # Спрацьовує сам умовний ордер позиції: `UNTRIGGERED → TRIGGERED → FILLED` (на Bybit `Untriggered → Filled`,
+        # `orderLinkId` порожній); інший (TP при SL) після закриття позиції — `DEACTIVATED`.
+        order = self._orders[self._position_stops.pop((symbol, trigger))]
+        order.qty = position.qty
+        order.status = ExchangeOrderStatus.TRIGGERED
+        order.updated_at_ms = self._exchange_now()
         self._emit(OrderUpdate(order=order.snapshot()))
         self._apply_fill(order, order.qty, self._last[symbol], is_maker=False)
 

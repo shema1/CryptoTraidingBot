@@ -79,7 +79,8 @@ DEFAULT_RECV_WINDOW_MS: Final = 5_000
 RECV_WINDOW_MIN_MS: Final = 2 * CLOCK_DRIFT_LIMIT_MS
 RECV_WINDOW_MAX_MS: Final = 10_000
 # Ескалація невизначеного ордера (ТЗ §7.2 крок 6: за замовчуванням 60 с). Нижня межа — щоб три перевірки по 2–3 с
-# і вікно `recv_window + 1 с` вкладались до ескалації; верхня — щоб невизначеність не тягнулась десять хвилин.
+# і вікно `recv_window + 1 с + FINAL_CHECK_MARGIN_MS` вкладались до ескалації; верхня — щоб невизначеність не
+# тягнулась десять хвилин.
 DEFAULT_UNKNOWN_ESCALATION_S: Final = 60
 UNKNOWN_ESCALATION_MIN_S: Final = 30
 UNKNOWN_ESCALATION_MAX_S: Final = 600
