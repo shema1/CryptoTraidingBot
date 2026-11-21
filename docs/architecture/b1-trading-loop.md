@@ -45,7 +45,9 @@
 | Періодична звірка, повтор time-stop | `app/reconcile/periodic.py` | T4.5 |
 | Emergency Stop | `app/protection/emergency.py` | T4.6 |
 
-Блок змінює `submission.py` у трьох місцях:
+Блок змінює `submission.py` у чотирьох місцях:
+- допуск gate прокидається в `begin_submission` (`submit_order(..., permit=)`; `order_state.create_order` /
+  `begin_submission` вимагають його для входу, T4.1, рішення 0036);
 - `_bot_error` переходить на модуль статусів (T3.5);
 - тригер `RECONCILING` при `SUBMISSION_UNKNOWN` (T4.5);
 - повторна перевірка «Emergency Stop / статус бота» між write-ahead і `place_order` входу (T4.6).
@@ -142,15 +144,26 @@
 Єдиний шлях до ордера, що збільшує експозицію. Виходи `reduceOnly`, SL і Emergency Stop через gate не проходять і
 ним не блокуються.
 
-**Допуск.** Gate видає допуск: акаунт, бот, `signal_id`, розмір, SL/TP, термін дії.
-- `create_order` для `reduce_only=False` без допуску неможливий. `begin_submission` перевіряє допуск ще раз.
-- Тест: іншого шляху до вхідного ордера немає.
-- `MANUAL_TEST`-входи (не Live, без сигналу) теж ідуть через gate, окремим видом допуску без перевірки сигналу
-  (T6.2). Обходу не існує.
+**Допуск** (`EntryPermit`, `app/risk/permit.py`, рішення 0036). Gate видає допуск: акаунт, бот, `signal_id`, бік,
+розмір, вхід, SL/TP, плече, версія `risk_config`, термін дії (`RISK_PERMIT_TTL_MS` = 5 с, монотонний годинник).
+- Допуск лише в пам'яті процесу й одноразовий: `create_order` входу без нього — `PermitError`, нічого не записано;
+  ордер звіряється з допуском дослівно (акаунт, бот, сигнал, символ, бік, кількість, SL, TP; ціна limit-входу — не
+  гірша за ціну входу допуску; вхід бота — лише з сигналом) і прив'язується до нього; той самий запис пише
+  `decision_log` (`RISK`, `APPROVE`). Вихід із переданим допуском не блокується: допуск ігнорується з логом error.
+- `begin_submission` вимагає допуск саме цього ордера, не прострочений і не використаний; інакше —
+  `SubmissionBlocked` (`no_risk_permit` / `risk_permit_invalid`) і `NOT_SENT`. Після коміту `SUBMITTING` допуск
+  гаситься, лок входів звільняється.
+- Видає допуск лише gate (`issue_entry_permit` — тільки в `app/risk/gate.py`, статичний тест). Обхідних прапорців
+  немає.
+- `MANUAL_TEST`-входи (не Live, без сигналу) теж ідуть через gate, окремим видом допуску без сигналу (T6.2). До T6.2
+  такого входу в застосунку немає.
 
 **Локи.** Порядок захоплення: лок бота (цикл, T5.1) → **лок входів акаунта** → рядок бота в БД (`check_entry_allowed`).
-- Лок входів тримається від читання біржі до коміту write-ahead. Під ним:
-  1. `fetch_balance` / `fetch_positions` / котирування / funding — мережа, поза транзакцією, пріоритет `RECONCILE`;
+- Лок входів (`AccountStream.entry_lock` — у супервізорі, один на акаунт, тож його ділять і кілька екземплярів
+  `RiskGate`) тримається від читання біржі до коміту write-ahead (`async with gate.admit(request)`). Під ним:
+  1. `fetch_balance` / `fetch_positions` / `fetch_ticker` (котирування й funding; і символів, де БД бачить позиції чи
+     входи) / `fetch_risk_limit_tier1` — мережа, поза транзакцією, пріоритет `RECONCILE`, разом не довше
+     `max_signal_age_ms`; «зараз» для перевірок віку — після мережі;
   2. читання БД;
   3. рішення;
   4. `create_order` + `begin_submission`.
@@ -161,19 +174,22 @@
 - біржа: `fetch_positions` під локом, бо біржа — джерело фактів;
 - БД: `OPEN`-позиції + вхідні ордери в дорозі (`CREATED`, `SUBMITTING`, `SUBMISSION_UNKNOWN`, `OPEN`,
   `PARTIALLY_FILLED`, `PENDING_CANCEL`) + вхідні ордери з `filled_qty > 0 AND position_id IS NULL` (PPM пише
-  `orders.position_id` входу, коли створює позицію). Останні рахуються ще й як незахищена позиція для п. 3.
+  `orders.position_id` входу, коли створює позицію). Останні рахуються ще й як незахищена позиція для п. 3. Ордери
+  біржі (`origin = 'EXCHANGE'`: ручні угоди без `orderLinkId`, ліквідації) не рахуються: `position_id` їм не пише
+  ніхто, а їхню позицію бачить біржа (рев'ю T4.1).
 
 Ці позиції йдуть у `open_positions` і `current_notional`.
 
-**Перевірки §8.4 у порядку.** Перша відмова — код у `risk_events` і `decision_log`; будь-який виняток — відмова.
+**Перевірки §8.4 у порядку.** Перша відмова — код у `risk_events` і `decision_log`; будь-який виняток — відмова
+(`RISK_ERROR`). Перевірки 0 і «покоління підтверджене» робляться ще й до мережі: без них біржа не опитується.
 
 | № | Перевірка | Джерело |
 | --- | --- | --- |
 | 0 | lock процесу (`ensure_held()`) | `InstanceLock` |
 | 1 | бот `RUNNING`; `emergency_run_id` порожній; `risk_status` = `NORMAL`; `HOST_ID` = `allowed_host_id`; покоління звірки акаунта підтверджене **цим процесом** | `bots`, `system_state`, `Settings` (T3.6), супервізор |
-| 2 | gate сам читає рядок `signals` за `signal_id`: `decision = ENTER`, статус `NEW`/`EXECUTING`, вік `computed_at_ms` ≤ `max_signal_age_ms`, `model_version` = модель бота, `feature_schema_hash` = схема моделі; версії бібліотек і `preprocessing_version` моделі = рантайм (та сама перевірка, що в `assert_runtime`); статус моделі торгує в режимі — зі свіжої сесії, не `LoadedModel.db_status`; немає `data_gaps` у вікні фіч | `signals`, `models`, `data_gaps` |
-| 2а | годинник `ClockGuard.state(account).entries_allowed`; інструмент `entry_block` | `ClockGuard`, `instruments` |
-| 3 | немає `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» і виконаних входів без позиції | `positions`, PPM, `orders` |
+| 2 | gate сам читає рядок `signals` за `signal_id`: `decision = ENTER`, статус `NEW`/`EXECUTING`, не stale за ТЗ §5.5 (`entry_is_stale`: `computed_at_ms − entry_candle_open_time_ms` ≤ `max_signal_age_ms`, як у бектесті) і від відкриття свічки входу до рішення ≤ `max_signal_age_ms`, `model_version` = модель бота, `feature_schema_hash` = схема моделі; версії бібліотек і `preprocessing_version` моделі = рантайм (та сама перевірка, що в `assert_runtime`); статус моделі торгує в режимі — зі свіжої сесії, не `LoadedModel.db_status`; немає `data_gaps` у вікні фіч | `signals`, `models`, `data_gaps` |
+| 2а | годинник `ClockGuard.state(str(account_id)).entries_allowed`; інструмент `entry_block` | `ClockGuard`, `instruments` |
+| 3 | немає `ENTRY_FILLED_UNPROTECTED`, «захист погіршений», виконаних входів без позиції (крім ордерів біржі `EXCHANGE`) і позицій біржі без SL на символах ботів акаунта | `positions`, PPM, `orders`, `fetch_positions` |
 | 4 | ліміти §8.2 — `assess_entry` | `limits.py`, `sizing.py` |
 | 4а | slippage котирування до ціни сигналу (`check_entry_slippage`); SL/TP — від котирування | `limits.py` |
 | 5 | немає `SUBMITTING` / `SUBMISSION_UNKNOWN` | `orders` |
@@ -188,18 +204,26 @@
   бари — `check_cooldown` з `limits.py`;
 - funding і бік — якщо задано `max_funding_rate_abs`;
 - `entry_is_maker = False`;
-- MMR і `mm_deduction` — тир 1 (`max_notional_per_symbol_usd` не вище межі тиру 1);
-- `rule_only` у Live — мінімальний розмір.
+- MMR і `mm_deduction` — тир 1 (`fetch_risk_limit_tier1`); `max_notional_per_symbol_usd` стискається до межі тиру 1,
+  номінал вище неї — `RISK_RISK_LIMIT_TIER`;
+- вхід — котирування (лонг ask, шорт bid), SL/TP — від нього за `target_params` моделі; витрати — `cost_model`
+  моделі; ATR і опорну ціну сигналу (`open[t]`) дає цикл бота (T5.2) з даних режиму бота;
+- `rule_only` у Live — мінімальний легальний лот (`minimum_legal_qty`) з перевіркою ліквідації.
 
 **Інші правила:**
 - Немає рядка `system_state` або якорі ≤ 0 → відмова.
 - `risk_config` — остання версія акаунта (`model_validate_json`); послаблення — лише з `confirmed_audit_id`.
-- Нові коди причин додає T4.1, наприклад: `RISK_HALTED`, `RISK_RESTRICTED`, `RISK_EMERGENCY_STOP`,
-  `RISK_BOT_NOT_RUNNING`, `RISK_HOST_MISMATCH`, `RISK_RECONCILE_PENDING`, `RISK_SIGNAL_STALE`, `RISK_SIGNAL_INVALID`,
-  `RISK_DATA_GAP`, `RISK_MODEL_STATUS`, `RISK_CLOCK`, `RISK_INSTRUMENT`, `RISK_UNPROTECTED`, `RISK_UNRESOLVED_ORDER`,
-  `RISK_RECONCILE_STALE`, `RISK_EQUITY_STALE`.
+- Немає знімка поточної доби UTC (знімок учорашній) → `RISK_EQUITY_STALE`.
+- Коди причин: `RISK_LOCK`, `RISK_BOT_NOT_RUNNING`, `RISK_EMERGENCY_STOP`, `RISK_HALTED`, `RISK_RESTRICTED`,
+  `RISK_HOST_MISMATCH`, `RISK_RECONCILE_PENDING`, `RISK_SIGNAL_STALE`, `RISK_SIGNAL_INVALID`, `RISK_MODEL_STATUS`,
+  `RISK_DATA_GAP`, `RISK_CLOCK`, `RISK_INSTRUMENT`, `RISK_UNPROTECTED`, `RISK_RISK_LIMIT_TIER`,
+  `RISK_UNRESOLVED_ORDER`, `RISK_RECONCILE_STALE`, `RISK_EQUITY_STALE`, `RISK_CONFIG`, `RISK_ERROR` і коди
+  `assess_entry` (`app/risk/README.md`, розділ «RiskGate»).
+- Перевірка 5 — на рівні **акаунта** (будь-який ордер акаунта в `SUBMITTING` / `SUBMISSION_UNKNOWN`), а не лише бота:
+  консервативніше за §8.4.
 
-> Заплановано: T4.1.
+> Реалізовано: T4.1 (`app/risk/gate.py`, `app/risk/permit.py`, `app/risk/config.py`). Викликає gate цикл бота — T5.2;
+> «захист погіршений» (`ProtectionState.degraded`) реалізує PPM — T4.3.
 
 ## 6. Монітор лімітів, PPM, звірка, Emergency Stop
 
@@ -288,8 +312,9 @@
    - ордер біржі без id імпортується з `reduce_only=False` (крім ліквідації та ADL);
    - статус `UNKNOWN` → CRITICAL.
 4. `resolve_unknown(process_restarted=True)` для `SUBMITTING` і `SUBMISSION_UNKNOWN`; `Resolution.retry` виконує
-   звірка. `CREATED`-входи → `submit_order` (старші 15 с стають `NOT_SENT`). `CREATED`-виходи — рішення звірки або
-   PPM. `seen_then_missing` / `intent_mismatch` — runbook для людини.
+   звірка. `CREATED`-входи → `NOT_SENT` (`submit_order` без допуску: допуск попереднього процесу не пережив рестарт,
+   рішення 0036). `CREATED`-виходи — рішення звірки або PPM. `seen_then_missing` / `intent_mismatch` — runbook для
+   людини.
 5. `backfill_fills` від останнього `ts_ms` акаунта з перекриттям. Fill входу → PPM. Ордер, знайдений після
    `REJECTED`, — лише через fills. `IntegrityError` одного переходу не обриває звірку.
 6. **Позиції — перечитати після кроків 4–5** і звірити за §11.4:
@@ -420,8 +445,8 @@
 | `protection_retry_s` | 5 | власник, 2026-11-18 | T4.3 |
 | `reconcile_interval_s` | 20 (15–30) | ТЗ §11.2 | T4.5 |
 | `reconcile_escalation_s` | 60 | ТЗ §11.2 | T4.5 |
-| `max_reconcile_age_s` | 60, валідатор ≥ 2 × `reconcile_interval_s` | власник, 2026-11-18 | T4.1 |
-| `equity_snapshot_max_age_s` | 180 (3 інтервали знімка) | власник, 2026-11-18 | T4.1 |
+| `max_reconcile_age_s` | 60 (40…600; валідатор ≥ 2 × `reconcile_interval_s` — T4.5) | власник, 2026-11-18 | T4.1 (є) |
+| `equity_snapshot_max_age_s` | 180 (3 інтервали знімка; 120…900) | власник, 2026-11-18 | T4.1 (є) |
 | `emergency_max_attempts` | 5 | власник, 2026-11-18 | T4.6 |
 | `emergency_alert_interval_s` | 300 | власник, 2026-11-18 | T4.6 |
 

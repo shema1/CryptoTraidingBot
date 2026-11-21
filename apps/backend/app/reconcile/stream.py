@@ -297,6 +297,8 @@ class AccountStream:
         self._entries_blocked: str | None = None
         self.reconcile_requested = asyncio.Event()
         self.reconcile_requested.set()
+        # Лок входів акаунта (`RiskGate`, Б1 §5): один на акаунт, бо супервізор — один на акаунт у процесі.
+        self._entry_lock = asyncio.Lock()
 
     # --- стан для звірки і RiskGate ---
 
@@ -315,6 +317,11 @@ class AccountStream:
     @property
     def connected_at_ms(self) -> int | None:
         return self._connected_at_ms
+
+    @property
+    def entry_lock(self) -> asyncio.Lock:
+        """Лок входів акаунта для `RiskGate`: від читання біржі до коміту write-ahead. Захист його не бере."""
+        return self._entry_lock
 
     @property
     def idle(self) -> bool:

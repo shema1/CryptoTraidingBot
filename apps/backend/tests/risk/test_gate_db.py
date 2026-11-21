@@ -21,7 +21,7 @@ from app.core.clock import FakeClock
 from app.data.models import DataGap
 from app.exchange.fake import Fault
 from app.exchange.rate_limit import RequestPriority
-from app.exchange.types import PositionSide, RiskLimitTier
+from app.exchange.types import PositionProtection, PositionSide, RiskLimitTier
 from app.ml.models import ModelArtifact
 from app.risk import gate as gate_module
 from app.risk.costs import CostModel
@@ -60,7 +60,8 @@ class PermitView:
         self.side = permit.side
         self.qty = permit.qty
         self.entry_price = permit.entry_price
-        self.stop_price = permit.stop_price
+        assert permit.stop_price is not None, "допуск входу бота — завжди зі стопом"
+        self.stop_price: Decimal = permit.stop_price
         self.take_profit_price = permit.take_profit_price
         self.leverage = permit.leverage
         self.risk_config_version = permit.risk_config_version
@@ -284,18 +285,69 @@ def test_gate_refuses_a_stream_of_another_account(world: World) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("computed_offset_ms", "reason"),
-    [(-5_000, None), (-5_001, RiskReason.RISK_SIGNAL_STALE), (1_000, None), (1_001, RiskReason.RISK_SIGNAL_INVALID)],
-    ids=["age-at-limit", "age-over", "future-within-tolerance", "future-beyond"],
+    ("open_offset_ms", "computed_offset_ms", "reason"),
+    [
+        (-5_000, 0, None),
+        (-5_001, 0, RiskReason.RISK_SIGNAL_STALE),
+        (-5_001, -1, RiskReason.RISK_SIGNAL_STALE),
+        (-HOUR, 0, RiskReason.RISK_SIGNAL_STALE),
+        (0, 1_000, None),
+        (0, 1_001, RiskReason.RISK_SIGNAL_INVALID),
+    ],
+    ids=[
+        "delay-at-limit",
+        "delay-over",
+        "decision-late-from-open",
+        "old-candle-computed-now",
+        "future-within-tolerance",
+        "future-beyond",
+    ],
 )
-async def test_2_signal_age(world: World, computed_offset_ms: int, reason: RiskReason | None) -> None:
-    signal = await world.signal(entry_ms=FAKE_NOW_MS - HOUR, computed_at_ms=FAKE_NOW_MS + computed_offset_ms)
+async def test_2_signal_age_counts_from_the_entry_candle_open(
+    world: World, open_offset_ms: int, computed_offset_ms: int, reason: RiskReason | None
+) -> None:
+    """ТЗ §5.5: затримка `computed_at − open` свічки входу (та сама `entry_is_stale`, що в бектесті), і на момент
+    рішення від відкриття свічки — не більше `max_signal_age_ms` (рев'ю T4.1). Зсуви — від «зараз»."""
+    signal = await world.signal(entry_ms=FAKE_NOW_MS + open_offset_ms, computed_at_ms=FAKE_NOW_MS + computed_offset_ms)
     outcome = await admit(world, signal)
     if reason is None:
         assert isinstance(outcome, PermitView)
     else:
         assert isinstance(outcome, EntryRejection)
         assert outcome.reason is reason
+
+
+@pytest.mark.asyncio
+async def test_2_signal_age_is_measured_after_the_exchange_reads(world: World, fake_clock: FakeClock) -> None:
+    """Повільна мережа (повтори, черга лімітера) не дає допуску на сигналі, що постарів за час читання біржі."""
+    real = world.fake.fetch_risk_limit_tier1
+
+    async def slow(*, priority: RequestPriority, symbol: str) -> RiskLimitTier:
+        fake_clock.advance(5_001)
+        return await real(priority=priority, symbol=symbol)
+
+    world.fake.fetch_risk_limit_tier1 = slow  # type: ignore[method-assign]
+    assert await rejected(world, await world.signal()) is RiskReason.RISK_SIGNAL_STALE
+
+
+@pytest.mark.asyncio
+async def test_exchange_reads_are_bounded_by_the_signal_life(world: World) -> None:
+    hang = asyncio.Event()
+
+    async def stuck(*, priority: RequestPriority, symbol: str) -> RiskLimitTier:
+        await hang.wait()
+        raise AssertionError("не мало дочекатися")
+
+    world.fake.fetch_risk_limit_tier1 = stuck  # type: ignore[method-assign]
+    outcome = await admit(world, await world.signal(), gate=world.gate(max_signal_age_ms=20))
+    assert isinstance(outcome, EntryRejection)
+    assert outcome.reason is RiskReason.RISK_ERROR
+    assert outcome.details["error_type"] == "TimeoutError"
+
+
+def test_signal_age_cannot_be_loosened(world: World) -> None:
+    with pytest.raises(ValueError, match="max_signal_age_ms"):
+        world.gate(max_signal_age_ms=5_001)
 
 
 @pytest.mark.asyncio
@@ -620,7 +672,13 @@ async def test_4_min_equity(gate_engine: AsyncEngine) -> None:
 @pytest.mark.asyncio
 async def test_4_manual_position_on_the_bot_symbol_counts_as_the_bot_position(world: World) -> None:
     world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.010"))
-    assert await rejected(world, await world.signal()) is RiskReason.RISK_MAX_POSITIONS
+    signal = await world.signal()
+    # Без SL на біржі — незахищена позиція на символі бота (п. 3); із SL — зайнятий символ бота (п. 4).
+    assert await rejected(world, signal) is RiskReason.RISK_UNPROTECTED
+    await world.fake.set_position_protection(
+        PositionProtection(symbol=SYMBOL, position_side=PositionSide.LONG, stop_loss=D("50000"))
+    )
+    assert await rejected(world, signal) is RiskReason.RISK_MAX_POSITIONS
 
 
 @pytest.mark.asyncio
@@ -969,6 +1027,62 @@ async def test_permit_binds_one_order_only(world: World) -> None:
             permit.bind(uuid.uuid4())
         with pytest.raises(PermitError, match="не цього ордера"):
             permit.check_order(uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_two_gate_instances_of_one_account_share_the_entry_lock(world: World) -> None:
+    """Рев'ю T4.1: лок входів — у супервізорі акаунта, тож gate на кожного бота однаково серіалізує входи."""
+    other = await world.add_bot(OTHER_SYMBOL)
+    await world.limits(risk_limits(max_open_positions=1))
+    first_signal = await world.signal()
+    second_signal = await world.signal(bot=other)
+    async with world.gate().admit(world.request(first_signal)) as first:
+        assert isinstance(first, EntryPermit)
+        eth = world.request(second_signal, bot=other, atr=D("30"), reference_price=D("3000"))
+        second = asyncio.create_task(_outcome(world.gate(), eth))
+        for _ in range(20):
+            await asyncio.sleep(0)
+        assert not second.done(), "другий екземпляр gate того самого акаунта мав чекати на лок"
+        async with world.engine.begin() as conn:
+            await make_order(conn, world.account, world.mode, world.bot, signal_id=first_signal, state="CREATED")
+    outcome = await second
+    assert isinstance(outcome, EntryRejection)
+    assert outcome.reason is RiskReason.RISK_MAX_POSITIONS
+
+
+@pytest.mark.asyncio
+async def test_3_exchange_position_without_sl_on_a_bot_symbol_blocks(world: World) -> None:
+    other = await world.add_bot(OTHER_SYMBOL)
+    assert other is not None
+    world.fake.open_external_position(symbol=OTHER_SYMBOL, side=PositionSide.LONG, qty=D("0.10"))
+    assert await rejected(world, await world.signal()) is RiskReason.RISK_UNPROTECTED
+
+
+@pytest.mark.asyncio
+async def test_3_imported_exchange_order_does_not_block_entries_forever(world: World) -> None:
+    """Ручна угода без `orderLinkId` (ордер `EXCHANGE`) `position_id` не отримає: це не «незахищений вхід бота»."""
+    async with world.engine.begin() as conn:
+        await make_order(
+            conn,
+            world.account,
+            world.mode,
+            None,
+            origin="EXCHANGE",
+            client_order_id=None,
+            exchange_order_id=f"ex-{uuid.uuid4().hex}",
+            symbol=OTHER_SYMBOL,
+            state="FILLED",
+            filled_qty=D("0.010"),
+        )
+    await admitted(world, await world.signal())
+
+
+@pytest.mark.asyncio
+async def test_permit_fields_are_read_only(world: World) -> None:
+    async with world.gate().admit(world.request(await world.signal())) as permit:
+        assert isinstance(permit, EntryPermit)
+        with pytest.raises(AttributeError, match="не змінюється"):
+            permit.qty = D("100")  # type: ignore[misc]
 
 
 # ---------------------------------------------------------------- ізоляція акаунтів

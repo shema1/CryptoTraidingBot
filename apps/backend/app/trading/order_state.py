@@ -12,6 +12,9 @@
 `ctb_orders_guard()`): повтор — це **новий** ордер з новим `clientOrderId` (`create_order`), і лише для виходів
 (алгоритм — T3.3).
 
+Вхід (`reduce_only = False`) створюється й відправляється лише з допуском `RiskGate` (`EntryPermit`, ТЗ §8.1,
+рішення 0036): `create_order` і `begin_submission` без нього відмовляють. Виходи допуску не потребують.
+
 Write-ahead (ТЗ §7.2) — `begin_submission`: `CREATED → SUBMITTING` у власній транзакції, яка комітиться до
 повернення. Мережевий виклик `place_order` іде лише після нього і поза будь-якою транзакцією. Новий **вхід** бота
 не починається, поки в бота є інший ордер у `SUBMITTING` / `SUBMISSION_UNKNOWN` (`SubmissionBlocked`, ТЗ §7.2
@@ -44,9 +47,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
-from app.exchange.types import ExchangeOrderStatus, new_client_order_id
+from app.exchange.types import ExchangeOrderStatus, PositionSide, new_client_order_id
 from app.exchange.types import Order as ExchangeOrder
-from app.trading.models import EVENT_SOURCES, ORDER_STATES, ORDER_TERMINAL_STATES, Bot, Fill, Order, OrderEvent
+from app.risk.permit import EntryPermit, PermitError
+from app.trading.models import (
+    EVENT_SOURCES,
+    ORDER_STATES,
+    ORDER_TERMINAL_STATES,
+    Bot,
+    DecisionLog,
+    Fill,
+    Order,
+    OrderEvent,
+)
 
 _LOG = get_logger("app.trading.order_state")
 
@@ -151,15 +164,16 @@ class InvariantViolation(Exception):
 
 
 class SubmissionBlocked(Exception):
-    """Новий вхід бота не відправляється (рішення 0028): бот не `RUNNING` (`reason="bot_not_running"`), інший
-    його ордер ще в `SUBMITTING` / `SUBMISSION_UNKNOWN` (`"unresolved_order"`, `blocking`) або рядок бота заблоковано
-    довше `ENTRY_LOCK_TIMEOUT_MS` (`"bot_locked"`).
+    """Новий вхід не відправляється (рішення 0028, 0036): немає дійсного допуску RiskGate цього ордера
+    (`reason="no_risk_permit"` / `"risk_permit_invalid"`), бот не `RUNNING` (`"bot_not_running"`), інший його ордер
+    ще в `SUBMITTING` / `SUBMISSION_UNKNOWN` (`"unresolved_order"`, `blocking`) або рядок бота заблоковано довше
+    `ENTRY_LOCK_TIMEOUT_MS` (`"bot_locked"`).
 
     Стан ордера лишається `CREATED`, `place_order` викликати не можна. Виходи (`reduceOnly`) цим не блокуються.
     """
 
     def __init__(
-        self, order_id: uuid.UUID | None, *, bot_id: uuid.UUID, blocking: tuple[uuid.UUID, ...], reason: str
+        self, order_id: uuid.UUID | None, *, bot_id: uuid.UUID | None, blocking: tuple[uuid.UUID, ...], reason: str
     ) -> None:
         super().__init__(f"вхід {order_id} бота {bot_id} заблоковано: {reason}")
         self.order_id = order_id
@@ -314,10 +328,19 @@ async def _insert_event(
     )
 
 
-async def create_order(session: AsyncSession, order: NewOrder, *, host_id: str) -> OrderRef:
+async def create_order(
+    session: AsyncSession, order: NewOrder, *, host_id: str, permit: EntryPermit | None = None
+) -> OrderRef:
     """Новий ордер у `CREATED` з новим `clientOrderId` (`tb` + `HOST_ID` + uuid4 hex) і подією `None → CREATED`.
 
     Пише в сесію викликача і не комітить. Відправка — лише через `begin_submission`.
+
+    **Вхід** (`reduce_only = False`) — лише з допуском `RiskGate` (`permit`, ТЗ §8.1, рішення 0036): без нього, з
+    використаним, простроченим чи не тим допуском — `PermitError`, нічого не записано. Ордер звіряється з допуском
+    дослівно (акаунт, бот, сигнал, символ, бік, кількість, SL, TP; ціна limit-входу не гірша за ціну входу допуску),
+    допуск прив'язується до
+    ордера, а рішення пишеться в `decision_log` (`RISK`, `APPROVE`) тим самим savepoint. Виходи допуску не мають
+    (переданий виходу допуск ігнорується з логом error: вихід не блокується ніколи).
 
     `host_id` — `HOST_ID` цього комп'ютера з `Settings` (T3.6). Він має дорівнювати `allowed_host_id` акаунта ордера,
     інакше `InvariantViolation` і нічого не записано (ТЗ §6.4, AGENTS.md інваріант 13): акаунт торгує лише один
@@ -328,6 +351,13 @@ async def create_order(session: AsyncSession, order: NewOrder, *, host_id: str) 
     _require_decimal("qty", order.qty, optional=False)
     for name in ("price", "sl_price", "tp_price"):
         _require_decimal(name, getattr(order, name), optional=True)
+    if order.reduce_only:
+        if permit is not None:
+            # Помилка викликача, але вихід не блокується ніколи (інваріант 5): допуск ігнорується.
+            _LOG.error("exit_with_risk_permit_ignored", bot_id=None if order.bot_id is None else str(order.bot_id))
+            permit = None
+    else:
+        _require_entry_permit(order, permit)
     allowed_host = await session.scalar(
         select(ExchangeAccount.allowed_host_id).where(ExchangeAccount.id == order.account_id)
     )
@@ -360,6 +390,10 @@ async def create_order(session: AsyncSession, order: NewOrder, *, host_id: str) 
             payload=None,
             ts_ms=now,
         )
+        if permit is not None and order.bot_id is not None:
+            await _insert_approval(session, order, permit, order_id=order_id, ts_ms=now)
+    if permit is not None:
+        permit.bind(order_id)
     _LOG.info(
         "order_created",
         order_id=str(order_id),
@@ -370,6 +404,72 @@ async def create_order(session: AsyncSession, order: NewOrder, *, host_id: str) 
         reduce_only=order.reduce_only,
     )
     return OrderRef(id=order_id, client_order_id=client_order_id, state="CREATED", version=1)
+
+
+def _require_entry_permit(order: NewOrder, permit: EntryPermit | None) -> None:
+    """Вхід без дійсного допуску RiskGate або не той, що дозволено, — `PermitError` (рішення 0036)."""
+    if permit is None:
+        _LOG.error("entry_without_risk_permit", bot_id=None if order.bot_id is None else str(order.bot_id))
+        raise PermitError("вхід без допуску RiskGate не створюється")
+    if not isinstance(permit, EntryPermit):
+        raise PermitError("допуск має бути EntryPermit")
+    permit.require_usable()
+    if permit.bound_order_id is not None:
+        raise PermitError("допуск уже використано для іншого ордера")
+    side = "BUY" if permit.side is PositionSide.LONG else "SELL"
+    expected: dict[str, object] = {
+        "account_id": permit.account_id,
+        "bot_id": permit.bot_id,
+        "signal_id": permit.signal_id,
+        "symbol": permit.symbol,
+        "side": side,
+        "qty": permit.qty,
+        "sl_price": permit.stop_price,
+        "tp_price": permit.take_profit_price,
+    }
+    mismatched = sorted(name for name, value in expected.items() if getattr(order, name) != value)
+    if order.origin == "BOT" and permit.signal_id is None:
+        mismatched.append("origin")
+    # Limit-вхід не гірший за ціну, з якої gate рахував ризик: лонг — не вище, шорт — не нижче.
+    if order.price is not None and (
+        (side == "BUY" and order.price > permit.entry_price) or (side == "SELL" and order.price < permit.entry_price)
+    ):
+        mismatched.append("price")
+    if order.origin != "BOT" and permit.signal_id is not None:
+        mismatched.append("origin")
+    if mismatched:
+        _LOG.error(
+            "entry_permit_mismatch", fields=mismatched, bot_id=None if order.bot_id is None else str(order.bot_id)
+        )
+        raise PermitError(f"ордер не збігається з допуском RiskGate: {', '.join(mismatched)}")
+
+
+async def _insert_approval(
+    session: AsyncSession, order: NewOrder, permit: EntryPermit, *, order_id: uuid.UUID, ts_ms: int
+) -> None:
+    await session.execute(
+        insert(DecisionLog).values(
+            bot_id=order.bot_id,
+            signal_id=order.signal_id,
+            order_id=order_id,
+            stage="RISK",
+            decision="APPROVE",
+            reason_code=None,
+            details={
+                "qty": format(permit.qty, "f"),
+                "entry_price": format(permit.entry_price, "f"),
+                "stop_price": None if permit.stop_price is None else format(permit.stop_price, "f"),
+                "take_profit_price": None
+                if permit.take_profit_price is None
+                else format(permit.take_profit_price, "f"),
+                "leverage": format(permit.leverage, "f"),
+                "risk_usd": format(permit.risk_usd, "f"),
+                "risk_config_version": permit.risk_config_version,
+                "decided_at_ms": permit.decided_at_ms,
+            },
+            ts_ms=ts_ms,
+        )
+    )
 
 
 async def _insert_order(session: AsyncSession, order: NewOrder, *, client_order_id: str, now: int) -> uuid.UUID:
@@ -765,7 +865,9 @@ async def sync_filled_qty(session: AsyncSession, order_id: uuid.UUID) -> FilledQ
     )
 
 
-async def begin_submission(sessions: async_sessionmaker[AsyncSession], ref: OrderRef) -> OrderRef:
+async def begin_submission(
+    sessions: async_sessionmaker[AsyncSession], ref: OrderRef, *, permit: EntryPermit | None = None
+) -> OrderRef:
     """Write-ahead (ТЗ §7.2): `CREATED → SUBMITTING` у власній транзакції, закомічений до повернення.
 
     Мережевий виклик `place_order` — лише після цього і поза транзакцією. Падіння між комітом і викликом лишає
@@ -777,15 +879,45 @@ async def begin_submission(sessions: async_sessionmaker[AsyncSession], ref: Orde
     Ізоляція — READ COMMITTED (як у проєкті): програна гонка — `OrderConflict`; під REPEATABLE READ / SERIALIZABLE
     вона прийшла б як помилка серіалізації 40001.
 
-    Вхід (`reduce_only = False`) бота — `check_entry_allowed` у тій самій транзакції: бот не `RUNNING` або в нього є
-    інший ордер у `SUBMITTING` / `SUBMISSION_UNKNOWN` — `SubmissionBlocked`, стан лишається `CREATED` (викликач
-    закриває його `CREATED → REJECTED`, `NOT_SENT`; рішення 0028). Вихід не блокується: `reduceOnly` не відкриває
-    позицію.
+    Вхід (`reduce_only = False`) — лише з допуском RiskGate цього ордера (`permit`, рішення 0036): немає допуску
+    (зокрема після рестарту — він живе лише в пам'яті процесу) — `SubmissionBlocked("no_risk_permit")`, допуск
+    прострочений, використаний або іншого ордера — `SubmissionBlocked("risk_permit_invalid")`. Далі для входу бота —
+    `check_entry_allowed` у тій самій транзакції: бот не `RUNNING` або в нього є інший ордер у `SUBMITTING` /
+    `SUBMISSION_UNKNOWN` — `SubmissionBlocked`. Стан лишається `CREATED` (викликач закриває його
+    `CREATED → REJECTED`, `NOT_SENT`; рішення 0028). Після коміту `SUBMITTING` допуск гаситься (`consume`) і
+    звільняє лок входів акаунта до `place_order`. Вихід не блокується: `reduceOnly` не відкриває позицію.
     """
     if type(ref) is not OrderRef or ref.client_order_id is None:
         raise ValueError("відправляється лише ордер бота з clientOrderId")
     async with sessions() as session, session.begin():
         order = (await session.execute(select(Order.bot_id, Order.reduce_only).where(Order.id == ref.id))).one_or_none()
-        if order is not None and order.bot_id is not None and not order.reduce_only:
-            await check_entry_allowed(session, order.bot_id, order_id=ref.id)
-        return await transition_order(session, ref, "SUBMITTING", source="LOCAL", reason="write_ahead")
+        entry = order is not None and not order.reduce_only
+        if order is not None and entry:
+            _check_submission_permit(ref, order.bot_id, permit)
+            if order.bot_id is not None:
+                await check_entry_allowed(session, order.bot_id, order_id=ref.id)
+                # Очікування рядка бота могло з'їсти термін допуску: перевірити ще раз перед записом.
+                _check_submission_permit(ref, order.bot_id, permit)
+        elif permit is not None:
+            # Вихід не блокується ніколи (інваріант 5): зайвий допуск — помилка викликача, лише лог.
+            _LOG.error("exit_with_risk_permit_ignored", order_id=str(ref.id))
+            permit = None
+        submitting = await transition_order(session, ref, "SUBMITTING", source="LOCAL", reason="write_ahead")
+    if entry and permit is not None:
+        permit.consume()
+    return submitting
+
+
+def _check_submission_permit(ref: OrderRef, bot_id: uuid.UUID | None, permit: EntryPermit | None) -> None:
+    reason: str | None = None
+    if permit is None:
+        reason = "no_risk_permit"
+    else:
+        try:
+            permit.check_order(ref.id)
+        except PermitError:
+            reason = "risk_permit_invalid"
+    if reason is None:
+        return
+    _LOG.warning("entry_blocked", order_id=str(ref.id), bot_id=None if bot_id is None else str(bot_id), reason=reason)
+    raise SubmissionBlocked(ref.id, bot_id=bot_id, blocking=(), reason=reason)

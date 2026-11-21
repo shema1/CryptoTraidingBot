@@ -8,7 +8,7 @@ alwaysApply: false
 # Risk Engine та захист позицій (ТЗ §8, §9)
 
 ## Risk Engine
-- `RiskGate` — єдина точка дозволу на збільшення експозиції. Немає параметрів/прапорців «bypass», `force`, `skip_risk` — і не додавай їх.
+- `RiskGate` (`app/risk/gate.py`) — єдина точка дозволу на збільшення експозиції. Немає параметрів/прапорців «bypass», `force`, `skip_risk` — і не додавай їх. Доказ дозволу — одноразовий `EntryPermit` (`app/risk/permit.py`, рішення 0036): видає лише gate, `create_order` / `begin_submission` без нього вхід не пишуть і не відправляють (статичний і інтеграційний тести). Gate тримає лок входів акаунта до коміту write-ahead.
 - **Усе окремо для кожного акаунта** (`account_id`): `risk_config`, equity, денний ліміт, просадка, лічильники, статус `NORMAL/RESTRICTED/HALTED`, Emergency Stop. Стан Demo ніколи не впливає на Live і навпаки (тест обов'язковий).
 - Pre-trade перевірки — усі шість з ТЗ §8.4, кожна з власним кодом причини (`RISK_DAILY_LOSS`, `RISK_MAX_POSITIONS`, …). Кожна відмова логується в `risk_events` і `decision_log`.
 - Розмір позиції — **єдина** функція `calc_position_size()` у `risk/sizing.py`, яку викликають і `RiskGate`, і бектестер. Формула — ТЗ §8.3. Запас `sl_dist` на slippage — з параметра `slippage_sl` моделі витрат `risk/costs.py`.

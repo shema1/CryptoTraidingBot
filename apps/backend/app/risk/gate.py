@@ -4,25 +4,30 @@
 `reduceOnly`, SL, примусове закриття й Emergency Stop через gate не проходять і ним не блокуються ніколи.
 
 `async with gate.admit(EntryRequest(...)) as outcome:` — `EntryPermit` (вхід дозволено) або `EntryRejection` (код
-причини). Поки блок відкритий, gate тримає **лок входів акаунта**: два боти одного акаунта не можуть одночасно
+причини). Поки блок відкритий, gate тримає **лок входів акаунта** (`AccountStream.entry_lock` — у супервізорі, один на
+акаунт, тож і кілька екземплярів gate одного акаунта його ділять): два боти одного акаунта не можуть одночасно
 побачити ту саму кількість позицій і обидва увійти. Викликач у блоці робить `create_order(..., permit=)` і
 `submit_order(..., permit=)`; write-ahead гасить допуск і звільняє лок до `place_order`. Вихід з блоку без
 використання відкликає допуск.
 
-Порядок під локом (Б1 §5): (1) мережа поза транзакцією, пріоритет `RECONCILE` — баланс, усі позиції, котирування й
-тир 1 risk limit символу бота (і котирування інших символів акаунта з позиціями чи ордерами в дорозі — для
-номіналу); (2) читання БД однією свіжою сесією; (3) рішення. Перевірки — у порядку таблиці Б1 §5, перша відмова дає
+Порядок під локом (Б1 §5): (1) мережа поза транзакцією, пріоритет `RECONCILE` — баланс, усі позиції, котирування
+символу бота й символів, на яких БД бачить позиції чи входи (для номіналу), тир 1 risk limit символу бота; разом не
+довше `max_signal_age_ms` (інакше `TimeoutError` → `RISK_ERROR`); (2) «зараз» перечитується після мережі, читання БД
+однією свіжою сесією без мережі; (3) рішення. Перевірки — у порядку таблиці Б1 §5, перша відмова дає
 код; будь-який виняток — відмова `RISK_ERROR` (fail-closed):
 
 0. lock процесу (`ensure_held`) — `RISK_LOCK`;
 1. бот `RUNNING`; `system_state` є; Emergency Stop не активний; `risk_status = NORMAL`; `HOST_ID` = `allowed_host_id`;
    покоління звірки акаунта підтверджене цим процесом (`AccountStream.entries_confirmed`);
-2. сигнал бота за `signal_id`: `ENTER`, `NEW`/`EXECUTING`, `prediction` = `primary_signal`, вік `computed_at_ms` ≤
-   `max_signal_age_ms`, модель = модель бота й торгує в режимі бота (статус з БД, не з пам'яті), символ і ТФ моделі
+2. сигнал бота за `signal_id`: `ENTER`, `NEW`/`EXECUTING`, `prediction` = `primary_signal`; не stale за ТЗ §5.5
+   (`entry_is_stale`: `computed_at − open` свічки входу ≤ `max_signal_age_ms`, та сама функція, що в бектесті) і на
+   момент рішення від відкриття свічки входу минуло не більше `max_signal_age_ms`; `computed_at` не пізніше «зараз» +
+   1 с; модель = модель бота й торгує в режимі бота (статус з БД, не з пам'яті), символ і ТФ моделі
    = бота, схема фіч сигналу = моделі, версії бібліотек і препроцесинг = рантайм (`assert_runtime`), немає відкритих
    `data_gaps` символу у вікні фіч `[вхід − FEATURE_LOOKBACK_BARS год, вхід)`;
 2а. годинник (`ClockGuard.state(str(account_id)).entries_allowed`), правила інструмента (`entry_block`);
-3. немає `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» (PPM, T4.3) і виконаних входів без позиції;
+3. немає `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» (PPM, T4.3), виконаних входів бота без позиції і позицій
+   біржі без SL на символах ботів акаунта;
 4. `risk_config` акаунта і знімок капіталу (пік, початок дня поточної доби UTC), далі `assess_entry` — ті самі ліміти
    й розмір, що в бектесті. Опорна ціна входу — котирування (лонг — ask, шорт — bid), SL/TP — від неї за
    `target_params` моделі (ТЗ §6.6). Номінал — не вище межі тиру 1 risk limit (`max_notional_per_symbol_usd`
@@ -32,7 +37,8 @@
 6. остання звірка не старша за `max_reconcile_age_s`, знімок капіталу — за `equity_snapshot_max_age_s`.
 
 Позиції акаунта — гірше з двох джерел за символами: біржа (`fetch_positions`) і БД (`OPEN`-позиції, вхідні ордери в
-дорозі, виконані входи без позиції). Номінал символу — більший з біржового й БД (за mark-ціною).
+дорозі, виконані входи без позиції; ордери біржі `EXCHANGE` — ні, їхні позиції бачить біржа). Номінал символу —
+більший з біржового й БД (за mark-ціною); символ БД без котирування — відмова.
 
 Відмова пишеться окремою короткою транзакцією в `risk_events` (`REJECT`) і `decision_log` (`RISK`, `REJECT`). Статус
 бота й акаунта gate не змінює (це монітор лімітів, T4.2). Збій запису — CRITICAL у лог; входу однаково немає.
@@ -70,7 +76,7 @@ from app.ml.artifacts import (
 )
 from app.ml.features import FEATURE_LOOKBACK_BARS
 from app.risk.config import RiskConfigMissing, RiskConfigVersion, load_risk_limits
-from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS
+from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
 from app.risk.equity import utc_day_start_ms
 from app.risk.limits import RiskLimits, check_entry_slippage, next_consecutive_losses
 from app.risk.models import EquitySnapshot, RiskEvent, SystemState
@@ -109,13 +115,20 @@ class ProcessLock(Protocol):
 
 
 class EntriesSupervisor(Protocol):
-    """Супервізор приватного потоку акаунта (`app/reconcile/stream.py`, `AccountStream`)."""
+    """Супервізор приватного потоку акаунта (`app/reconcile/stream.py`, `AccountStream`) — один на акаунт у процесі.
+
+    `entry_lock` — лок входів акаунта: він живе в супервізорі, а не в gate, тож кілька екземплярів `RiskGate` одного
+    акаунта (наприклад, по одному на бота) однаково серіалізують входи.
+    """
 
     @property
     def account_id(self) -> uuid.UUID: ...
 
     @property
     def entries_confirmed(self) -> bool: ...
+
+    @property
+    def entry_lock(self) -> asyncio.Lock: ...
 
 
 class ClockStateView(Protocol):
@@ -209,6 +222,9 @@ class RiskGate:
         ):
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} має бути додатний int")
+        # Вік сигналу — ТЗ §5.5; довший дозволив би вхід на старішому сигналі, ніж у бектесті.
+        if max_signal_age_ms > DEFAULT_MAX_SIGNAL_AGE_MS:
+            raise ValueError("max_signal_age_ms не може бути більшим за DEFAULT_MAX_SIGNAL_AGE_MS")
         self._sessions = sessions
         self._adapter = adapter
         self._account_id = account_id
@@ -220,7 +236,7 @@ class RiskGate:
         self._max_reconcile_age_ms = max_reconcile_age_s * 1_000
         self._equity_max_age_ms = equity_snapshot_max_age_s * 1_000
         self._max_signal_age_ms = max_signal_age_ms
-        self._entries = asyncio.Lock()
+        self._entries = stream.entry_lock
 
     @property
     def account_id(self) -> uuid.UUID:
@@ -250,9 +266,9 @@ class RiskGate:
             release()
 
     async def _decide(self, request: EntryRequest, release: Callable[[], None]) -> EntryPermit | EntryRejection:
-        decided_at = now_ms()
         try:
-            permit_fields = await self._evaluate(request, decided_at)
+            permit_fields = await self._evaluate(request)
+            permit = issue_entry_permit(**permit_fields, decided_at_ms=now_ms(), release=release)
         except _Reject as reject:
             await self._record_rejection(request, reject)
             return EntryRejection(reason=reject.reason, details=dict(reject.details))
@@ -268,7 +284,6 @@ class RiskGate:
             failure = _Reject(RiskReason.RISK_ERROR, {"error_type": type(exc).__name__})
             await self._record_rejection(request, failure)
             return EntryRejection(reason=failure.reason, details=dict(failure.details))
-        permit = issue_entry_permit(**permit_fields, decided_at_ms=decided_at, release=release)
         _LOG.info(
             "risk_gate_approved",
             account_id=str(self._account_id),
@@ -284,18 +299,25 @@ class RiskGate:
 
     # ------------------------------------------------------------------ рішення
 
-    async def _evaluate(self, request: EntryRequest, now: int) -> dict[str, Any]:
+    async def _evaluate(self, request: EntryRequest) -> dict[str, Any]:
         # 0 і швидка частина 1 — до мережі: без lock процесу чи без підтвердженої звірки біржу не смикаємо.
         self._check_process_lock()
         if not self._stream.entries_confirmed:
             raise _Reject(RiskReason.RISK_RECONCILE_PENDING)
         async with self._sessions() as session:
             bot = await session.get(Bot, request.bot_id, populate_existing=True)
+            # Символи з позиціями чи входами в БД — щоб узяти їхні котирування до транзакції рішення (Б1 §5).
+            db_symbols = await self._db_symbols(session) if bot is not None else set()
         if bot is None:
             raise _Reject(RiskReason.RISK_BOT_NOT_RUNNING, {"problem": "bot_missing"})
         if bot.account_id != self._account_id:
             raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "bot_of_other_account"})
-        market = await self._read_market(bot.symbol)
+        # Мережа не довша за життя сигналу: повтори й черга лімітера не розтягують рішення (TimeoutError → відмова).
+        market = await asyncio.wait_for(
+            self._read_market(bot.symbol, db_symbols), timeout=self._max_signal_age_ms / 1_000
+        )
+        # «Зараз» — після мережі: вік сигналу, звірки, знімка й правил рахується від моменту рішення.
+        now = now_ms()
         async with self._sessions() as session:
             return await self._decide_with_db(session, request, now, market)
 
@@ -305,19 +327,45 @@ class RiskGate:
         except Exception as exc:  # noqa: BLE001 — будь-яка відповідь, крім «lock наш», — немає входу
             raise _Reject(RiskReason.RISK_LOCK, {"error_type": type(exc).__name__}) from None
 
-    async def _read_market(self, symbol: str) -> _Market:
+    async def _read_market(self, symbol: str, db_symbols: set[str]) -> _Market:
         balance = await self._adapter.fetch_balance(priority=_PRIORITY)
         positions = tuple(await self._adapter.fetch_positions(priority=_PRIORITY))
-        ticker = await self._adapter.fetch_ticker(priority=_PRIORITY, symbol=symbol)
+        tickers: dict[str, Ticker] = {}
+        for name in [symbol, *sorted(db_symbols - {symbol})]:
+            ticker = await self._adapter.fetch_ticker(priority=_PRIORITY, symbol=name)
+            if ticker.symbol != name:
+                raise ValueError("біржа віддала котирування іншого символу")
+            tickers[name] = ticker
         tier = await self._adapter.fetch_risk_limit_tier1(priority=_PRIORITY, symbol=symbol)
-        if ticker.symbol != symbol or tier.symbol != symbol:
-            raise ValueError("біржа віддала котирування іншого символу")
+        if tier.symbol != symbol:
+            raise ValueError("біржа віддала тир іншого символу")
         return _Market(
             balance_wallet=balance.wallet_balance,
             balance_equity=balance.equity,
             positions=positions,
-            tickers={symbol: ticker},
+            tickers=tickers,
             tier=tier,
+        )
+
+    async def _db_symbols(self, session: AsyncSession) -> set[str]:
+        """Символи, на яких БД бачить позицію чи вхід акаунта (ті самі умови, що в `_exposure`)."""
+        positions = await session.execute(
+            select(PositionRow.symbol).where(PositionRow.account_id == self._account_id, PositionRow.status == "OPEN")
+        )
+        entries = await session.execute(select(Order.symbol).where(*self._entry_conditions()))
+        return {row[0] for row in positions} | {row[0] for row in entries}
+
+    def _entry_conditions(self) -> tuple[Any, ...]:
+        """Вхідні ордери акаунта, що дають або можуть дати позицію: у дорозі або виконані без позиції.
+
+        Ордери біржі (`EXCHANGE`: ручні угоди, ліквідації) сюди не входять: `position_id` їм не пише ніхто, і вони
+        блокували б входи акаунта назавжди; їхню позицію бачить `fetch_positions`, а звірка (T4.4) — невідому позицію.
+        """
+        return (
+            Order.account_id == self._account_id,
+            Order.reduce_only.is_(False),
+            Order.origin != "EXCHANGE",
+            (Order.state.in_(IN_FLIGHT_ENTRY_STATES)) | and_(Order.filled_qty > 0, Order.position_id.is_(None)),
         )
 
     async def _decide_with_db(
@@ -360,7 +408,7 @@ class RiskGate:
             raise _Reject(RiskReason.RISK_CLOCK, signal_ok=True)
         instrument = await self._instrument(session, bot.mode, bot.symbol, now)
         # ---- 3
-        await self._check_protection(session)
+        await self._check_protection(session, market)
         # ---- 4
         config = await self._risk_config(session)
         snapshot = await self._snapshot(session, now)
@@ -461,11 +509,20 @@ class RiskGate:
             )
         if signal.prediction != signal.primary_signal:
             raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "prediction_differs"}, signal_ok=True)
-        age = now - signal.computed_at_ms
-        if age < -_SIGNAL_FUTURE_TOLERANCE_MS:
+        if signal.computed_at_ms - now > _SIGNAL_FUTURE_TOLERANCE_MS:
             raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "computed_in_future"}, signal_ok=True)
-        if age > self._max_signal_age_ms:
-            raise _Reject(RiskReason.RISK_SIGNAL_STALE, {"age_ms": age}, signal_ok=True)
+        # ТЗ §5.5: затримка розрахунку від відкриття свічки входу — та сама функція, що в бектесті.
+        if entry_is_stale(
+            computed_at_ms=signal.computed_at_ms,
+            entry_candle_open_time_ms=signal.entry_candle_open_time_ms,
+            max_signal_age_ms=self._max_signal_age_ms,
+        ):
+            delay = signal.computed_at_ms - signal.entry_candle_open_time_ms
+            raise _Reject(RiskReason.RISK_SIGNAL_STALE, {"computed_delay_ms": delay}, signal_ok=True)
+        # І на момент рішення від відкриття свічки входу минуло не більше: вхід не йде на старій свічці.
+        since_open = now - signal.entry_candle_open_time_ms
+        if since_open > self._max_signal_age_ms:
+            raise _Reject(RiskReason.RISK_SIGNAL_STALE, {"since_entry_open_ms": since_open}, signal_ok=True)
         return PositionSide(signal.primary_signal)
 
     async def _check_model(self, session: AsyncSession, bot: Bot, signal: Signal) -> Mapping[str, Any]:
@@ -531,7 +588,7 @@ class RiskGate:
             status=row.status,
         )
 
-    async def _check_protection(self, session: AsyncSession) -> None:
+    async def _check_protection(self, session: AsyncSession, market: _Market) -> None:
         unprotected = await session.scalar(
             select(func.count())
             .select_from(PositionRow)
@@ -551,12 +608,24 @@ class RiskGate:
             .where(
                 Order.account_id == self._account_id,
                 Order.reduce_only.is_(False),
+                Order.origin != "EXCHANGE",
                 Order.filled_qty > 0,
                 Order.position_id.is_(None),
             )
         )
         if orphan:
             raise _Reject(RiskReason.RISK_UNPROTECTED, {"filled_entries_without_position": int(orphan)}, signal_ok=True)
+        # Біржа — джерело фактів: позиція на символі бота акаунта без SL на біржі — незахищена, хоч би що казала БД.
+        bot_symbols = set(
+            (
+                await session.execute(
+                    select(Bot.symbol).where(Bot.account_id == self._account_id, Bot.status != "STOPPED")
+                )
+            ).scalars()
+        )
+        naked = sorted(p.symbol for p in market.positions if p.symbol in bot_symbols and p.stop_loss is None)
+        if naked:
+            raise _Reject(RiskReason.RISK_UNPROTECTED, {"positions_without_sl": naked}, signal_ok=True)
 
     async def _risk_config(self, session: AsyncSession) -> RiskConfigVersion:
         try:
@@ -597,28 +666,21 @@ class RiskGate:
         for symbol, qty in rows:
             db_qty[symbol] = db_qty.get(symbol, Decimal(0)) + qty
         entries = await session.execute(
-            select(Order.symbol, Order.qty, Order.filled_qty, Order.state, Order.position_id).where(
-                Order.account_id == self._account_id,
-                Order.reduce_only.is_(False),
-                ((Order.state.in_(IN_FLIGHT_ENTRY_STATES)) | and_(Order.filled_qty > 0, Order.position_id.is_(None))),
-            )
+            select(Order.symbol, Order.qty, Order.filled_qty, Order.state).where(*self._entry_conditions())
         )
-        for symbol, qty, filled, order_state, position_id in entries:
-            in_flight = order_state in IN_FLIGHT_ENTRY_STATES
+        for symbol, qty, filled, order_state in entries:
             # Ордер у дорозі може виконатися повністю; виконаний вхід без позиції — щонайменше виконана частина.
-            amount = qty if in_flight else filled
-            if not in_flight and position_id is not None:
-                continue
+            amount = qty if order_state in IN_FLIGHT_ENTRY_STATES else filled
             db_qty[symbol] = db_qty.get(symbol, Decimal(0)) + amount
         symbols = set(exchange_notional) | {symbol for symbol, qty in db_qty.items() if qty > 0}
-        missing = sorted(symbol for symbol in db_qty if symbol not in market.tickers)
         prices = {symbol: ticker.mark for symbol, ticker in market.tickers.items()}
-        for symbol in missing:
-            ticker = await self._adapter.fetch_ticker(priority=_PRIORITY, symbol=symbol)
-            prices[symbol] = ticker.mark
+        unpriced = sorted(symbol for symbol in db_qty if symbol not in prices)
+        if unpriced:
+            # БД змінилася між читанням символів і рішенням: номінал невідомий — входу немає.
+            raise ValueError(f"немає котирування для символів БД: {unpriced}")
         current = Decimal(0)
         for symbol in symbols:
-            from_db = db_qty.get(symbol, Decimal(0)) * prices.get(symbol, Decimal(0))
+            from_db = db_qty.get(symbol, Decimal(0)) * prices[symbol] if symbol in db_qty else Decimal(0)
             current += max(exchange_notional.get(symbol, Decimal(0)), from_db)
         return _Exposure(
             open_positions=len(symbols),

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -115,6 +116,11 @@ class StubStream:
     def __init__(self, account_id: uuid.UUID) -> None:
         self._account_id = account_id
         self.confirmed = True
+        self._entry_lock = asyncio.Lock()
+
+    @property
+    def entry_lock(self) -> asyncio.Lock:
+        return self._entry_lock
 
     @property
     def account_id(self) -> uuid.UUID:

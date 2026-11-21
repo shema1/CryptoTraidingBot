@@ -16,7 +16,8 @@
   `place_order`; вихід з `RiskGate.admit` без використання звільняє його теж.
 
 Поля — те, що gate дозволив: акаунт, бот, сигнал, символ, бік, кількість, SL/TP, плече, версія `risk_config`.
-`create_order` звіряє з ними ордер дослівно.
+`create_order` звіряє з ними ордер дослівно. `signal_id = None` — допуск `MANUAL_TEST`-входу (без сигналу, T6.2);
+допуск входу бота завжди має сигнал, бота й стоп.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ class EntryPermit:
         "_bound_order",
         "_consumed",
         "_expires_mono_ms",
+        "_frozen",
         "_release",
         "account_id",
         "bot_id",
@@ -69,13 +71,13 @@ class EntryPermit:
         issuer: object,
         *,
         account_id: uuid.UUID,
-        bot_id: uuid.UUID,
-        signal_id: uuid.UUID,
+        bot_id: uuid.UUID | None,
+        signal_id: uuid.UUID | None,
         symbol: str,
         side: PositionSide,
         qty: Decimal,
         entry_price: Decimal,
-        stop_price: Decimal,
+        stop_price: Decimal | None,
         take_profit_price: Decimal | None,
         leverage: Decimal,
         liq_price: Decimal,
@@ -88,9 +90,22 @@ class EntryPermit:
             raise PermitError("допуск видає лише RiskGate")
         if type(side) is not PositionSide:
             raise ValueError("side має бути PositionSide")
-        for name, value in (("qty", qty), ("entry_price", entry_price), ("stop_price", stop_price)):
+        for name, value in (
+            ("qty", qty),
+            ("entry_price", entry_price),
+            ("leverage", leverage),
+            ("liq_price", liq_price),
+            ("risk_usd", risk_usd),
+            ("stop_price", stop_price),
+            ("take_profit_price", take_profit_price),
+        ):
+            if value is None and name in ("stop_price", "take_profit_price"):
+                continue
             if type(value) is not Decimal or not value.is_finite() or value <= 0:
                 raise ValueError(f"{name} має бути додатний Decimal")
+        # Вхід бота (із сигналом) — завжди зі стопом і ботом; без сигналу — лише `MANUAL_TEST` (T6.2).
+        if signal_id is not None and (stop_price is None or bot_id is None):
+            raise ValueError("допуск входу бота — з ботом і стопом")
         self.account_id = account_id
         self.bot_id = bot_id
         self.signal_id = signal_id
@@ -109,6 +124,13 @@ class EntryPermit:
         self._release = release
         self._bound_order: uuid.UUID | None = None
         self._consumed = False
+        self._frozen = True
+
+    def __setattr__(self, name: str, value: object) -> None:
+        # Поля рішення після видачі незмінні: інакше ордер звірявся б з підправленим допуском.
+        if getattr(self, "_frozen", False) and not name.startswith("_"):
+            raise AttributeError(f"поле допуску {name} не змінюється")
+        object.__setattr__(self, name, value)
 
     def __repr__(self) -> str:
         return (
@@ -175,13 +197,13 @@ def _noop() -> None:
 def issue_entry_permit(
     *,
     account_id: uuid.UUID,
-    bot_id: uuid.UUID,
-    signal_id: uuid.UUID,
+    bot_id: uuid.UUID | None,
+    signal_id: uuid.UUID | None,
     symbol: str,
     side: PositionSide,
     qty: Decimal,
     entry_price: Decimal,
-    stop_price: Decimal,
+    stop_price: Decimal | None,
     take_profit_price: Decimal | None,
     leverage: Decimal,
     liq_price: Decimal,

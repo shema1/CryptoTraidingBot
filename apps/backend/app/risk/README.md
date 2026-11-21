@@ -68,7 +68,7 @@ qty           = round_entry_qty(min(...), price=lot_price)       (униз до 
 
 Порядок `check_entry_limits`: просадка, денний збиток, мінімальний капітал (блок лише строго нижче), позиція бота (`bot_open_positions`, не більше однієї, ТЗ §5.2.3), позиції акаунта (`open_positions`, стеля `max_open_positions`), угоди за добу, cooldown, funding. Найважча причина — першою: просадка раніше за день (з неї випливає `HALTED`), обидві раніше за поріг капіталу, щоб він їх не маскував. Статус рахунку (`HALTED`, `PAUSED` з `DAILY_LOSS`) з причини відмови входу не виводиться: його визначають `check_drawdown` і `check_daily_loss` на кожному оновленні капіталу (T4.2). Обидва ліміти позицій — `RISK_MAX_POSITIONS`; позицій бота більше, ніж акаунта, — `ValueError`. Рівність на ліміті просадки, дня, позицій, угод і серії збитків — уже блок. Cooldown: бар останнього збитку має відлік 0; рівно `cooldown_bars` пауза скінчилась. Пауза серію не скидає (скидає лише прибуткова угода), тож кожен наступний збиток після паузи знову дає `cooldown_bars` барів паузи.
 
-Пік: total equity вище за переданий пік — нова вершина, якої знімок ще не записав, просадка нульова, а не помилка. Збережений пік від цього сам не росте: бектест і `RiskGate` оновлюють його `next_peak_equity(peak, total_equity)` на кожному капіталі, з яким приймають рішення (бектест — на кожному барі з нереалізованим PnL), і зберігають. Інакше падіння після зростання рахувалось би від старого піку: пік 1000, зростання до 1500, падіння до 1100 — без оновлення просадки «немає», а справжня — 26,7%.
+Пік: total equity вище за переданий пік — нова вершина, якої знімок ще не записав, просадка нульова, а не помилка. Збережений пік від цього сам не росте: бектест оновлює його `next_peak_equity(peak, total_equity)` на кожному барі з нереалізованим PnL і зберігає; у live пік пише лише узгоджений знімок `equity_snapshots` (`next_anchors`, T3.4; монітор лімітів — T4.2), а `RiskGate` його не пише — для рішення `check_drawdown` бере `max(peak, total_equity)`. Інакше падіння після зростання рахувалось би від старого піку: пік 1000, зростання до 1500, падіння до 1100 — без оновлення просадки «немає», а справжня — 26,7%.
 
 Time-stop закриває, коли `now >= opened + max_hold_bars * bar_ms` (вихід за `open[t+horizon]`). `opened_at_ms` — час відкриття свічки входу, не fill: інакше межа зсунулась би на затримку входу, і цикл на `open[t+horizon]` пропустив би time-stop до наступного бару. `ValueError` (`now` раніше за відкриття) на шляху виходу не означає «не закривати»: перевірка повторюється на наступному тіку.
 
@@ -127,30 +127,34 @@ CRITICAL `equity_snapshots_stalled`, не частіше ніж раз на це
 стан PPM (`ProtectionState.degraded`, реалізує T4.3), `HOST_ID`, `max_reconcile_age_s`, `equity_snapshot_max_age_s`.
 
 `async with gate.admit(EntryRequest(bot_id, signal_id, atr, reference_price)) as outcome:` — `EntryPermit` або
-`EntryRejection`. Поки блок відкритий, gate тримає `asyncio.Lock` входів акаунта; `permit.consume()` (його кличе
+`EntryRejection`. Поки блок відкритий, gate тримає лок входів акаунта (`AccountStream.entry_lock`: один на акаунт, тож
+його ділять і кілька екземплярів gate); `permit.consume()` (його кличе
 `begin_submission` після коміту write-ahead) звільняє лок до `place_order`; вихід з блоку відкликає невикористаний
 допуск. `atr` і `reference_price` (`open[t]` свічки входу) дає цикл бота з даних режиму бота (T5.2): котирування
 Testnet і mainnet різні.
 
-Під локом: (1) мережа, пріоритет `RECONCILE` — `fetch_balance`, `fetch_positions` (усі символи), `fetch_ticker` і
-`fetch_risk_limit_tier1` символу бота, котирування інших символів з позиціями чи ордерами в дорозі; (2) свіжа сесія
-БД; (3) перевірки в порядку Б1 §5, перша відмова — код, будь-який виняток — `RISK_ERROR`:
+Під локом: (1) мережа, пріоритет `RECONCILE`, разом не довше `max_signal_age_ms` (`TimeoutError` → `RISK_ERROR`) —
+`fetch_balance`, `fetch_positions` (усі символи), `fetch_ticker` символу бота й символів, де БД бачить позиції чи
+входи, `fetch_risk_limit_tier1` символу бота; (2) «зараз» перечитується, свіжа сесія БД без мережі; (3) перевірки в
+порядку Б1 §5, перша відмова — код, будь-який виняток — `RISK_ERROR`. `max_signal_age_ms` gate не більший за
+`DEFAULT_MAX_SIGNAL_AGE_MS`:
 
 | № | Перевірка | Код |
 | --- | --- | --- |
 | 0 | `ensure_held()` (і до мережі) | `RISK_LOCK` |
 | 1 | бот `RUNNING`; є `system_state`; немає `emergency_run_id`; `risk_status` `NORMAL`; `HOST_ID` = `allowed_host_id`; `entries_confirmed` (і до мережі) | `RISK_BOT_NOT_RUNNING`, `RISK_CONFIG`, `RISK_EMERGENCY_STOP`, `RISK_HALTED`, `RISK_RESTRICTED`, `RISK_HOST_MISMATCH`, `RISK_RECONCILE_PENDING` |
-| 2 | сигнал цього бота: `ENTER`, `NEW`/`EXECUTING`, `prediction` = `primary_signal` (бік), вік ≤ `max_signal_age_ms` (майбутнє — до 1 с); модель = модель бота, `require_model_for_start` (статус з БД), символ і ТФ моделі = бота, схема фіч = моделі, `assert_runtime` на колонках рецепта; немає відкритих `data_gaps` символу в `[вхід − FEATURE_LOOKBACK_BARS год, вхід)` | `RISK_SIGNAL_INVALID`, `RISK_SIGNAL_STALE`, `RISK_MODEL_STATUS`, `RISK_DATA_GAP` |
+| 2 | сигнал цього бота: `ENTER`, `NEW`/`EXECUTING`, `prediction` = `primary_signal` (бік); `entry_is_stale` (ТЗ §5.5, як у бектесті: `computed_at − open` свічки входу ≤ `max_signal_age_ms`) і від відкриття свічки входу до рішення ≤ `max_signal_age_ms`; `computed_at` — не пізніше «зараз» + 1 с; модель = модель бота, `require_model_for_start` (статус з БД), символ і ТФ моделі = бота, схема фіч = моделі, `assert_runtime` на колонках рецепта; немає відкритих `data_gaps` символу в `[вхід − FEATURE_LOOKBACK_BARS год, вхід)` | `RISK_SIGNAL_INVALID`, `RISK_SIGNAL_STALE`, `RISK_MODEL_STATUS`, `RISK_DATA_GAP` |
 | 2а | `ClockGuard.state(str(account_id)).entries_allowed`; `entry_block` рядка `instruments` режиму бота | `RISK_CLOCK`, `RISK_INSTRUMENT` |
-| 3 | немає `OPEN`-позиції акаунта з `ENTRY_FILLED_UNPROTECTED`, `degraded`, вхідних ордерів з `filled_qty > 0` без `position_id` | `RISK_UNPROTECTED` |
+| 3 | немає `OPEN`-позиції акаунта з `ENTRY_FILLED_UNPROTECTED`, `degraded`, вхідних ордерів (крім `EXCHANGE`) з `filled_qty > 0` без `position_id`, позицій біржі без SL на символах ботів акаунта | `RISK_UNPROTECTED` |
 | 4 | чинний `risk_config`; останній знімок поточної доби UTC з додатними якорями; `assess_entry` (вхід — ask/bid, SL/TP — від нього за `target_params` моделі, витрати — `cost_model` моделі, MMR і deduction — тир 1, `max_notional_per_symbol_usd` стиснутий до межі тиру 1, funding — лише якщо задано `max_funding_rate_abs`, `entry_is_maker = False`); `rule_only` у Live — `minimum_legal_qty` з перевіркою ліквідації | `RISK_CONFIG`, `RISK_EQUITY_STALE`, коди `assess_entry`, `RISK_RISK_LIMIT_TIER` |
 | 4а | `check_entry_slippage(reference_price, котирування)` | `RISK_MAX_SLIPPAGE` |
 | 5 | жодного ордера акаунта в `SUBMITTING` / `SUBMISSION_UNKNOWN` | `RISK_UNRESOLVED_ORDER` |
 | 6 | `now − last_reconcile_at_ms ≤ max_reconcile_age_s`; `now − ts_ms` знімка ≤ `equity_snapshot_max_age_s` | `RISK_RECONCILE_STALE`, `RISK_EQUITY_STALE` |
 
 Позиції акаунта для п. 4 — за символами, гірше з двох джерел: біржа (номінал `qty × mark`) і БД (`OPEN`-позиції,
-вхідні ордери в дорозі `IN_FLIGHT_ENTRY_STATES` повною `qty`, виконані входи без позиції — `filled_qty`; номінал за
-mark котирування). `open_positions` — кількість символів, `bot_open_positions` — 1, якщо символ бота серед них
+вхідні ордери в дорозі `IN_FLIGHT_ENTRY_STATES` повною `qty`, виконані входи без позиції — `filled_qty`; ордери біржі
+`EXCHANGE` — ні: `position_id` їм не пише ніхто, а позицію бачить біржа; номінал за mark котирування, символ без
+котирування — відмова). `open_positions` — кількість символів, `bot_open_positions` — 1, якщо символ бота серед них
 (ручна позиція на символі бота теж), `current_notional` — сума більшого з двох номіналів символу. `trades_today` —
 вхідні ордери акаунта з fill від 00:00 UTC; серія збитків і бари від бару виходу останнього збитку — із закритих
 позицій бота (`next_consecutive_losses`, як у бектесті).
@@ -231,5 +235,5 @@ Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бекте�
 | T0.4 | `[x]` | таблиці ризику, Emergency Stop, `equity_snapshots`, `ledger` |
 | T2.2 | `[x]` | модель витрат, `calc_position_size()`, чисті ліміти |
 | T3.4 | `[x]` | `ledger` з журналу біржі, `equity_snapshots` з корекцією піку й початку дня (`EquityRecorder`) |
-| T4.1 | `[~]` | `RiskGate` і pre-trade перевірки: версії `risk_config` (`config.py`), коди причин, `gate.py`, `permit.py`; лишилось — примус допуску в `order_state` / `submission` |
+| T4.1 | `[x]` | `RiskGate` і pre-trade перевірки: версії `risk_config` (`config.py`), коди причин, `gate.py`, `permit.py`, примус допуску в `order_state` / `submission` (рішення 0036) |
 | T4.2 | `[ ]` | Ліміти рахунку та статуси Risk Engine |

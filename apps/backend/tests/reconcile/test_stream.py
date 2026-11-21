@@ -64,6 +64,7 @@ from app.trading.order_state import (
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_account, make_bot, make_model
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL, limit, make_fake, market
+from tests.permits import permit_for
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -207,10 +208,11 @@ async def _entry(world: World) -> OrderRef:
         reduce_only=False,
         qty=QTY,
     )
+    permit = None if order.reduce_only else permit_for(order)
     async with world.sessions() as session:
-        ref = await create_order(session, order, host_id=HOST)
+        ref = await create_order(session, order, host_id=HOST, permit=permit)
         await session.commit()
-    return await begin_submission(world.sessions, ref)
+    return await begin_submission(world.sessions, ref, permit=permit)
 
 
 async def _place(world: World, ref: OrderRef) -> None:
@@ -813,11 +815,12 @@ async def test_exchange_fact_for_an_order_that_never_was_is_an_anomaly(world: Wo
         qty=QTY,
         price=Decimal("30000"),
     )
+    permit = None if order.reduce_only else permit_for(order)
     async with world.sessions() as session:
-        ref = await create_order(session, order, host_id=HOST)
+        ref = await create_order(session, order, host_id=HOST, permit=permit)
         await session.commit()
     if path:
-        ref = await begin_submission(world.sessions, ref)
+        ref = await begin_submission(world.sessions, ref, permit=permit)
         async with world.sessions() as session:
             ref = await transition_order(session, ref, "SUBMISSION_UNKNOWN", source="LOCAL")
             ref = await transition_order(session, ref, "REJECTED", source="LOCAL", reject_code="NOT_FOUND")
@@ -1048,10 +1051,11 @@ async def _truncated_exit(world: World) -> OrderRef:
         reduce_only=True,
         qty=QTY,
     )
+    permit = None if order.reduce_only else permit_for(order)
     async with world.sessions() as session:
-        ref = await create_order(session, order, host_id=HOST)
+        ref = await create_order(session, order, host_id=HOST, permit=permit)
         await session.commit()
-    return await begin_submission(world.sessions, ref)
+    return await begin_submission(world.sessions, ref, permit=permit)
 
 
 async def _send_exit(world: World, ref: OrderRef) -> None:

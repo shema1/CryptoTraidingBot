@@ -49,6 +49,7 @@ from app.trading.pnl import fills_pnl
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_account, make_bot, make_model
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL, make_fake, market
+from tests.permits import permit_for
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -95,10 +96,11 @@ async def _order(world: World, *, side: str = "BUY", qty: str = "0.010", path: t
         reduce_only=False,
         qty=D(qty),
     )
+    permit = permit_for(order)
     async with world.sessions() as session:
-        ref = await create_order(session, order, host_id=HOST)
+        ref = await create_order(session, order, host_id=HOST, permit=permit)
         await session.commit()
-    ref = await begin_submission(world.sessions, ref)
+    ref = await begin_submission(world.sessions, ref, permit=permit)
     exchange_id = f"ex-{ref.id.hex}"
     async with world.sessions() as session:
         for state in path:

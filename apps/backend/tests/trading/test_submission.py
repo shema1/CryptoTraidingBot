@@ -17,6 +17,7 @@ import pytest_asyncio
 from sqlalchemy import event, func, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.orm import Session
 from structlog.testing import capture_logs
 
 from app.core.clock import CLOCK_DRIFT_LIMIT_MS, FakeClock
@@ -33,6 +34,7 @@ from app.exchange.types import (
     TriggerBy,
 )
 from app.exchange.types import Order as ExchangeOrder
+from app.risk.permit import EntryPermit
 from app.trading.models import Bot, DecisionLog, Order, OrderEvent, Signal
 from app.trading.order_state import (
     NewOrder,
@@ -62,6 +64,7 @@ from app.trading.submission import (
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_account, make_bot, make_model, make_signal
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL, make_fake
+from tests.permits import permit_for
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -90,6 +93,8 @@ class World:
     fake: FakeExchangeAdapter
     clock: FakeClock
     sleeps: list[int] = field(default_factory=list)
+    # Допуски входів за id ордера (рішення 0036): тести машини станів, не RiskGate — `tests/permits.py`.
+    permits: dict[uuid.UUID, EntryPermit] = field(default_factory=dict)
 
     async def sleep(self, ms: int) -> None:
         self.sleeps.append(ms)
@@ -119,9 +124,12 @@ async def _signal(world: World, *, entry_ms: int = FAKE_NOW_MS) -> uuid.UUID:
 
 
 async def _create(world: World, order: NewOrder) -> OrderRef:
+    permit = None if order.reduce_only else permit_for(order)
     async with world.sessions() as session:
-        ref = await create_order(session, order, host_id=HOST)
+        ref = await create_order(session, order, host_id=HOST, permit=permit)
         await session.commit()
+    if permit is not None:
+        world.permits[ref.id] = permit
     return ref
 
 
@@ -162,7 +170,14 @@ def _exit(world: World, **overrides: object) -> NewOrder:
 
 async def _submit(world: World, ref: OrderRef, *, priority: RequestPriority = RequestPriority.DATA) -> SubmitResult:
     return await submit_order(
-        world.sessions, world.fake, ref, priority=priority, policy=POLICY, sleeper=world.sleep, host_id=HOST
+        world.sessions,
+        world.fake,
+        ref,
+        priority=priority,
+        policy=POLICY,
+        sleeper=world.sleep,
+        host_id=HOST,
+        permit=world.permits.get(ref.id),
     )
 
 
@@ -306,7 +321,14 @@ async def test_final_check_waits_for_a_long_recv_window(world: World) -> None:
     policy = SubmissionPolicy(checks=3, check_interval_ms=2_500, recv_window_ms=10_000, escalation_ms=60_000)
     started = world.clock.now_ms()
     result = await submit_order(
-        world.sessions, world.fake, ref, priority=RequestPriority.DATA, policy=policy, sleeper=world.sleep, host_id=HOST
+        world.sessions,
+        world.fake,
+        ref,
+        priority=RequestPriority.DATA,
+        policy=policy,
+        sleeper=world.sleep,
+        host_id=HOST,
+        permit=world.permits.get(ref.id),
     )
     assert result.outcome is SubmitOutcome.NOT_FOUND
     checks = world.fake.calls_to("fetch_order_by_client_id")
@@ -470,7 +492,7 @@ async def test_found_order_that_differs_from_the_intent_is_escalated_without_a_t
 async def test_order_resolved_elsewhere_is_left_alone(world: World) -> None:
     signal = await _signal(world)
     ref = await _create(world, _entry(world, signal))
-    ref = await begin_submission(world.sessions, ref)
+    ref = await begin_submission(world.sessions, ref, permit=world.permits.get(ref.id))
     async with world.sessions() as session:
         ref = await transition_order(session, ref, "SUBMISSION_UNKNOWN", source="LOCAL", reason="timeout")
         # WS (T3.5) устиг: ордер прийнято.
@@ -487,7 +509,7 @@ async def test_submitting_is_resolved_only_after_a_restart(world: World) -> None
     Після рестарту (звірка T4.4) відправки цього процесу вже немає — розв'язання як невідомого."""
     signal = await _signal(world)
     ref = await _create(world, _entry(world, signal))
-    await begin_submission(world.sessions, ref)
+    await begin_submission(world.sessions, ref, permit=world.permits.get(ref.id))
     world.clock.advance(60_000)
     with pytest.raises(ValueError, match="в польоті"):
         await resolve_unknown(world.sessions, world.fake, ref.id, policy=POLICY, sleeper=world.sleep)
@@ -519,7 +541,7 @@ async def test_escalation_does_not_overwrite_emergency_stop(world: World) -> Non
 async def test_new_entry_is_blocked_while_another_order_is_unknown_but_exits_are_not(world: World) -> None:
     first = await _signal(world)
     stuck = await _create(world, _entry(world, first))
-    stuck = await begin_submission(world.sessions, stuck)
+    stuck = await begin_submission(world.sessions, stuck, permit=world.permits.get(stuck.id))
     async with world.sessions() as session:
         await transition_order(session, stuck, "SUBMISSION_UNKNOWN", source="LOCAL", reason="timeout")
         await session.commit()
@@ -544,25 +566,35 @@ async def test_new_entry_is_blocked_while_another_order_is_unknown_but_exits_are
 async def test_a_submitting_order_also_blocks_entries_and_other_bots_are_not_affected(world: World) -> None:
     first = await _signal(world)
     in_flight = await _create(world, _entry(world, first))
-    await begin_submission(world.sessions, in_flight)
+    await begin_submission(world.sessions, in_flight, permit=world.permits.get(in_flight.id))
     second = await _signal(world, entry_ms=FAKE_NOW_MS + 3_600_000)
     blocked = await _create(world, _entry(world, second))
     with pytest.raises(SubmissionBlocked):
-        await begin_submission(world.sessions, blocked)
+        await begin_submission(world.sessions, blocked, permit=world.permits.get(blocked.id))
 
     async with world.engine.begin() as conn:
         other_bot = await make_bot(conn, world.account, symbol="ETH/USDT:USDT", model_version=world.model)
         other_signal = await make_signal(conn, other_bot, world.model)
     other = await _create(
-        world, _entry(world, other_signal, bot_id=other_bot, symbol="ETH/USDT:USDT", sl_price=None, tp_price=None)
+        world,
+        _entry(
+            world,
+            other_signal,
+            bot_id=other_bot,
+            symbol="ETH/USDT:USDT",
+            sl_price=Decimal("2900"),
+            tp_price=Decimal("3200"),
+        ),
     )
-    assert (await begin_submission(world.sessions, other)).state == "SUBMITTING"
+    assert (await begin_submission(world.sessions, other, permit=world.permits.get(other.id))).state == "SUBMITTING"
 
 
 async def test_two_concurrent_entries_of_one_bot_one_is_blocked(world: World) -> None:
     signals = [await _signal(world, entry_ms=FAKE_NOW_MS + k * 3_600_000) for k in range(2)]
     refs = [await _create(world, _entry(world, s)) for s in signals]
-    results = await asyncio.gather(*(begin_submission(world.sessions, r) for r in refs), return_exceptions=True)
+    results = await asyncio.gather(
+        *(begin_submission(world.sessions, r, permit=world.permits.get(r.id)) for r in refs), return_exceptions=True
+    )
     assert sorted(type(r).__name__ for r in results) == ["OrderRef", "SubmissionBlocked"]
     async with world.sessions() as session:
         states = (
@@ -695,6 +727,7 @@ async def test_window_is_anchored_at_the_failed_send_not_at_the_write_ahead(
         policy=policy,
         sleeper=world.sleep,
         host_id=HOST,
+        permit=world.permits.get(ref.id),
     )
     assert result.outcome is SubmitOutcome.NOT_FOUND
     checks = world.fake.calls_to("fetch_order_by_client_id")
@@ -799,6 +832,7 @@ async def test_a_database_failure_after_the_send_is_critical_and_stops_the_bot(w
             policy=POLICY,
             sleeper=world.sleep,
             host_id=HOST,
+            permit=world.permits.get(ref.id),
         )
     assert [e["log_level"] for e in logs if e["event"] == "submission_record_failed"] == ["critical"]
     assert (await _order(world, ref.id)).state == "SUBMITTING"
@@ -964,7 +998,10 @@ class FlakySessions:
         hook, self.before_next = self.before_next, None
         return _HookedSession(self, self.real(), hook)
 
-    def _committed(self, _session: object) -> None:
+    def _committed(self, session: Session) -> None:
+        # Лише коміт транзакції, не savepoint (`check_entry_allowed` у write-ahead): «після коміту» — після запису.
+        if session.in_nested_transaction():
+            return
         action, self.after_commit = self.after_commit, None
         if action is not None:
             action()
@@ -985,11 +1022,12 @@ class _HookedSession:
 
 
 async def _decisions(world: World) -> list[tuple[str, str, str | None]]:
+    """Рішення відправки. Рядок `RISK`/`APPROVE`, що пише `create_order` з допуском (T4.1), сюди не входить."""
     async with world.sessions() as session:
         rows = (
             await session.execute(
                 select(DecisionLog.stage, DecisionLog.decision, DecisionLog.reason_code)
-                .where(DecisionLog.bot_id == world.bot)
+                .where(DecisionLog.bot_id == world.bot, DecisionLog.stage != "RISK")
                 .order_by(DecisionLog.id)
             )
         ).all()
@@ -997,7 +1035,7 @@ async def _decisions(world: World) -> list[tuple[str, str, str | None]]:
 
 
 async def _make_unknown(world: World, ref: OrderRef) -> OrderRef:
-    ref = await begin_submission(world.sessions, ref)
+    ref = await begin_submission(world.sessions, ref, permit=world.permits.get(ref.id))
     async with world.sessions() as session:
         ref = await transition_order(session, ref, "SUBMISSION_UNKNOWN", source="LOCAL", reason="timeout")
         await session.commit()
@@ -1457,6 +1495,7 @@ async def test_ws_resolving_right_after_the_exchange_id_is_recorded_wins(
             policy=POLICY,
             sleeper=world.sleep,
             host_id=HOST,
+            permit=world.permits.get(ref.id),
         )
     assert result.outcome is SubmitOutcome.ALREADY_RESOLVED
     assert (await _order(world, ref.id)).state == "FILLED"
@@ -1533,6 +1572,7 @@ async def test_a_cancel_right_after_the_write_ahead_commit(world: World, db_down
             policy=POLICY,
             sleeper=world.sleep,
             host_id=HOST,
+            permit=world.permits.get(ref.id),
         )
     )
     with capture_logs() as logs, pytest.raises(asyncio.CancelledError):
@@ -1587,6 +1627,7 @@ async def test_an_entry_out_of_time_after_the_write_ahead_is_not_sent(world: Wor
         policy=POLICY,
         sleeper=world.sleep,
         host_id=HOST,
+        permit=world.permits.get(ref.id),
     )
     assert result.outcome is SubmitOutcome.NOT_FOUND
     assert _places(world) == 0
@@ -1632,6 +1673,7 @@ async def test_a_failure_to_create_the_exit_retry_is_critical(world: World, bot_
             policy=POLICY,
             sleeper=world.sleep,
             host_id=HOST,
+            permit=world.permits.get(ref.id),
         )
     assert [e["log_level"] for e in logs if e["event"] == "exit_retry_failed"] == ["critical"]
     assert [o.state for o in await _bot_orders(world)] == ["REJECTED"]

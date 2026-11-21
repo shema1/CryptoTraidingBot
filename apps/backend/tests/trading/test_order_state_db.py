@@ -17,18 +17,21 @@ from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.exchange.types import CLIENT_ORDER_ID_RE
+from app.risk.permit import EntryPermit
 from app.trading.models import Order, OrderEvent
 from app.trading.order_state import (
     InvariantViolation,
     NewOrder,
     OrderConflict,
     OrderRef,
+    SubmissionBlocked,
     begin_submission,
     create_order,
     transition_order,
 )
 from tests.db.dbutil import make_engine
 from tests.db.factories import SYMBOL, make_account, make_bot
+from tests.permits import permit_for
 from tests.trading.test_order_state import EXCHANGE_ID_EDGES, SPEC
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -49,6 +52,18 @@ def _order(account: uuid.UUID, bot: uuid.UUID) -> NewOrder:
         reduce_only=False,
         qty=Decimal("0.010"),
     )
+
+
+async def _create(session: AsyncSession, order: NewOrder, *, host_id: str) -> OrderRef:
+    """Вхід з допуском, зібраним з наміру (тести машини станів, не RiskGate; `tests/permits.py`)."""
+    permit = permit_for(order)
+    ref = await create_order(session, order, host_id=host_id, permit=permit)
+    _PERMITS[ref.id] = permit
+    return ref
+
+
+# Допуски створених входів за id ордера: `begin_submission` вимагає допуск того самого ордера (рішення 0036).
+_PERMITS: dict[uuid.UUID, EntryPermit] = {}
 
 
 def _path_to(state: str) -> list[tuple[str, str, str]]:
@@ -88,9 +103,9 @@ async def test_create_order_refuses_a_host_other_than_the_accounts(conn: AsyncCo
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
         with pytest.raises(InvariantViolation, match="HOST_ID"):
-            await create_order(session, _order(account, bot), host_id="zz")
+            await _create(session, _order(account, bot), host_id="zz")
         with pytest.raises(InvariantViolation, match="акаунт"):
-            await create_order(session, _order(uuid.uuid4(), bot), host_id="k7")
+            await _create(session, _order(uuid.uuid4(), bot), host_id="k7")
         count = await session.scalar(select(func.count()).select_from(Order).where(Order.account_id == account))
         assert count == 0
 
@@ -104,8 +119,8 @@ async def test_create_order_writes_created_with_a_fresh_bot_id_and_one_event(con
     account = await make_account(conn, host_id="k7")
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        first = await create_order(session, _order(account, bot), host_id="k7")
-        second = await create_order(session, _order(account, bot), host_id="k7")
+        first = await _create(session, _order(account, bot), host_id="k7")
+        second = await _create(session, _order(account, bot), host_id="k7")
         assert first.state == "CREATED"
         assert first.client_order_id is not None
         assert first.version == 1
@@ -127,7 +142,7 @@ async def test_every_allowed_transition_writes_exactly_one_event(
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        ref = await _walk(session, await create_order(session, _order(account, bot), host_id="aa"), origin)
+        ref = await _walk(session, await _create(session, _order(account, bot), host_id="aa"), origin)
         assert ref.state == origin
         before = len(await _events(session, ref.id))
         kwargs = _kwargs(origin, target)
@@ -148,7 +163,7 @@ async def test_forbidden_transition_or_wrong_source_changes_nothing(conn: AsyncC
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        ref = await create_order(session, _order(account, bot), host_id="aa")
+        ref = await _create(session, _order(account, bot), host_id="aa")
         with pytest.raises(InvariantViolation):
             await transition_order(session, ref, "FILLED", source="WS")
         ref = await transition_order(session, ref, "SUBMITTING", source="LOCAL")
@@ -165,7 +180,7 @@ async def test_terminal_state_has_no_way_out(conn: AsyncConnection) -> None:
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        ref = await _walk(session, await create_order(session, _order(account, bot), host_id="aa"), "FILLED")
+        ref = await _walk(session, await _create(session, _order(account, bot), host_id="aa"), "FILLED")
         for target in ("OPEN", "CANCELED", "PENDING_CANCEL", "SUBMITTING"):
             with pytest.raises(InvariantViolation):
                 await transition_order(session, ref, target, source="WS")
@@ -175,7 +190,7 @@ async def test_stale_version_is_a_conflict_not_a_write(conn: AsyncConnection) ->
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        created = await create_order(session, _order(account, bot), host_id="aa")
+        created = await _create(session, _order(account, bot), host_id="aa")
         submitting = await transition_order(session, created, "SUBMITTING", source="LOCAL")
         stale = OrderRef(id=created.id, client_order_id=created.client_order_id, state="SUBMITTING", version=1)
         with pytest.raises(OrderConflict) as raised:
@@ -189,7 +204,7 @@ async def test_rejected_needs_a_code_and_only_rejected_takes_one(conn: AsyncConn
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
         ref = await transition_order(
-            session, await create_order(session, _order(account, bot), host_id="aa"), "SUBMITTING", source="LOCAL"
+            session, await _create(session, _order(account, bot), host_id="aa"), "SUBMITTING", source="LOCAL"
         )
         with pytest.raises(ValueError, match="reject_code"):
             await transition_order(session, ref, "REJECTED", source="REST")
@@ -211,7 +226,7 @@ async def test_exchange_order_id_is_stored_with_the_acceptance(conn: AsyncConnec
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        ref = await create_order(session, _order(account, bot), host_id="aa")
+        ref = await _create(session, _order(account, bot), host_id="aa")
         ref = await transition_order(session, ref, "SUBMITTING", source="LOCAL")
         ref = await transition_order(session, ref, "OPEN", source="REST", exchange_order_id="ex-1")
         stored = await session.get(Order, ref.id, populate_existing=True)
@@ -225,7 +240,7 @@ async def test_a_ref_with_the_right_version_but_another_state_conflicts(conn: As
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
         ref = await transition_order(
-            session, await create_order(session, _order(account, bot), host_id="aa"), "SUBMITTING", source="LOCAL"
+            session, await _create(session, _order(account, bot), host_id="aa"), "SUBMITTING", source="LOCAL"
         )
         forged = OrderRef(id=ref.id, client_order_id=ref.client_order_id, state="OPEN", version=ref.version)
         with pytest.raises(OrderConflict) as raised:
@@ -239,8 +254,8 @@ async def test_a_ref_with_another_client_order_id_is_refused(conn: AsyncConnecti
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        ref = await create_order(session, _order(account, bot), host_id="aa")
-        other = await create_order(session, _order(account, bot), host_id="aa")
+        ref = await _create(session, _order(account, bot), host_id="aa")
+        other = await _create(session, _order(account, bot), host_id="aa")
         mixed = OrderRef(id=ref.id, client_order_id=other.client_order_id, state="CREATED", version=ref.version)
         with pytest.raises(ValueError, match="clientOrderId"):
             await transition_order(session, mixed, "SUBMITTING", source="LOCAL")
@@ -258,7 +273,7 @@ async def test_a_failed_event_insert_rolls_the_state_back(
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        ref = await create_order(session, _order(account, bot), host_id="aa")
+        ref = await _create(session, _order(account, bot), host_id="aa")
 
         async def broken(*_args: object, **_kwargs: object) -> None:
             raise RuntimeError("подія не записалась")
@@ -279,7 +294,7 @@ async def test_payload_is_checked_before_any_write_and_decimals_become_strings(c
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        ref = await create_order(session, _order(account, bot), host_id="aa")
+        ref = await _create(session, _order(account, bot), host_id="aa")
         with pytest.raises(ValueError, match="payload"):
             await transition_order(session, ref, "SUBMITTING", source="LOCAL", payload={"raw": object()})
         stored = await session.get(Order, ref.id, populate_existing=True)
@@ -300,7 +315,7 @@ async def test_exchange_order_id_rules(conn: AsyncConnection) -> None:
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
         ref = await transition_order(
-            session, await create_order(session, _order(account, bot), host_id="aa"), "SUBMITTING", source="LOCAL"
+            session, await _create(session, _order(account, bot), host_id="aa"), "SUBMITTING", source="LOCAL"
         )
         with pytest.raises(ValueError, match="exchange_order_id"):
             await transition_order(session, ref, "OPEN", source="REST")
@@ -320,7 +335,7 @@ async def test_reject_reason_without_rejected_and_a_missing_order_are_refused(co
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
-        ref = await create_order(session, _order(account, bot), host_id="aa")
+        ref = await _create(session, _order(account, bot), host_id="aa")
         with pytest.raises(ValueError, match="reject_reason"):
             await transition_order(session, ref, "SUBMITTING", source="LOCAL", reject_reason="x")
         ghost = OrderRef(id=uuid.uuid4(), client_order_id=ref.client_order_id, state="CREATED", version=1)
@@ -349,7 +364,12 @@ async def test_create_order_refuses_non_decimal_or_non_positive_numbers(
     bot = await make_bot(conn, account)
     async with AsyncSession(bind=conn) as session:
         with pytest.raises(ValueError, match="Decimal"):
-            await create_order(session, dataclasses.replace(_order(account, bot), **change), host_id="aa")
+            await create_order(
+                session,
+                dataclasses.replace(_order(account, bot), **change),
+                host_id="aa",
+                permit=permit_for(_order(account, bot)),
+            )
         with pytest.raises(ValueError, match="NewOrder"):
             await create_order(session, object(), host_id="aa")  # type: ignore[arg-type]
 
@@ -371,7 +391,7 @@ async def _committed_order(sessions: async_sessionmaker[AsyncSession], engine: A
         account = await make_account(conn)
         bot = await make_bot(conn, account)
     async with sessions() as session:
-        ref = await create_order(session, _order(account, bot), host_id="aa")
+        ref = await _create(session, _order(account, bot), host_id="aa")
         await session.commit()
     return ref
 
@@ -380,7 +400,7 @@ async def test_submitting_is_committed_before_begin_submission_returns(engine: A
     """Write-ahead (ТЗ §7.2): коли `begin_submission` повернувся, `SUBMITTING` уже видно іншому з'єднанню."""
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     ref = await _committed_order(sessions, engine)
-    submitting = await begin_submission(sessions, ref)
+    submitting = await begin_submission(sessions, ref, permit=_PERMITS.get(ref.id))
     assert (submitting.state, submitting.version) == ("SUBMITTING", ref.version + 1)
     async with engine.connect() as observer:
         row = (
@@ -395,9 +415,10 @@ async def test_submitting_is_committed_before_begin_submission_returns(engine: A
     assert row.submitted_at_ms is not None
     assert row.client_order_id == ref.client_order_id
     assert events == 2
-    # Повторна відправка того самого ордера — конфлікт версії, і жодної зайвої події.
-    with pytest.raises(OrderConflict):
-        await begin_submission(sessions, ref)
+    # Повторна відправка того самого ордера: допуск уже погашено (рішення 0036) — відмова до запису, жодної події.
+    with pytest.raises(SubmissionBlocked) as blocked:
+        await begin_submission(sessions, ref, permit=_PERMITS.get(ref.id))
+    assert blocked.value.reason == "risk_permit_invalid"
     with pytest.raises(ValueError, match="clientOrderId"):
         await begin_submission(sessions, OrderRef(id=ref.id, client_order_id=None, state="CREATED", version=1))
     async with engine.connect() as observer:
@@ -421,7 +442,7 @@ async def test_two_writers_with_one_version_one_wins_the_other_conflicts(engine:
     """OCC: виконання (WS) і запит на скасування (LOCAL) з тієї самої версії — один перехід, одна подія."""
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     ref = await _committed_order(sessions, engine)
-    ref = await begin_submission(sessions, ref)
+    ref = await begin_submission(sessions, ref, permit=_PERMITS.get(ref.id))
     async with sessions() as session:
         ref = await transition_order(session, ref, "OPEN", source="REST", exchange_order_id=f"ex-{uuid.uuid4().hex}")
         await session.commit()

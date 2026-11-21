@@ -2,7 +2,8 @@
 
 `submit_order` — один шлях від `CREATED` до відповіді біржі:
 1. запит будується **з рядка БД** (`order_request`) — відправлено рівно те, що записано write-ahead;
-2. `begin_submission` — write-ahead `SUBMITTING`. Новий вхід, який не можна починати (бот не `RUNNING`, у бота є
+2. `begin_submission` — write-ahead `SUBMITTING`. Новий вхід, який не можна починати (немає дійсного допуску
+   `RiskGate` цього ордера — рішення 0036, бот не `RUNNING`, у бота є
    невизначений ордер, рядок бота заблоковано довше `ENTRY_LOCK_TIMEOUT_MS`, від створення ордера минуло
    `ENTRY_SEND_TIMEOUT_MS` або запит некоректний), закривається `CREATED → REJECTED` з кодом `NOT_SENT`, сигнал →
    `EXPIRED_UNEXECUTED` (+ рядок `decision_log`). Скасування задачі під час write-ahead: `SUBMITTING`, що встиг
@@ -60,6 +61,7 @@ from app.exchange.errors import ExchangeError, RequestRejected, is_definite_reje
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Order as ExchangeOrder
 from app.exchange.types import OrderType, PlaceOrderRequest, Position, PositionSide, Side, TimeInForce
+from app.risk.permit import EntryPermit
 from app.trading.bot_status import mark_error
 from app.trading.models import DecisionLog, Order, OrderEvent, Signal
 from app.trading.order_state import (
@@ -198,8 +200,12 @@ async def submit_order(
     policy: SubmissionPolicy,
     sleeper: Sleep,
     host_id: str,
+    permit: EntryPermit | None = None,
 ) -> SubmitResult:
     """Відправити ордер `ref` (`CREATED`) і довести до відомого результату (див. docstring модуля).
+
+    Вхід — лише з допуском `RiskGate` цього ордера (`permit`, той самий, що в `create_order`; рішення 0036): без нього
+    `begin_submission` дає `SubmissionBlocked`, і вхід закривається `NOT_SENT` — так і після рестарту процесу.
 
     Вихід, що виявився `REJECTED` при розв'язанні, при відкритій позиції повторюється новим ордером з тим самим
     `priority`; після `MAX_EXIT_RETRIES` повторів — ескалація. Пряму відмову біржі (з allowlist) адаптер і цей модуль
@@ -210,7 +216,13 @@ async def submit_order(
     retries = 0
     while True:
         result, retry = await _submit_once(
-            sessions, adapter, current, priority=priority, policy=policy, sleeper=sleeper
+            sessions,
+            adapter,
+            current,
+            priority=priority,
+            policy=policy,
+            sleeper=sleeper,
+            permit=permit if current is ref else None,
         )
         if retry is None:
             return result
@@ -253,6 +265,7 @@ async def _submit_once(
     priority: RequestPriority,
     policy: SubmissionPolicy,
     sleeper: Sleep,
+    permit: EntryPermit | None,
 ) -> tuple[SubmitResult, NewOrder | None]:
     row = await _load(sessions, ref.id)
     if row.client_order_id != ref.client_order_id:
@@ -278,7 +291,7 @@ async def _submit_once(
         # Вхід пролежав у `CREATED` довше межі (рестарт, черга): сигнал і SL/TP застаріли — не відправляти.
         return await _not_sent(sessions, row, reason="entry_stale"), None
     try:
-        submitting = await begin_submission(sessions, ref)
+        submitting = await begin_submission(sessions, ref, permit=permit)
     except SubmissionBlocked as blocked:
         return await _not_sent(sessions, row, reason=blocked.reason, blocking=blocked.blocking), None
     except asyncio.CancelledError:
