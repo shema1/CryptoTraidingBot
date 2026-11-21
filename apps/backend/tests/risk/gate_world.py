@@ -19,7 +19,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.api.models import AUDIT_ACTION_MODEL_APPROVE
+from app.api.models import (
+    AUDIT_ACTION_EMERGENCY_RELEASE,
+    AUDIT_ACTION_MODEL_APPROVE,
+    AUDIT_ACTION_RISK_HALTED_RELEASE,
+)
 from app.exchange.fake import FakeExchangeAdapter
 from app.exchange.models import Instrument as InstrumentRow
 from app.exchange.types import Instrument
@@ -30,7 +34,7 @@ from app.risk.config import save_risk_limits
 from app.risk.costs import CostModel
 from app.risk.gate import EntryRequest, RiskGate
 from app.risk.limits import RiskLimits
-from app.risk.models import EquitySnapshot, SystemState
+from app.risk.models import EmergencyRun, EquitySnapshot, SystemState
 from app.trading.models import Signal
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_account, make_audit, make_bot, model_values, signal_values
@@ -227,6 +231,47 @@ class World:
         async with self.engine.begin() as conn:
             await conn.execute(update(SystemState).where(SystemState.account_id == self.account).values(**values))
 
+    async def halt(self) -> None:
+        """`HALTED` після вже знятого Emergency Stop (вхід у `HALTED` — лише з запуском, міграція 0010): стан, у якому
+        gate відмовляє саме `RISK_HALTED`, а не `RISK_EMERGENCY_STOP`."""
+        async with self.engine.begin() as conn:
+            run = (
+                await conn.execute(
+                    insert(EmergencyRun)
+                    .values(account_id=self.account, trigger="RISK_HALTED")
+                    .returning(EmergencyRun.id)
+                )
+            ).scalar_one()
+            await conn.execute(
+                update(SystemState)
+                .where(SystemState.account_id == self.account)
+                .values(risk_status="HALTED", emergency_run_id=run, risk_status_changed_at_ms=FAKE_NOW_MS)
+            )
+            audit = await make_audit(conn, AUDIT_ACTION_EMERGENCY_RELEASE, account_id=self.account)
+            await conn.execute(
+                update(EmergencyRun)
+                .where(EmergencyRun.id == run)
+                .values(
+                    status="RELEASED",
+                    completed_at_ms=FAKE_NOW_MS,
+                    released_at_ms=FAKE_NOW_MS,
+                    confirmed_audit_id=audit,
+                )
+            )
+            await conn.execute(
+                update(SystemState).where(SystemState.account_id == self.account).values(emergency_run_id=None)
+            )
+
+    async def release_halt(self) -> None:
+        """Вихід із `HALTED` з підтвердженням людини (`risk.halted.release`)."""
+        async with self.engine.begin() as conn:
+            audit = await make_audit(conn, AUDIT_ACTION_RISK_HALTED_RELEASE, account_id=self.account)
+            await conn.execute(
+                update(SystemState)
+                .where(SystemState.account_id == self.account)
+                .values(risk_status="NORMAL", halt_release_audit_id=audit)
+            )
+
     async def snapshot(self, *, ts: int = FAKE_NOW_MS, **values: Any) -> None:
         row: dict[str, Any] = {
             "account_id": self.account,
@@ -261,8 +306,9 @@ async def build_world(
         account = await make_account(conn, mode, host_id=HOST)
         model = await insert_model(conn, status=model_status, label_type=label_type)
         bot = await make_bot(conn, account, mode, model_version=model)
+        # Рядок `system_state` створює тригер при вставці акаунта (міграція 0010).
         await conn.execute(
-            insert(SystemState).values(account_id=account, risk_status="NORMAL", last_reconcile_at_ms=FAKE_NOW_MS)
+            update(SystemState).where(SystemState.account_id == account).values(last_reconcile_at_ms=FAKE_NOW_MS)
         )
         await conn.execute(instrument_upsert(mode, status="Trading", updated_at_ms=FAKE_NOW_MS))
     world = World(

@@ -19,6 +19,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     CheckConstraint,
     ForeignKey,
     ForeignKeyConstraint,
@@ -31,6 +32,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.core.clock import now_ms
 from app.core.db import SYMBOL_RE, Base, CreatedMs, Money, TimeMs, enum_check
 
 RISK_STATUSES: tuple[str, ...] = ("NORMAL", "RESTRICTED", "HALTED")
@@ -178,6 +180,12 @@ class SystemState(Base):
 
     Emergency Stop активний ⇔ `emergency_run_id IS NOT NULL` (запис кроку 1 ТЗ §10.3).
     `last_reconcile_at_ms` — остання успішна звірка (pre-trade перевірка 6, ТЗ §8.4).
+
+    Міграція 0010 (T4.2): рядок створює тригер при вставці `exchange_accounts`; TRUNCATE заборонений, DELETE — лише
+    каскадом разом з акаунтом;
+    `risk_status_changed_at_ms` — остання зміна `risk_status` (`RESTRICTED` знімається на пізнішій добі UTC);
+    тригер `ctb_system_state_guard()`: вхід у `HALTED` лише з `emergency_run_id`, вихід — лише в `NORMAL`, після
+    `RELEASED` Emergency Stop, з новим підтвердженим `audit_log` `risk.halted.release` (`halt_release_audit_id`).
     """
 
     __tablename__ = "system_state"
@@ -185,14 +193,29 @@ class SystemState(Base):
         enum_check("risk_status", RISK_STATUSES),
         CheckConstraint("version >= 1", name="version_positive"),
         ForeignKeyConstraint(["emergency_run_id", "account_id"], ["emergency_runs.id", "emergency_runs.account_id"]),
+        # Одне підтвердження — один вихід із HALTED.
+        Index(
+            "uq_system_state_halt_release_audit_id",
+            "halt_release_audit_id",
+            unique=True,
+            postgresql_where=text("halt_release_audit_id IS NOT NULL"),
+        ),
     )
 
-    account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("exchange_accounts.id"), primary_key=True)
+    # Каскад лише разом з акаунтом (міграція 0010); окремо рядок не видалити (тригер).
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("exchange_accounts.id", ondelete="CASCADE"), primary_key=True
+    )
     risk_status: Mapped[str] = mapped_column(Text, default="NORMAL", server_default=text("'NORMAL'"))
     emergency_run_id: Mapped[uuid.UUID | None]
     last_reconcile_at_ms: Mapped[int | None]
     version: Mapped[int] = mapped_column(default=1, server_default=text("1"))
     updated_at_ms: Mapped[CreatedMs]
+    risk_status_changed_at_ms: Mapped[int] = mapped_column(
+        BigInteger, default=now_ms, server_default=text("ctb_unix_now_ms()")
+    )
+    # Підтвердження виходу з HALTED людиною (`audit_log.action = 'risk.halted.release'`, `confirmed`).
+    halt_release_audit_id: Mapped[int | None] = mapped_column(ForeignKey("audit_log.id"))
 
 
 class EquitySnapshot(Base):
@@ -214,6 +237,13 @@ class EquitySnapshot(Base):
             ["ledger.id", "ledger.account_id"],
             name="fk_equity_snapshots_ledger_cursor",
         ),
+        # Одне підтвердження — один перезакріплений знімок.
+        Index(
+            "uq_equity_snapshots_confirmed_audit_id",
+            "confirmed_audit_id",
+            unique=True,
+            postgresql_where=text("confirmed_audit_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
@@ -225,6 +255,9 @@ class EquitySnapshot(Base):
     peak_equity: Mapped[Money]
     day_start_equity: Mapped[Money]
     ledger_cursor_id: Mapped[int | None]
+    # Знімок, перезакріплений людиною (T4.2, міграція 0010): пік і початок дня = equity без звірки з журналом.
+    # Підтвердження — `audit_log` `risk.anchors.reset` (зависання знімків) або `risk.halted.release` (вихід із HALTED).
+    confirmed_audit_id: Mapped[int | None] = mapped_column(ForeignKey("audit_log.id"))
 
 
 class LedgerEntry(Base):

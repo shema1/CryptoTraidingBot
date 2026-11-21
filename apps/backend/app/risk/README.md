@@ -211,7 +211,14 @@ Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бекте�
   напр. `RISK_DAILY_LOSS`), `bot_id` (бот того самого акаунта), `signal_id` (сигнал того самого бота), `details`,
   `ts_ms`.
 - `system_state` — рядок на акаунт: `risk_status` `NORMAL`/`RESTRICTED`/`HALTED`, `emergency_run_id` (Emergency Stop
-  активний ⇔ не NULL; складений FK — запуск того самого акаунта), `last_reconcile_at_ms`, `version`.
+  активний ⇔ не NULL; складений FK — запуск того самого акаунта), `last_reconcile_at_ms`, `version`;
+  `risk_status_changed_at_ms` — остання зміна статусу (`RESTRICTED` знімається на пізнішій добі UTC),
+  `halt_release_audit_id` — підтвердження виходу з `HALTED` (міграція 0010). Рядок створює тригер
+  `ctb_account_system_state()` при вставці акаунта; TRUNCATE заборонений, DELETE — лише каскадом з акаунтом без історії.
+  Тригер `ctb_system_state_guard()`: вхід у `HALTED` — лише з `emergency_run_id` (`HALTED` без запуску Emergency Stop
+  неможливий); вихід — лише в `NORMAL`, після `RELEASED` Emergency Stop, з новим підтвердженим записом `audit_log`
+  `risk.halted.release` того самого акаунта, не старшим за вхід у `HALTED` (один запис — один вихід); `account_id`
+  незмінний.
 - `emergency_runs` — `trigger` `UI`/`RISK_HALTED`/`CRITICAL_ERROR`/`TELEGRAM`, `group_id` («Зупинити все»),
   `status` `RUNNING` → `COMPLETED` (цільовий стан досягнуто) → `RELEASED` (вихід вручну: потрібні `released_at_ms` і
   `confirmed_audit_id` — підтверджений запис цього акаунта з дією `emergency.release`, один запис — один вихід), `current_step` 1…6, `report`. Частковий
@@ -220,13 +227,16 @@ Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бекте�
   `finished_at_ms` заданий ⇔ не `STARTED`.
 - `equity_snapshots` — `UNIQUE (account_id, ts_ms)`; `equity`, `wallet_balance`, `unrealized_pnl`, `peak_equity`
   (≥ `equity`), `day_start_equity` (USDT, з біржі); `ledger_cursor_id` (міграція 0007) — останній врахований рядок
-  журналу, складений FK `(ledger_cursor_id, account_id) → ledger (id, account_id)` (лише свій акаунт).
+  журналу, складений FK `(ledger_cursor_id, account_id) → ledger (id, account_id)` (лише свій акаунт);
+  `confirmed_audit_id` (міграція 0010) — знімок, перезакріплений людиною (пік і початок дня = equity без звірки з
+  журналом): підтверджений `audit_log` того самого акаунта з дією `risk.anchors.reset` або `risk.halted.release`
+  (тригер `ctb_equity_reanchor_guard()`, один запис — один знімок).
 - `ledger` — **append-only**; `UNIQUE (account_id, event_id, kind)`, `kind` `FEE`/`FUNDING`/`REALIZED_PNL`/
   `DEPOSIT`/`WITHDRAWAL`, `amount` зі знаком (`DEPOSIT > 0`, `WITHDRAWAL < 0`), `currency`, `symbol` (канонічний
   або NULL), `ts_ms`; `cash_balance` — гаманець після запису журналу (0007, перевірка «журнал наздогнав баланс»);
   `UNIQUE (id, account_id)` — ціль курсора знімка (0007).
 
-Схема створюється міграціями `migrations/versions/0001_initial_schema.py` і `0007_equity_ledger_cursor.py`; обмеження й тригери перевіряють `tests/db/test_constraints.py`, `tests/db/test_guards.py` і `tests/db/test_migrations.py`.
+Схема створюється міграціями `migrations/versions/0001_initial_schema.py`, `0007_equity_ledger_cursor.py` і `0010_risk_status_guards.py`; обмеження й тригери перевіряють `tests/db/test_constraints.py`, `tests/db/test_guards.py`, `tests/db/test_risk_status_guards.py` і `tests/db/test_migrations.py`.
 
 
 ## Стан реалізації

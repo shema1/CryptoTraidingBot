@@ -32,6 +32,9 @@ FUNCTIONS = {
     "ctb_bots_guard",
     "ctb_require_confirmed_audit",
     "ctb_api_idempotency_guard",
+    "ctb_system_state_guard",
+    "ctb_account_system_state",
+    "ctb_equity_reanchor_guard",
 }
 # CHECK `premium_index` про діапазон години. 0001: open теж у [low, high]; 0004 (T1.9): open — close попередньої
 # години (так рахує Bybit), обмежені лише high, low і close.
@@ -97,6 +100,21 @@ LEDGER_CURSOR_SQL = (
     "SELECT conname FROM pg_constraint WHERE conname IN"
     " ('fk_equity_snapshots_ledger_cursor', 'uq_ledger_id_account_id') ORDER BY conname"
 )
+RISK_STATUS_0010_SQL = (
+    "SELECT tgname FROM pg_trigger WHERE tgname IN ('trg_system_state_guard', 'trg_system_state_no_truncate',"
+    " 'trg_exchange_accounts_system_state', 'trg_equity_snapshots_reanchor') ORDER BY tgname"
+)
+RISK_STATUS_0010_TRIGGERS = [
+    "trg_equity_snapshots_reanchor",
+    "trg_exchange_accounts_system_state",
+    "trg_system_state_guard",
+    "trg_system_state_no_truncate",
+]
+RISK_STATUS_0010_COLUMNS_SQL = (
+    "SELECT table_name || '.' || column_name FROM information_schema.columns"
+    " WHERE (table_name, column_name) IN (('system_state', 'risk_status_changed_at_ms'),"
+    " ('system_state', 'halt_release_audit_id'), ('equity_snapshots', 'confirmed_audit_id')) ORDER BY 1"
+)
 
 
 async def _public_tables(url: URL) -> set[str]:
@@ -131,6 +149,13 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0010 (T4.2): тригери статусу Risk Engine і перезакріплення якорів. Відкат прибирає їх і колонки.
+    assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0009"]
+    assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == []
+    assert await _scalars(migrated_db, RISK_STATUS_0010_COLUMNS_SQL) == []
 
     # 0009 (T3.6): нові результати перевірки ключа. Відкат повертає старий перелік.
     key_check_sql = (
@@ -236,7 +261,13 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
 
     await run_alembic(migrated_db, "upgrade", "head")
     assert await _public_tables(migrated_db) == expected
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0009"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0010"]
+    assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
+    assert await _scalars(migrated_db, RISK_STATUS_0010_COLUMNS_SQL) == [
+        "equity_snapshots.confirmed_audit_id",
+        "system_state.halt_release_audit_id",
+        "system_state.risk_status_changed_at_ms",
+    ]
     definition = str((await _scalars(migrated_db, key_check_sql))[0])
     assert "CHECK_FAILED" in definition
     assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
@@ -297,7 +328,7 @@ async def test_append_only_triggers_installed(migrated_db: URL) -> None:
         migrated_db,
         "SELECT tgrelid::regclass::text FROM pg_trigger WHERE tgname LIKE 'trg_%_no_truncate'",
     )
-    assert {str(r) for r in truncate} == APPEND_ONLY | {"orders"}
+    assert {str(r) for r in truncate} == APPEND_ONLY | {"orders", "system_state"}
 
 
 @pytest.mark.asyncio
@@ -314,6 +345,9 @@ async def test_guard_triggers_installed(migrated_db: URL) -> None:
         "risk_config:trg_risk_config_confirmed_audit",
         "emergency_runs:trg_emergency_runs_confirmed_audit",
         "models:trg_models_confirmed_audit",
+        "system_state:trg_system_state_guard",
+        "exchange_accounts:trg_exchange_accounts_system_state",
+        "equity_snapshots:trg_equity_snapshots_reanchor",
     }
 
 

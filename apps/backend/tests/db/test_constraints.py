@@ -656,12 +656,17 @@ async def test_system_state_emergency_run_of_same_account(conn: AsyncConnection)
     account_a = await make_account(conn)
     account_b = await make_account(conn)
     run_b = await ok(conn, insert(EmergencyRun).values(account_id=account_b, trigger="UI").returning(EmergencyRun.id))
+    # Рядки `system_state` створив тригер при вставці акаунтів (міграція 0010).
     await expect_violation(
         conn,
-        insert(SystemState).values(account_id=account_a, emergency_run_id=run_b),
+        update(SystemState).where(SystemState.account_id == account_a).values(emergency_run_id=run_b),
         "fk_system_state_emergency_run_id_account_id_emergency_runs",
     )
-    await conn.execute(insert(SystemState).values(account_id=account_b, emergency_run_id=run_b, risk_status="HALTED"))
+    await conn.execute(
+        update(SystemState)
+        .where(SystemState.account_id == account_b)
+        .values(emergency_run_id=run_b, risk_status="HALTED")
+    )
 
 
 async def test_ledger_dedup_and_sign(conn: AsyncConnection) -> None:

@@ -4,7 +4,9 @@
 `audit_log` — append-only (тригер у міграції 0001).
 
 Небезпечні дії (запуск Live, послаблення ризиків, вихід з `EMERGENCY_STOP`, затвердження моделі) мають запис тут.
-На нього посилається `confirmed_audit_id` у `risk_config`, `emergency_runs`, `models`, `trial_invalidations`; тригер
+На нього посилається `confirmed_audit_id` у `risk_config`, `emergency_runs`, `models`, `trial_invalidations`,
+`equity_snapshots` і `system_state.halt_release_audit_id` (міграція 0010: тригери `ctb_equity_reanchor_guard()`,
+`ctb_system_state_guard()`); тригер
 `ctb_require_confirmed_audit()` (міграції 0001, 0006) перевіряє, що запис має `confirmed = true` і саме потрібну дію
 (`AUDIT_ACTION_*` нижче) для того самого акаунта (`risk_config`, `emergency_runs`), моделі (`models`: `target` =
 `model_version`) або спроби (`trial_invalidations`: `target` = id спроби); один запис підтверджує лише одну дію
@@ -33,6 +35,11 @@ AUDIT_ACTION_TRIAL_INVALIDATE = "trial.invalidate"
 # Ручне перехоплення single-instance lock (`python -m app` з прапорцем перехоплення, ТЗ §6.4, T0.6). Пишеться
 # до завершення сесії-власника; ні на що не посилається (не підтверджує зміну стану в інших таблицях).
 AUDIT_ACTION_FORCE_TAKEOVER = "instance.force_takeover"
+# Вихід акаунта з `HALTED` зі скиданням якорів капіталу (T4.2, міграція 0010): `system_state.halt_release_audit_id`
+# і перезакріплений знімок `equity_snapshots.confirmed_audit_id`. Лише після `RELEASED` Emergency Stop.
+AUDIT_ACTION_RISK_HALTED_RELEASE = "risk.halted.release"
+# Ручне перезакріплення якорів при зависанні знімків (`equity_snapshots_stalled`, T4.2, рішення 0029).
+AUDIT_ACTION_RISK_ANCHORS_RESET = "risk.anchors.reset"
 
 
 class AuditLog(Base):

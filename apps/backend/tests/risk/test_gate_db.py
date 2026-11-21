@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
@@ -253,7 +253,10 @@ async def test_1_bot_must_be_running(world: World, status: str) -> None:
     [("HALTED", RiskReason.RISK_HALTED), ("RESTRICTED", RiskReason.RISK_RESTRICTED)],
 )
 async def test_1_risk_status_must_be_normal(world: World, risk_status: str, reason: RiskReason) -> None:
-    await world.set_state(risk_status=risk_status)
+    if risk_status == "HALTED":
+        await world.halt()
+    else:
+        await world.set_state(risk_status=risk_status)
     signal = await world.signal()
     assert await rejected(world, signal) is reason
     # Gate статусів не змінює: бот лишається RUNNING (паузи ставить монітор лімітів, T4.2).
@@ -276,7 +279,10 @@ async def test_1_active_emergency_stop_blocks(world: World) -> None:
 
 @pytest.mark.asyncio
 async def test_1_missing_system_state_blocks(world: World) -> None:
+    # Рядок створює тригер, видалення забороняє інший (міграція 0010); перевірка gate — запобіжник на випадок ручного
+    # втручання в БД. Тригери тут вимикає лише ця транзакція тесту (superuser тестової БД).
     async with world.engine.begin() as conn:
+        await conn.execute(text("SET LOCAL session_replication_role = replica"))
         await conn.execute(delete(SystemState).where(SystemState.account_id == world.account))
     signal = await world.signal()
     assert await rejected(world, signal) is RiskReason.RISK_CONFIG
@@ -1126,10 +1132,10 @@ async def test_permit_fields_are_read_only(world: World) -> None:
 async def test_halted_demo_account_does_not_affect_live(gate_engine: AsyncEngine) -> None:
     demo = await build_world(gate_engine)
     live = await build_world(gate_engine, mode="live", model_status="APPROVED")
-    await demo.set_state(risk_status="HALTED")
+    await demo.halt()
     assert await rejected(demo, await demo.signal()) is RiskReason.RISK_HALTED
     await admitted(live, await live.signal())
-    await live.set_state(risk_status="HALTED")
-    await demo.set_state(risk_status="NORMAL")
+    await live.halt()
+    await demo.release_halt()
     assert await rejected(live, await live.signal(entry_ms=FAKE_NOW_MS + 1)) is RiskReason.RISK_HALTED
     await admitted(demo, await demo.signal(entry_ms=FAKE_NOW_MS + 1))
