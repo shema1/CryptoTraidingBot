@@ -22,9 +22,12 @@ from app.data.models import DataGap
 from app.exchange.fake import Fault
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import PositionProtection, PositionSide, RiskLimitTier
+from app.ml.backtest import EntrySignal, run_backtest
+from app.ml.features import FEATURE_LOOKBACK_BARS
 from app.ml.models import ModelArtifact
+from app.ml.trade_sim import SimCandle, TargetParams
 from app.risk import gate as gate_module
-from app.risk.costs import CostModel
+from app.risk.costs import CostModel, FundingEvent
 from app.risk.gate import EntryRejection, RiskGate
 from app.risk.models import EmergencyRun, RiskEvent, SystemState
 from app.risk.permit import RISK_PERMIT_TTL_MS, EntryPermit, PermitError
@@ -175,6 +178,37 @@ async def test_size_is_the_same_assess_entry_as_in_backtest(world: World) -> Non
     )
     assert expected.size is not None
     assert (permit.qty, permit.leverage) == (expected.size.qty, expected.size.leverage)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["LONG", "SHORT"])
+async def test_size_matches_a_real_backtest_run_on_the_same_inputs(world: World, side: str) -> None:
+    """Parity ТЗ §8.3 / §18.1 (T4.2): справжній прогін `run_backtest` і `RiskGate` на тих самих ціні, ATR, капіталі,
+    інструменті, лімітах, витратах і MMR дають однакову кількість (не лише спільний виклик `assess_entry`)."""
+    half = ATR / 2
+    candles = [
+        SimCandle(open_time_ms=index * HOUR, open=PRICE, high=PRICE + half, low=PRICE - half, close=PRICE)
+        for index in range(FEATURE_LOOKBACK_BARS + 40)
+    ]
+    report = run_backtest(
+        candles,
+        [EntrySignal(entry_index=FEATURE_LOOKBACK_BARS, side=PositionSide(side))],
+        symbol=SYMBOL,
+        instrument=INSTRUMENT,
+        limits=risk_limits(),
+        initial_equity=D("10000"),
+        maintenance_margin_rate=D("0.005"),
+        seed=1,
+        costs=CostModel(),
+        params=TargetParams(tp_atr_mult=D(2), sl_atr_mult=D(1), horizon_bars=24),
+        # Нульовий funding кожні 8 год: розмір від нього не залежить, а бектест вимагає історію ставки.
+        funding=[FundingEvent(time_ms=hour * HOUR, rate=D(0), mark_price=PRICE) for hour in range(0, len(candles), 8)],
+    )
+    assert len(report.trades) == 1
+    world.fake.set_quote(SYMBOL, bid=PRICE, ask=PRICE)
+    permit = await admitted(world, await world.signal(primary_signal=side, prediction=side))
+    assert permit.entry_price == PRICE
+    assert permit.qty == report.trades[0].qty
 
 
 @pytest.mark.asyncio

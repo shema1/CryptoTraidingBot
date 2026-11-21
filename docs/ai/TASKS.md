@@ -432,7 +432,7 @@
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `risk-engine-change` · **ТЗ:** §8.1, §8.2, §8.4
 - **Опис і примітки:** [`docs/ai/tasks/T4.1.md`](tasks/T4.1.md)
 
-#### T4.2 · Ліміти рахунку та статуси Risk Engine `[ ]`
+#### T4.2 · Ліміти рахунку та статуси Risk Engine `[~]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §8.2, §8.5, §15
 - **Зробити:** підключення чистих функцій лімітів з T2.2 до реальних даних рахунку — **окремо для кожного акаунта** (equity, ліміти, статус Risk Engine): денний збиток (від `day_start_equity`, з нереалізованим PnL), просадка від `peak_equity`, серія збитків + `cooldown_bars`, `max_trades_per_day`; статуси `NORMAL/RESTRICTED/HALTED`; дії §8.5; `HALTED` → Emergency Stop.
 - **Готово, коли:** тести переходів статусів і дій; перехід через 00:00 UTC; parity-тест лімітів і розміру позиції (`calc_position_size`, ТЗ §8.3) бектест ↔ `RiskGate`; тест, що `HALTED` у Demo не зачіпає Live.
@@ -444,6 +444,8 @@
   - (T4.0, рев'ю) тести: хибного `HALTED` немає після виведення/депозиту при `JOURNAL_BEHIND`; падіння між `HALTED` і вставкою `emergency_runs` неможливе (одна транзакція).
   - (T4.1) `RiskGate` статусів не змінює: `HALTED`/`RESTRICTED` лише читає з `system_state` (`RISK_HALTED`, `RISK_RESTRICTED`), а `check_drawdown`/`check_daily_loss` за живим equity лише блокують вхід. Рядок `system_state` акаунта gate вимагає (немає — `RISK_CONFIG`): хто його створює при появі акаунта — вирішити тут. Перевірка серії збитків у gate — із закритих позицій бота (`realized_pnl`, `closed_at_ms`; закрита позиція без них — `RISK_ERROR`), той самий підрахунок барів, що в бектесті.
   - (T4.1, рев'ю) депозит між знімками (≤ `equity_snapshot_max_age_s`) маскує денний збиток за живим equity: gate бере початок дня з останнього знімка — перевірити разом із монітором лімітів.
+- **План (2026-11-21, затверджено власником):** 3 частини окремими комітами — 1/3 чисті функції статусу й серії збитків, parity бектест ↔ `RiskGate`; 2/3 міграція `0010` (`system_state`: час зміни статусу, підтвердження виходу з `HALTED`, рядок створює тригер БД при вставці акаунта, DELETE заборонено; `equity_snapshots.reanchor_audit_id`); 3/3 `app/risk/monitor.py` (оцінка в транзакції узгодженого знімка, `HALTED` + запуск Emergency Stop однією транзакцією, `DAILY_LOSS`/`COOLDOWN` через модуль статусів, ручні `release_halted` / `reanchor_equity`). **Рішення власника:** денний ліміт без примусового закриття (опцію ТЗ §8.5 не робимо; прапорець наближеного початку дня й точна оцінка equity на 00:00 з рішення 0029 п. 7 не потрібні); рядок `system_state` створює тригер БД; вихід із `HALTED` — лише після `RELEASED` Emergency Stop.
+- **Примітки (2026-11-21, частина 1/3):** `limits.py` — `AccountRiskStatus`, `next_risk_status` (ті самі `check_drawdown`/`check_daily_loss`; у межах доби статус лише посилюється), `risk_status_at_new_day` (`RESTRICTED` → `NORMAL`, `HALTED` лишається), `loss_streak` (серія й бари від бару закриття збитку). Бектест (`_observe`, `_roll_day`) і `RiskGate._loss_streak` переведено на них. Тести: `tests/risk/test_risk_status.py` (межі, hypothesis проти перевірок входу, ворожий контекст `Decimal`), parity справжнього `run_backtest` ↔ `RiskGate` на однакових входах (LONG/SHORT). README `risk` оновлено. Лишилось: частини 2–3.
 
 #### T4.3 · Position Protection Manager `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `risk-engine-change` · **ТЗ:** §9

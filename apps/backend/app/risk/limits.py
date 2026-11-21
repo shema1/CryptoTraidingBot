@@ -8,8 +8,9 @@
 однієї), позиції акаунта, кількість угод за добу, cooldown, funding (лише якщо ліміт
 заданий). Найважча причина — першою: просадка раніше за день (з неї випливає `HALTED`,
 а не пауза до півночі), обидві — раніше за поріг капіталу, щоб він їх не маскував.
-Статус рахунку (`HALTED`, `PAUSED`) з причини відмови входу не виводиться: його визначають
-`check_drawdown` і `check_daily_loss` на кожному оновленні капіталу (T4.2).
+Статус рахунку (`HALTED`, `RESTRICTED`) з причини відмови входу не виводиться: його визначає
+`next_risk_status` (ті самі `check_drawdown` і `check_daily_loss`) на кожному спостереженні капіталу — у бектесті
+й у моніторі лімітів (T4.2); північ — `risk_status_at_new_day`. Серія збитків з закритих позицій — `loss_streak`.
 
 Денний збиток і просадка рахуються з total equity. `sizing_equity` їх не стосується.
 Капітал вище за переданий пік — нова вершина, якої знімок ще не записав: пік і є цей капітал.
@@ -19,7 +20,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from decimal import ROUND_CEILING, Decimal
+from enum import StrEnum
 from typing import Annotated
 
 from pydantic import Field, model_validator
@@ -364,6 +367,94 @@ def apply_cashflows(
             day_start_equity=state.day_start_equity,
         )
     return state
+
+
+class AccountRiskStatus(StrEnum):
+    """Статус Risk Engine акаунта (ТЗ §8.5, рішення 0031). Значення — як `system_state.risk_status`."""
+
+    NORMAL = "NORMAL"
+    # Денний ліміт збитків: боти акаунта `PAUSED` (`DAILY_LOSS`) до 00:00 UTC, потім `NORMAL`.
+    RESTRICTED = "RESTRICTED"
+    # Просадка: Emergency Stop акаунта, вихід лише вручну.
+    HALTED = "HALTED"
+
+
+@fixed_context
+def next_risk_status(
+    *,
+    current: AccountRiskStatus,
+    equity: Decimal,
+    peak_equity: Decimal,
+    day_start_equity: Decimal,
+    limits: RiskLimits,
+) -> AccountRiskStatus:
+    """Статус після ще одного спостереження капіталу в межах тієї самої доби UTC (ТЗ §8.5).
+
+    `equity` — total equity (з нереалізованим PnL), якорі — збережений пік і початок дня. Ті самі перевірки, що на
+    вході (`check_drawdown`, `check_daily_loss`): просадка → `HALTED`, денний збиток → `RESTRICTED`. Статус у межах
+    доби лише посилюється: `RESTRICTED` тримається до півночі навіть після відновлення капіталу, `HALTED` знімає лише
+    людина. Нову добу спершу застосовує `risk_status_at_new_day`. Бектест і монітор лімітів (`monitor.py`) викликають
+    обидві функції однаково. Зіпсований вхід (не `Decimal`, якорі ≤ 0) — `ValueError`: викликач блокує входи.
+    """
+    status = _require_status(current)
+    if type(limits) is not RiskLimits:
+        raise ValueError("limits має бути RiskLimits")
+    drawdown = check_drawdown(equity=equity, peak_equity=peak_equity, limit_pct=limits.max_drawdown_pct)
+    daily = check_daily_loss(equity=equity, day_start_equity=day_start_equity, limit_pct=limits.daily_loss_limit_pct)
+    if status is AccountRiskStatus.HALTED or not drawdown.ok:
+        return AccountRiskStatus.HALTED
+    if status is AccountRiskStatus.RESTRICTED or not daily.ok:
+        return AccountRiskStatus.RESTRICTED
+    return AccountRiskStatus.NORMAL
+
+
+def risk_status_at_new_day(current: AccountRiskStatus) -> AccountRiskStatus:
+    """Північ UTC: `RESTRICTED` → `NORMAL` (денний ліміт діє до 00:00); `HALTED` не знімається (лише вручну)."""
+    status = _require_status(current)
+    if status is AccountRiskStatus.RESTRICTED:
+        return AccountRiskStatus.NORMAL
+    return status
+
+
+class LossStreak(FrozenModel):
+    """Серія збиткових угод і кількість барів від бару закриття останнього збитку."""
+
+    consecutive_losses: int
+    bars_since_last_loss: int
+
+
+def loss_streak(closed: Sequence[tuple[Decimal, int]], *, bar_ms: int, at_bar_open_ms: int) -> LossStreak:
+    """Серія збитків бота з закритих позицій `(realized_pnl, closed_at_ms)` у порядку закриття (ТЗ §8.5).
+
+    Серія — `next_consecutive_losses` (нульовий PnL її не змінює). Бар збитку — бар, у якому позицію закрито
+    (`closed_at_ms` вниз до `bar_ms`), як `exit_index` у бектесті; бари рахуються до відкриття бару `at_bar_open_ms`.
+    Бар раніше за бар збитку — 0 барів (cooldown ще триває, fail-closed). `RiskGate` і монітор лімітів передають
+    результат у `check_cooldown`. Порядок не за часом закриття, не `Decimal` чи не мс — `ValueError`.
+    """
+    _require_count("bar_ms", bar_ms, minimum=1)
+    _require_ms("at_bar_open_ms", at_bar_open_ms)
+    streak = 0
+    last_loss_bar: int | None = None
+    previous_close = 0
+    for pnl, closed_at_ms in closed:
+        require_decimal("realized_pnl", pnl)
+        _require_ms("closed_at_ms", closed_at_ms)
+        if closed_at_ms < previous_close:
+            raise ValueError("closed_at_ms має бути неспадним: закриті позиції — у порядку закриття")
+        previous_close = closed_at_ms
+        streak = next_consecutive_losses(streak, pnl)
+        if pnl < 0:
+            last_loss_bar = closed_at_ms - closed_at_ms % bar_ms
+    if last_loss_bar is None:
+        return LossStreak(consecutive_losses=streak, bars_since_last_loss=0)
+    bars = (at_bar_open_ms - last_loss_bar) // bar_ms
+    return LossStreak(consecutive_losses=streak, bars_since_last_loss=max(bars, 0))
+
+
+def _require_status(value: object) -> AccountRiskStatus:
+    if type(value) is not AccountRiskStatus:
+        raise ValueError("статус має бути AccountRiskStatus")
+    return value
 
 
 def _funding_gate(limits: RiskLimits, funding_rate: Decimal | None, side: PositionSide | None) -> LimitDecision:

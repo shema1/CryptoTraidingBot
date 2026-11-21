@@ -78,7 +78,7 @@ from app.ml.features import FEATURE_LOOKBACK_BARS
 from app.risk.config import RiskConfigMissing, RiskConfigVersion, load_risk_limits
 from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
 from app.risk.equity import utc_day_start_ms
-from app.risk.limits import RiskLimits, check_entry_slippage, next_consecutive_losses
+from app.risk.limits import RiskLimits, check_entry_slippage, loss_streak
 from app.risk.models import EquitySnapshot, RiskEvent, SystemState
 from app.risk.permit import EntryPermit, issue_entry_permit
 from app.risk.reasons import RiskReason
@@ -702,25 +702,21 @@ class RiskGate:
         return int(count or 0)
 
     async def _loss_streak(self, session: AsyncSession, bot: Bot, signal: Signal) -> tuple[int, int]:
-        """Серія збитків і бари від бару виходу останнього збитку — як у бектесті (`next_consecutive_losses`)."""
-        bar_ms = Timeframe(bot.timeframe).duration_ms
+        """Серія збитків і бари від бару виходу останнього збитку — `loss_streak`, як монітор лімітів (T4.2)."""
         rows = await session.execute(
             select(PositionRow.realized_pnl, PositionRow.closed_at_ms)
             .where(PositionRow.bot_id == bot.id, PositionRow.status.in_(_CLOSED_POSITION))
             .order_by(PositionRow.closed_at_ms, PositionRow.id)
         )
-        streak = 0
-        last_loss_bar: int | None = None
+        closed: list[tuple[Decimal, int]] = []
         for pnl, closed_at in rows:
             if pnl is None or closed_at is None:
                 raise ValueError("закрита позиція бота без PnL або часу закриття")
-            streak = next_consecutive_losses(streak, pnl)
-            if pnl < 0:
-                last_loss_bar = closed_at - closed_at % bar_ms
-        if last_loss_bar is None:
-            return streak, 0
-        bars = (signal.entry_candle_open_time_ms - last_loss_bar) // bar_ms
-        return streak, max(bars, 0)
+            closed.append((pnl, closed_at))
+        streak = loss_streak(
+            closed, bar_ms=Timeframe(bot.timeframe).duration_ms, at_bar_open_ms=signal.entry_candle_open_time_ms
+        )
+        return streak.consecutive_losses, streak.bars_since_last_loss
 
     # ------------------------------------------------------------------ журнал
 

@@ -2,7 +2,8 @@
 
 Закриття — лише `simulate_trade` / `close_broken_path` / `close_at_market`. Розмір і відмова входу —
 `assess_entry`. Пік капіталу — `next_peak_equity` на кожному спостереженні (відкриття бару, збиток свічки,
-реалізований вихід). Серія збитків — `next_consecutive_losses`. Депозит і виведення — `adjust_equity_anchors`.
+реалізований вихід). Серія збитків — `next_consecutive_losses`. Статус рахунку — `next_risk_status` /
+`risk_status_at_new_day` (ті самі, що в моніторі лімітів, T4.2). Депозит і виведення — `adjust_equity_anchors`.
 Стрес витрат — `CostModel.scaled` лише у виконанні: розмір, ліміт slippage і бюджет стопа (знаменник R)
 беруть базову модель, як live. Інакше розмір поглинав би подвоєні витрати стопу, а ліміт slippage
 викидав би зі стресу найдорожчі входи.
@@ -59,13 +60,14 @@ from app.risk.costs import (
     funding_over_hold,
 )
 from app.risk.limits import (
+    AccountRiskStatus,
     RiskLimits,
     adjust_equity_anchors,
-    check_daily_loss,
-    check_drawdown,
     check_entry_slippage,
     next_consecutive_losses,
     next_peak_equity,
+    next_risk_status,
+    risk_status_at_new_day,
 )
 from app.risk.numbers import FrozenModel, fixed_context, require_decimal
 from app.risk.reasons import RiskReason
@@ -306,8 +308,8 @@ class _Book:
         self.consecutive_losses = 0
         self.max_consecutive_losses = 0
         self.last_loss_index: int | None = None
-        self.halted = False
-        self.daily_paused = False
+        # Статус Risk Engine рахунку — ті самі `next_risk_status` / `risk_status_at_new_day`, що в моніторі лімітів.
+        self.risk_status = AccountRiskStatus.NORMAL
         self.max_dd = Decimal(0)
         self.external_cash = Decimal(0)
         self.cash_cursor = 0
@@ -315,6 +317,16 @@ class _Book:
         self.atr_cache: dict[int, Decimal | None] = {}
         self.n_unusable = 0
         self.path: list[Decimal] = [wallet]
+
+    @property
+    def halted(self) -> bool:
+        """Просадка досягла ліміту (`HALTED`): входів немає до кінця прогону, позицію закриває Emergency Stop."""
+        return self.risk_status is AccountRiskStatus.HALTED
+
+    @property
+    def daily_paused(self) -> bool:
+        """Денний ліміт (`RESTRICTED`): входів немає до 00:00 UTC."""
+        return self.risk_status is AccountRiskStatus.RESTRICTED
 
     def run(self) -> None:
         first = self.candles[0].open_time_ms
@@ -589,12 +601,13 @@ class _Book:
             drawdown = (self.peak - equity) / self.peak
             if drawdown > self.max_dd:
                 self.max_dd = drawdown
-        if not check_drawdown(equity=equity, peak_equity=self.peak, limit_pct=self.limits.max_drawdown_pct).ok:
-            self.halted = True
-        if not check_daily_loss(
-            equity=equity, day_start_equity=self.day_start, limit_pct=self.limits.daily_loss_limit_pct
-        ).ok:
-            self.daily_paused = True
+        self.risk_status = next_risk_status(
+            current=self.risk_status,
+            equity=equity,
+            peak_equity=self.peak,
+            day_start_equity=self.day_start,
+            limits=self.limits,
+        )
 
     def _roll_day(self, equity: Decimal) -> None:
         day = self.now_ms // _DAY_MS
@@ -605,7 +618,7 @@ class _Book:
             return
         self.day = day
         self.trades_today = 0
-        self.daily_paused = False
+        self.risk_status = risk_status_at_new_day(self.risk_status)
         self.day_start = equity
 
     def _drain_cashflows(self, until_ms: int, *, bar: SimCandle | None) -> None:
