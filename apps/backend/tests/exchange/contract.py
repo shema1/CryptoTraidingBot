@@ -277,6 +277,29 @@ class ExchangeAdapterContract:
         assert all(start <= t < now for t in times)
         assert all(r.symbol == contract_market.symbol for r in rates)
 
+    @pytest.mark.asyncio
+    async def test_fetch_ticker_has_a_sane_book_and_exchange_time(
+        self, adapter: ExchangeAdapter, contract_market: ContractMarket
+    ) -> None:
+        ticker = await adapter.fetch_ticker(priority=RequestPriority.RECONCILE, symbol=contract_market.symbol)
+        assert ticker.symbol == contract_market.symbol
+        assert Decimal(0) < ticker.bid <= ticker.ask
+        assert ticker.last > 0
+        assert ticker.mark > 0
+        assert abs(ticker.ts_ms - now_ms()) < 60_000
+        assert ticker.next_funding_time_ms > ticker.ts_ms - 60_000
+
+    @pytest.mark.asyncio
+    async def test_fetch_risk_limit_tier1_is_positive_and_bounded(
+        self, adapter: ExchangeAdapter, contract_market: ContractMarket
+    ) -> None:
+        tier = await adapter.fetch_risk_limit_tier1(priority=RequestPriority.RECONCILE, symbol=contract_market.symbol)
+        assert tier.symbol == contract_market.symbol
+        assert tier.risk_limit_value > 0
+        assert Decimal(0) < tier.maintenance_margin_rate < 1
+        assert tier.mm_deduction >= 0
+        assert tier.max_leverage >= 1
+
     # ------------------------------------------------------------ акаунт
 
     @pytest.mark.asyncio

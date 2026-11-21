@@ -142,7 +142,8 @@ ExchangeError
   `fetch_open_interest` / `fetch_premium_index` / `fetch_mark_price_candles` / `fetch_index_price_candles` /
   `fetch_long_short_ratio` — `DATA`,
   `set_position_protection` — `PROTECTION` і знизити його не можна). Решта REST-методів вимагають keyword
-  `priority: RequestPriority`. `subscribe_private_stream` — не REST. Новий вхід рекомендовано як `DATA`
+  `priority: RequestPriority` (зокрема публічні `fetch_ticker` і `fetch_risk_limit_tier1`, T4.1: їх читає `RiskGate`
+  з пріоритетом `RECONCILE`). `subscribe_private_stream` — не REST. Новий вхід рекомендовано як `DATA`
   (може почекати); закриття і SL — `PROTECTION`; звірка і розв'язання `SUBMISSION_UNKNOWN` — `RECONCILE`.
 
 **Перевірено в T3.7** (Testnet/Demo 2026-11-19, `docs/bybit-assumptions.md`): повторний `orderLinkId` — `110072` і
@@ -210,6 +211,13 @@ Demo зберігає ордери 7 днів (документація); `tradi
 - `fetch_funding_history` — `[start_ms, end_ms)`, від старіших до новіших; від'ємна ставка допустима. Bybit віддає
   новіші спочатку і на повній сторінці (200) лишає саме їх, тож повна сторінка не вважається повною історією: вікно
   ділиться навпіл, доки сторінка не стане коротшою. Дві різні ставки на одну мітку — `MalformedResponse`.
+- `fetch_ticker` (T4.1) — `/v5/market/tickers` за символом: `bid1Price`, `ask1Price`, `lastPrice`, `markPrice`,
+  `fundingRate`, `nextFundingTime`; `ts_ms` — `time` відповіді (власної мітки в рядку немає). Порожня або нульова
+  ціна (Bybit віддає `""` при порожній книзі), `ask < bid`, не рівно один рядок символу — `MalformedResponse`.
+- `fetch_risk_limit_tier1` (T4.1) — `/v5/market/risk-limit` за символом: рядок з `isLowestRisk = 1`, рівно один і з
+  найменшим `riskLimitValue`; `maintenanceMargin` — частка, порожній `mmDeduction` тиру 1 — 0. Інакше —
+  `MalformedResponse`. Поля обох методів звірено з mainnet і Testnet 2026-11-21 (`docs/bybit-assumptions.md`,
+  розділ 16).
 - `fetch_open_interest`, `fetch_premium_index`, `fetch_mark_price_candles`, `fetch_index_price_candles`,
   `fetch_long_short_ratio` (T1.9) — закриті інтервали `[start_ms, end_ms)` за зростанням, той самий запас
   остаточності, що в trade-kline. Ці методи не входять у протокол `ExchangeAdapter`: їх викликає backfill
@@ -471,7 +479,7 @@ mainnet). Приватні (T3.2) — теж через `call`, у групі с
 
 Групи публічних методів уже в `bybit.py`: `fetch_time`, `fetch_instruments`, `fetch_candles`, `fetch_funding_history`,
 `fetch_open_interest`, `fetch_premium_index`, `fetch_mark_price_candles`, `fetch_index_price_candles`,
-`fetch_long_short_ratio` → `MARKET`. Приватні методи (читання й запис) — таблиці в розділі «Приватний Bybit».
+`fetch_long_short_ratio`, `fetch_ticker`, `fetch_risk_limit_tier1` → `MARKET`. Приватні методи (читання й запис) — таблиці в розділі «Приватний Bybit».
 
 ## `FakeExchangeAdapter` (лише тести)
 
@@ -480,7 +488,9 @@ mainnet). Приватні (T3.2) — теж через `call`, у групі с
 не імпортує.
 
 - Ринок: `add_instrument(instrument, last_price=..., mark_price=...)`, `update_instrument`, `add_candles`,
-  `add_funding_rates`, `set_price(symbol, last=..., mark=...)` (перевіряє тригери SL/TP).
+  `add_funding_rates`, `set_price(symbol, last=..., mark=...)` (перевіряє тригери SL/TP), `set_quote(symbol, bid=...,
+  ask=..., funding_rate=...)` і `set_risk_limit(tier)` для `fetch_ticker` / `fetch_risk_limit_tier1` (T4.1; без них
+  bid = ask = last, funding 0, тир 1 — `DEFAULT_RISK_LIMIT_VALUE` / `DEFAULT_MAINTENANCE_MARGIN_RATE`, deduction 0).
 - Виконання: MARKET і маркетабельний LIMIT — одразу за last (тейкер); немаркетабельний LIMIT GTC стоїть до
   `fill_order(...)` (мейкер) або скасування, немаркетабельний IOC/FOK — `CANCELED`. Свічки — лише закриті за часом
   біржі (`now_ms() + server_time_offset_ms`). Фільтри інструмента, SL/TP відносно ціни, спрощена маржа → `OrderRejected`/`InsufficientMargin`;

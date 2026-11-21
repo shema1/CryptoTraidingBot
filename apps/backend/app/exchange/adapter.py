@@ -26,7 +26,8 @@ Bybit `BybitAdapter.verify_account_config(symbols)` (UTA 2.0 — на Demo за 
 
 Пріоритет rate limiter (ТЗ §6.5) задає викликач там, де той самий метод буває і захистом, і звіркою, і даними
 (`place_order`, `cancel_order`, `fetch_order_by_client_id`, `fetch_open_orders`, `fetch_positions`, `fetch_balance`,
-`fetch_executions`, `fetch_transactions`, `set_leverage`, `set_margin_mode`) — аргумент `priority` обов'язковий.
+`fetch_executions`, `fetch_transactions`, `set_leverage`, `set_margin_mode`, `fetch_ticker`,
+`fetch_risk_limit_tier1`) — аргумент `priority` обов'язковий.
 Решта REST-методів має
 фіксований клас у `FIXED_METHOD_PRIORITY` (`set_position_protection` — завжди `PROTECTION`, свічки й funding —
 `DATA`, `fetch_time` — `RECONCILE`). Приватний потік — не REST, пріоритету немає. Рекомендація для торгового циклу:
@@ -55,6 +56,8 @@ from app.exchange.types import (
     Position,
     PositionProtection,
     PrivateStreamEvent,
+    RiskLimitTier,
+    Ticker,
     Timeframe,
 )
 
@@ -105,6 +108,22 @@ class ExchangeAdapter(Protocol):
         """Історія funding rate з `funding_time_ms` у `[start_ms, end_ms)`, за зростанням (ТЗ §4.1).
 
         Пріоритет фіксований: `DATA`.
+        """
+        ...
+
+    async def fetch_ticker(self, *, priority: RequestPriority, symbol: str) -> Ticker:
+        """Поточне котирування символу: bid/ask, last, mark, ставка й час наступного funding (T4.1).
+
+        Порожня книга (немає bid чи ask), нульова ціна або символ, якого біржа не віддала, — `MalformedResponse`, а
+        не «немає котирування»: вхід без ціни неможливий (fail-closed). `ts_ms` — час біржі з відповіді.
+        `priority`: рішення `RiskGate` про вхід — `RECONCILE` (документ блоку Б1, розділ 5).
+        """
+        ...
+
+    async def fetch_risk_limit_tier1(self, *, priority: RequestPriority, symbol: str) -> RiskLimitTier:
+        """Найнижчий тир risk limit символу: межа номіналу, MMR, mm deduction, макс. плече (T4.1, ТЗ §8.3).
+
+        Немає тиру або символу — `MalformedResponse`. `priority` — як у `fetch_ticker`.
         """
         ...
 

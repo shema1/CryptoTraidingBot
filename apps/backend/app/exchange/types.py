@@ -427,6 +427,44 @@ class FundingRate(_Model):
     rate: Decimal
 
 
+class Ticker(_Model):
+    """Котирування символу для рішення про вхід (ТЗ §6.6, §8.4; T4.1).
+
+    `bid` / `ask` — найкращі ціни книги, `last` — остання угода, `mark` — mark-ціна. `funding_rate` — поточна ставка
+    наступного розрахунку (частка, зі знаком: «+» — лонги платять), `next_funding_time_ms` — його час. `ts_ms` — час
+    біржі з тієї самої відповіді (у котирування Bybit власної мітки немає), а не локальний годинник.
+    """
+
+    symbol: Symbol
+    bid: Price
+    ask: Price
+    last: Price
+    mark: Price
+    funding_rate: Decimal
+    next_funding_time_ms: TimestampMs
+    ts_ms: TimestampMs
+
+    @model_validator(mode="after")
+    def _book(self) -> Ticker:
+        if self.ask < self.bid:
+            raise ValueError("ask має бути ≥ bid")
+        return self
+
+
+class RiskLimitTier(_Model):
+    """Перший (найнижчий) тир risk limit символу (ТЗ §8.3; T2.2, T4.1).
+
+    `risk_limit_value` — найбільший номінал позиції, USDT, на якому діють `maintenance_margin_rate` (частка) і
+    `mm_deduction` (USDT; у тиру 1 — 0). Розмір входу розрахований на тир 1: номінал вище межі — відмова входу.
+    """
+
+    symbol: Symbol
+    risk_limit_value: Annotated[Decimal, Field(gt=0)]
+    maintenance_margin_rate: Annotated[Decimal, Field(gt=0, lt=1)]
+    mm_deduction: NonNegativeDecimal
+    max_leverage: Annotated[Decimal, Field(ge=1)]
+
+
 def _aligned_to_timeframe(ts_ms: int, timeframe: Timeframe) -> None:
     if ts_ms % timeframe.duration_ms != 0:
         raise ValueError("ts_ms не вирівняний за таймфреймом")

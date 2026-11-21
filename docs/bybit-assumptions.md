@@ -294,6 +294,21 @@ Exceeded the API Rate Limit», HTTP 403 — серед причин «IP rate li
 `ContractTrade: Position` (окрема галочка; без неї SL через `trading-stop`, ймовірно, не пройде — не перевірялось),
 бракує хоча б одного — попередження `no_trade_permission` (рішення 0032, без блоку ботів).
 
+## 16. Котирування і тир 1 risk limit (T4.1, mainnet і Testnet, 2026-11-21)
+
+Read-only публічні запити без ключів (`BTCUSDT`, `category=linear`); контракт-тести `fetch_ticker` /
+`fetch_risk_limit_tier1` пройшли на Testnet (`-m testnet`) і Demo (`-m demo`, публічні дані Demo — mainnet).
+
+- `/v5/market/tickers`: `bid1Price`, `ask1Price`, `lastPrice`, `markPrice`, `fundingRate` (частка зі знаком),
+  `nextFundingTime` (мс, рядок), `fundingIntervalHour`. Власної мітки часу в рядку немає — час дає `time` конверта.
+  Поля, яких немає для контракту (`basis`, `deliveryTime` тощо), — порожні рядки; порожні `bid1Price`/`ask1Price`
+  адаптер вважає нерозбірною відповіддю (вхід без книги неможливий).
+- `/v5/market/risk-limit`: 35 тирів `BTCUSDT` однією сторінкою (`nextPageCursor` порожній). Тир 1: `id = 1`,
+  `isLowestRisk = 1`, `riskLimitValue` 300 000, `maintenanceMargin` 0.0033, `maxLeverage` 150, `mmDeduction` —
+  **порожній рядок** (нуль); тир 2: 2 000 000, 0.005, `mmDeduction` 510. Mainnet і Testnet збігаються.
+- Наслідок для `RiskGate`: MMR тиру 1 `BTCUSDT` — 0,33%, а не 0,5% з досліджень; розмір рахується за MMR і
+  deduction біржі (T2.2), а номінал входу не вищий за `riskLimitValue` тиру 1.
+
 ## Не перевірено і куди передано
 
 - Поля записів `LIQUIDATION` / `ADL` у журналі та чи входять бонуси й airdrop у `equity` і `change` → **T7.1**

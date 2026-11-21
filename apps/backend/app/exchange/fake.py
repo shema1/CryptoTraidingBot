@@ -97,9 +97,11 @@ from app.exchange.types import (
     PositionSide,
     PositionUpdate,
     PrivateStreamEvent,
+    RiskLimitTier,
     Side,
     StopOrderType,
     StreamConnected,
+    Ticker,
     Timeframe,
     TimeInForce,
     TransactionKind,
@@ -111,6 +113,8 @@ FakeMethod = Literal[
     "fetch_instruments",
     "fetch_candles",
     "fetch_funding_history",
+    "fetch_ticker",
+    "fetch_risk_limit_tier1",
     "place_order",
     "cancel_order",
     "fetch_order_by_client_id",
@@ -131,6 +135,11 @@ TRADING_STATUS = "Trading"
 
 _T = TypeVar("_T")
 _ZERO = Decimal(0)
+# Тир 1 risk limit фейка за замовчуванням (порядок величин — як BTCUSDT на Bybit, T4.1): межа номіналу, MMR.
+DEFAULT_RISK_LIMIT_VALUE = Decimal("2000000")
+DEFAULT_MAINTENANCE_MARGIN_RATE = Decimal("0.005")
+# Інтервал funding фейка для `next_funding_time_ms` котирування.
+_FUNDING_INTERVAL_MS = 8 * 3_600_000
 
 
 class FaultKind(StrEnum):
@@ -355,6 +364,10 @@ class FakeExchangeAdapter:
         self._margin_mode: dict[str, MarginMode] = {}
         self._candles: dict[tuple[str, Timeframe], dict[int, Candle]] = {}
         self._funding: dict[str, dict[int, FundingRate]] = {}
+        # Котирування (T4.1): bid/ask (без запису — обидва = last), поточна ставка funding, тир 1 risk limit.
+        self._book: dict[str, tuple[Decimal, Decimal]] = {}
+        self._funding_now: dict[str, Decimal] = {}
+        self._risk_tiers: dict[str, RiskLimitTier] = {}
 
         self._orders: dict[str, _OrderState] = {}
         self._by_client_id: dict[str, str] = {}
@@ -419,6 +432,24 @@ class FakeExchangeAdapter:
         if mark is not None:
             self._mark[symbol] = _positive_decimal("mark", mark)
         self._check_triggers(symbol)
+
+    def set_quote(self, symbol: str, *, bid: Decimal, ask: Decimal, funding_rate: Decimal | None = None) -> None:
+        """Книга й поточний funding для `fetch_ticker` (виконання ордерів фейка й далі йде за last)."""
+        self._instrument(symbol)
+        low = _positive_decimal("bid", bid)
+        high = _positive_decimal("ask", ask)
+        if high < low:
+            raise ValueError("ask має бути ≥ bid")
+        self._book[symbol] = (low, high)
+        if funding_rate is not None:
+            if not isinstance(funding_rate, Decimal) or not funding_rate.is_finite():
+                raise ValueError("funding_rate має бути скінченний Decimal")
+            self._funding_now[symbol] = funding_rate
+
+    def set_risk_limit(self, tier: RiskLimitTier) -> None:
+        """Тир 1 risk limit символу для `fetch_risk_limit_tier1`."""
+        self._instrument(tier.symbol)
+        self._risk_tiers[tier.symbol] = tier
 
     # ------------------------------------------------------------------ ін'єкція збоїв
     def fail_next(self, method: FakeMethod, fault: Fault, *, times: int = 1) -> None:
@@ -696,6 +727,41 @@ class FakeExchangeAdapter:
             action,
             priority=FIXED_METHOD_PRIORITY["fetch_funding_history"],
         )
+
+    async def fetch_ticker(self, *, priority: RequestPriority, symbol: str) -> Ticker:
+        def action() -> Ticker:
+            self._known_symbol(symbol)
+            last = self._last[symbol]
+            bid, ask = self._book.get(symbol, (last, last))
+            now = self._exchange_now()
+            return Ticker(
+                symbol=symbol,
+                bid=bid,
+                ask=ask,
+                last=last,
+                mark=self._mark[symbol],
+                funding_rate=self._funding_now.get(symbol, _ZERO),
+                next_funding_time_ms=(now // _FUNDING_INTERVAL_MS + 1) * _FUNDING_INTERVAL_MS,
+                ts_ms=now,
+            )
+
+        return self._run("fetch_ticker", {"symbol": symbol}, action, priority=priority)
+
+    async def fetch_risk_limit_tier1(self, *, priority: RequestPriority, symbol: str) -> RiskLimitTier:
+        def action() -> RiskLimitTier:
+            instrument = self._known_symbol(symbol)
+            tier = self._risk_tiers.get(symbol)
+            if tier is not None:
+                return tier
+            return RiskLimitTier(
+                symbol=symbol,
+                risk_limit_value=DEFAULT_RISK_LIMIT_VALUE,
+                maintenance_margin_rate=DEFAULT_MAINTENANCE_MARGIN_RATE,
+                mm_deduction=_ZERO,
+                max_leverage=instrument.max_leverage,
+            )
+
+        return self._run("fetch_risk_limit_tier1", {"symbol": symbol}, action, priority=priority)
 
     async def place_order(self, request: PlaceOrderRequest, *, priority: RequestPriority) -> OrderAck:
         return self._run("place_order", {"request": request}, lambda: self._accept_order(request), priority=priority)

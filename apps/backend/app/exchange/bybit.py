@@ -135,7 +135,9 @@ from app.exchange.types import (
     PositionSide,
     PremiumIndex,
     PrivateStreamEvent,
+    RiskLimitTier,
     Side,
+    Ticker,
     Timeframe,
     TimeInForce,
     TransactionKind,
@@ -211,6 +213,8 @@ PATH_MARK_KLINE: Final = "v5/market/mark-price-kline"
 PATH_INDEX_KLINE: Final = "v5/market/index-price-kline"
 PATH_PREMIUM_KLINE: Final = "v5/market/premium-index-price-kline"
 PATH_ACCOUNT_RATIO: Final = "v5/market/account-ratio"
+PATH_TICKERS: Final = "v5/market/tickers"
+PATH_RISK_LIMIT: Final = "v5/market/risk-limit"
 
 # Приклад у доках — `Perpetual`; Testnet 2026-10-29 віддає `LinearPerpetual`. Обидва — безстроковий linear.
 _PERPETUAL_TYPES: Final = frozenset({"LinearPerpetual", "Perpetual"})
@@ -247,6 +251,8 @@ _IMPLICIT: Final[Mapping[str, str]] = {
     PATH_INDEX_KLINE: "publicGetV5MarketIndexPriceKline",
     PATH_PREMIUM_KLINE: "publicGetV5MarketPremiumIndexPriceKline",
     PATH_ACCOUNT_RATIO: "publicGetV5MarketAccountRatio",
+    PATH_TICKERS: "publicGetV5MarketTickers",
+    PATH_RISK_LIMIT: "publicGetV5MarketRiskLimit",
 }
 
 _CANONICAL = re.compile(SYMBOL_RE)
@@ -575,6 +581,75 @@ class BybitAdapter:
                 return []
         self._ensure_open()
         return await self._funding_between(symbol=symbol, exchange_id=exchange_id, start=start_ms, end=resolved_end)
+
+    async def fetch_ticker(self, *, priority: RequestPriority, symbol: str) -> Ticker:
+        """Котирування (`/v5/market/tickers`, linear): `bid1Price`, `ask1Price`, `lastPrice`, `markPrice`,
+        `fundingRate`, `nextFundingTime`. Власної мітки часу в рядку немає — `ts_ms` = `time` відповіді.
+
+        Порожня ціна (Bybit віддає `""`, коли книга порожня) або рядок іншого символу — `MalformedResponse`.
+        Поля перевірено на mainnet і Testnet 2026-11-21 (T4.1, `docs/bybit-assumptions.md`, розділ 16).
+        """
+        exchange_id = _canonical_symbol(symbol)
+        self._ensure_open()
+        response = await self._read(
+            method="fetch_ticker",
+            path=PATH_TICKERS,
+            query={"category": LINEAR_CATEGORY, "symbol": exchange_id},
+            priority=priority,
+        )
+        body = _success(response)
+        result = _result(body)
+        _require_linear(result)
+        row = _single_symbol_row(_object_rows(result, what="tickers"), exchange_id, what="tickers")
+        return _build(
+            lambda: Ticker(
+                symbol=symbol,
+                bid=_decimal(row.get("bid1Price"), what="bid1Price"),
+                ask=_decimal(row.get("ask1Price"), what="ask1Price"),
+                last=_decimal(row.get("lastPrice"), what="lastPrice"),
+                mark=_decimal(row.get("markPrice"), what="markPrice"),
+                funding_rate=_decimal(row.get("fundingRate"), what="fundingRate"),
+                next_funding_time_ms=_ms(row.get("nextFundingTime"), what="nextFundingTime"),
+                ts_ms=_envelope_time(body),
+            )
+        )
+
+    async def fetch_risk_limit_tier1(self, *, priority: RequestPriority, symbol: str) -> RiskLimitTier:
+        """Тир risk limit з `isLowestRisk = 1` (`/v5/market/risk-limit`, linear, за символом).
+
+        Тир має бути рівно один і з найменшим `riskLimitValue` серед тирів сторінки; інакше — `MalformedResponse`.
+        `maintenanceMargin` — частка (`0.0033` = 0,33%); порожній `mmDeduction` тиру 1 (так Bybit віддає нуль,
+        mainnet і Testnet 2026-11-21) — 0.
+        """
+        exchange_id = _canonical_symbol(symbol)
+        self._ensure_open()
+        response = await self._read(
+            method="fetch_risk_limit_tier1",
+            path=PATH_RISK_LIMIT,
+            query={"category": LINEAR_CATEGORY, "symbol": exchange_id},
+            priority=priority,
+        )
+        result = _result(_success(response))
+        _require_linear(result)
+        rows = [row for row in _object_rows(result, what="risk-limit") if row.get("symbol") == exchange_id]
+        lowest = [row for row in rows if row.get("isLowestRisk") == 1]
+        if len(lowest) != 1:
+            raise MalformedResponse("bybit: немає рівно одного тиру isLowestRisk")
+        tier = lowest[0]
+        value = _decimal(tier.get("riskLimitValue"), what="riskLimitValue")
+        if any(_decimal(row.get("riskLimitValue"), what="riskLimitValue") < value for row in rows):
+            raise MalformedResponse("bybit: тир isLowestRisk не найменший")
+        raw_deduction = tier.get("mmDeduction")
+        deduction = Decimal(0) if raw_deduction == "" else _decimal(raw_deduction, what="mmDeduction")
+        return _build(
+            lambda: RiskLimitTier(
+                symbol=symbol,
+                risk_limit_value=value,
+                maintenance_margin_rate=_decimal(tier.get("maintenanceMargin"), what="maintenanceMargin"),
+                mm_deduction=deduction,
+                max_leverage=_decimal(tier.get("maxLeverage"), what="maxLeverage"),
+            )
+        )
 
     async def fetch_open_interest(
         self,
@@ -1640,8 +1715,15 @@ class BybitAdapter:
         if self._closed:
             raise ExchangeUnavailable("адаптер Bybit закрито")
 
-    async def _read(self, *, method: str, path: str, query: Mapping[str, str]) -> BybitRawResponse:
-        priority = _FIXED_PRIORITY[method]
+    async def _read(
+        self, *, method: str, path: str, query: Mapping[str, str], priority: RequestPriority | None = None
+    ) -> BybitRawResponse:
+        """Публічне читання. `priority` — лише для методів, чий клас задає викликач (`fetch_ticker`,
+        `fetch_risk_limit_tier1`); інакше — `FIXED_METHOD_PRIORITY`."""
+        if priority is None:
+            priority = _FIXED_PRIORITY[method]
+        elif method in _FIXED_PRIORITY or type(priority) is not RequestPriority:
+            raise ValueError(f"{method}: пріоритет задано неправильно")
         failures = 0
         while True:
             try:
@@ -2434,6 +2516,13 @@ def _object_rows(result: dict[str, object], *, what: str) -> list[dict[str, obje
             raise MalformedResponse(f"bybit: елемент {what} не є об'єктом")
         parsed.append(row)
     return parsed
+
+
+def _single_symbol_row(rows: list[dict[str, object]], exchange_id: str, *, what: str) -> dict[str, object]:
+    matching = [row for row in rows if row.get("symbol") == exchange_id]
+    if len(matching) != 1:
+        raise MalformedResponse(f"bybit: {what} не містить рівно одного рядка {exchange_id}")
+    return matching[0]
 
 
 def _text(row: dict[str, object], key: str) -> str:
