@@ -36,7 +36,7 @@
 
 | Що | Де | Опис |
 | --- | --- | --- |
-| `ExchangeAdapter` | `adapter.py` | `Protocol` з 15 методами ТЗ §3; docstring кожного методу — контракт (див. нижче) |
+| `ExchangeAdapter` | `adapter.py` | `Protocol` з 18 методами ТЗ §3; docstring кожного методу — контракт (див. нижче) |
 | `Candle`, `Instrument`, `Order`, `Fill`, `Position`, `Balance`, `FundingRate` | `types.py` | факти біржі: `Decimal`, час — `int` мс UTC, символ — канонічний CCXT (`BTC/USDT:USDT`) |
 | `PlaceOrderRequest`, `PositionProtection`, `OrderAck` | `types.py` | запити й підтвердження |
 | `StreamConnected`, `OrderUpdate`, `FillUpdate`, `PositionUpdate`, `BalanceUpdate` (`PrivateStreamEvent`) | `types.py` | події приватного потоку |
