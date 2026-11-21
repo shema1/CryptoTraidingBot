@@ -282,7 +282,7 @@ def calc_position_size(
         )
         return _liq_distance(side, fill, liq) >= required
 
-    legal = _minimum_legal_qty(instrument, lot_price)
+    legal = minimum_legal_qty(instrument, lot_price)
     at_cap = round_entry_qty(max_qty(cap), instrument, price=lot_price)
     if at_cap.qty == 0:
         if at_cap.reason is None:
@@ -576,7 +576,11 @@ def _liq_distance(side: PositionSide, entry: Decimal, liq: Decimal) -> Decimal:
     return liq - entry
 
 
-def _minimum_legal_qty(instrument: Instrument, price: Decimal) -> Decimal | None:
+def minimum_legal_qty(instrument: Instrument, price: Decimal) -> Decimal | None:
+    """Найменша кількість, яку біржа прийме за ціною `price` (`minOrderQty`, мінімальний номінал, крок).
+
+    `None` — такої немає (вище `max_qty`). Розмір `rule_only` у Live (ТЗ §5А.11 п. 4, `RiskGate`, T4.1).
+    """
     step = instrument.qty_step
     qty = ceil_to_step(instrument.min_qty, step)
     if instrument.min_notional > 0:

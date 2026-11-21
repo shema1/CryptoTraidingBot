@@ -85,6 +85,7 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `build_metadata`, `write_artifact`, `load_model`, `load_registered_model`, `allocate_version`, `hash_inputs`, `decision_payload` | `artifacts.py` | каталог `models/<version>/` і `model_metadata.json`; модель для торгівлі — лише звірена з БД |
 | `register_model`, `promote_to_candidate`, `approve_model`, `retire_model` | `artifacts.py` | `TRAINED → CANDIDATE → APPROVED → RETIRED` |
 | `require_model_for_start` | `artifacts.py` | Live — лише `APPROVED`; Demo і Testnet — ще й `CANDIDATE` |
+| `target_params_of`, `cost_model_of` | `artifacts.py` | таргет (множники SL/TP, горизонт) і модель витрат з метаданих артефакту: з ними `RiskGate` рахує SL/TP і розмір live-входу (T4.1) |
 | `assess_holdout`, `record_holdout_admission`, `rows_for_opened_holdout` | `artifacts.py` | пороги §5.3 п. 2–4 на звітах запечатаного вікна (`assess_holdout` — чиста функція); допуск сам рахує звіти з даних і відтвореної моделі допуску, один допуск (T2.18, рішення 0030); рядки hold-out лише за відкриттям експерименту |
 | `retrain_registered_recipe` | `artifacts.py` | відтворення моделі допуску і той самий рецепт на всіх даних, без підбору |
 | `fit_frozen_meta`, `HoldoutGrant` | `meta_model.py` | один бустинг за фіксованими параметрами; hold-out лише з грантом того самого вікна |

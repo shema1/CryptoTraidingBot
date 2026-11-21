@@ -1,0 +1,288 @@
+"""Світ для тестів `RiskGate` (T4.1): тестова БД, `FakeExchangeAdapter` і підмінені межі (lock, потік, годинник, PPM).
+
+Усе, крім меж процесу, — справжнє: рядки БД, адаптер-фейк, `assess_entry`. Стан за замовчуванням дозволяє вхід
+(лонг BTC за котируванням 60 000, ATR 600, капітал 10 000), тож кожен тест ламає рівно одну умову.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any
+
+import pytest_asyncio
+from sqlalchemy import insert, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
+
+from app.api.models import AUDIT_ACTION_MODEL_APPROVE
+from app.exchange.fake import FakeExchangeAdapter
+from app.exchange.models import Instrument as InstrumentRow
+from app.exchange.types import Instrument
+from app.ml.artifacts import current_library_versions
+from app.ml.features import PREPROCESSING_VERSION, feature_schema_hash
+from app.ml.models import ModelArtifact
+from app.risk.config import save_risk_limits
+from app.risk.costs import CostModel
+from app.risk.gate import EntryRequest, RiskGate
+from app.risk.limits import RiskLimits
+from app.risk.models import EquitySnapshot, SystemState
+from app.trading.models import Signal
+from tests.db.dbutil import make_engine
+from tests.db.factories import make_account, make_audit, make_bot, model_values, signal_values
+from tests.exchange.factories import FAKE_NOW_MS, INSTRUMENT, OTHER_INSTRUMENT, SYMBOL, make_fake
+
+D = Decimal
+HOUR = 3_600_000
+HOST = "aa"
+COLUMNS = ["ret_1", "ret_4"]
+ATR = D("600")
+PRICE = D("60000")
+INSTRUMENTS: dict[str, Instrument] = {INSTRUMENT.symbol: INSTRUMENT, OTHER_INSTRUMENT.symbol: OTHER_INSTRUMENT}
+
+
+def model_metadata(*, status: str = "CANDIDATE", label_type: str = "meta", **overrides: Any) -> dict[str, Any]:
+    metadata: dict[str, Any] = {
+        "status": status,
+        "label_type": label_type,
+        "feature_schema_hash": feature_schema_hash(COLUMNS),
+        "preprocessing_version": PREPROCESSING_VERSION,
+        "recipe": {"feature_columns": list(COLUMNS)},
+        "reproducibility": {"library_versions": current_library_versions()},
+        "target_params": {"tp_atr_mult": "2", "sl_atr_mult": "1", "horizon_bars": 24},
+        "cost_model": {key: None if value is None else str(value) for key, value in CostModel().model_dump().items()},
+    }
+    metadata.update(overrides)
+    return metadata
+
+
+def risk_limits(**overrides: Any) -> RiskLimits:
+    values: dict[str, Any] = {"min_equity_usd": D("100"), "max_notional_per_symbol_usd": D("1000000")}
+    values.update(overrides)
+    return RiskLimits(**values)
+
+
+def instrument_upsert(mode: str, *, status: str, updated_at_ms: int, symbol: str = SYMBOL) -> Any:
+    """Рядок кешу інструмента (спільний для тестів одного воркера: upsert, а не вставка)."""
+    rules = INSTRUMENTS[symbol]
+    values = {
+        "exchange": "bybit",
+        "mode": mode,
+        "symbol": symbol,
+        "tick_size": rules.tick_size,
+        "qty_step": rules.qty_step,
+        "min_qty": rules.min_qty,
+        "min_notional": rules.min_notional,
+        "max_qty": rules.max_qty,
+        "max_leverage": rules.max_leverage,
+        "launch_time_ms": rules.launch_time_ms,
+        "status": status,
+        "updated_at_ms": updated_at_ms,
+    }
+    return (
+        pg_insert(InstrumentRow)
+        .values(values)
+        .on_conflict_do_update(
+            index_elements=["exchange", "mode", "symbol"], set_={"status": status, "updated_at_ms": updated_at_ms}
+        )
+    )
+
+
+async def insert_model(
+    conn: AsyncConnection, *, symbol: str = SYMBOL, status: str = "CANDIDATE", label_type: str = "meta"
+) -> str:
+    version = f"m-{uuid.uuid4().hex[:8]}"
+    overrides: dict[str, Any] = {
+        "status": status,
+        "label_type": label_type,
+        "trade_symbol": symbol,
+        "feature_schema_hash": feature_schema_hash(COLUMNS),
+        "metadata_json": model_metadata(status=status, label_type=label_type),
+        "live_corridor": {},
+    }
+    if label_type == "rule_only":
+        overrides["artifact_path"] = None
+    if status == "APPROVED":
+        overrides["confirmed_audit_id"] = await make_audit(conn, AUDIT_ACTION_MODEL_APPROVE, target=version)
+    await conn.execute(insert(ModelArtifact).values(model_values(version, **overrides)))
+    return version
+
+
+class StubStream:
+    def __init__(self, account_id: uuid.UUID) -> None:
+        self._account_id = account_id
+        self.confirmed = True
+
+    @property
+    def account_id(self) -> uuid.UUID:
+        return self._account_id
+
+    @property
+    def entries_confirmed(self) -> bool:
+        return self.confirmed
+
+
+@dataclass
+class ClockView:
+    entries_allowed: bool
+
+
+class StubClock:
+    def __init__(self) -> None:
+        self.allowed = True
+        self.scopes: list[str | None] = []
+
+    def state(self, scope: str | None = None) -> ClockView:
+        self.scopes.append(scope)
+        return ClockView(entries_allowed=self.allowed)
+
+
+class StubLock:
+    def __init__(self) -> None:
+        self.held = True
+
+    def ensure_held(self) -> None:
+        if not self.held:
+            raise RuntimeError("lock lost")
+
+
+class StubProtection:
+    def __init__(self) -> None:
+        self.degraded_accounts: set[uuid.UUID] = set()
+
+    def degraded(self, account_id: uuid.UUID) -> bool:
+        return account_id in self.degraded_accounts
+
+
+@dataclass
+class World:
+    engine: AsyncEngine
+    sessions: async_sessionmaker[AsyncSession]
+    fake: FakeExchangeAdapter
+    account: uuid.UUID
+    bot: uuid.UUID
+    model: str
+    stream: StubStream
+    clock: StubClock
+    lock: StubLock
+    protection: StubProtection
+    mode: str = "demo"
+    host_id: str | None = HOST
+    models: dict[uuid.UUID, str] = field(default_factory=dict)
+
+    def gate(self, **overrides: Any) -> RiskGate:
+        values: dict[str, Any] = {
+            "sessions": self.sessions,
+            "adapter": self.fake,
+            "account_id": self.account,
+            "stream": self.stream,
+            "clock": self.clock,
+            "instance_lock": self.lock,
+            "protection": self.protection,
+            "host_id": self.host_id,
+            "max_reconcile_age_s": 60,
+            "equity_snapshot_max_age_s": 180,
+        }
+        values.update(overrides)
+        return RiskGate(**values)
+
+    async def add_bot(self, symbol: str) -> uuid.UUID:
+        """Ще один бот акаунта на іншому символі зі своєю моделлю."""
+        async with self.engine.begin() as conn:
+            model = await insert_model(conn, symbol=symbol)
+            bot = await make_bot(conn, self.account, self.mode, symbol=symbol, model_version=model)
+            await conn.execute(instrument_upsert(self.mode, status="Trading", updated_at_ms=FAKE_NOW_MS, symbol=symbol))
+        self.models[bot] = model
+        return bot
+
+    async def signal(self, *, bot: uuid.UUID | None = None, entry_ms: int = FAKE_NOW_MS, **overrides: Any) -> uuid.UUID:
+        bot_id = bot or self.bot
+        fields: dict[str, Any] = {"computed_at_ms": entry_ms, "feature_schema_hash": feature_schema_hash(COLUMNS)}
+        fields.update(overrides)
+        values = signal_values(bot_id, self.models.get(bot_id, self.model), entry_ms, **fields)
+        async with self.engine.begin() as conn:
+            signal_id: uuid.UUID = (await conn.execute(insert(Signal).values(values).returning(Signal.id))).scalar_one()
+        return signal_id
+
+    def request(self, signal_id: uuid.UUID, *, bot: uuid.UUID | None = None, **overrides: Any) -> EntryRequest:
+        values: dict[str, Any] = {
+            "bot_id": bot or self.bot,
+            "signal_id": signal_id,
+            "atr": ATR,
+            "reference_price": PRICE,
+        }
+        values.update(overrides)
+        return EntryRequest(**values)
+
+    async def set_state(self, **values: Any) -> None:
+        async with self.engine.begin() as conn:
+            await conn.execute(update(SystemState).where(SystemState.account_id == self.account).values(**values))
+
+    async def snapshot(self, *, ts: int = FAKE_NOW_MS, **values: Any) -> None:
+        row: dict[str, Any] = {
+            "account_id": self.account,
+            "ts_ms": ts,
+            "equity": D("10000"),
+            "wallet_balance": D("10000"),
+            "unrealized_pnl": D(0),
+            "peak_equity": D("10000"),
+            "day_start_equity": D("10000"),
+        }
+        row.update(values)
+        async with self.engine.begin() as conn:
+            await conn.execute(insert(EquitySnapshot).values(row))
+
+    async def limits(self, limits: RiskLimits, *, audit: int | None = None) -> None:
+        async with self.sessions() as session, session.begin():
+            await save_risk_limits(session, self.account, limits, confirmed_audit_id=audit)
+
+
+async def build_world(
+    engine: AsyncEngine,
+    *,
+    mode: str = "demo",
+    model_status: str = "CANDIDATE",
+    label_type: str = "meta",
+    wallet: str = "10000",
+    config: bool = True,
+    snapshot: bool = True,
+) -> World:
+    fake = make_fake(wallet_balance=wallet)
+    async with engine.begin() as conn:
+        account = await make_account(conn, mode, host_id=HOST)
+        model = await insert_model(conn, status=model_status, label_type=label_type)
+        bot = await make_bot(conn, account, mode, model_version=model)
+        await conn.execute(
+            insert(SystemState).values(account_id=account, risk_status="NORMAL", last_reconcile_at_ms=FAKE_NOW_MS)
+        )
+        await conn.execute(instrument_upsert(mode, status="Trading", updated_at_ms=FAKE_NOW_MS))
+    world = World(
+        engine=engine,
+        sessions=async_sessionmaker(engine, expire_on_commit=False),
+        fake=fake,
+        account=account,
+        bot=bot,
+        model=model,
+        stream=StubStream(account),
+        clock=StubClock(),
+        lock=StubLock(),
+        protection=StubProtection(),
+        mode=mode,
+    )
+    if config:
+        await world.limits(risk_limits())
+    if snapshot:
+        await world.snapshot()
+    return world
+
+
+@pytest_asyncio.fixture
+async def gate_engine(migrated_db: URL) -> AsyncIterator[AsyncEngine]:
+    engine = make_engine(migrated_db)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()

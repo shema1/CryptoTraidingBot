@@ -2128,6 +2128,22 @@ def _target_payload(target: TargetParams) -> dict[str, Any]:
         raise ArtifactError(str(exc)) from exc
 
 
+def target_params_of(metadata: Mapping[str, Any]) -> TargetParams:
+    """Таргет артефакту (`target_params`): множники SL/TP і горизонт для live-входу (`RiskGate`, T4.1)."""
+    payload = metadata.get("target_params")
+    if not isinstance(payload, Mapping):
+        raise ArtifactError("у метаданих немає target_params")
+    return _target(payload)
+
+
+def cost_model_of(metadata: Mapping[str, Any]) -> CostModel:
+    """Модель витрат артефакту (`cost_model`): розмір live-входу рахується з тими самими витратами (T4.1)."""
+    payload = metadata.get("cost_model")
+    if not isinstance(payload, Mapping):
+        raise ArtifactError("у метаданих немає cost_model")
+    return _costs(payload)
+
+
 def _target(payload: Mapping[str, Any]) -> TargetParams:
     return TargetParams(
         tp_atr_mult=Decimal(str(payload["tp_atr_mult"])),

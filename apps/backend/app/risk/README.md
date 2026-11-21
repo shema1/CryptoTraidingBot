@@ -4,9 +4,9 @@
 
 `costs.py`, `sizing.py` (`calc_position_size()`), `limits.py` (чисті функції лімітів) — спільні з бектестом; `RiskGate` з veto-правом на будь-який ордер, що збільшує експозицію; статуси Risk Engine окремо для кожного акаунта.
 
-Чисті функції `costs.py`, `sizing.py` і `limits.py` уже є (T2.2). Облік капіталу акаунта — журнал біржі в `ledger` (`ledger.py`) і знімки `equity_snapshots` з корекцією піку й початку дня на депозити/виведення (`equity.py`) — T3.4. `RiskGate`, запис у `risk_events` і статуси рахунку — T4.1, T4.2.
+Чисті функції `costs.py`, `sizing.py` і `limits.py` уже є (T2.2). Облік капіталу акаунта — журнал біржі в `ledger` (`ledger.py`) і знімки `equity_snapshots` з корекцією піку й початку дня на депозити/виведення (`equity.py`) — T3.4. `RiskGate` (`gate.py`), одноразовий допуск на вхід (`permit.py`), версії `risk_config` (`config.py`) і запис відмов у `risk_events` / `decision_log` — T4.1. Статуси рахунку (`NORMAL` / `RESTRICTED` / `HALTED`) веде монітор лімітів — T4.2.
 
-> Заплановано: T4.1, T4.2.
+> Заплановано: T4.2 (монітор лімітів і статуси рахунку). Викликає `RiskGate` цикл бота — T5.2.
 
 ## Розділи ТЗ
 
@@ -21,11 +21,13 @@
 | Що | Де | Опис |
 | --- | --- | --- |
 | `CostModel`, `PriceExecution`, `FundingEvent`, `funding_payment`, `funding_over_hold`, `entry_is_stale` | `costs.py` | комісії, slippage, funding, вік сигналу |
-| `calc_position_size`, `assess_entry`, `PositionSize`, `EntryDecision`, `sizing_equity`, `isolated_liq_price` | `sizing.py` | розмір входу і оцінка ліквідації |
+| `calc_position_size`, `assess_entry`, `PositionSize`, `EntryDecision`, `sizing_equity`, `isolated_liq_price`, `minimum_legal_qty` | `sizing.py` | розмір входу і оцінка ліквідації; `minimum_legal_qty` — найменший лот, який прийме біржа (`rule_only` у Live, T4.1) |
 | `RiskLimits`, `check_entry_limits`, `check_time_stop`, `next_peak_equity`, `adjust_equity_anchors`, `apply_cashflows` | `limits.py` | ліміти, пік і корекція якорів капіталу |
 | `ledger_rows`, `record_transactions`, `sync_ledger`, `ledger_start_ms`, `account_lock`, `LedgerRow`, `LedgerSyncResult`, `LedgerMismatch`, `LEDGER_OVERLAP_MS`, `CASHFLOW_KINDS` | `ledger.py` | журнал транзакцій біржі (`fetch_transactions`, пріоритет `RECONCILE`) → `ledger` (T3.4). Мапінг: `TRADE` і `FUNDING` → кожен ненульовий компонент — `FEE` (−комісія), `REALIZED_PNL`, `FUNDING` (сума ≠ `change` запису — `LedgerMismatch`, CRITICAL `ledger_change_mismatch`); `TRANSFER` → `DEPOSIT`/`WITHDRAWAL` за знаком `change`; `FEE_REFUND` → `FEE`; нульова сума — без рядка; `event_id` — `transaction_id` адаптера, `cash_balance` — гаманець після запису. Запис — під `account_lock` (той самий advisory-ключ, що в знімка). Дедуплікація — `ON CONFLICT DO NOTHING` за `(account_id, event_id, kind)`; той самий ключ з іншим змістом — `LedgerMismatch` (CRITICAL `ledger_mismatch`). Дозавантаження — від найбільшого `ts_ms` акаунта (порожній — від останнього знімка або «зараз») мінус `LEDGER_OVERLAP_MS` = 1 год (журнал біржі може запізнюватися); мережа — поза транзакцією, запис — однією транзакцією |
 | `next_anchors`, `PreviousSnapshot`, `record_equity_snapshot`, `SnapshotResult`, `SnapshotOutcome`, `EquityRecorder`, `utc_day_start_ms`, `EQUITY_SNAPSHOT_INTERVAL_MS`, `EQUITY_STALL_ESCALATION_MS`, `JOURNAL_RETRY_MS`, `JOURNAL_FAST_RETRIES` | `equity.py` | знімки капіталу (ТЗ §15, T3.4) — див. «Облік капіталу» нижче |
-| `RiskReason` | `reasons.py` | коди відмови; запис у журнал — T4.1 |
+| `RiskReason` | `reasons.py` | коди відмови; запис у журнал — `gate.py` |
+| `RiskGate`, `EntryRequest`, `EntryRejection`, `ProcessLock`, `EntriesSupervisor`, `ClockSource`, `ProtectionState`, `IN_FLIGHT_ENTRY_STATES` | `gate.py` | pre-trade перевірки ТЗ §8.4 одного акаунта (Б1 §5, T4.1) — розділ «RiskGate» нижче. Окремо `app.risk` їх не реекспортує (gate імпортує `ml` і `trading`) |
+| `EntryPermit`, `issue_entry_permit`, `PermitError`, `RISK_PERMIT_TTL_MS` | `permit.py` | одноразовий допуск на один вхід (рішення 0036): видає лише `RiskGate`, `create_order` / `begin_submission` без нього вхід не пишуть |
 | `load_risk_limits`, `save_risk_limits`, `loosened_fields`, `RiskConfigVersion`, `RiskConfigMissing`, `RiskConfigLooseningUnconfirmed`, `LOOSER_WHEN`, `Looser` | `config.py` | версії `risk_config` акаунта (T4.1): чинна — найбільша; немає версії — `RiskConfigMissing` (входів немає, дефолти не підставляються). Нова версія — `save_risk_limits` у сесії викликача: послаблення (хоча б одне поле ризиковіше за попередню версію, для першої — за дефолт `RiskLimits`; напрям поля — `LOOSER_WHEN`, тест вимагає всі поля) без `confirmed_audit_id` — `RiskConfigLooseningUnconfirmed` ще до БД. Вимкнення `max_funding_rate_abs` (`None`) — теж послаблення |
 | `RiskConfig`, `RiskEvent`, `SystemState`, `EmergencyRun`, `EmergencyStep`, `EquitySnapshot`, `LedgerEntry` | `models.py` | таблиці ризику, Emergency Stop і обліку капіталу |
 | `RISK_STATUSES`, `EMERGENCY_TRIGGERS`, `EMERGENCY_RUN_STATUSES`, `LEDGER_KINDS` | `models.py` | набори значень |
@@ -118,6 +120,46 @@ CRITICAL `equity_snapshots_stalled`, не частіше ніж раз на це
 одним `pg_advisory_xact_lock` акаунта (`account_lock`); знімок не пізніший за останній — `STALE` без запису; баланс
 не в USDT — `ValueError`. Рішення `docs/decisions/0029-ledger-and-equity-snapshots.md`.
 
+## RiskGate (`gate.py`, T4.1)
+
+Один gate на акаунт; залежності — явно в конструкторі (без глобального стану): фабрика сесій, адаптер акаунта,
+супервізор потоку (`AccountStream`), `ClockGuard` (область звірки — `str(account_id)`), single-instance lock,
+стан PPM (`ProtectionState.degraded`, реалізує T4.3), `HOST_ID`, `max_reconcile_age_s`, `equity_snapshot_max_age_s`.
+
+`async with gate.admit(EntryRequest(bot_id, signal_id, atr, reference_price)) as outcome:` — `EntryPermit` або
+`EntryRejection`. Поки блок відкритий, gate тримає `asyncio.Lock` входів акаунта; `permit.consume()` (його кличе
+`begin_submission` після коміту write-ahead) звільняє лок до `place_order`; вихід з блоку відкликає невикористаний
+допуск. `atr` і `reference_price` (`open[t]` свічки входу) дає цикл бота з даних режиму бота (T5.2): котирування
+Testnet і mainnet різні.
+
+Під локом: (1) мережа, пріоритет `RECONCILE` — `fetch_balance`, `fetch_positions` (усі символи), `fetch_ticker` і
+`fetch_risk_limit_tier1` символу бота, котирування інших символів з позиціями чи ордерами в дорозі; (2) свіжа сесія
+БД; (3) перевірки в порядку Б1 §5, перша відмова — код, будь-який виняток — `RISK_ERROR`:
+
+| № | Перевірка | Код |
+| --- | --- | --- |
+| 0 | `ensure_held()` (і до мережі) | `RISK_LOCK` |
+| 1 | бот `RUNNING`; є `system_state`; немає `emergency_run_id`; `risk_status` `NORMAL`; `HOST_ID` = `allowed_host_id`; `entries_confirmed` (і до мережі) | `RISK_BOT_NOT_RUNNING`, `RISK_CONFIG`, `RISK_EMERGENCY_STOP`, `RISK_HALTED`, `RISK_RESTRICTED`, `RISK_HOST_MISMATCH`, `RISK_RECONCILE_PENDING` |
+| 2 | сигнал цього бота: `ENTER`, `NEW`/`EXECUTING`, `prediction` = `primary_signal` (бік), вік ≤ `max_signal_age_ms` (майбутнє — до 1 с); модель = модель бота, `require_model_for_start` (статус з БД), символ і ТФ моделі = бота, схема фіч = моделі, `assert_runtime` на колонках рецепта; немає відкритих `data_gaps` символу в `[вхід − FEATURE_LOOKBACK_BARS год, вхід)` | `RISK_SIGNAL_INVALID`, `RISK_SIGNAL_STALE`, `RISK_MODEL_STATUS`, `RISK_DATA_GAP` |
+| 2а | `ClockGuard.state(str(account_id)).entries_allowed`; `entry_block` рядка `instruments` режиму бота | `RISK_CLOCK`, `RISK_INSTRUMENT` |
+| 3 | немає `OPEN`-позиції акаунта з `ENTRY_FILLED_UNPROTECTED`, `degraded`, вхідних ордерів з `filled_qty > 0` без `position_id` | `RISK_UNPROTECTED` |
+| 4 | чинний `risk_config`; останній знімок поточної доби UTC з додатними якорями; `assess_entry` (вхід — ask/bid, SL/TP — від нього за `target_params` моделі, витрати — `cost_model` моделі, MMR і deduction — тир 1, `max_notional_per_symbol_usd` стиснутий до межі тиру 1, funding — лише якщо задано `max_funding_rate_abs`, `entry_is_maker = False`); `rule_only` у Live — `minimum_legal_qty` з перевіркою ліквідації | `RISK_CONFIG`, `RISK_EQUITY_STALE`, коди `assess_entry`, `RISK_RISK_LIMIT_TIER` |
+| 4а | `check_entry_slippage(reference_price, котирування)` | `RISK_MAX_SLIPPAGE` |
+| 5 | жодного ордера акаунта в `SUBMITTING` / `SUBMISSION_UNKNOWN` | `RISK_UNRESOLVED_ORDER` |
+| 6 | `now − last_reconcile_at_ms ≤ max_reconcile_age_s`; `now − ts_ms` знімка ≤ `equity_snapshot_max_age_s` | `RISK_RECONCILE_STALE`, `RISK_EQUITY_STALE` |
+
+Позиції акаунта для п. 4 — за символами, гірше з двох джерел: біржа (номінал `qty × mark`) і БД (`OPEN`-позиції,
+вхідні ордери в дорозі `IN_FLIGHT_ENTRY_STATES` повною `qty`, виконані входи без позиції — `filled_qty`; номінал за
+mark котирування). `open_positions` — кількість символів, `bot_open_positions` — 1, якщо символ бота серед них
+(ручна позиція на символі бота теж), `current_notional` — сума більшого з двох номіналів символу. `trades_today` —
+вхідні ордери акаунта з fill від 00:00 UTC; серія збитків і бари від бару виходу останнього збитку — із закритих
+позицій бота (`next_consecutive_losses`, як у бектесті).
+
+Відмова — коротка окрема транзакція: `risk_events` (`REJECT`, `signal_id` лише якщо сигнал цього бота) і
+`decision_log` (`RISK`, `REJECT`). Статус бота й акаунта gate не змінює (T4.2). Збій запису — CRITICAL
+`risk_gate_rejection_not_recorded`, входу однаково немає. Схвалення — лог `risk_gate_approved`; рядок
+`decision_log` (`RISK`, `APPROVE`) пише `create_order` разом з ордером (T4.1, частина 4).
+
 ## Значення за замовчуванням
 
 Частки — часткою від 1 (`0.005` = 0,5%), плече — множником. З ТЗ §8.2 і `cost_model` §5.4, у бік більшого ризику не зрушені:
@@ -189,5 +231,5 @@ Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бекте�
 | T0.4 | `[x]` | таблиці ризику, Emergency Stop, `equity_snapshots`, `ledger` |
 | T2.2 | `[x]` | модель витрат, `calc_position_size()`, чисті ліміти |
 | T3.4 | `[x]` | `ledger` з журналу біржі, `equity_snapshots` з корекцією піку й початку дня (`EquityRecorder`) |
-| T4.1 | `[~]` | `RiskGate` і pre-trade перевірки; зроблено: версії `risk_config` (`config.py`), коди причин gate |
+| T4.1 | `[~]` | `RiskGate` і pre-trade перевірки: версії `risk_config` (`config.py`), коди причин, `gate.py`, `permit.py`; лишилось — примус допуску в `order_state` / `submission` |
 | T4.2 | `[ ]` | Ліміти рахунку та статуси Risk Engine |
