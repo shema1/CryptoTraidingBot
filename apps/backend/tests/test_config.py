@@ -471,6 +471,55 @@ def test_ws_stale_boundaries_are_accepted(value: int) -> None:
     assert _settings(ws_stale_s=value).ws_stale_s == value
 
 
+# --- RiskGate (ТЗ §8.4 п. 6, T4.1; документ блоку Б1, розділ 9) ---
+
+
+def test_risk_gate_ages_follow_the_block_document() -> None:
+    from app.core.config import (
+        DEFAULT_EQUITY_SNAPSHOT_MAX_AGE_S,
+        DEFAULT_MAX_RECONCILE_AGE_S,
+        EQUITY_SNAPSHOT_MAX_AGE_MAX_S,
+        EQUITY_SNAPSHOT_MAX_AGE_MIN_S,
+        MAX_RECONCILE_AGE_MAX_S,
+        MAX_RECONCILE_AGE_MIN_S,
+    )
+
+    settings = _settings()
+    assert settings.max_reconcile_age_s == DEFAULT_MAX_RECONCILE_AGE_S == 60
+    assert settings.equity_snapshot_max_age_s == DEFAULT_EQUITY_SNAPSHOT_MAX_AGE_S == 180
+    assert (MAX_RECONCILE_AGE_MIN_S, MAX_RECONCILE_AGE_MAX_S) == (40, 600)
+    assert (EQUITY_SNAPSHOT_MAX_AGE_MIN_S, EQUITY_SNAPSHOT_MAX_AGE_MAX_S) == (120, 900)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_reconcile_age_s", 39),
+        ("max_reconcile_age_s", 601),
+        ("max_reconcile_age_s", 0),
+        ("equity_snapshot_max_age_s", 119),
+        ("equity_snapshot_max_age_s", 901),
+        ("equity_snapshot_max_age_s", -1),
+    ],
+)
+def test_risk_gate_age_bounds(field: str, value: int) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("max_reconcile_age_s", 40),
+        ("max_reconcile_age_s", 600),
+        ("equity_snapshot_max_age_s", 120),
+        ("equity_snapshot_max_age_s", 900),
+    ],
+)
+def test_risk_gate_age_boundaries_are_accepted(field: str, value: int) -> None:
+    assert getattr(_settings(**{field: value}), field) == value
+
+
 # --- T3.6: HOST_ID і ключі всіх режимів ---
 
 

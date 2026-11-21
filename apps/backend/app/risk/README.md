@@ -26,6 +26,7 @@
 | `ledger_rows`, `record_transactions`, `sync_ledger`, `ledger_start_ms`, `account_lock`, `LedgerRow`, `LedgerSyncResult`, `LedgerMismatch`, `LEDGER_OVERLAP_MS`, `CASHFLOW_KINDS` | `ledger.py` | журнал транзакцій біржі (`fetch_transactions`, пріоритет `RECONCILE`) → `ledger` (T3.4). Мапінг: `TRADE` і `FUNDING` → кожен ненульовий компонент — `FEE` (−комісія), `REALIZED_PNL`, `FUNDING` (сума ≠ `change` запису — `LedgerMismatch`, CRITICAL `ledger_change_mismatch`); `TRANSFER` → `DEPOSIT`/`WITHDRAWAL` за знаком `change`; `FEE_REFUND` → `FEE`; нульова сума — без рядка; `event_id` — `transaction_id` адаптера, `cash_balance` — гаманець після запису. Запис — під `account_lock` (той самий advisory-ключ, що в знімка). Дедуплікація — `ON CONFLICT DO NOTHING` за `(account_id, event_id, kind)`; той самий ключ з іншим змістом — `LedgerMismatch` (CRITICAL `ledger_mismatch`). Дозавантаження — від найбільшого `ts_ms` акаунта (порожній — від останнього знімка або «зараз») мінус `LEDGER_OVERLAP_MS` = 1 год (журнал біржі може запізнюватися); мережа — поза транзакцією, запис — однією транзакцією |
 | `next_anchors`, `PreviousSnapshot`, `record_equity_snapshot`, `SnapshotResult`, `SnapshotOutcome`, `EquityRecorder`, `utc_day_start_ms`, `EQUITY_SNAPSHOT_INTERVAL_MS`, `EQUITY_STALL_ESCALATION_MS`, `JOURNAL_RETRY_MS`, `JOURNAL_FAST_RETRIES` | `equity.py` | знімки капіталу (ТЗ §15, T3.4) — див. «Облік капіталу» нижче |
 | `RiskReason` | `reasons.py` | коди відмови; запис у журнал — T4.1 |
+| `load_risk_limits`, `save_risk_limits`, `loosened_fields`, `RiskConfigVersion`, `RiskConfigMissing`, `RiskConfigLooseningUnconfirmed`, `LOOSER_WHEN`, `Looser` | `config.py` | версії `risk_config` акаунта (T4.1): чинна — найбільша; немає версії — `RiskConfigMissing` (входів немає, дефолти не підставляються). Нова версія — `save_risk_limits` у сесії викликача: послаблення (хоча б одне поле ризиковіше за попередню версію, для першої — за дефолт `RiskLimits`; напрям поля — `LOOSER_WHEN`, тест вимагає всі поля) без `confirmed_audit_id` — `RiskConfigLooseningUnconfirmed` ще до БД. Вимкнення `max_funding_rate_abs` (`None`) — теж послаблення |
 | `RiskConfig`, `RiskEvent`, `SystemState`, `EmergencyRun`, `EmergencyStep`, `EquitySnapshot`, `LedgerEntry` | `models.py` | таблиці ризику, Emergency Stop і обліку капіталу |
 | `RISK_STATUSES`, `EMERGENCY_TRIGGERS`, `EMERGENCY_RUN_STATUSES`, `LEDGER_KINDS` | `models.py` | набори значень |
 
@@ -142,6 +143,13 @@ CRITICAL `equity_snapshots_stalled`, не частіше ніж раз на це
 
 `RISK_MIN_EQUITY`, `RISK_MAX_DRAWDOWN`, `RISK_DAILY_LOSS`, `RISK_MAX_POSITIONS`, `RISK_MAX_TRADES_PER_DAY`, `RISK_COOLDOWN`, `RISK_FUNDING`, `RISK_MAX_SLIPPAGE`, `RISK_EXPOSURE`, `RISK_LIQ_DISTANCE`, `RISK_QTY_ZERO`, `RISK_BELOW_MIN_QTY`, `RISK_BELOW_MIN_NOTIONAL`, `RISK_PRICE_INVALID`, `RISK_STOP_INVALID`, `RISK_TARGET_INVALID`, `TIME_STOP`. Усі проходять CHECK `risk_events.reason_code`. `TIME_STOP` — не відмова входу, а сигнал закрити позицію.
 
+Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бектест їх не повертає: `RISK_LOCK` (lock процесу),
+`RISK_BOT_NOT_RUNNING`, `RISK_EMERGENCY_STOP`, `RISK_HALTED`, `RISK_RESTRICTED`, `RISK_HOST_MISMATCH`,
+`RISK_RECONCILE_PENDING` (покоління звірки не підтверджене цим процесом), `RISK_SIGNAL_STALE`, `RISK_SIGNAL_INVALID`,
+`RISK_MODEL_STATUS`, `RISK_DATA_GAP`, `RISK_CLOCK`, `RISK_INSTRUMENT`, `RISK_UNPROTECTED`, `RISK_RISK_LIMIT_TIER`
+(номінал вище межі тиру 1), `RISK_UNRESOLVED_ORDER`, `RISK_RECONCILE_STALE`, `RISK_EQUITY_STALE`, `RISK_CONFIG`
+(немає чи зіпсований `risk_config`), `RISK_ERROR` (будь-який непередбачений виняток).
+
 ## Таблиці БД
 
 Усе — окремо для кожного акаунта (`account_id` обов'язковий, ТЗ §8.1).
@@ -181,5 +189,5 @@ CRITICAL `equity_snapshots_stalled`, не частіше ніж раз на це
 | T0.4 | `[x]` | таблиці ризику, Emergency Stop, `equity_snapshots`, `ledger` |
 | T2.2 | `[x]` | модель витрат, `calc_position_size()`, чисті ліміти |
 | T3.4 | `[x]` | `ledger` з журналу біржі, `equity_snapshots` з корекцією піку й початку дня (`EquityRecorder`) |
-| T4.1 | `[ ]` | `RiskGate` і pre-trade перевірки |
+| T4.1 | `[~]` | `RiskGate` і pre-trade перевірки; зроблено: версії `risk_config` (`config.py`), коди причин gate |
 | T4.2 | `[ ]` | Ліміти рахунку та статуси Risk Engine |

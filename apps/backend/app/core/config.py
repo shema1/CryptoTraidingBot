@@ -90,6 +90,18 @@ UNKNOWN_ESCALATION_MAX_S: Final = 600
 DEFAULT_WS_STALE_S: Final = 30
 WS_STALE_MIN_S: Final = 10
 WS_STALE_MAX_S: Final = 120
+# RiskGate, ТЗ §8.4 п. 6 (документ блоку Б1, розділ 9; значення затвердив власник 2026-11-18). Остання успішна звірка
+# акаунта старша — нових входів немає. Нижня межа — 2 × найбільший `reconcile_interval_s` ТЗ §11.2 (20 с за
+# замовчуванням): один пропущений цикл звірки не блокує входи; перехресну перевірку з самим `reconcile_interval_s`
+# додає T4.5. Верхня — щоб вхід не йшов на звірці, старшій за 10 хвилин.
+DEFAULT_MAX_RECONCILE_AGE_S: Final = 60
+MAX_RECONCILE_AGE_MIN_S: Final = 40
+MAX_RECONCILE_AGE_MAX_S: Final = 600
+# Найстаріший узгоджений знімок капіталу, з якого RiskGate бере пік і початок дня (T3.4: знімок щохвилини). 180 с —
+# три інтервали; нижня межа — два, верхня — 15 хвилин (довше — «останній відомий пік» уже не про цей рахунок).
+DEFAULT_EQUITY_SNAPSHOT_MAX_AGE_S: Final = 180
+EQUITY_SNAPSHOT_MAX_AGE_MIN_S: Final = 120
+EQUITY_SNAPSHOT_MAX_AGE_MAX_S: Final = 900
 _SYMBOL: Final = re.compile(SYMBOL_RE)
 # HOST_ID комп'ютера (ТЗ §6.4): той самий формат, що CHECK `allowed_host_id_format` у `exchange_accounts`.
 HOST_ID_RE: Final = re.compile(r"[a-z0-9]{2}")
@@ -183,6 +195,16 @@ class Settings(BaseSettings):
     # Скільки секунд без жодного кадру приватного потоку означає розрив (10 … 120):
     # `BybitAdapter(ws_stale_ms=ws_stale_s * 1000)`.
     ws_stale_s: Annotated[int, Field(ge=WS_STALE_MIN_S, le=WS_STALE_MAX_S)] = DEFAULT_WS_STALE_S
+
+    # --- RiskGate (ТЗ §8.4 п. 6, T4.1) ---
+    # Скільки секунд після останньої успішної звірки акаунта ще дозволені нові входи (40 … 600).
+    max_reconcile_age_s: Annotated[int, Field(ge=MAX_RECONCILE_AGE_MIN_S, le=MAX_RECONCILE_AGE_MAX_S)] = (
+        DEFAULT_MAX_RECONCILE_AGE_S
+    )
+    # Найстаріший знімок капіталу (пік, початок дня), з яким ще дозволені нові входи, секунди (120 … 900).
+    equity_snapshot_max_age_s: Annotated[
+        int, Field(ge=EQUITY_SNAPSHOT_MAX_AGE_MIN_S, le=EQUITY_SNAPSHOT_MAX_AGE_MAX_S)
+    ] = DEFAULT_EQUITY_SNAPSHOT_MAX_AGE_S
 
     # --- Комп'ютер (ТЗ §6.4, T3.6) ---
     # HOST_ID: 2 символи [a-z0-9], унікальний для кожного комп'ютера; входить у кожен clientOrderId. Без нього

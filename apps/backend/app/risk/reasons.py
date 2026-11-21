@@ -1,7 +1,7 @@
 """Коди причин відмови входу і примусового виходу (ТЗ §5.2.3, §8.1).
 
 Рядок коду збігається зі значенням enum і проходить CHECK `risk_events.reason_code`
-(`^[A-Z][A-Z0-9_]*$`). Запис у `risk_events` і `decision_log` робить RiskGate (T4.1);
+(`^[A-Z][A-Z0-9_]*$`). Запис у `risk_events` і `decision_log` робить RiskGate (`app/risk/gate.py`, T4.1);
 тут лише стабільні коди.
 """
 
@@ -29,5 +29,27 @@ class RiskReason(StrEnum):
     RISK_PRICE_INVALID = "RISK_PRICE_INVALID"
     RISK_STOP_INVALID = "RISK_STOP_INVALID"
     RISK_TARGET_INVALID = "RISK_TARGET_INVALID"
+    # Pre-trade перевірки RiskGate (ТЗ §8.4, документ блоку Б1 розділ 5; T4.1). Бектест їх не повертає.
+    RISK_LOCK = "RISK_LOCK"
+    RISK_BOT_NOT_RUNNING = "RISK_BOT_NOT_RUNNING"
+    RISK_EMERGENCY_STOP = "RISK_EMERGENCY_STOP"
+    RISK_HALTED = "RISK_HALTED"
+    RISK_RESTRICTED = "RISK_RESTRICTED"
+    RISK_HOST_MISMATCH = "RISK_HOST_MISMATCH"
+    RISK_RECONCILE_PENDING = "RISK_RECONCILE_PENDING"
+    RISK_SIGNAL_STALE = "RISK_SIGNAL_STALE"
+    RISK_SIGNAL_INVALID = "RISK_SIGNAL_INVALID"
+    RISK_MODEL_STATUS = "RISK_MODEL_STATUS"
+    RISK_DATA_GAP = "RISK_DATA_GAP"
+    RISK_CLOCK = "RISK_CLOCK"
+    RISK_INSTRUMENT = "RISK_INSTRUMENT"
+    RISK_UNPROTECTED = "RISK_UNPROTECTED"
+    RISK_RISK_LIMIT_TIER = "RISK_RISK_LIMIT_TIER"
+    RISK_UNRESOLVED_ORDER = "RISK_UNRESOLVED_ORDER"
+    RISK_RECONCILE_STALE = "RISK_RECONCILE_STALE"
+    RISK_EQUITY_STALE = "RISK_EQUITY_STALE"
+    RISK_CONFIG = "RISK_CONFIG"
+    # Будь-який непередбачений виняток під час рішення: входу немає (fail-closed).
+    RISK_ERROR = "RISK_ERROR"
     # Не відмова входу: позицію треба закрити (ТЗ §6.6).
     TIME_STOP = "TIME_STOP"
