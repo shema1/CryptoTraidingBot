@@ -519,6 +519,11 @@ class FakeExchangeAdapter:
         self._subscribers.clear()
 
     @property
+    def wallet_balance(self) -> Decimal:
+        """Поточний гаманець (для фікстур тестів: знімок капіталу, узгоджений з біржею)."""
+        return self._wallet
+
+    @property
     def stream_subscribers(self) -> int:
         return len(self._subscribers)
 

@@ -49,6 +49,7 @@ from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
 from app.exchange.types import ExchangeOrderStatus, PositionSide, new_client_order_id
 from app.exchange.types import Order as ExchangeOrder
+from app.risk.models import SystemState
 from app.risk.permit import EntryPermit, PermitError
 from app.trading.models import (
     EVENT_SOURCES,
@@ -166,8 +167,9 @@ class InvariantViolation(Exception):
 class SubmissionBlocked(Exception):
     """Новий вхід не відправляється (рішення 0028, 0036): немає дійсного допуску RiskGate цього ордера
     (`reason="no_risk_permit"` / `"risk_permit_invalid"`), бот не `RUNNING` (`"bot_not_running"`), інший його ордер
-    ще в `SUBMITTING` / `SUBMISSION_UNKNOWN` (`"unresolved_order"`, `blocking`) або рядок бота заблоковано довше
-    `ENTRY_LOCK_TIMEOUT_MS` (`"bot_locked"`).
+    ще в `SUBMITTING` / `SUBMISSION_UNKNOWN` (`"unresolved_order"`, `blocking`), рядок бота заблоковано довше
+    `ENTRY_LOCK_TIMEOUT_MS` (`"bot_locked"`) або акаунт не `NORMAL` / з активним Emergency Stop (`"risk_restricted"`,
+    `"risk_halted"`, `"emergency_stop"`, `"risk_state_missing"`, `"risk_state_locked"`; T4.2).
 
     Стан ордера лишається `CREATED`, `place_order` викликати не можна. Виходи (`reduceOnly`) цим не блокуються.
     """
@@ -883,21 +885,25 @@ async def begin_submission(
     (зокрема після рестарту — він живе лише в пам'яті процесу) — `SubmissionBlocked("no_risk_permit")`, допуск
     прострочений, використаний або іншого ордера — `SubmissionBlocked("risk_permit_invalid")`. Далі для входу бота —
     `check_entry_allowed` у тій самій транзакції: бот не `RUNNING` або в нього є інший ордер у `SUBMITTING` /
-    `SUBMISSION_UNKNOWN` — `SubmissionBlocked`. Стан лишається `CREATED` (викликач закриває його
+    `SUBMISSION_UNKNOWN` — `SubmissionBlocked`; так само, коли акаунт не `NORMAL` чи в нього активний Emergency Stop
+    (`system_state` `FOR SHARE`, T4.2). Стан лишається `CREATED` (викликач закриває його
     `CREATED → REJECTED`, `NOT_SENT`; рішення 0028). Після коміту `SUBMITTING` допуск гаситься (`consume`) і
     звільняє лок входів акаунта до `place_order`. Вихід не блокується: `reduceOnly` не відкриває позицію.
     """
     if type(ref) is not OrderRef or ref.client_order_id is None:
         raise ValueError("відправляється лише ордер бота з clientOrderId")
     async with sessions() as session, session.begin():
-        order = (await session.execute(select(Order.bot_id, Order.reduce_only).where(Order.id == ref.id))).one_or_none()
+        order = (
+            await session.execute(select(Order.bot_id, Order.reduce_only, Order.account_id).where(Order.id == ref.id))
+        ).one_or_none()
         entry = order is not None and not order.reduce_only
         if order is not None and entry:
             _check_submission_permit(ref, order.bot_id, permit)
             if order.bot_id is not None:
                 await check_entry_allowed(session, order.bot_id, order_id=ref.id)
-                # Очікування рядка бота могло з'їсти термін допуску: перевірити ще раз перед записом.
-                _check_submission_permit(ref, order.bot_id, permit)
+            await _check_account_risk(session, ref, order.account_id, order.bot_id)
+            # Очікування рядків бота й акаунта могло з'їсти термін допуску: перевірити ще раз перед записом.
+            _check_submission_permit(ref, order.bot_id, permit)
         elif permit is not None:
             # Вихід не блокується ніколи (інваріант 5): зайвий допуск — помилка викликача, лише лог.
             _LOG.error("exit_with_risk_permit_ignored", order_id=str(ref.id))
@@ -906,6 +912,56 @@ async def begin_submission(
     if entry and permit is not None:
         permit.consume()
     return submitting
+
+
+async def _check_account_risk(
+    session: AsyncSession, ref: OrderRef, account_id: uuid.UUID, bot_id: uuid.UUID | None
+) -> None:
+    """Статус Risk Engine акаунта в транзакції write-ahead входу (T4.2, рев'ю): `system_state` — `FOR SHARE`.
+
+    Монітор лімітів пише `HALTED` / `RESTRICTED` і запуск Emergency Stop під `FOR UPDATE` того самого рядка, тож
+    вони серіалізуються: або вхід бачить новий статус і не стає `SUBMITTING` (`SubmissionBlocked`, `NOT_SENT`), або
+    `SUBMITTING` закомічено раніше — і Emergency Stop бачить цей вхід (Б1 §6.4, крок 6). Без цього вхід, допущений
+    gate за мить до `HALTED`, вистрілив би вже після нього. Немає рядка — теж блок (fail-closed). Порядок локів —
+    рядок бота (`check_entry_allowed`), потім `system_state` (Б1 §8); очікування обмежене `ENTRY_LOCK_TIMEOUT_MS`
+    (довше — `risk_state_locked`).
+    """
+    try:
+        async with session.begin_nested():
+            previous = (await session.execute(text("SELECT current_setting('lock_timeout')"))).scalar_one()
+            await session.execute(text(f"SET LOCAL lock_timeout = {ENTRY_LOCK_TIMEOUT_MS}"))
+            state = (
+                await session.execute(
+                    select(SystemState.risk_status, SystemState.emergency_run_id)
+                    .where(SystemState.account_id == account_id)
+                    .with_for_update(read=True)
+                )
+            ).one_or_none()
+            await session.execute(text("SELECT set_config('lock_timeout', :value, true)"), {"value": previous})
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
+            raise
+        # Рядок акаунта довго під записом монітора чи Emergency Stop: застарілий вхід небезпечніший за пропущений.
+        state = None
+        reason = "risk_state_locked"
+        _LOG.warning("entry_blocked", order_id=str(ref.id), account_id=str(account_id), reason=reason)
+        raise SubmissionBlocked(ref.id, bot_id=bot_id, blocking=(), reason=reason) from None
+    if state is None:
+        reason = "risk_state_missing"
+    elif state.emergency_run_id is not None:
+        reason = "emergency_stop"
+    elif state.risk_status != "NORMAL":
+        reason = "risk_" + state.risk_status.lower()
+    else:
+        return
+    _LOG.warning(
+        "entry_blocked",
+        order_id=str(ref.id),
+        bot_id=None if bot_id is None else str(bot_id),
+        account_id=str(account_id),
+        reason=reason,
+    )
+    raise SubmissionBlocked(ref.id, bot_id=bot_id, blocking=(), reason=reason)
 
 
 def _check_submission_permit(ref: OrderRef, bot_id: uuid.UUID | None, permit: EntryPermit | None) -> None:

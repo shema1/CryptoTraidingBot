@@ -14,7 +14,7 @@ from decimal import Decimal
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, func, select, text, update
+from sqlalchemy import event, func, insert, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import Session
@@ -34,6 +34,7 @@ from app.exchange.types import (
     TriggerBy,
 )
 from app.exchange.types import Order as ExchangeOrder
+from app.risk.models import EmergencyRun, SystemState
 from app.risk.permit import EntryPermit
 from app.trading.models import Bot, DecisionLog, Order, OrderEvent, Signal
 from app.trading.order_state import (
@@ -905,6 +906,40 @@ async def test_entry_of_a_bot_that_is_not_running_is_not_sent(world: World) -> N
     assert _places(world) == 0
 
 
+@pytest.mark.parametrize(
+    ("values", "reason"),
+    [
+        ({"risk_status": "RESTRICTED"}, "risk_restricted"),
+        ({"emergency_run_id": "run"}, "emergency_stop"),
+    ],
+    ids=["restricted", "emergency-stop"],
+)
+async def test_entry_is_not_sent_once_the_account_left_normal_after_the_gate(
+    world: World, values: dict[str, object], reason: str
+) -> None:
+    """T4.2, рев'ю: gate допустив вхід, а монітор лімітів закомітив `RESTRICTED` / `HALTED` + Emergency Stop до
+    write-ahead — вхід не стає `SUBMITTING` (рядок `system_state` `FOR SHARE` у транзакції write-ahead)."""
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    async with world.engine.begin() as conn:
+        if "emergency_run_id" in values:
+            run = (
+                await conn.execute(
+                    insert(EmergencyRun).values(account_id=world.account, trigger="UI").returning(EmergencyRun.id)
+                )
+            ).scalar_one()
+            values = {"emergency_run_id": run}
+        await conn.execute(update(SystemState).where(SystemState.account_id == world.account).values(**values))
+    result = await _submit(world, ref)
+    assert result.outcome is SubmitOutcome.NOT_SENT
+    assert (await _events(world, ref.id))[-1] == ("CREATED", "REJECTED", "LOCAL", reason)
+    assert _places(world) == 0
+    # Вихід (`reduceOnly`) статус акаунта не блокує.
+    exit_ref = await _create(world, _exit(world))
+    await _submit(world, exit_ref, priority=RequestPriority.PROTECTION)
+    assert _places(world) == 1
+
+
 async def test_order_resolved_by_another_handler_between_checks(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     signal = await _signal(world)
     ref = await _create(world, _entry(world, signal))
@@ -1218,6 +1253,63 @@ async def test_an_entry_does_not_wait_long_for_a_locked_bot(world: World, monkey
     assert result.outcome is SubmitOutcome.NOT_SENT
     assert (await _events(world, ref.id))[-1] == ("CREATED", "REJECTED", "LOCAL", "bot_locked")
     assert [e["reason"] for e in logs if e["event"] == "entry_blocked"] == ["bot_locked"]
+    assert _places(world) == 0
+
+
+async def test_an_entry_waits_for_the_limit_monitor_and_sees_its_restricted(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Рев'ю T4.2, раунд 2: монітор лімітів тримає `system_state FOR UPDATE` і пише `RESTRICTED`; write-ahead входу
+    чекає на `FOR SHARE` і після коміту монітора бачить новий статус — вхід не стає `SUBMITTING`."""
+    from app.trading import order_state
+
+    monkeypatch.setattr(order_state, "ENTRY_LOCK_TIMEOUT_MS", 30_000)
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    # Лише сесії тестової БД цього воркера (xdist): очікування блокування рядка.
+    waiting = text(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
+    async with world.engine.connect() as monitor:
+        await monitor.execute(
+            select(SystemState.account_id).where(SystemState.account_id == world.account).with_for_update()
+        )
+        await monitor.execute(
+            update(SystemState).where(SystemState.account_id == world.account).values(risk_status="RESTRICTED")
+        )
+        task = asyncio.create_task(_submit(world, ref))
+        async with world.engine.connect() as probe:
+            for _ in range(2_000):  # чекаємо, поки вхід стане в чергу на рядок (запит до БД, а не sleep)
+                found = (await probe.execute(waiting)).scalar_one()
+                await probe.rollback()  # статистика — знімок на транзакцію: нова транзакція — свіжий знімок
+                if found:
+                    break
+                await asyncio.sleep(0)
+            else:
+                raise AssertionError("вхід не чекав на рядок system_state")
+        await monitor.commit()
+    result = await task
+    assert result.outcome is SubmitOutcome.NOT_SENT
+    assert (await _events(world, ref.id))[-1] == ("CREATED", "REJECTED", "LOCAL", "risk_restricted")
+    assert _places(world) == 0
+
+
+async def test_an_entry_does_not_wait_long_for_a_locked_account_state(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.trading import order_state
+
+    monkeypatch.setattr(order_state, "ENTRY_LOCK_TIMEOUT_MS", 50)
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    async with world.engine.connect() as holder:
+        await holder.execute(
+            select(SystemState.account_id).where(SystemState.account_id == world.account).with_for_update()
+        )
+        result = await _submit(world, ref)
+        await holder.rollback()
+    assert result.outcome is SubmitOutcome.NOT_SENT
+    assert (await _events(world, ref.id))[-1] == ("CREATED", "REJECTED", "LOCAL", "risk_state_locked")
     assert _places(world) == 0
 
 

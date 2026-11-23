@@ -110,6 +110,9 @@ RISK_STATUS_0010_TRIGGERS = [
     "trg_system_state_guard",
     "trg_system_state_no_truncate",
 ]
+GUARD_0011_SQL = (
+    "SELECT position('frozen while HALTED' in prosrc) > 0 FROM pg_proc WHERE proname = 'ctb_system_state_guard'"
+)
 RISK_STATUS_0010_COLUMNS_SQL = (
     "SELECT table_name || '.' || column_name FROM information_schema.columns"
     " WHERE (table_name, column_name) IN (('system_state', 'risk_status_changed_at_ms'),"
@@ -149,6 +152,12 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0011 (T4.2, рев'ю): посилені тригери статусу Risk Engine. Відкат повертає функції 0010.
+    assert await _scalars(migrated_db, GUARD_0011_SQL) == [True]
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0010"]
+    assert await _scalars(migrated_db, GUARD_0011_SQL) == [False]
 
     # 0010 (T4.2): тригери статусу Risk Engine і перезакріплення якорів. Відкат прибирає їх і колонки.
     assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
@@ -261,7 +270,8 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
 
     await run_alembic(migrated_db, "upgrade", "head")
     assert await _public_tables(migrated_db) == expected
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0010"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0011"]
+    assert await _scalars(migrated_db, GUARD_0011_SQL) == [True]
     assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
     assert await _scalars(migrated_db, RISK_STATUS_0010_COLUMNS_SQL) == [
         "equity_snapshots.confirmed_audit_id",

@@ -100,7 +100,7 @@ async def test_halted_without_an_emergency_run_is_rejected(conn: AsyncConnection
     await expect_violation(
         conn,
         update(SystemState).where(SystemState.account_id == account).values(risk_status="HALTED"),
-        "HALTED requires an Emergency Stop run",
+        "HALTED requires an active Emergency Stop run",
     )
 
 
@@ -225,6 +225,8 @@ def _snapshot(account: uuid.UUID, audit: int | None, ts: int = T0) -> Executable
 @pytest.mark.parametrize("action", [AUDIT_ACTION_RISK_ANCHORS_RESET, AUDIT_ACTION_RISK_HALTED_RELEASE])
 async def test_reanchored_snapshot_with_a_confirmed_audit(conn: AsyncConnection, action: str) -> None:
     account = await make_account(conn)
+    if action == AUDIT_ACTION_RISK_HALTED_RELEASE:
+        await _halted(conn, account)  # підтвердження виходу з HALTED перезакріплює лише акаунт у HALTED
     audit = await make_audit(conn, action, account_id=account)
     await conn.execute(_snapshot(account, audit))
     with pytest.raises(Exception, match="uq_equity_snapshots_confirmed_audit_id"):
@@ -252,3 +254,108 @@ async def test_reanchored_snapshot_without_a_valid_confirmation_is_rejected(
 async def test_ordinary_snapshot_needs_no_confirmation(conn: AsyncConnection) -> None:
     account = await make_account(conn)
     await conn.execute(_snapshot(account, None))
+
+
+# ---------------------------------------------------------------- міграція 0011 (рев'ю T4.2): обходи тригера
+
+
+async def test_leaving_halted_with_an_active_run_detached_in_the_same_update_is_rejected(
+    conn: AsyncConnection,
+) -> None:
+    """Один UPDATE «NORMAL + emergency_run_id = NULL + підтвердження», поки запуск ще RUNNING, — відмова."""
+    account = await make_account(conn)
+    run = await _halted(conn, account)
+    audit = await make_audit(conn, AUDIT_ACTION_RISK_HALTED_RELEASE, account_id=account)
+    stmt = (
+        update(SystemState)
+        .where(SystemState.account_id == account)
+        .values(risk_status="NORMAL", emergency_run_id=None, halt_release_audit_id=audit)
+    )
+    await expect_violation(conn, stmt, "emergency_run_id of an active run is cleared only after RELEASED")
+    assert (await _state(conn, account)).emergency_run_id == run
+
+
+async def test_active_run_cannot_be_detached_without_release(conn: AsyncConnection) -> None:
+    account = await make_account(conn)
+    run = await ok(conn, insert(EmergencyRun).values(account_id=account, trigger="UI").returning(EmergencyRun.id))
+    await conn.execute(update(SystemState).where(SystemState.account_id == account).values(emergency_run_id=run))
+    await expect_violation(
+        conn,
+        update(SystemState).where(SystemState.account_id == account).values(emergency_run_id=None),
+        "cleared only after RELEASED",
+    )
+
+
+async def test_leaving_halted_while_any_run_of_the_account_is_active_is_rejected(conn: AsyncConnection) -> None:
+    account = await make_account(conn)
+    run = await _halted(conn, account)
+    await _release_emergency(conn, account, run)
+    # Новий запуск (напр., з UI), ще не прив'язаний до system_state.
+    await conn.execute(insert(EmergencyRun).values(account_id=account, trigger="UI"))
+    audit = await make_audit(conn, AUDIT_ACTION_RISK_HALTED_RELEASE, account_id=account)
+    await expect_violation(conn, _release(account, audit), "release the Emergency Stop before HALTED")
+
+
+async def test_halted_cannot_point_to_a_released_run(conn: AsyncConnection) -> None:
+    account = await make_account(conn)
+    run = await _halted(conn, account)
+    await _release_emergency(conn, account, run)
+    audit = await make_audit(conn, AUDIT_ACTION_RISK_HALTED_RELEASE, account_id=account)
+    await conn.execute(_release(account, audit))
+    await expect_violation(
+        conn,
+        update(SystemState).where(SystemState.account_id == account).values(risk_status="HALTED", emergency_run_id=run),
+        "must reference an active Emergency Stop run",
+    )
+
+
+async def test_halt_time_is_frozen_while_halted(conn: AsyncConnection) -> None:
+    account = await make_account(conn)
+    await _halted(conn, account, changed_at=T0 + 1_000)
+    await expect_violation(
+        conn,
+        update(SystemState).where(SystemState.account_id == account).values(risk_status_changed_at_ms=T0),
+        "frozen while HALTED",
+    )
+
+
+async def test_reanchored_snapshot_must_have_equal_anchors(conn: AsyncConnection) -> None:
+    account = await make_account(conn)
+    audit = await make_audit(conn, AUDIT_ACTION_RISK_ANCHORS_RESET, account_id=account)
+    value = Decimal(1000)
+    stmt = insert(EquitySnapshot).values(
+        account_id=account,
+        ts_ms=T0,
+        equity=value,
+        wallet_balance=value,
+        unrealized_pnl=Decimal(0),
+        peak_equity=Decimal(1200),
+        day_start_equity=value,
+        confirmed_audit_id=audit,
+    )
+    await expect_violation(conn, stmt, "peak_equity = day_start_equity = equity")
+
+
+async def test_halt_release_confirmation_reanchors_only_a_halted_account(conn: AsyncConnection) -> None:
+    account = await make_account(conn)
+    audit = await make_audit(conn, AUDIT_ACTION_RISK_HALTED_RELEASE, account_id=account)
+    await expect_violation(conn, _snapshot(account, audit), "equity_snapshots: confirmed_audit_id")
+
+
+async def test_halted_cannot_reuse_a_released_run_still_linked(conn: AsyncConnection) -> None:
+    """Рев'ю T4.2, раунд 2: між `RELEASED` запуску і відв'язуванням `emergency_run_id` вхід у `HALTED` зі старим id
+    (id не змінюється) — відмова: `HALTED` без активного Emergency Stop."""
+    account = await make_account(conn)
+    run = await ok(conn, insert(EmergencyRun).values(account_id=account, trigger="UI").returning(EmergencyRun.id))
+    await conn.execute(update(SystemState).where(SystemState.account_id == account).values(emergency_run_id=run))
+    audit = await make_audit(conn, AUDIT_ACTION_EMERGENCY_RELEASE, account_id=account)
+    await conn.execute(
+        update(EmergencyRun)
+        .where(EmergencyRun.id == run)
+        .values(status="RELEASED", completed_at_ms=T0, released_at_ms=T0, confirmed_audit_id=audit)
+    )
+    await expect_violation(
+        conn,
+        update(SystemState).where(SystemState.account_id == account).values(risk_status="HALTED"),
+        "HALTED requires an active Emergency Stop run",
+    )

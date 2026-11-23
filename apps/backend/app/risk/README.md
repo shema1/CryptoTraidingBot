@@ -4,9 +4,9 @@
 
 `costs.py`, `sizing.py` (`calc_position_size()`), `limits.py` (чисті функції лімітів) — спільні з бектестом; `RiskGate` з veto-правом на будь-який ордер, що збільшує експозицію; статуси Risk Engine окремо для кожного акаунта.
 
-Чисті функції `costs.py`, `sizing.py` і `limits.py` уже є (T2.2). Облік капіталу акаунта — журнал біржі в `ledger` (`ledger.py`) і знімки `equity_snapshots` з корекцією піку й початку дня на депозити/виведення (`equity.py`) — T3.4. `RiskGate` (`gate.py`), одноразовий допуск на вхід (`permit.py`), версії `risk_config` (`config.py`) і запис відмов у `risk_events` / `decision_log` — T4.1. Статуси рахунку (`NORMAL` / `RESTRICTED` / `HALTED`) веде монітор лімітів — T4.2.
+Чисті функції `costs.py`, `sizing.py` і `limits.py` уже є (T2.2). Облік капіталу акаунта — журнал біржі в `ledger` (`ledger.py`) і знімки `equity_snapshots` з корекцією піку й початку дня на депозити/виведення (`equity.py`) — T3.4. `RiskGate` (`gate.py`), одноразовий допуск на вхід (`permit.py`), версії `risk_config` (`config.py`) і запис відмов у `risk_events` / `decision_log` — T4.1. Статуси рахунку (`NORMAL` / `RESTRICTED` / `HALTED`), паузи ботів `DAILY_LOSS` / `COOLDOWN` і ручні вихід із `HALTED` та перезакріплення якорів — монітор лімітів (`monitor.py`, T4.2).
 
-> Заплановано: T4.2 (монітор лімітів і статуси рахунку). Викликає `RiskGate` цикл бота — T5.2.
+> Заплановано: викликає `RiskGate` цикл бота — T5.2; запуск монітора в торговому процесі — T5.1; протокол Emergency Stop, який будить монітор, — T4.6; API ручних дій — T6.2.
 
 ## Розділи ТЗ
 
@@ -161,9 +161,36 @@ Testnet і mainnet різні.
 позицій бота (`next_consecutive_losses`, як у бектесті).
 
 Відмова — коротка окрема транзакція: `risk_events` (`REJECT`, `signal_id` лише якщо сигнал цього бота) і
-`decision_log` (`RISK`, `REJECT`). Статус бота й акаунта gate не змінює (T4.2). Збій запису — CRITICAL
+`decision_log` (`RISK`, `REJECT`). Статус бота й акаунта gate не змінює (це робить монітор лімітів, T4.2). Збій запису — CRITICAL
 `risk_gate_rejection_not_recorded`, входу однаково немає. Схвалення — лог `risk_gate_approved`; рядок
 `decision_log` (`RISK`, `APPROVE`) пише `create_order` разом з ордером (T4.1, частина 4).
+
+## Монітор лімітів (`monitor.py`, T4.2)
+
+ТЗ §8.5, документ блоку `docs/architecture/b1-trading-loop.md` §6.1, рішення 0029, 0031, 0038.
+
+| Що | Як |
+| --- | --- |
+| Коли | лише на узгодженому знімку `EquityRecorder` (`RECORDED`) і **в його транзакції** (`EquityRecorder(monitor=)`; у торговому процесі — `AccountStream(risk_monitor=)`, T5.1) |
+| Статус | `risk_status_at_new_day` (доба знімка пізніша за `risk_status_changed_at_ms`), потім `next_risk_status` — ті самі функції, що в бектесті; `system_state` під `FOR UPDATE`, `version + 1`, `risk_events` `STATUS_CHANGE` (`RISK_MAX_DRAWDOWN`, `RISK_DAILY_LOSS`, `RISK_DAY_RESET`) |
+| `HALTED` | у тій самій транзакції — `emergency_runs` (`RISK_HALTED`; активний запуск продовжується) і `emergency_run_id`; після коміту — `EmergencyWaker.wake` (T4.6) |
+| `RESTRICTED` | боти акаунта (крім `STOPPED`) — `DAILY_LOSS` через `bot_status.add_pause_reason`, на кожному знімку; без закриття позицій (0038) |
+| Нова доба | `NORMAL`, `DAILY_LOSS` знімається; `HALTED` лишається |
+| `COOLDOWN` | `loss_streak` закритих позицій бота + `check_cooldown` на відкритті поточного бару; ставиться (`LIMIT_TRIGGERED` `RISK_COOLDOWN`) або знімається на кожному знімку |
+| Збій даних | `ValueError` / `LookupError` (немає `system_state`, `risk_config`, зіпсовані якорі) — статус не змінюється, знімок пишеться, `block_entries` + CRITICAL `risk_monitor_failed`; збій БД — відкат знімка |
+| `JOURNAL_BEHIND` | статус не змінюється; живий drawdown ≥ ліміту — CRITICAL `risk_drawdown_unconfirmed` (раз на 5 хв) |
+| `release_halted` | вихід із `HALTED` у `NORMAL` лише після `RELEASED` Emergency Stop, з `audit_log` `risk.halted.release`; знімок з піком = початком дня = equity біржі (`confirmed_audit_id`) і статус — однією транзакцією |
+| `reanchor_equity` | перезакріплення при `equity_snapshots_stalled`, `audit_log` `risk.anchors.reset`, статус не змінюється |
+
+Відмови ручних дій — `RiskReleaseRefused` (`not_halted`, `emergency_stop_active`, `confirmation_rejected`,
+`system_state_missing`, `equity_not_positive`, `snapshot_clock`, `journal_behind` — гаманець біржі ≠ `cash_balance`
+останнього запису журналу, `integrity_error`). Адаптер ручних дій — адаптер саме цього акаунта (реєстр торгового
+процесу, T5.1/T6.2). Після коміту знімка збій дій монітора — CRITICAL (`risk_bot_pause_failed`,
+`risk_monitor_apply_failed`), а не «знімок не вдався». Без монітора супервізор акаунта пише `risk_monitor_absent`.
+Вхід, допущений gate за мить до зміни статусу, не стає `SUBMITTING`: `begin_submission` читає `system_state` під
+`FOR SHARE` (`app/trading/README.md`). Писати `system_state.risk_status` може лише цей модуль
+(статичний тест). `RiskGate` додатково відмовляє `RISK_EQUITY_STALE` (`wallet_moved_since_snapshot`), коли гаманець біржі
+≠ гаманцю останнього знімка: інакше депозит між знімками маскував би денний збиток.
 
 ## Значення за замовчуванням
 
@@ -218,7 +245,9 @@ Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бекте�
   Тригер `ctb_system_state_guard()`: вхід у `HALTED` — лише з `emergency_run_id` (`HALTED` без запуску Emergency Stop
   неможливий); вихід — лише в `NORMAL`, після `RELEASED` Emergency Stop, з новим підтвердженим записом `audit_log`
   `risk.halted.release` того самого акаунта, не старшим за вхід у `HALTED` (один запис — один вихід); `account_id`
-  незмінний.
+  незмінний. Міграція 0011: вихід із `HALTED` — лише без жодного не-`RELEASED` запуску акаунта; новий
+  `emergency_run_id` — лише активний запуск, а запуск, що ще не `RELEASED`, не відв'язати; поки `HALTED`,
+  `risk_status_changed_at_ms` незмінний.
 - `emergency_runs` — `trigger` `UI`/`RISK_HALTED`/`CRITICAL_ERROR`/`TELEGRAM`, `group_id` («Зупинити все»),
   `status` `RUNNING` → `COMPLETED` (цільовий стан досягнуто) → `RELEASED` (вихід вручну: потрібні `released_at_ms` і
   `confirmed_audit_id` — підтверджений запис цього акаунта з дією `emergency.release`, один запис — один вихід), `current_step` 1…6, `report`. Частковий
@@ -229,14 +258,15 @@ Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бекте�
   (≥ `equity`), `day_start_equity` (USDT, з біржі); `ledger_cursor_id` (міграція 0007) — останній врахований рядок
   журналу, складений FK `(ledger_cursor_id, account_id) → ledger (id, account_id)` (лише свій акаунт);
   `confirmed_audit_id` (міграція 0010) — знімок, перезакріплений людиною (пік і початок дня = equity без звірки з
-  журналом): підтверджений `audit_log` того самого акаунта з дією `risk.anchors.reset` або `risk.halted.release`
-  (тригер `ctb_equity_reanchor_guard()`, один запис — один знімок).
+  журналом): підтверджений `audit_log` того самого акаунта з дією `risk.anchors.reset` або (лише поки акаунт у
+  `HALTED`) `risk.halted.release`; пік = початок дня = equity (тригер `ctb_equity_reanchor_guard()`, 0010/0011; один
+  запис — один знімок).
 - `ledger` — **append-only**; `UNIQUE (account_id, event_id, kind)`, `kind` `FEE`/`FUNDING`/`REALIZED_PNL`/
   `DEPOSIT`/`WITHDRAWAL`, `amount` зі знаком (`DEPOSIT > 0`, `WITHDRAWAL < 0`), `currency`, `symbol` (канонічний
   або NULL), `ts_ms`; `cash_balance` — гаманець після запису журналу (0007, перевірка «журнал наздогнав баланс»);
   `UNIQUE (id, account_id)` — ціль курсора знімка (0007).
 
-Схема створюється міграціями `migrations/versions/0001_initial_schema.py`, `0007_equity_ledger_cursor.py` і `0010_risk_status_guards.py`; обмеження й тригери перевіряють `tests/db/test_constraints.py`, `tests/db/test_guards.py`, `tests/db/test_risk_status_guards.py` і `tests/db/test_migrations.py`.
+Схема створюється міграціями `migrations/versions/0001_initial_schema.py`, `0007_equity_ledger_cursor.py`, `0010_risk_status_guards.py` і `0011_risk_status_guards_tighten.py`; обмеження й тригери перевіряють `tests/db/test_constraints.py`, `tests/db/test_guards.py`, `tests/db/test_risk_status_guards.py` і `tests/db/test_migrations.py`.
 
 
 ## Стан реалізації
@@ -247,4 +277,4 @@ Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бекте�
 | T2.2 | `[x]` | модель витрат, `calc_position_size()`, чисті ліміти |
 | T3.4 | `[x]` | `ledger` з журналу біржі, `equity_snapshots` з корекцією піку й початку дня (`EquityRecorder`) |
 | T4.1 | `[x]` | `RiskGate` і pre-trade перевірки: версії `risk_config` (`config.py`), коди причин, `gate.py`, `permit.py`, примус допуску в `order_state` / `submission` (рішення 0036) |
-| T4.2 | `[ ]` | Ліміти рахунку та статуси Risk Engine |
+| T4.2 | `[x]` | Ліміти рахунку та статуси Risk Engine |

@@ -1,7 +1,7 @@
 # Блок Б1 · Події біржі, ризик, захист, звірка
 
 **Задача-накидка:** T4.0. **Задачі блоку:** T3.5, T4.1–T4.6 (порядок — розділ 9). **ТЗ:** §4.3, §5.5, §6–§11.
-**Рішення:** 0027, 0028, 0029, 0031.
+**Рішення:** 0027, 0028, 0029, 0031, 0036, 0038.
 
 Документ — контракт між задачами блоку: хто шле події, хто їх обробляє, хто володіє станами, що блокується при
 збої. Коду й сигнатур тут немає: назви модулів і функцій — орієнтир, остаточні імена визначає задача.
@@ -45,7 +45,7 @@
 | Періодична звірка, повтор time-stop | `app/reconcile/periodic.py` | T4.5 |
 | Emergency Stop | `app/protection/emergency.py` | T4.6 |
 
-Блок змінює `submission.py` у чотирьох місцях:
+Блок змінює `submission.py` у чотирьох місцях (і `order_state.begin_submission` — перевірку статусу акаунта, T4.2):
 - допуск gate прокидається в `begin_submission` (`submit_order(..., permit=)`; `order_state.create_order` /
   `begin_submission` вимагають його для входу, T4.1, рішення 0036);
 - `_bot_error` переходить на модуль статусів (T3.5);
@@ -106,7 +106,7 @@
 | `PAUSED` + `pause_reasons` | `bots` | монітор (`DAILY_LOSS`, `COOLDOWN`), звірка (`UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS`, `LEVERAGE_MISMATCH`), `instrument_status` | за таблицею §6.1 | нові входи | SL, закриття |
 | `ERROR` | `bots.status` | `submission` (ескалація), PPM (захист не вдався), непередбачений збій звірки | лише вручну (T6.2) | нові входи | SL, закриття |
 | `EMERGENCY_STOP` | `bots.status` + `system_state.emergency_run_id` | Emergency Stop, крок 1 | лише вручну, після чистої звірки + `audit_log` | усе, крім закриття **і постановки/відновлення SL** (рішення 0031 п. 5) | закриття, SL, верифікацію |
-| `risk_status` | `system_state` | монітор лімітів | `RESTRICTED` → `NORMAL` о 00:00 UTC; `HALTED` — лише вручну зі скиданням якорів | `RESTRICTED`, `HALTED`: нові входи; перехід у `HALTED` запускає Emergency Stop | виходи `reduceOnly` |
+| `risk_status` | `system_state` | монітор лімітів (єдиний писач, статичний тест) | `RESTRICTED` → `NORMAL` на першому знімку нової доби UTC; `HALTED` — лише вручну (`release_halted`) після `RELEASED` Emergency Stop, зі скиданням якорів | `RESTRICTED`, `HALTED`: нові входи; перехід у `HALTED` запускає Emergency Stop | виходи `reduceOnly` |
 | `ENTRY_FILLED_UNPROTECTED` | `positions.protection_status` | PPM, перший fill входу | PPM: біржа підтвердила SL | нові входи акаунта | захист, примусове закриття |
 | Захист погіршений (рух SL не вдався, §9.4) | пам'ять PPM символу; після рестарту перевіряє звірка | PPM | PPM: SL підтверджено | нові входи акаунта | повтори SL |
 | `SUBMITTING` / `SUBMISSION_UNKNOWN` | `orders.state` | `submission` | `resolve_unknown` | нові входи бота | `reduceOnly`, SL, Emergency Stop |
@@ -137,7 +137,7 @@
 
 > Реалізовано: T3.5 (модуль статусів `app/trading/bot_status.py`, покоління, тригери WS і `ClockGuard.run(on_jump=...)`
 > через `guard_clock`; завершення `ClockGuard.run` — блок входів). Заплановано: T4.4 (старт процесу, вихід зі `STARTING`), T4.5 (тригер `SUBMISSION_UNKNOWN`, вихід із `RECONCILING`),
-> T4.2, T4.3, T4.6 (власні рядки таблиці).
+> T4.3, T4.6 (власні рядки таблиці). Реалізовано: T4.2 (`risk_status`, `DAILY_LOSS`, `COOLDOWN`).
 
 ## 5. `RiskGate`
 
@@ -228,28 +228,53 @@
 ## 6. Монітор лімітів, PPM, звірка, Emergency Stop
 
 ### 6.1. Монітор лімітів акаунта
-> Заплановано: T4.2.
+> Реалізовано: T4.2 (`app/risk/monitor.py`, міграція 0010, рішення 0038). Запуск у торговому процесі — T5.1
+> (`AccountStream(risk_monitor=)`), протокол Emergency Stop — T4.6.
 
 - **Коли працює.** Лише на **узгодженому** знімку `EquityRecorder` (`RECORDED`, журнал наздогнав баланс, якорі —
-  `next_anchors`). `BalanceUpdate` і живий баланс статус не змінюють і пік у БД не пишуть. Інакше виведення при
-  `JOURNAL_BEHIND` дало б хибний `HALTED` (рішення 0029 п. 4, 8).
-- **Просадка** (`check_drawdown`) → перехід у `HALTED`. Emergency Stop (`trigger = RISK_HALTED`) запускається **лише
-  на переході**, а не на кожному знімку. `risk_status = HALTED`, рядок `emergency_runs` і `emergency_run_id` пишуться
-  **в одній транзакції** (вона ж — крок 1 Emergency Stop): падіння між ними не може лишити `HALTED` без запуску.
+  `next_anchors`) і **в тій самій транзакції**, що записує знімок: записаний знімок завжди оцінений. `BalanceUpdate` і
+  живий баланс статус не змінюють і пік у БД не пишуть. Інакше виведення при `JOURNAL_BEHIND` дало б хибний `HALTED`
+  (рішення 0029 п. 4, 8).
+- **Статус** — ті самі чисті функції, що в бектесті: `risk_status_at_new_day` (доба знімка пізніша за добу останньої
+  зміни статусу), потім `next_risk_status` (`check_drawdown` → `HALTED`, `check_daily_loss` → `RESTRICTED`). У межах доби
+  статус лише посилюється. Рядок `system_state` — `FOR UPDATE`, запис з `version + 1`, подія `risk_events`
+  `STATUS_CHANGE`.
+- **Просадка** → `HALTED`. Emergency Stop (`trigger = RISK_HALTED`) запускається **лише на переході**, а не на кожному
+  знімку; активний запуск акаунта (напр. з UI) продовжується, другий не створюється. `risk_status = HALTED`, рядок
+  `emergency_runs` і `emergency_run_id` пишуться **в одній транзакції** зі знімком (крок 1 Emergency Stop). Тригер
+  `ctb_system_state_guard()` не дає `HALTED` без `emergency_run_id`. Після коміту монітор будить задачу Emergency Stop
+  (`EmergencyWaker`, T4.6; до неї — CRITICAL `emergency_stop_requested`).
 - **Застарілий знімок** (тривалий `JOURNAL_BEHIND`): якщо живий drawdown досягає ліміту, а узгодженого знімка немає —
-  CRITICAL (дедуплікований). Статус не змінюється, входи заблоковані (`RISK_EQUITY_STALE`), позиції під SL.
-  Залишковий ризик: до узгодження `HALTED` і Emergency Stop не спрацюють.
-- **Денний ліміт** (`check_daily_loss`) → `RESTRICTED`, боти акаунта `PAUSED` (`DAILY_LOSS`). Бот, стартований при
-  `RESTRICTED`, одразу отримує `DAILY_LOSS`.
-- **Новий день о 00:00 UTC** → `NORMAL`, `DAILY_LOSS` знімається. `HALTED` сильніший за `RESTRICTED`, тож північ його
-  не знімає.
+  CRITICAL `risk_drawdown_unconfirmed` (не частіше ніж раз на 5 хв). Статус не змінюється, входи заблоковані
+  (`RISK_EQUITY_STALE`), позиції під SL. Залишковий ризик: до узгодження `HALTED` і Emergency Stop не спрацюють.
+- **Денний ліміт** (`check_daily_loss`) → `RESTRICTED`, боти акаунта (крім `STOPPED`) `PAUSED` (`DAILY_LOSS`) через модуль
+  статусів, окремими транзакціями після коміту знімка, **на кожному знімку**: бот, стартований при `RESTRICTED`,
+  отримує `DAILY_LOSS` на найближчому знімку (вхід до того блокує gate, `RISK_RESTRICTED`). Примусового закриття
+  позицій немає (рішення 0038).
+- **Новий день о 00:00 UTC** → `NORMAL` на першому знімку нової доби, `DAILY_LOSS` знімається. `HALTED` сильніший за
+  `RESTRICTED`, тож північ його не знімає. Якщо той самий знімок нової доби знову за лімітом, статус лишається
+  `RESTRICTED`, але час зміни — нова доба.
 - **Наближений початок дня** (через проміжок без знімків) — лише `PAUSED`, без примусового закриття й без `HALTED`
-  (рішення 0029 п. 7).
-- **Серія збитків** (`next_consecutive_losses` на фіналізованій позиції) → бот `PAUSED` (`COOLDOWN`, область — бот,
-  ТЗ §8.5). Причину знімає `check_cooldown` з барами від закриття збиткової угоди.
-- **`ValueError`** → блок входів + CRITICAL.
-- **Вихід із `HALTED`** — вручну, зі скиданням якорів, підтвердженням людини й `audit_log`. Так само перезакріплення
-  при `equity_snapshots_stalled`.
+  (рішення 0029 п. 7): виконується автоматично, бо денний ліміт ніколи не закриває позицій (рішення 0038).
+- **Серія збитків** (`loss_streak` із закритих позицій бота — як `RiskGate`; бари — до відкриття поточного бару) → бот
+  `PAUSED` (`COOLDOWN`, область — бот, ТЗ §8.5), подія `LIMIT_TRIGGERED` `RISK_COOLDOWN`. Причину знімає
+  `check_cooldown` з барами від закриття збиткової угоди. Перевіряється на кожному знімку (знімок після fill виходу).
+- **`ValueError` / `LookupError`** (немає `system_state` чи `risk_config`, зіпсовані якорі) → статус не змінюється, знімок
+  записується, `AccountStream.block_entries` (входи акаунта до рестарту) + CRITICAL `risk_monitor_failed`. Збій БД —
+  транзакція знімка відкочується (`equity_snapshot_failed`), застарілий знімок блокує входи.
+- **Вхід, допущений за мить до `HALTED`/`RESTRICTED`:** `begin_submission` у транзакції write-ahead входу читає
+  `system_state` під `FOR SHARE` (монітор пише під `FOR UPDATE`): акаунт не `NORMAL` чи з активним Emergency Stop —
+  `SubmissionBlocked` (`risk_restricted` / `risk_halted` / `emergency_stop`), `NOT_SENT`. Інакше вхід уже `SUBMITTING`, і
+  Emergency Stop його бачить (§6.4, крок 6).
+- **Депозит між знімками** маскував би денний збиток у gate (живий equity з депозитом, початок дня зі знімка): gate
+  відмовляє `RISK_EQUITY_STALE` (`wallet_moved_since_snapshot`), поки гаманець біржі ≠ гаманцю останнього знімка.
+- **Вихід із `HALTED`** — `release_halted`: лише після `RELEASED` Emergency Stop, з підтвердженим `audit_log`
+  `risk.halted.release`; пік і початок дня скидаються на equity біржі (знімок із `confirmed_audit_id`), статус `NORMAL` —
+  однією транзакцією. Перезакріплення при `equity_snapshots_stalled` — `reanchor_equity` (`risk.anchors.reset`), статус не
+  змінюється. Обидві дії відмовляють, поки гаманець біржі ≠ `cash_balance` останнього запису журналу (`journal_behind`).
+  Умови виходу з `HALTED` і перезакріплення дублюють тригери БД (міграції 0010, 0011): вихід — лише без жодного
+  не-`RELEASED` запуску акаунта, `emergency_run_id` активного запуску не знімається, перезакріплений знімок — лише з
+  піком = початком дня = equity. API — T6.2.
 - `adjust_equity_anchors` у живому шляху замінено на `next_anchors` (рішення 0029).
 
 ### 6.2. Position Protection Manager
@@ -357,8 +382,8 @@
   - Ордери з префіксом `tb` і чужим `HOST_ID` **не входять у ціль**: їх не чіпають, а один CRITICAL на запуск фіксує їх
     (дедуплікація).
 - **Кроки.** Кожна спроба — рядок `emergency_steps`:
-  1. окремою короткою транзакцією `emergency_runs` + `system_state.emergency_run_id` (для `RISK_HALTED` — разом із
-     `risk_status = HALTED`, розділ 6.1). Входи блокуються одразу:
+  1. окремою короткою транзакцією `emergency_runs` + `system_state.emergency_run_id` (для `RISK_HALTED` — у транзакції
+     знімка капіталу разом із `risk_status = HALTED`, розділ 6.1). Входи блокуються одразу:
      `RiskGate` п. 1 і повторна перевірка перед `place_order`. Далі окремо, з повторами, боти → `EMERGENCY_STOP`
      через модуль статусів (`STOPPED` не змінюються). Кроки 2–3 на ботів не чекають;
   2. скасувати вхідні й ручні ордери, пріоритет `PROTECTION`. TP/SL позиції Bybit показує умовними ордерами біржі
@@ -427,6 +452,15 @@
   Програна гонка — перечитати й повторити.
 - **Вкладеність локів:** бот → акаунт (входи) → рядок бота в БД. Лок символу PPM — окремо, ніколи разом із локом
   входів акаунта.
+- **Порядок блокувань рядків БД** (T4.2), однаковий для всіх писачів, інакше `40P01`:
+  - write-ahead входу (`begin_submission`): рядок бота (`FOR NO KEY UPDATE`) → `system_state` (`FOR SHARE`), обидва
+    з тайм-аутом `ENTRY_LOCK_TIMEOUT_MS` (довше — `bot_locked` / `risk_state_locked`, `NOT_SENT`);
+  - транзакція знімка з монітором лімітів: advisory-лок обліку акаунта → `system_state` (`FOR UPDATE`) →
+    `emergency_runs`; рядки `bots` у ній не беруться (паузи ботів — окремими транзакціями після коміту);
+  - звірка (T4.4/T4.5) і Emergency Stop (T4.6): не брати `system_state`, а потім `bots` в одній транзакції; статуси
+    ботів — окремими транзакціями (модуль статусів). Emergency Stop бере рядки в тому самому порядку, що монітор:
+    `system_state` (`FOR UPDATE`) → `emergency_runs` (напр., вихід: `system_state` → запуск `RELEASED` →
+    `emergency_run_id = NULL` в одній транзакції).
 - **Пріоритети лімітера:**
   - `PROTECTION` — SL, закриття, скасування Emergency Stop;
   - `RECONCILE` — звірка, баланс, вхід;

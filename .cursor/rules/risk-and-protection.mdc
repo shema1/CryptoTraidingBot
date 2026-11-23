@@ -18,7 +18,7 @@ alwaysApply: false
 - Перевірка ліквідаційної відстані `min_liq_distance_sl_multiple` перед відправкою.
 - Поповнення/виведення з `ledger` коригують `peak_equity` та `day_start_equity` (`app/risk/equity.py`: `next_anchors` через `adjust_equity_anchors`, курсор `equity_snapshots.ledger_cursor_id`, рішення 0029). `ledger` — лише з журналу біржі (`app/risk/ledger.py`), невідомий тип запису — зупинка знімків, а не пропуск.
 - Значення за замовчуванням (ТЗ §8.2) — консервативні. Не змінюй їх у бік більшого ризику. Послаблення конфігу — нова версія `risk_config` + підтвердження в UI + `audit_log`.
-- `HALTED` автоматично запускає Emergency Stop; вихід лише вручну.
+- `HALTED` автоматично запускає Emergency Stop; вихід лише вручну. Статус Risk Engine (`system_state.risk_status`) пише лише монітор лімітів `app/risk/monitor.py` — на узгодженому знімку капіталу, у його транзакції, тими самими `next_risk_status` / `risk_status_at_new_day`, що бектест; `HALTED` — разом із запуском Emergency Stop в одній транзакції; вихід — `release_halted` після `RELEASED` Emergency Stop (тригери БД міграцій 0010 і 0011, рішення 0038; write-ahead входу ще раз перевіряє статус акаунта). Денний ліміт позицій не закриває.
 
 ## Position Protection Manager
 - Основний режим — нативні TP/SL Bybit на рівні позиції (`tpslMode=Full`), SL trigger `MarkPrice`, TP trigger `LastPrice`.

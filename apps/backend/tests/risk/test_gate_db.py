@@ -712,6 +712,7 @@ async def test_4_min_equity(gate_engine: AsyncEngine) -> None:
 @pytest.mark.asyncio
 async def test_4_manual_position_on_the_bot_symbol_counts_as_the_bot_position(world: World) -> None:
     world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.010"))
+    await world.snapshot_after_wallet_move()  # ручна угода змінила гаманець (комісія)
     signal = await world.signal()
     # Без SL на біржі — незахищена позиція на символі бота (п. 3); із SL — зайнятий символ бота (п. 4).
     assert await rejected(world, signal) is RiskReason.RISK_UNPROTECTED
@@ -727,6 +728,7 @@ async def test_4_exchange_position_on_another_symbol_counts(
     world: World, max_open: int, reason: RiskReason | None
 ) -> None:
     world.fake.open_external_position(symbol=OTHER_SYMBOL, side=PositionSide.SHORT, qty=D("0.10"))
+    await world.snapshot_after_wallet_move()  # ручна угода змінила гаманець (комісія)
     await world.limits(risk_limits(max_open_positions=max_open))
     outcome = await admit(world, await world.signal())
     if reason is None:
@@ -750,6 +752,7 @@ async def test_4_in_flight_entry_of_another_bot_counts_toward_max_positions(worl
 async def test_4_exposure_counts_other_positions_by_mark(world: World) -> None:
     # ETH 2 × 3 000 = 6 000 номіналу; стеля 0,6 × 10 000 = 6 000 — місця немає.
     world.fake.open_external_position(symbol=OTHER_SYMBOL, side=PositionSide.LONG, qty=D("2"))
+    await world.snapshot_after_wallet_move()  # ручна угода змінила гаманець (комісія)
     await world.limits(risk_limits(max_total_exposure_pct=D("0.6")))
     assert await rejected(world, await world.signal()) is RiskReason.RISK_EXPOSURE
 
@@ -960,6 +963,20 @@ async def test_6_equity_snapshot_age(
     else:
         assert isinstance(outcome, EntryRejection)
         assert outcome.reason is reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("amount", ["1000", "-1000", "0.01"], ids=["deposit", "withdrawal", "funding-sized"])
+async def test_6_wallet_moved_since_the_snapshot_blocks_until_the_next_snapshot(world: World, amount: str) -> None:
+    """Рев'ю T4.1, передача в T4.2: депозит між знімками маскує денний збиток — живий equity вже з депозитом, а
+    початок дня ще зі знімка (збиток 300 + депозит 1000 → «прибуток»). Будь-який рух гаманця біржі після знімка
+    (депозит, виведення, funding, реалізований PnL) — вхід лише після наступного узгодженого знімка, де монітор
+    застосував потік до якорів (`RISK_EQUITY_STALE`). Знімок після fill і `BalanceUpdate` запитується одразу."""
+    world.fake.transfer(D(amount))
+    rejection = await admit(world, await world.signal())
+    assert isinstance(rejection, EntryRejection)
+    assert rejection.reason is RiskReason.RISK_EQUITY_STALE
+    await assert_logged(world, RiskReason.RISK_EQUITY_STALE)
 
 
 # ---------------------------------------------------------------- збої

@@ -11,7 +11,8 @@
 - **диспетчер** — FIFO-черга подій акаунта, по одній. Обробник лише записує й ставить задачу (довгі дії — PPM,
   дозавантаження, звірка); обробник, що впав, — CRITICAL і тригер звірки, черга йде далі;
 - **дозавантаження fills** — окрема черга REST (`backfill_fills`), щоб WS-fill не чекав на пагінацію;
-- **знімки капіталу** — `EquityRecorder.run()` (ТЗ §15: щохвилини й після fill).
+- **знімки капіталу** — `EquityRecorder.run()` (ТЗ §15: щохвилини й після fill); з `risk_monitor` — монітор лімітів
+  акаунта (T4.2) оцінює кожен узгоджений знімок.
 
 **Покоління звірки** (у пам'яті, рішення 0031): кожен тригер — `generation + 1`, `reconcile_requested` і всі боти
 акаунта `RUNNING`/`PAUSED` → `RECONCILING` (`bot_status.mark_account_reconciling`; гонка OCC, `40P01`, `40001`,
@@ -84,6 +85,7 @@ from app.exchange.types import (
 from app.exchange.types import Fill as ExchangeFill
 from app.exchange.types import Order as ExchangeOrder
 from app.risk.equity import EquityRecorder
+from app.risk.monitor import RiskMonitor
 from app.trading.bot_status import BotStatusChange, BotStatusConflict, mark_account_reconciling
 from app.trading.fills import FillIngestError, FillOutcome, FillResult, backfill_fills, ingest_fill
 from app.trading.models import Fill, Order
@@ -263,6 +265,7 @@ class AccountStream:
         account_id: uuid.UUID,
         clock: ClockRecheck,
         equity: EquityRequests | None = None,
+        risk_monitor: RiskMonitor | None = None,
         protection: ProtectionHooks | None = None,
         sleep: SleepMs | None = None,
         jitter: Jitter | None = None,
@@ -273,9 +276,21 @@ class AccountStream:
         self._adapter = adapter
         self._account_id = account_id
         self._clock = clock
+        if risk_monitor is not None:
+            if equity is not None:
+                raise ValueError("risk_monitor підключається до власного EquityRecorder: не передавайте equity")
+            if risk_monitor.account_id != account_id:
+                raise ValueError("risk_monitor іншого акаунта")
+            # Збій оцінки лімітів (зіпсований конфіг чи якорі) блокує входи акаунта до рестарту (Б1 §6.1).
+            risk_monitor.bind_entry_block(self.block_entries)
         self._equity: EquityRequests = (
-            equity if equity is not None else EquityRecorder(sessions, adapter, account_id=account_id)
+            equity
+            if equity is not None
+            else EquityRecorder(sessions, adapter, account_id=account_id, monitor=risk_monitor)
         )
+        if equity is None and risk_monitor is None:
+            # Без монітора просадка не дасть HALTED і Emergency Stop (Б1 §6.1); у торговому процесі він обов'язковий.
+            _LOG.warning("risk_monitor_absent", account_id=str(account_id))
         self._protection: ProtectionHooks = protection if protection is not None else _NoProtection()
         self._sleep = sleep if sleep is not None else _sleep_ms
         self._jitter = jitter if jitter is not None else random.random

@@ -28,7 +28,8 @@
 2а. годинник (`ClockGuard.state(str(account_id)).entries_allowed`), правила інструмента (`entry_block`);
 3. немає `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» (PPM, T4.3), виконаних входів бота без позиції і позицій
    біржі без SL на символах ботів акаунта;
-4. `risk_config` акаунта і знімок капіталу (пік, початок дня поточної доби UTC), далі `assess_entry` — ті самі ліміти
+4. `risk_config` акаунта і знімок капіталу (пік, початок дня поточної доби UTC; гаманець біржі = гаманець знімка,
+   інакше якорі ще без потоку — `RISK_EQUITY_STALE`), далі `assess_entry` — ті самі ліміти
    й розмір, що в бектесті. Опорна ціна входу — котирування (лонг — ask, шорт — bid), SL/TP — від неї за
    `target_params` моделі (ТЗ §6.6). Номінал — не вище межі тиру 1 risk limit (`max_notional_per_symbol_usd`
    стискається до неї); MMR і deduction — тиру 1. `rule_only` у Live — мінімальний легальний лот (ТЗ §5А.11 п. 4);
@@ -412,6 +413,20 @@ class RiskGate:
         # ---- 4
         config = await self._risk_config(session)
         snapshot = await self._snapshot(session, now)
+        if market.balance_wallet != snapshot.wallet_balance:
+            # Гаманець біржі змінився після знімка (депозит, виведення, funding, реалізований PnL): якорі знімка ще без
+            # цього потоку, і депозит маскував би денний збиток за живим equity (рев'ю T4.1 → T4.2). Вхід — лише після
+            # наступного узгодженого знімка; його запитують fill і `BalanceUpdate`.
+            raise _Reject(
+                RiskReason.RISK_EQUITY_STALE,
+                {
+                    "problem": "wallet_moved_since_snapshot",
+                    "snapshot_ts_ms": snapshot.ts_ms,
+                    "wallet_balance": market.balance_wallet,
+                    "snapshot_wallet_balance": snapshot.wallet_balance,
+                },
+                signal_ok=True,
+            )
         exposure = await self._exposure(session, bot, market)
         trades_today = await self._trades_today(session, now)
         streak, bars_since = await self._loss_streak(session, bot, signal)

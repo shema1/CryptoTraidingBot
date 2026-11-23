@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest_asyncio
-from sqlalchemy import insert, update
+from sqlalchemy import insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
@@ -273,11 +273,12 @@ class World:
             )
 
     async def snapshot(self, *, ts: int = FAKE_NOW_MS, **values: Any) -> None:
+        """Знімок капіталу; гаманець — поточний гаманець Fake (gate відмовляє, коли вони розходяться)."""
         row: dict[str, Any] = {
             "account_id": self.account,
             "ts_ms": ts,
             "equity": D("10000"),
-            "wallet_balance": D("10000"),
+            "wallet_balance": self.fake.wallet_balance,
             "unrealized_pnl": D(0),
             "peak_equity": D("10000"),
             "day_start_equity": D("10000"),
@@ -285,6 +286,24 @@ class World:
         row.update(values)
         async with self.engine.begin() as conn:
             await conn.execute(insert(EquitySnapshot).values(row))
+
+    async def snapshot_after_wallet_move(self) -> None:
+        """Гаманець Fake змінився (ручна угода, комісія): останній знімок бере новий гаманець — як наступний
+        узгоджений знімок `EquityRecorder`, без якого gate не пустить вхід (`wallet_moved_since_snapshot`)."""
+        async with self.engine.begin() as conn:
+            latest = (
+                await conn.execute(
+                    select(EquitySnapshot.id)
+                    .where(EquitySnapshot.account_id == self.account)
+                    .order_by(EquitySnapshot.ts_ms.desc())
+                    .limit(1)
+                )
+            ).scalar_one()
+            await conn.execute(
+                update(EquitySnapshot)
+                .where(EquitySnapshot.id == latest)
+                .values(wallet_balance=self.fake.wallet_balance)
+            )
 
     async def limits(self, limits: RiskLimits, *, audit: int | None = None) -> None:
         async with self.sessions() as session, session.begin():

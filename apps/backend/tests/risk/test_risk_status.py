@@ -226,3 +226,41 @@ def test_streak_with_cooldown_boundary() -> None:
 def test_loss_streak_rejects_corrupt_rows(rows: list[tuple[object, object]], bar_ms: int, at: int) -> None:
     with pytest.raises(ValueError, match="має бути"):
         loss_streak(rows, bar_ms=bar_ms, at_bar_open_ms=at)  # type: ignore[arg-type]
+
+
+def test_only_the_limit_monitor_writes_the_account_risk_status() -> None:
+    """Б1 §4: власник `system_state.risk_status` — монітор лімітів (`app/risk/monitor.py`, T4.2); gate лише читає.
+
+    Шукає всі записи в таблицю `system_state`: ORM/Core (`update(SystemState)`, `insert(SystemState)`) і сирий SQL
+    (`UPDATE system_state`, `INSERT INTO system_state`). Зараз пише лише монітор. Задача, що додає писача (T4.4/T4.5 —
+    `last_reconcile_at_ms`, T4.6 — `emergency_run_id`), додає його сюди окремим рядком і доводить тестом, що він не
+    змінює `risk_status`.
+    """
+    import re
+    from pathlib import Path
+
+    pattern = re.compile(
+        r"(?:update|insert)\(\s*SystemState\b|\bUPDATE\s+system_state\b|\bINSERT\s+INTO\s+system_state\b",
+        re.IGNORECASE,
+    )
+    root = Path(limits_module.__file__).resolve().parents[1]
+    writers = sorted(
+        str(path.relative_to(root)) for path in root.rglob("*.py") if pattern.search(path.read_text(encoding="utf-8"))
+    )
+    assert writers == ["risk/monitor.py"]
+    for sample in (
+        "update(SystemState).values(risk_status='NORMAL')",
+        "pg_insert(SystemState).values(account_id=a)",
+        "UPDATE system_state SET risk_status = 'X'",
+        "INSERT INTO system_state (account_id) VALUES (1)",
+    ):
+        assert pattern.search(sample), sample
+    assert not pattern.search("select(SystemState.risk_status)")
+    # Запис через атрибут ORM (`state.risk_status = …` і flush). Бектест тримає власний статус рахунку в пам'яті
+    # (`self.risk_status`, не рядок БД) — єдиний дозволений збіг.
+    attribute = re.compile(r"\.risk_status\s*=(?!=)")
+    assigners = sorted(
+        str(path.relative_to(root)) for path in root.rglob("*.py") if attribute.search(path.read_text(encoding="utf-8"))
+    )
+    assert assigners == ["ml/backtest.py"]
+    assert attribute.search("state.risk_status = 'NORMAL'")

@@ -41,7 +41,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -56,6 +56,9 @@ from app.risk.ledger import CASHFLOW_KINDS, account_lock, sync_ledger
 from app.risk.limits import EquityAnchors, adjust_equity_anchors, next_peak_equity
 from app.risk.models import EquitySnapshot, LedgerEntry
 from app.risk.numbers import fixed_context, require_decimal
+
+if TYPE_CHECKING:  # монітор імпортує цей модуль; під час виконання циклу немає
+    from app.risk.monitor import RiskEvaluation, RiskMonitor
 
 _LOG = get_logger("app.risk.equity")
 
@@ -194,8 +197,8 @@ async def record_equity_snapshot(
     if latest is None:
         # Перший знімок: приросту ще немає — гаманець має збігатися з гаманцем після останнього запису журналу
         # (порожній журнал — нічого звіряти). Курсор — останній рядок журналу: усе до нього вже в equity.
-        journal_wallets = await _journal_wallets(session, account_id)
-        consistent = journal_wallets is None or balance.wallet_balance in journal_wallets
+        wallets = await journal_wallets(session, account_id)
+        consistent = wallets is None or balance.wallet_balance in wallets
         expected: Decimal | None = None
         cursor = (
             await session.execute(select(func.max(LedgerEntry.id)).where(LedgerEntry.account_id == account_id))
@@ -268,7 +271,7 @@ async def record_equity_snapshot(
     return SnapshotResult(outcome=SnapshotOutcome.RECORDED, ts_ms=ts_ms, anchors=anchors, ledger_cursor_id=cursor)
 
 
-async def _journal_wallets(session: AsyncSession, account_id: uuid.UUID) -> frozenset[Decimal] | None:
+async def journal_wallets(session: AsyncSession, account_id: uuid.UUID) -> frozenset[Decimal] | None:
     """Гаманець після останнього запису журналу акаунта; `None` — журнал порожній.
 
     Кілька записів з тим самим найбільшим `ts_ms` (виконання частинами в одну мс) — множина їхніх `cash_balance`:
@@ -310,6 +313,8 @@ class EquityRecorder:
 
     Кожен знімок: синхронізація журналу (`sync_ledger`) → `fetch_balance` (пріоритет `RECONCILE`) → запис. Збій
     будь-якого кроку — CRITICAL `equity_snapshot_failed` і пропуск знімка (якорі без потоку з журналу були б хибні):
+    з монітором лімітів (`monitor`, T4.2) записаний знімок оцінюється в тій самій транзакції, а після коміту монітор
+    ставить паузи ботів і будить Emergency Stop; при `JOURNAL_BEHIND` — лише сповіщення про живу просадку.
     застарілий знімок блокує нові входи (`RiskGate`, T4.1), захист і закриття не зачіпає. Журнал ще не наздогнав
     баланс (`JOURNAL_BEHIND`) — повтор через `JOURNAL_RETRY_MS`, а не через повний інтервал: запис `TRADE` з'являється
     в журналі за секунди після fill, і знімок «після fill» не чекає хвилину; після `JOURNAL_FAST_RETRIES` поспіль —
@@ -326,6 +331,7 @@ class EquityRecorder:
         account_id: uuid.UUID,
         interval_ms: int = EQUITY_SNAPSHOT_INTERVAL_MS,
         wait: Waiter = _wait_for_event,
+        monitor: RiskMonitor | None = None,
     ) -> None:
         if type(interval_ms) is not int or interval_ms <= 0:
             raise ValueError("interval_ms має бути додатний int")
@@ -334,6 +340,7 @@ class EquityRecorder:
         self._account_id = account_id
         self._interval_ms = interval_ms
         self._wait = wait
+        self._monitor = monitor
         self._wake = asyncio.Event()
         self._last_recorded_ms = now_ms()  # відлік зависання — від старту, поки знімка ще не було
         self._last_stall_alert_ms: int | None = None
@@ -350,13 +357,18 @@ class EquityRecorder:
             await sync_ledger(self._sessions, self._adapter, account_id=self._account_id)
             balance = await self._adapter.fetch_balance(priority=RequestPriority.RECONCILE)
             ts_ms = now_ms()
+            evaluation: RiskEvaluation | None = None
             async with self._sessions() as session, session.begin():
                 result = await record_equity_snapshot(
                     session, account_id=self._account_id, balance=balance, ts_ms=ts_ms
                 )
+                if result.outcome is SnapshotOutcome.RECORDED and self._monitor is not None:
+                    # Статус Risk Engine — у тій самій транзакції, що знімок (T4.2): записаний знімок завжди оцінений.
+                    evaluation = await self._monitor.evaluate(session, result)
         except Exception:
             self._check_stall(outcome="FAILED")
             raise
+        # Знімок уже закомічено: лічильники — до дій монітора, щоб збій тих дій не видавався за зависання знімків.
         if result.outcome is SnapshotOutcome.RECORDED:
             self._last_recorded_ms = result.ts_ms
             self._last_stall_alert_ms = None
@@ -364,6 +376,18 @@ class EquityRecorder:
         else:
             self._behind_in_row += result.outcome is SnapshotOutcome.JOURNAL_BEHIND
             self._check_stall(outcome=result.outcome.value)
+        if self._monitor is not None:
+            try:
+                if evaluation is not None:
+                    await self._monitor.apply(evaluation)
+                elif result.outcome is SnapshotOutcome.JOURNAL_BEHIND:
+                    await self._monitor.check_unconfirmed(equity=balance.equity)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — статус уже закомічено; паузи повторить наступний знімок
+                _LOG.critical(
+                    "risk_monitor_apply_failed", account_id=str(self._account_id), error_type=type(exc).__name__
+                )
         return result
 
     def _check_stall(self, *, outcome: str) -> None:
