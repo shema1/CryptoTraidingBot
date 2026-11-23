@@ -436,7 +436,7 @@
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §8.2, §8.5, §15
 - **Опис і примітки:** [`docs/ai/tasks/T4.2.md`](tasks/T4.2.md)
 
-#### T4.3 · Position Protection Manager `[ ]`
+#### T4.3 · Position Protection Manager `[~]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `risk-engine-change` · **ТЗ:** §9
 - **Зробити:** нативний TP/SL (Full, MarkPrice для SL); fallback `set_position_protection`; стан `ENTRY_FILLED_UNPROTECTED` з `protection_timeout_s` → 3 повтори → примусове закриття → `ERROR`; перевірка при кожному fill; SL лише в бік зменшення ризику; прибирання залишкових умовних ордерів.
 - **Готово, коли:** тести всіх гілок; інваріант «без SL ≤ timeout» перевіряється property-тестом на Fake. Рев'ю: `trading-safety-reviewer`.
@@ -460,6 +460,8 @@
   - (T4.1) «захист погіршений» — Protocol `ProtectionState.degraded(account_id)` (`app/risk/gate.py`): PPM передає реалізацію в `RiskGate` акаунта. Виконаний вхід без `orders.position_id` gate вважає незахищеним (`RISK_UNPROTECTED`) і рахує в позиції: PPM має писати `position_id` входу, інакше нові входи акаунта заблоковано назавжди.
   - (T4.1, рев'ю) gate не рахує ордери біржі `EXCHANGE` (ручні угоди, ліквідації) з `filled_qty > 0` без `position_id` незахищеними входами (вічний блок); якщо PPM усиновлює такі позиції, вирішити, хто пише їм `position_id`.
   - (T4.2) серію збитків і `COOLDOWN` веде монітор лімітів із закритих позицій бота (`realized_pnl`, `closed_at_ms`; закрита позиція без них — CRITICAL і `RiskGate` `RISK_ERROR`): PPM, фіналізуючи позицію, пише обидва поля й запитує знімок (`EquityRecorder.request()`), щоб `COOLDOWN` став без чекання хвилини.
+
+- **Примітки (2026-11-23, частина 1/3):** рішення власника (2026-11-23): межі `protection_timeout_s` 3…30, `protection_retry_s` 1…60 (default 5/5 без змін); трейлінгу немає — лише метод підтягування SL з перевіркою напряму; крок 1 Emergency Stop виноситься зі `RiskMonitor._emergency_run` у спільну функцію `app/protection/emergency.py` (PPM запускає `CRITICAL_ERROR`, до T4.6 — CRITICAL `emergency_stop_requested`); пункти T3.8/T3.11 про лімітер — відкласти в T4.7 або окрему задачу. Зроблено: `Settings.protection_timeout_s`/`protection_retry_s` (+ `.env.example`, getting-started, `app/core/README.md`, тести меж); `order_state.link_position`; `app/protection/positions.py` — позиція з fills (`track_position`, `apply_fill`, `refresh_position`, `mark_protected`), статичний тест «писачі `positions` — лише `protection/` і `reconcile/`». Виходи за fills більші за входи — позиція не закривається до дозавантаження (`needs_backfill`), потім `FLIPPED` + CRITICAL. Лишилось: частина 2 — `manager.py` (черга символу, дедлайн, fallback SL, примусове закриття, Emergency Stop, «захист погіршений», `ProtectionHooks`/`ProtectionState`); частина 3 — property-тест інваріанту, документ блоку, README, закриття.
 
 #### T4.4 · Звірка при старті та правила розбіжностей `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §6.4, §11.1, §11.3, §11.4

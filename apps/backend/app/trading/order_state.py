@@ -707,6 +707,48 @@ async def record_exchange_order_id(session: AsyncSession, ref: OrderRef, exchang
     return OrderRef(id=ref.id, client_order_id=ref.client_order_id, state=ref.state, version=int(row.version))
 
 
+async def link_position(session: AsyncSession, *, order_id: uuid.UUID, position_id: uuid.UUID) -> bool:
+    """Прив'язати ордер до позиції (`orders.position_id`, T4.3): вхід — у транзакції PPM, що створює чи оновлює
+    позицію (Б1 §6.2); ордер біржі (`EXCHANGE`) — до відкритої позиції символу.
+
+    Ідемпотентно: вже прив'язаний до тієї самої позиції — `False` без запису; до іншої — `InvariantViolation` (ордер не
+    може належати двом позиціям). Акаунт, режим і сама позиція — складений FK `(position_id, account_id, mode)`.
+    Це не перехід стану: `version` не змінюється (переходу в польоті не треба повторюватися), подія не пишеться;
+    лог `order_position_linked`. Коміт — за викликачем.
+    """
+    async with session.begin_nested():
+        row = (
+            await session.execute(
+                update(Order)
+                .where(Order.id == order_id, Order.position_id.is_(None))
+                .values(position_id=position_id, updated_at_ms=now_ms())
+                .returning(Order.bot_id, Order.symbol, Order.client_order_id)
+                .execution_options(synchronize_session=False)
+            )
+        ).one_or_none()
+    if row is None:
+        current = (await session.execute(select(Order.position_id).where(Order.id == order_id))).one_or_none()
+        if current is None:
+            raise LookupError(f"ордера {order_id} немає")
+        if current.position_id == position_id:
+            return False
+        raise InvariantViolation(
+            f"ордер {order_id} уже належить позиції {current.position_id}, не {position_id}",
+            from_state="",
+            to_state="",
+            source="LOCAL",
+        )
+    _LOG.info(
+        "order_position_linked",
+        order_id=str(order_id),
+        position_id=str(position_id),
+        client_order_id=row.client_order_id,
+        bot_id=None if row.bot_id is None else str(row.bot_id),
+        symbol=row.symbol,
+    )
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class ExchangeOrderImport:
     """Ордер, створений біржею без нашого `clientOrderId` і відомий лише з першого fill (T0.4, ТЗ §15).

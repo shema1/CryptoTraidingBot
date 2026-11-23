@@ -471,6 +471,52 @@ def test_ws_stale_boundaries_are_accepted(value: int) -> None:
     assert _settings(ws_stale_s=value).ws_stale_s == value
 
 
+# --- Position Protection Manager (ТЗ §9.2, §9.4, T4.3; документ блоку Б1, розділ 9) ---
+
+
+def test_protection_defaults_follow_the_spec_and_block_document() -> None:
+    from app.core.config import (
+        DEFAULT_PROTECTION_RETRY_S,
+        DEFAULT_PROTECTION_TIMEOUT_S,
+        PROTECTION_RETRY_MAX_S,
+        PROTECTION_RETRY_MIN_S,
+        PROTECTION_TIMEOUT_MAX_S,
+        PROTECTION_TIMEOUT_MIN_S,
+    )
+
+    settings = _settings()
+    # ТЗ §9.2: за замовчуванням 5 с; `protection_retry_s` — власник, 2026-11-18.
+    assert settings.protection_timeout_s == DEFAULT_PROTECTION_TIMEOUT_S == 5
+    assert settings.protection_retry_s == DEFAULT_PROTECTION_RETRY_S == 5
+    assert (PROTECTION_TIMEOUT_MIN_S, PROTECTION_TIMEOUT_MAX_S) == (3, 30)
+    assert (PROTECTION_RETRY_MIN_S, PROTECTION_RETRY_MAX_S) == (1, 60)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("protection_timeout_s", 2),
+        ("protection_timeout_s", 31),
+        ("protection_timeout_s", 0),
+        ("protection_timeout_s", -5),
+        ("protection_retry_s", 0),
+        ("protection_retry_s", 61),
+        ("protection_retry_s", -1),
+    ],
+)
+def test_protection_bounds(field: str, value: int) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("protection_timeout_s", 3), ("protection_timeout_s", 30), ("protection_retry_s", 1), ("protection_retry_s", 60)],
+)
+def test_protection_boundaries_are_accepted(field: str, value: int) -> None:
+    assert getattr(_settings(**{field: value}), field) == value
+
+
 # --- RiskGate (ТЗ §8.4 п. 6, T4.1; документ блоку Б1, розділ 9) ---
 
 

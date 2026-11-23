@@ -102,6 +102,17 @@ MAX_RECONCILE_AGE_MAX_S: Final = 600
 DEFAULT_EQUITY_SNAPSHOT_MAX_AGE_S: Final = 180
 EQUITY_SNAPSHOT_MAX_AGE_MIN_S: Final = 120
 EQUITY_SNAPSHOT_MAX_AGE_MAX_S: Final = 900
+# Position Protection Manager, ТЗ §9.2, §9.4 (документ блоку Б1, розділ 9; значення затвердив власник 2026-11-18, межі —
+# 2026-11-23, T4.3). `protection_timeout_s` — найдовше життя позиції без підтвердженого біржового SL від першого fill:
+# нижня межа — щоб уклалися читання позиції, до 3 повторів SL і відправка закриття; верхня — 30 с (довше — це вже не
+# «захист», а ставка без стопу). `protection_retry_s` — пауза між повторами захисту поза цим вікном (рух/відновлення SL,
+# повтор примусового закриття).
+DEFAULT_PROTECTION_TIMEOUT_S: Final = 5
+PROTECTION_TIMEOUT_MIN_S: Final = 3
+PROTECTION_TIMEOUT_MAX_S: Final = 30
+DEFAULT_PROTECTION_RETRY_S: Final = 5
+PROTECTION_RETRY_MIN_S: Final = 1
+PROTECTION_RETRY_MAX_S: Final = 60
 _SYMBOL: Final = re.compile(SYMBOL_RE)
 # HOST_ID комп'ютера (ТЗ §6.4): той самий формат, що CHECK `allowed_host_id_format` у `exchange_accounts`.
 HOST_ID_RE: Final = re.compile(r"[a-z0-9]{2}")
@@ -205,6 +216,18 @@ class Settings(BaseSettings):
     equity_snapshot_max_age_s: Annotated[
         int, Field(ge=EQUITY_SNAPSHOT_MAX_AGE_MIN_S, le=EQUITY_SNAPSHOT_MAX_AGE_MAX_S)
     ] = DEFAULT_EQUITY_SNAPSHOT_MAX_AGE_S
+
+    # --- Position Protection Manager (ТЗ §9.2, §9.4, T4.3) ---
+    # Позиція без підтвердженого біржового SL живе не довше стільки секунд від першого fill (3 … 30): далі —
+    # примусове закриття `reduceOnly` market, бот `ERROR`.
+    protection_timeout_s: Annotated[int, Field(ge=PROTECTION_TIMEOUT_MIN_S, le=PROTECTION_TIMEOUT_MAX_S)] = (
+        DEFAULT_PROTECTION_TIMEOUT_S
+    )
+    # Пауза між повторами захисту, секунди (1 … 60): відновлення/рух SL, поки не підтверджено, і повтор примусового
+    # закриття новим ордером.
+    protection_retry_s: Annotated[int, Field(ge=PROTECTION_RETRY_MIN_S, le=PROTECTION_RETRY_MAX_S)] = (
+        DEFAULT_PROTECTION_RETRY_S
+    )
 
     # --- Комп'ютер (ТЗ §6.4, T3.6) ---
     # HOST_ID: 2 символи [a-z0-9], унікальний для кожного комп'ютера; входить у кожен clientOrderId. Без нього
