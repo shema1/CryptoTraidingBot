@@ -44,7 +44,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Final, Protocol
+from typing import Final
 
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import IntegrityError
@@ -55,6 +55,7 @@ from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Balance, Timeframe
+from app.protection.emergency import EmergencyWaker, LogOnlyEmergency, active_or_new_run
 from app.risk.config import load_risk_limits
 from app.risk.equity import (
     EQUITY_STALL_ESCALATION_MS,
@@ -111,20 +112,6 @@ _COOLDOWN: Final = "COOLDOWN"
 _FAILED: Final = "risk_monitor_failed"
 
 
-class EmergencyWaker(Protocol):
-    """Задача Emergency Stop акаунта (T4.6). Монітор лише будить її після коміту запуску; рестарт процесу задача
-    продовжує сама з `current_step`."""
-
-    def wake(self, *, account_id: uuid.UUID, run_id: uuid.UUID) -> None: ...
-
-
-class _LogOnlyEmergency:
-    """До T4.6 протоколу немає: запуск записано (входи заблоковано `emergency_run_id`), про нього — CRITICAL."""
-
-    def wake(self, *, account_id: uuid.UUID, run_id: uuid.UUID) -> None:
-        _LOG.critical("emergency_stop_requested", account_id=str(account_id), run_id=str(run_id), trigger="RISK_HALTED")
-
-
 class RiskReleaseRefused(Exception):
     """Ручну дію відхилено: `problem` — `not_halted`, `emergency_stop_active`, `confirmation_rejected`,
     `system_state_missing`, `equity_not_positive`, `snapshot_clock`, `journal_behind` (гаманець біржі ≠ `cash_balance`
@@ -165,7 +152,7 @@ class RiskMonitor:
             raise TypeError("account_id має бути UUID")
         self._sessions = sessions
         self._account_id = account_id
-        self._emergency: EmergencyWaker = emergency if emergency is not None else _LogOnlyEmergency()
+        self._emergency: EmergencyWaker = emergency if emergency is not None else LogOnlyEmergency("RISK_HALTED")
         self._block_entries = block_entries
         self._attempts = attempts
         self._last_unconfirmed_alert_ms: int | None = None
@@ -275,23 +262,7 @@ class RiskMonitor:
 
     async def _emergency_run(self, session: AsyncSession, ts: int) -> uuid.UUID:
         """Активний (не `RELEASED`) запуск акаунта продовжується; інакше — новий `RISK_HALTED` (Б1 §6.4)."""
-        active = (
-            await session.execute(
-                select(EmergencyRun.id)
-                .where(EmergencyRun.account_id == self._account_id, EmergencyRun.status != "RELEASED")
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if active is not None:
-            return active
-        run_id: uuid.UUID = (
-            await session.execute(
-                insert(EmergencyRun)
-                .values(account_id=self._account_id, trigger="RISK_HALTED", started_at_ms=ts)
-                .returning(EmergencyRun.id)
-            )
-        ).scalar_one()
-        return run_id
+        return await active_or_new_run(session, account_id=self._account_id, trigger="RISK_HALTED", ts_ms=ts)
 
     # --- дії після коміту ---
 

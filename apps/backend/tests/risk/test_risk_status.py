@@ -232,9 +232,10 @@ def test_only_the_limit_monitor_writes_the_account_risk_status() -> None:
     """Б1 §4: власник `system_state.risk_status` — монітор лімітів (`app/risk/monitor.py`, T4.2); gate лише читає.
 
     Шукає всі записи в таблицю `system_state`: ORM/Core (`update(SystemState)`, `insert(SystemState)`) і сирий SQL
-    (`UPDATE system_state`, `INSERT INTO system_state`). Зараз пише лише монітор. Задача, що додає писача (T4.4/T4.5 —
-    `last_reconcile_at_ms`, T4.6 — `emergency_run_id`), додає його сюди окремим рядком і доводить тестом, що він не
-    змінює `risk_status`.
+    (`UPDATE system_state`, `INSERT INTO system_state`). Пишуть монітор і крок 1 Emergency Stop
+    (`protection/emergency.py`, T4.3: лише `emergency_run_id`, `risk_status` не змінює —
+    `tests/protection/test_emergency_db.py`). Задача, що додає писача (T4.4/T4.5 — `last_reconcile_at_ms`), додає його
+    сюди окремим рядком і доводить тестом, що він не змінює `risk_status`.
     """
     import re
     from pathlib import Path
@@ -247,7 +248,7 @@ def test_only_the_limit_monitor_writes_the_account_risk_status() -> None:
     writers = sorted(
         str(path.relative_to(root)) for path in root.rglob("*.py") if pattern.search(path.read_text(encoding="utf-8"))
     )
-    assert writers == ["risk/monitor.py"]
+    assert writers == ["protection/emergency.py", "risk/monitor.py"]
     for sample in (
         "update(SystemState).values(risk_status='NORMAL')",
         "pg_insert(SystemState).values(account_id=a)",
