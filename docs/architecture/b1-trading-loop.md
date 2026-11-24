@@ -375,27 +375,36 @@
   (`tighten_stop_loss` → відмова; рішення 0031 п. 5).
 
 ### 6.3. Звірка
-> Заплановано: T4.4 (старт), T4.5 (періодична). Реалізовано (T4.4, частина 1/3): `import_orphan_order`,
-> `mark_process_start`, `positions.unlinked_entries`.
+> Заплановано: T4.4 частина 3/3 (кроки 6–10 старту), T4.5 (періодична). Реалізовано (T4.4, частина 1/3):
+> `import_orphan_order`, `mark_process_start`, `positions.unlinked_entries`; (частина 2/3) `app/reconcile/startup.py` —
+> кроки 0–5 (`StartupReconcile`, README модуля).
 
 Одна процедура на акаунт за таблицею §11.4. Звірка стартує в поточному поколінні й не раніше `connected_at_ms`.
 
-**Старт процесу.** Спершу боти → `STARTING` (розділ 4). Далі:
-1. `verify_account_config(symbols)`; `AdapterConfigError` → боти акаунта не стартують.
-2. `ClockGuard.begin_reconcile(account)` → квиток.
+**Старт процесу.** Спершу боти → `STARTING` (розділ 4). Далі (крок 0: `account_trading_block(...) is None` і потік
+підключений, інакше біржа не опитується):
+1. `verify_account_config(symbols)` (символи ботів не `STOPPED` і `OPEN`-позицій); **будь-який** виняток → боти
+   акаунта не стартують (рішення 0033).
+2. `ClockGuard.begin_reconcile(str(account_id))` і `AccountStream.begin_reconcile()` → квитки. Беруться **до кроку 1**
+   — до першого запиту до біржі.
 3. Відкриті ордери (REST `RECONCILE`), класифікація за `client_order_id_origin`:
    - наш `HOST_ID` без запису → `ORPHAN` (`order_state.import_orphan_order`, `bot_id` — активний бот символу або
      порожній, рішення 0039), його fills дозавантажуються й ідуть у PPM;
    - чужий або `BOT_PREFIX_MALFORMED` → усі боти акаунта `PAUSED` (`FOREIGN_HOST_ORDERS`), ордер не чіпати;
    - `NOT_BOT` → не чіпати, сповіщення. Ручний ордер з `orderLinkId` на `tb` ставить ботів на паузу — це пише runbook;
-   - ордер біржі без id імпортується з `reduce_only=False` (крім ліквідації та ADL);
-   - статус `UNKNOWN` → CRITICAL.
+   - ордер біржі без id імпортується з `reduce_only=False` (крім ліквідації та ADL) — це роблять fills (крок 5);
+     відкриті умовні TP/SL позиції біржі — не сироти й не ручні;
+   - статус `UNKNOWN`, ордер у БД `CREATED`/`REJECTED` → CRITICAL, звірка невдала.
+   Стан відомих ордерів (активний у БД, а на біржі вже ні) — REST-звірка ордерів T4.5, спільна з цим кроком.
 4. `resolve_unknown(process_restarted=True)` для `SUBMITTING` і `SUBMISSION_UNKNOWN`; `Resolution.retry` виконує
-   звірка. `CREATED`-входи → `NOT_SENT` (`submit_order` без допуску: допуск попереднього процесу не пережив рестарт,
-   рішення 0036). `CREATED`-виходи — рішення звірки або PPM. `seen_then_missing` / `intent_mismatch` — runbook для
-   людини.
-5. `backfill_fills` від останнього `ts_ms` акаунта з перекриттям. Fill входу → PPM. Ордер, знайдений після
-   `REJECTED`, — лише через fills. `IntegrityError` одного переходу не обриває звірку.
+   звірка (`submit_order`, `PROTECTION`). `CREATED`-входи → `NOT_SENT` (`submit_order` без допуску: допуск
+   попереднього процесу не пережив рестарт, рішення 0036). `CREATED`-виходи — рішення звірки або PPM.
+   `seen_then_missing` / `intent_mismatch` — runbook для людини.
+5. `backfill_fills` від останнього `ts_ms` акаунта, записаного **до старту процесу** (fill, що вже записав потік
+   цього процесу, не зсуває вікно повз простій), з перекриттям. Fill входу → PPM. Fill нашого ордера без запису
+   (`UNKNOWN_ORDER`) → `fetch_order_by_client_id` → `ORPHAN` → дозавантаження символу від створення сироти (до 3
+   раундів); чужого `HOST_ID` — пауза `FOREIGN_HOST_ORDERS`. Ордер, знайдений після `REJECTED`, — лише через fills
+   (звірка невдала). Fill, що не записався, не обриває звірку (вона лише не підтверджується).
 6. **Позиції — перечитати після кроків 4–5** і звірити за §11.4:
    - невідома → символ `PAUSED` (`UNKNOWN_POSITION`), не усиновлюється;
    - зникла → `CLOSED_EXTERNALLY`, PnL з fills;

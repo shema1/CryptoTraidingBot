@@ -3,10 +3,12 @@
 ## Призначення
 
 Звірка стану БД з біржею при старті та періодично, правила розбіжностей (§11.4), обробка розриву приватного
-WebSocket. Зараз є супервізор приватного потоку акаунта (`stream.py`, T3.5); звірка — T4.4, T4.5.
+WebSocket. Зараз є супервізор приватного потоку акаунта (`stream.py`, T3.5) і кроки 0–5 стартової звірки
+(`startup.py`, T4.4 частина 2/3).
 
-> Заплановано: T4.4 (стартова звірка), T4.5 (періодична звірка за тригером `reconcile_requested`). Запуск
-> `AccountStream.run()` і `guard_clock` у торговому процесі — T5.1.
+> Заплановано: T4.4 частина 3/3 (кроки 6–10 стартової звірки: позиції, плече, сигнали, підтвердження, вихід зі
+> `STARTING`), T4.5 (періодична звірка за тригером `reconcile_requested`; REST-звірка стану відомих ордерів). Запуск
+> `AccountStream.run()`, `guard_clock` і стартової звірки в торговому процесі — T5.1.
 
 Архітектура блоку Б1: `docs/architecture/b1-trading-loop.md` (розділи 2–4, 7).
 
@@ -31,7 +33,26 @@ WebSocket. Зараз є супервізор приватного потоку 
 | `handle(event)` | `stream.py` | обробка однієї події (диспетчер — по черзі; тести — напряму) |
 | `ProtectionHooks`, `EquityRequests`, `ClockRecheck`, `ClockRunner` | `stream.py` | залежності супервізора: задачі PPM символу (`app/protection/manager.ProtectionManager`, T4.3; без переданого — нічого, підключення в торговому процесі — T5.1), знімки капіталу, перевірка годинника |
 | `guard_clock(clock, streams)`, `clock_jump_handler(streams)` | `stream.py` | `ClockGuard.run(on_jump=…)`: стрибок — тригер кожного акаунта; завершення `run` не скасуванням — CRITICAL `clock_guard_stopped`, `block_entries` і тригер кожного акаунта, виняток далі |
-| `FILL_BACKFILL_OVERLAP_MS`, `FIRST_BACKFILL_LOOKBACK_MS` | `stream.py` | перекриття дозавантаження fills (60 с) і вікно першого дозавантаження акаунта без fills у БД (24 год) |
+| `FILL_BACKFILL_OVERLAP_MS`, `FIRST_BACKFILL_LOOKBACK_MS` | `stream.py` | перекриття дозавантаження fills (60 с) і вікно першого дозавантаження акаунта без fills у БД (24 год); ті самі — у стартовій звірці |
+| `StartupReconcile(sessions, adapter, *, account_id, settings, account_check, clock, stream, process_started_at_ms, protection=None, sleeper=None).run()` | `startup.py` | стартова звірка акаунта, кроки 0–5 (Б1 §6.3; частина 3/3 додасть 6–10). Кличеться після `bot_status.mark_process_start` і підключення потоку. Повертає `StartupReport`: `blocked` (`StartupBlock`), `anomalies` (`Anomaly`), квитки `clock_ticket` / `stream_token` для кроку 9, `orphans`, `foreign_orders`, `manual_orders`, `not_sent`, `resolutions`; `ok` — кроки пройдено. Винятки біржі й БД летять далі (класифікує частина 3/3) |
+| `AccountConfigCheck`, `ReconcileClock`, `ReconcileStream` | `startup.py` | залежності звірки: `verify_account_config` (`BybitAdapter`, не входить в `ExchangeAdapter`), `ClockGuard.begin_reconcile`, `AccountStream` (`connected_at_ms`, `begin_reconcile`) |
+| `ORPHAN_BACKFILL_ROUNDS` | `startup.py` | 3 раунди «fill без ордера → імпорт сироти → дозавантаження символу»; далі — аномалія `ORPHAN_FILLS_UNRESOLVED` |
+
+### Стартова звірка, кроки 0–5 (`startup.py`)
+
+| Крок | Що робить | Наслідок |
+| --- | --- | --- |
+| 0 | `account_trading_block(..., checked_since_ms=process_started_at_ms)`; потік підключений | інакше `StartupBlock.TRADING_BLOCKED` / `STREAM_NOT_CONNECTED`, біржа не опитується, боти лишаються `STARTING` |
+| 2 | квитки `ClockGuard.begin_reconcile(str(account_id))` і `AccountStream.begin_reconcile()` — до **першого** запиту до біржі (і до кроку 1) | стрибок чи тригер під час звірки не губиться |
+| 1 | `verify_account_config(symbols)` — символи ботів не `STOPPED` і `OPEN`-позицій | **будь-який** виняток — CRITICAL `account_config_invalid`, `StartupBlock.ACCOUNT_CONFIG` (рішення 0033) |
+| 3 | `fetch_open_orders` (`RECONCILE`): наш `HOST_ID`, у БД немає — `import_orphan_order` (`REST`, бот символу або `None`), CRITICAL `orphan_order_imported`; чужий `HOST_ID` / `BOT_PREFIX_MALFORMED` — боти акаунта (крім `STOPPED`) `FOREIGN_HOST_ORDERS`, CRITICAL `foreign_host_orders`, ордер не чіпається; ручний — `warning` `startup_manual_order`; умовні TP/SL біржі — пропуск | статус `UNKNOWN`, ордер у БД `CREATED`/`REJECTED`, `clientOrderId` іншого акаунта — аномалія (CRITICAL) |
+| 4 | `CREATED`-входи → `submit_order` без допуску (`NOT_SENT`); `CREATED`-виходи — лише `warning` (рішення кроку 6/PPM); `SUBMITTING`/`SUBMISSION_UNKNOWN` → `resolve_unknown(process_restarted=True)` паралельно, `Resolution.retry` — `create_order` + `submit_order(PROTECTION)` | ескалація — аномалія (бот `ERROR` робить `submission`); непередбачений виняток — далі |
+| 5 | `backfill_fills` від останнього fill акаунта, записаного **до** `process_started_at_ms` (без нього — 24 год), мінус 60 с; новий fill → `ProtectionHooks.fill_recorded`; `UNKNOWN_ORDER` → `fetch_order_by_client_id` → імпорт `ORPHAN` → дозавантаження символу від найранішого з (створення, fill) мінус 60 с; fill чужого `HOST_ID` — пауза, ручного — `warning` `startup_manual_fill` | `FillIngestError`, fill, що суперечить стану ордера (знайдений після `REJECTED`), fill без ордера на біржі, сироти після 3 раундів — аномалія; збій біржі — виняток |
+
+Повторна звірка нічого не дублює (`client_order_id UNIQUE`, `exec_id UNIQUE`; гонка імпорту — `warning`
+`startup_orphan_already_recorded`). Статуси ботів — окремими транзакціями модуля статусів, `system_state` не береться.
+Стан **відомих** ордерів (активний у БД, а на біржі вже скасований/виконаний) крок 3 не звіряє — це REST-звірка
+ордерів T4.5, яку стартова звірка використає з тими самими кроками.
 
 ### Події диспетчера
 
@@ -50,5 +71,5 @@ WebSocket. Зараз є супервізор приватного потоку 
 | Задача | Статус | Що зроблено |
 | --- | --- | --- |
 | T3.5 | `[x]` | супервізор приватного потоку акаунта: реконект, диспетчер, дозавантаження fills, покоління звірки, годинник |
-| T4.4 | `[ ]` | Звірка при старті |
+| T4.4 | `[~]` | Звірка при старті: частина 2/3 — `startup.py`, кроки 0–5 (допуск, квитки, конфігурація акаунта, відкриті ордери й сироти, невизначені ордери, fills); кроки 6–10 — частина 3/3 |
 | T4.5 | `[ ]` | Періодична звірка і розрив WS |

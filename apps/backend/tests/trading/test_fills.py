@@ -623,3 +623,23 @@ async def test_backfill_reports_each_new_fill_to_the_caller(world: World) -> Non
         on_result=lambda item, result: seen.append((item.exec_id, result.outcome)),
     )
     assert seen == [(fill.exec_id, FillOutcome.RECORDED)]
+
+
+async def test_backfill_reports_each_unknown_order_fill_to_the_caller(world: World) -> None:
+    """T4.4: fill з нашим `clientOrderId` без ордера в БД не пишеться — викликач (стартова звірка) отримує його, щоб
+    знайти й імпортувати ордер-сироту; записані fills у `on_unknown` не потрапляють."""
+    fake = make_fake()
+    ref = await _order(world)
+    known = _fill(ref)
+    orphan = _fill(None, client_order_id="tbaa" + uuid.uuid4().hex)
+
+    async def executions(**_kwargs: Any) -> list[ExchangeFill]:
+        return [known, orphan]
+
+    fake.fetch_executions = executions  # type: ignore[method-assign]
+    unknown: list[str] = []
+    result = await backfill_fills(
+        world.sessions, fake, account_id=world.account, start_ms=0, on_unknown=lambda item: unknown.append(item.exec_id)
+    )
+    assert (result.recorded, result.unknown_orders) == (1, 1)
+    assert unknown == [orphan.exec_id]

@@ -257,13 +257,15 @@ async def backfill_fills(
     priority: RequestPriority = RequestPriority.RECONCILE,
     on_recorded: Callable[[], None] | None = None,
     on_result: Callable[[ExchangeFill, FillResult], None] | None = None,
+    on_unknown: Callable[[ExchangeFill], None] | None = None,
 ) -> BackfillResult:
     """Дозавантажити виконання через REST (`fetch_executions`, ТЗ §11.2) і записати кожне (`ingest_fill`, `REST`).
 
     Збій біржі — виняток адаптера (нічого не записано, «порожньо» не буває). Fill, який не вдалося записати, не
     зупиняє решту: після всіх — `FillIngestError` з переліком (кожен уже CRITICAL у лозі). `on_recorded` викликається,
     якщо записано хоч один новий fill (знімок капіталу після fill, ТЗ §15). `on_result` — кожен **новий** fill
-    (`RECORDED`) одразу після запису: fill входу з будь-якого джерела йде в PPM символу (T3.5, T4.3).
+    (`RECORDED`) одразу після запису: fill входу з будь-якого джерела йде в PPM символу (T3.5, T4.3). `on_unknown` —
+    кожен fill `UNKNOWN_ORDER` (не записано): стартова звірка шукає за ним ордер-сироту й імпортує його (T4.4).
     """
     fills = await adapter.fetch_executions(priority=priority, start_ms=start_ms, end_ms=end_ms, symbol=symbol)
     counts = dict.fromkeys(FillOutcome, 0)
@@ -281,6 +283,8 @@ async def backfill_fills(
         contradictions += result.contradicts_order_state
         if on_result is not None and result.outcome is FillOutcome.RECORDED:
             on_result(fill, result)
+        if on_unknown is not None and result.outcome is FillOutcome.UNKNOWN_ORDER:
+            on_unknown(fill)
     if counts[FillOutcome.RECORDED] and on_recorded is not None:
         on_recorded()
     if failed:
