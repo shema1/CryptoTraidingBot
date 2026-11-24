@@ -125,7 +125,7 @@ CRITICAL `equity_snapshots_stalled`, не частіше ніж раз на це
 
 Один gate на акаунт; залежності — явно в конструкторі (без глобального стану): фабрика сесій, адаптер акаунта,
 супервізор потоку (`AccountStream`), `ClockGuard` (область звірки — `str(account_id)`), single-instance lock,
-стан PPM (`ProtectionState.degraded`, реалізує T4.3), `HOST_ID`, `max_reconcile_age_s`, `equity_snapshot_max_age_s`.
+стан PPM (`ProtectionState.degraded` — `app/protection/manager.ProtectionManager`, T4.3), `HOST_ID`, `max_reconcile_age_s`, `equity_snapshot_max_age_s`.
 
 `async with gate.admit(EntryRequest(bot_id, signal_id, atr, reference_price)) as outcome:` — `EntryPermit` або
 `EntryRejection`. Поки блок відкритий, gate тримає лок входів акаунта (`AccountStream.entry_lock`: один на акаунт, тож
@@ -173,7 +173,7 @@ Testnet і mainnet різні.
 | --- | --- |
 | Коли | лише на узгодженому знімку `EquityRecorder` (`RECORDED`) і **в його транзакції** (`EquityRecorder(monitor=)`; у торговому процесі — `AccountStream(risk_monitor=)`, T5.1) |
 | Статус | `risk_status_at_new_day` (доба знімка пізніша за `risk_status_changed_at_ms`), потім `next_risk_status` — ті самі функції, що в бектесті; `system_state` під `FOR UPDATE`, `version + 1`, `risk_events` `STATUS_CHANGE` (`RISK_MAX_DRAWDOWN`, `RISK_DAILY_LOSS`, `RISK_DAY_RESET`) |
-| `HALTED` | у тій самій транзакції — `emergency_runs` (`RISK_HALTED`; активний запуск продовжується) і `emergency_run_id`; після коміту — `EmergencyWaker.wake` (T4.6) |
+| `HALTED` | у тій самій транзакції — `emergency_runs` (`RISK_HALTED`; активний запуск продовжується) і `emergency_run_id`; після коміту — `EmergencyWaker.wake` (T4.6). Крок 1 — спільна функція `app/protection/emergency.active_or_new_run` (та сама, що в PPM для `CRITICAL_ERROR`, T4.3) |
 | `RESTRICTED` | боти акаунта (крім `STOPPED`) — `DAILY_LOSS` через `bot_status.add_pause_reason`, на кожному знімку; без закриття позицій (0038) |
 | Нова доба | `NORMAL`, `DAILY_LOSS` знімається; `HALTED` лишається |
 | `COOLDOWN` | `loss_streak` закритих позицій бота + `check_cooldown` на відкритті поточного бару; ставиться (`LIMIT_TRIGGERED` `RISK_COOLDOWN`) або знімається на кожному знімку |

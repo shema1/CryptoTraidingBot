@@ -46,12 +46,20 @@ async def make_world(engine: AsyncEngine, *, status: str = "RUNNING") -> World:
 
 
 def _new_order(
-    world: World, *, side: str, qty: str, reduce_only: bool, sl: str | None, tp: str | None, symbol: str
+    world: World,
+    *,
+    side: str,
+    qty: str,
+    reduce_only: bool,
+    sl: str | None,
+    tp: str | None,
+    symbol: str,
+    bot: uuid.UUID | None = None,
 ) -> NewOrder:
     return NewOrder(
         account_id=world.account,
         mode=world.mode,
-        bot_id=world.bot,
+        bot_id=world.bot if bot is None else bot,
         origin="BOT" if reduce_only else "MANUAL_TEST",
         symbol=symbol,
         side=side,
@@ -72,9 +80,10 @@ async def created_order(
     sl: str | None = None,
     tp: str | None = None,
     symbol: str = SYMBOL,
+    bot: uuid.UUID | None = None,
 ) -> tuple[OrderRef, EntryPermit | None]:
     """Ордер у `CREATED` (вхід — `MANUAL_TEST` з допуском; вихід — `BOT` `reduceOnly`) і допуск входу."""
-    order = _new_order(world, side=side, qty=qty, reduce_only=reduce_only, sl=sl, tp=tp, symbol=symbol)
+    order = _new_order(world, side=side, qty=qty, reduce_only=reduce_only, sl=sl, tp=tp, symbol=symbol, bot=bot)
     permit = None if reduce_only else permit_for(order)
     async with world.sessions() as session:
         ref = await create_order(session, order, host_id=HOST, permit=permit)

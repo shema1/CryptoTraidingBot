@@ -4,8 +4,9 @@
 
 Гарантує біржовий SL для кожної позиції: нативні TP/SL, fallback `set_position_protection`, стан `ENTRY_FILLED_UNPROTECTED` з примусовим закриттям після `protection_timeout_s`. Протокол Emergency Stop (ТЗ §10).
 
-> Реалізовано: T4.3 (частина 1/3 — позиція з fills, `positions.py`). Заплановано: T4.3 (частини 2–3 — PPM
-> `manager.py`), T4.6 (Emergency Stop, `emergency.py`).
+> Реалізовано: T4.3 (PPM — `manager.py`, позиція з fills — `positions.py`, крок 1 Emergency Stop — `emergency.py`).
+> Заплановано: T4.6 (протокол Emergency Stop, кроки 2–6), T5.1 (підключення PPM у торговому процесі), T4.4/T4.5
+> (`check_symbol` зі звірки).
 
 Архітектура блоку Б1 (T4.3, T4.6): `docs/architecture/b1-trading-loop.md`.
 
@@ -46,9 +47,56 @@
   звіркою). Рядок `bots` не чіпається.
 - Залишковий ризик: funding, якого ще немає в журналі на момент закриття, у `realized_pnl` не потрапляє.
 
+### `manager.py` — `ProtectionManager` (T4.3, ТЗ §9, Б1 §6.2)
+
+Один на акаунт. Реалізує `ProtectionHooks` супервізора потоку (`fill_recorded`, `position_updated` — синхронні, лише
+ставлять задачу) і `ProtectionState.degraded` для `RiskGate`. Залежності — у конструкторі: фабрика сесій, адаптер
+акаунта, `ProtectionPolicy.from_settings(settings)`, `SubmissionPolicy`, `HOST_ID`, `sleeper` (час; у тестах —
+віртуальний), `EquityRecorder` (`request()`), тригер звірки (`AccountStream.trigger`), `EmergencyWaker` (T4.6).
+
+| Метод | Що робить |
+| --- | --- |
+| `start()` / `stop()` / `idle()` | перевірити всі `OPEN`-позиції акаунта (рестарт: незахищені — за своїм дедлайном) / зупинити черги / дочекатися порожніх черг |
+| `fill_recorded`, `position_updated` | задача в чергу символу; подія чужого акаунта — error і ігнор |
+| `check_symbol(symbol, reason=)` | перевірити захист символу (звірка: «немає SL → PPM негайно») |
+| `degraded(account_id)` | «захист погіршений» хоч на одному символі — `RiskGate` блокує нові входи (п. 3) |
+| `tighten_stop_loss(symbol, sl)` | рух SL лише в бік меншого ризику (LONG — вгору, SHORT — вниз), не за mark-ціною, не під Emergency Stop; `True` — біржа підтвердила |
+
+Поведінка (повністю — docstring модуля і Б1 §6.2):
+- черга символу — одна задача asyncio, задачі строго по одній; довга задача не затримує інші символи; задача, що
+  впала, і всі інші проблемні повтори символу — одна серія: пауза від `SL_BACKOFF_MS` до `protection_retry_s`, CRITICAL
+  і звірка — раз на серію, скидання — коли символ знову здоровий; виклики біржі в черзі поза вікном дедлайну — до `CALL_BUDGET_MS` (2 с); прибирання після
+  закриття — поза чергою; аномалія входу (`ORPHAN` без бота тощо) — CRITICAL і звірка раз на ордер;
+- `start()` і перевірка символу підхоплюють виконані входи без позиції (`filled_qty > 0`, `position_id IS NULL`);
+- нова позиція: читання (`PROTECTION`) → SL є — `PROTECTED`; немає — fallback `set_position_protection` з
+  `orders.sl_price` входу, до `SL_RETRIES` (3) повторів з backoff `SL_BACKOFF_MS` (250 мс, подвоєння), кожен виклик
+  обмежений залишком вікна (вікно = `timeout − DEADLINE_READ_MS 1 с − SEND_MARGIN_MS 1,5 с`); відмова з TP — далі
+  лише SL; `ZERO_POSITION` — перечитати; mark за SL — закриття одразу; далі останнє читання з повним бюджетом (і коли
+  дедлайн уже минув), примусове закриття `reduceOnly` market не пізніше дедлайну → бот `ERROR`;
+- закриття не підтверджено → повтор новим ордером кожні `protection_retry_s`, `1 + CLOSE_RETRIES` (3) відправок, далі
+  Emergency Stop `CRITICAL_ERROR`, далі для цієї позиції — лише постановка SL;
+- захищена позиція: SL зник — відновлення з `positions.sl_price` кожні `protection_retry_s` («захист погіршений» до
+  підтвердження); розмір ≠ fills — дозавантаження, після `MISMATCH_RECHECKS` (3) — звірка;
+- SL біржі далі за підтверджений — не записується, SL повертається до підтвердженого;
+- позицію закрито — дозавантаження fills, фіналізація з fills (`FLIPPED` — лише після вдалого дозавантаження), знімок
+  капіталу, залишкові умовні ордери біржі, створені не пізніше закриття (лише коли символ порожній і на біржі, і в БД).
+
+Тести: `tests/protection/test_manager_db.py` (усі гілки на `FakeExchangeAdapter`, віртуальний час
+`tests/protection/harness.py`), property-тест інваріанту `tests/protection/test_invariant_db.py` (`slow`).
+
+### `emergency.py` — крок 1 Emergency Stop (T4.3; протокол — T4.6)
+
+- `active_or_new_run(session, account_id=, trigger=, ts_ms=)` — у транзакції, що вже тримає `system_state` `FOR UPDATE`:
+  активний запуск продовжується, інакше новий. Ним користуються монітор лімітів (`RISK_HALTED`) і PPM.
+- `request_emergency_stop(sessions, account_id=, trigger=, reason=, waker=)` — власна транзакція: `system_state`
+  `FOR UPDATE` → запуск → `emergency_run_id` (`version + 1`; `risk_status` не змінюється). Після коміту —
+  `waker.wake`; без нього — `LogOnlyEmergency` (CRITICAL `emergency_stop_requested`). Повтор при `40P01`/`40001`/`23505`.
+- `EmergencyWaker` (Protocol), `LogOnlyEmergency(trigger)`.
+
+
 ## Стан реалізації
 
 | Задача | Статус | Що зроблено |
 | --- | --- | --- |
-| T4.3 | `[~]` | частина 1/3: позиція з fills (`positions.py`), `order_state.link_position`, параметри `protection_timeout_s` / `protection_retry_s` |
+| T4.3 | `[x]` | PPM (`manager.py`), позиція з fills (`positions.py`), крок 1 Emergency Stop (`emergency.py`), `order_state.link_position`, параметри `protection_timeout_s` / `protection_retry_s` |
 | T4.6 | `[ ]` | Протокол Emergency Stop |

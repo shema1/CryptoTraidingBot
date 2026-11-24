@@ -46,7 +46,8 @@
 - `PositionUpdate` — PPM символу (T4.3); `BalanceUpdate` — лише знімок капіталу (значення кадру wallet не
   використовується: кадр несе лише змінені монети — Demo 2026-11-19, T3.7).
 
-PPM ще немає (T4.3): `ProtectionHooks` за замовчуванням нічого не робить. Звірку за тригером виконує T4.5.
+`ProtectionHooks` реалізує `app/protection/manager.ProtectionManager` (T4.3); без переданого (тести, до T5.1) — нічого.
+Звірку за тригером виконує T4.5.
 """
 
 from __future__ import annotations
@@ -173,7 +174,7 @@ class ProtectionHooks(Protocol):
 
 
 class _NoProtection:
-    """До T4.3: подій PPM нікому обробляти (до T5.2 входів немає — документ блоку, розділ 9)."""
+    """PPM не передано (тести; торговий процес підключає `ProtectionManager` у T5.1): подій нікому обробляти."""
 
     def fill_recorded(self, *, account_id: uuid.UUID, fill: ExchangeFill, result: FillResult) -> None:
         return None

@@ -137,6 +137,9 @@ class PositionChange:
     version: int
     # Виходи за fills перевищили входи, позицію не закрито: PPM дозавантажує fills символу й повторює.
     needs_backfill: bool = False
+    # Позицію закрито саме цим записом (а не прочитано вже закриту): PPM робить знімок капіталу й прибирання один раз.
+    newly_closed: bool = False
+    closed_at_ms: int | None = None
 
 
 class PositionAnomaly(Exception):
@@ -182,10 +185,13 @@ async def apply_fill(
     if order.position_id is not None:
         linked = await _lock(session, order.position_id)
         if linked.status != "OPEN":
-            # Запізнілий fill уже закритої позиції: позиція закрилась за fills, що були раніше; цей fill — після
-            # закриття (дубль закриття урізано біржею) або помилка. Не перераховуємо закриту — CRITICAL.
-            _LOG.critical(
-                "fill_after_position_closed",
+            # Позицію вже закрито іншим шляхом (дозавантаження після читання позиції), а задача з цим fill стояла в
+            # черзі позаду. Fill не пізніший за закриття вже врахований — це штатно; пізніший — fills після закриття
+            # (помилка обліку): CRITICAL. Закриту позицію не перераховуємо.
+            last_fill = (await session.execute(select(func.max(Fill.ts_ms)).where(Fill.order_id == order_id))).scalar()
+            counted = last_fill is not None and linked.closed_at_ms is not None and last_fill <= linked.closed_at_ms
+            (_LOG.info if counted else _LOG.critical)(
+                "fill_of_closed_position" if counted else "fill_after_position_closed",
                 order_id=str(order_id),
                 position_id=str(linked.id),
                 account_id=str(account_id),
@@ -285,7 +291,7 @@ async def refresh_position(session: AsyncSession, position: Position, *, finaliz
             close_reason=updated.close_reason,
             closed_at_ms=updated.closed_at_ms,
         )
-    return _change(updated, created=False, flipped=track.flipped)
+    return dataclasses.replace(_change(updated, created=False, flipped=track.flipped), newly_closed=track.closed)
 
 
 async def mark_protected(
@@ -510,4 +516,5 @@ def _change(position: Position, *, created: bool, flipped: bool) -> PositionChan
         closed=position.status != "OPEN",
         flipped=flipped,
         version=position.version,
+        closed_at_ms=position.closed_at_ms,
     )

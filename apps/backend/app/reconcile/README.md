@@ -29,7 +29,7 @@ WebSocket. Зараз є супервізор приватного потоку 
 | `run()` двічі паралельно | `stream.py` | `RuntimeError`: один читач на акаунт. Статуси ботів у БД при зупинці не пишуться (входи блокує покоління) — T5.1 сам переводить ботів, якщо зупиняє супервізор без завершення процесу |
 | `block_entries(reason)` | `stream.py` | входи акаунта заблоковано до рестарту процесу (`confirm_reconciled` більше не підтверджує) |
 | `handle(event)` | `stream.py` | обробка однієї події (диспетчер — по черзі; тести — напряму) |
-| `ProtectionHooks`, `EquityRequests`, `ClockRecheck`, `ClockRunner` | `stream.py` | залежності супервізора: задачі PPM символу (T4.3; до нього — нічого), знімки капіталу, перевірка годинника |
+| `ProtectionHooks`, `EquityRequests`, `ClockRecheck`, `ClockRunner` | `stream.py` | залежності супервізора: задачі PPM символу (`app/protection/manager.ProtectionManager`, T4.3; без переданого — нічого, підключення в торговому процесі — T5.1), знімки капіталу, перевірка годинника |
 | `guard_clock(clock, streams)`, `clock_jump_handler(streams)` | `stream.py` | `ClockGuard.run(on_jump=…)`: стрибок — тригер кожного акаунта; завершення `run` не скасуванням — CRITICAL `clock_guard_stopped`, `block_entries` і тригер кожного акаунта, виняток далі |
 | `FILL_BACKFILL_OVERLAP_MS`, `FIRST_BACKFILL_LOOKBACK_MS` | `stream.py` | перекриття дозавантаження fills (60 с) і вікно першого дозавантаження акаунта без fills у БД (24 год) |
 

@@ -1,8 +1,10 @@
 """Стенд PPM: справжня тестова БД + `FakeExchangeAdapter` + віртуальний час (T4.3).
 
-Час у тестах — лише `FakeClock` (правило `testing.md`): `VirtualSleep` поступається циклу кілька тіків і лише потім
-пересуває годинник. Тому виклик фейкової біржі (синхронний усередині) завжди «встигає» раніше за таймер `_bounded`, а
-виклик, що завис (`HangingAdapter`), — ні: таймер спрацьовує й годинник іде вперед рівно на бюджет.
+Час у тестах — лише `FakeClock` (правило `testing.md`): `VirtualSleep` поступається циклу кількістю тіків, пропорційною
+паузі (`5 + ms // 10`: 1 тік ≈ 10 мс), і лише потім пересуває годинник. Тому виклик фейкової біржі (синхронний
+усередині) «встигає» раніше за таймер `_bounded`, виклик із затримкою `HangingAdapter.read_latency_ticks` встигає лише
+за достатнього бюджету (≈ 10 мс на тік), а виклик, що завис, — ніколи: таймер спрацьовує й годинник іде вперед рівно
+на бюджет.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from app.core.clock import FakeClock
 from app.exchange.fake import FakeCall, FakeExchangeAdapter
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Fill as ExchangeFill
-from app.exchange.types import OrderType, PlaceOrderRequest, Position, PositionProtection, Side
+from app.exchange.types import Order, OrderType, PlaceOrderRequest, Position, PositionProtection, PositionSide, Side
 from app.protection.manager import ProtectionManager, ProtectionPolicy
 from app.risk.models import SystemState
 from app.trading.fills import FillResult, ingest_fill
@@ -41,13 +43,14 @@ class VirtualSleep:
     """`sleeper` PPM: кілька тіків циклу, потім годинник +`ms`. Скасований до того — годинник не рухається."""
 
     YIELDS = 5
+    MS_PER_TICK = 10
 
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
         self.slept: list[int] = []
 
     async def __call__(self, ms: int) -> None:
-        for _ in range(self.YIELDS):
+        for _ in range(self.YIELDS + max(ms, 0) // self.MS_PER_TICK):
             await asyncio.sleep(0)
         if ms > 0:
             self.clock.advance(ms)
@@ -62,6 +65,12 @@ class HangingAdapter:
         self.hang: dict[str, set[str] | None] = {}
         self._released = asyncio.Event()
         self.started: list[str] = []
+        # Затримка відповіді `fetch_positions` у тіках циклу (≈ 10 мс віртуального часу на тік, див. `VirtualSleep`).
+        self.read_latency_ticks = 0
+        # Скільки наступних читань позиції повернуть протилежну сторону (застарілий стан попередньої позиції).
+        self.flip_side_reads = 0
+        # Умовні ордери, які «біржа» додає до `fetch_open_orders` (залишкові TP/SL, ручні).
+        self.extra_open_orders: list[Order] = []
 
     def release(self) -> None:
         self._released.set()
@@ -81,10 +90,42 @@ class HangingAdapter:
         self, *, priority: RequestPriority, symbols: Collection[str] | None = None
     ) -> list[Position]:
         await self._maybe_hang("fetch_positions", None if symbols is None else next(iter(symbols)))
-        return await self._fake.fetch_positions(priority=priority, symbols=symbols)
+        for _ in range(self.read_latency_ticks):
+            await asyncio.sleep(0)
+        positions = await self._fake.fetch_positions(priority=priority, symbols=symbols)
+        if self.flip_side_reads and positions:
+            self.flip_side_reads -= 1
+            opposite = {PositionSide.LONG: PositionSide.SHORT, PositionSide.SHORT: PositionSide.LONG}
+            positions = [p.model_copy(update={"side": opposite[p.side], "stop_loss": None}) for p in positions]
+        return positions
+
+    async def fetch_open_orders(self, *, priority: RequestPriority, symbol: str | None = None) -> list[Order]:
+        orders = await self._fake.fetch_open_orders(priority=priority, symbol=symbol)
+        return orders + [o for o in self.extra_open_orders if symbol is None or o.symbol == symbol]
+
+    async def place_order(self, request: PlaceOrderRequest, *, priority: RequestPriority) -> Any:
+        await self._maybe_hang("place_order", request.symbol)
+        return await self._fake.place_order(request, priority=priority)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._fake, name)
+
+
+class FlakySessions:
+    """Фабрика сесій, що падає на наступних `n` викликах (збій БД на межі: з'єднання недоступне)."""
+
+    def __init__(self, sessions: Any) -> None:
+        self._sessions = sessions
+        self.failures = 0
+
+    def fail_next(self, n: int = 1) -> None:
+        self.failures = n
+
+    def __call__(self) -> Any:
+        if self.failures > 0:
+            self.failures -= 1
+            raise ConnectionRefusedError("injected: БД недоступна")
+        return self._sessions()
 
 
 class Equity:
@@ -113,6 +154,7 @@ class Harness:
     ppm: ProtectionManager
     equity: Equity
     waker: Waker
+    flaky: FlakySessions
     reconciles: list[str] = field(default_factory=list)
 
     async def entry(
@@ -125,10 +167,11 @@ class Harness:
         native: bool = True,
         symbol: str = SYMBOL,
         notify: bool = True,
+        bot: uuid.UUID | None = None,
     ) -> tuple[ExchangeFill, FillResult]:
         """Вхід бота: ордер у БД (SL/TP — намір), відправка на фейк (з нативним SL/TP чи без), fill → БД → PPM."""
         ref, permit = await created_order(
-            self.world, side=side, qty=qty, reduce_only=False, sl=sl, tp=tp, symbol=symbol
+            self.world, side=side, qty=qty, reduce_only=False, sl=sl, tp=tp, symbol=symbol, bot=bot
         )
         ref = await begin_submission(self.world.sessions, ref, permit=permit)
         await self.fake.place_order(
@@ -217,7 +260,12 @@ def _request(ref: OrderRef, *, symbol: str, side: str, qty: str, sl: str | None,
 
 
 async def make_harness(
-    engine: AsyncEngine, clock: FakeClock, *, hanging: bool = False, fake: FakeExchangeAdapter | None = None
+    engine: AsyncEngine,
+    clock: FakeClock,
+    *,
+    hanging: bool = False,
+    fake: FakeExchangeAdapter | None = None,
+    timeout_ms: int = TIMEOUT_MS,
 ) -> Harness:
     world = await make_world(engine)
     fake = fake if fake is not None else make_fake(wallet_balance="100000")
@@ -230,11 +278,12 @@ async def make_harness(
     async def reconcile(reason: str) -> None:
         reconciles.append(reason)
 
+    flaky = FlakySessions(world.sessions)
     ppm = ProtectionManager(
-        sessions=world.sessions,
+        sessions=flaky,  # type: ignore[arg-type]
         adapter=adapter,
         account_id=world.account,
-        policy=ProtectionPolicy(timeout_ms=TIMEOUT_MS, retry_ms=RETRY_MS),
+        policy=ProtectionPolicy(timeout_ms=timeout_ms, retry_ms=RETRY_MS),
         submission_policy=SubmissionPolicy(recv_window_ms=5_000, escalation_ms=60_000),
         host_id=HOST,
         sleeper=sleep,
@@ -251,5 +300,6 @@ async def make_harness(
         ppm=ppm,
         equity=equity,
         waker=waker,
+        flaky=flaky,
         reconciles=reconciles,
     )

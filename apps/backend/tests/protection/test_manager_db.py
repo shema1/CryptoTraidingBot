@@ -22,9 +22,10 @@ from structlog.testing import capture_logs
 from app.core.clock import FakeClock
 from app.exchange.fake import Fault
 from app.exchange.rate_limit import RequestPriority
-from app.exchange.types import PositionUpdate
+from app.exchange.types import PositionUpdate, new_client_order_id
 from tests.db.dbutil import make_engine
-from tests.exchange.factories import OTHER_SYMBOL, SYMBOL
+from tests.db.factories import make_bot, make_model
+from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL
 from tests.protection.harness import TIMEOUT_MS, Harness, make_harness, place_request, protection_request
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -299,11 +300,12 @@ async def test_failed_restore_degrades_and_retries(h: Harness) -> None:
     await h.settle()
     assert h.ppm.degraded(h.world.account)  # нові входи акаунта заблоковано (§9.4)
 
-    for _ in range(50):  # повтор через `protection_retry_s` (віртуальний час)
-        await asyncio.sleep(0)
+    async def restored() -> bool:  # повтор через `protection_retry_s` (віртуальний час)
+        return not h.ppm.degraded(h.world.account)
+
+    await _until(restored)
     await h.settle()
     assert len(h.fake.calls_to("set_position_protection")) == 2
-    assert not h.ppm.degraded(h.world.account)
     exchange = h.exchange_position()
     assert exchange is not None
     assert exchange.stop_loss == D("59000")
@@ -350,10 +352,11 @@ async def test_failed_tighten_degrades_until_the_new_stop_is_confirmed(h: Harnes
     assert await h.ppm.tighten_stop_loss(SYMBOL, D("59500")) is False
     assert h.ppm.degraded(h.world.account)
 
-    for _ in range(50):
-        await asyncio.sleep(0)
+    async def confirmed() -> bool:
+        return not h.ppm.degraded(h.world.account)
+
+    await _until(confirmed)
     await h.settle()
-    assert not h.ppm.degraded(h.world.account)
     assert (await h.position()).sl_price == D("59500")
 
 
@@ -406,16 +409,21 @@ async def test_leftover_conditional_orders_are_canceled_only_when_symbol_is_flat
 
 
 async def test_long_job_on_one_symbol_does_not_block_another(slow: Harness) -> None:
-    await slow.entry(native=True)
-    await slow.settle()
-    slow.adapter.hang["set_position_protection"] = {SYMBOL}
-    tighten = asyncio.create_task(slow.ppm.tighten_stop_loss(SYMBOL, D("59500")))
+    """Примусове закриття BTC зависло на відправці (черга лімітера, мережа) — нова позиція ETH захищається, не чекаючи
+    (Б1 §6.2, рев'ю T4.0)."""
+    fill, result = await slow.entry(native=False, notify=False)
+    slow.fake.fail_next("set_position_protection", Fault.rejected(code="BAD_SL"), times=4)
+    slow.adapter.hang["place_order"] = {SYMBOL}
+    slow.ppm.fill_recorded(account_id=slow.world.account, fill=fill, result=result)
 
-    async def hanging() -> bool:
-        return slow.adapter.started == ["set_position_protection"]
+    async def closing() -> bool:
+        return slow.adapter.started == ["place_order"]
 
-    await _until(hanging)
-    await slow.entry(native=False, symbol=OTHER_SYMBOL, qty="0.10", sl="2900", tp="3200")
+    await _until(closing)
+    async with slow.world.engine.begin() as conn:
+        model = await make_model(conn)
+        eth_bot = await make_bot(conn, slow.world.account, model_version=model, symbol=OTHER_SYMBOL)
+    await slow.entry(native=False, symbol=OTHER_SYMBOL, qty="0.10", sl="2900", tp="3200", bot=eth_bot)
 
     async def other_protected() -> bool:
         try:
@@ -424,9 +432,10 @@ async def test_long_job_on_one_symbol_does_not_block_another(slow: Harness) -> N
             return False
 
     await _until(other_protected)
-    assert not tighten.done()
+    assert (await slow.position()).status == "OPEN"  # BTC ще закривається
     slow.adapter.release()
-    assert await tighten is True
+    await slow.settle()
+    assert (await slow.position()).status == "CLOSED"
 
 
 async def test_foreign_account_events_are_ignored(h: Harness) -> None:
@@ -437,3 +446,465 @@ async def test_foreign_account_events_are_ignored(h: Harness) -> None:
     await h.settle()
     assert any(e["event"] == "protection_foreign_account" for e in logs)
     assert not h.ppm.degraded(uuid.uuid4())
+
+
+# --- рев'ю T4.3: блокери й важливі зауваження ---
+
+
+async def test_late_fill_with_realistic_read_latency_is_not_closed(slow: Harness, fake_clock: FakeClock) -> None:
+    """Дедлайн уже минув (рестарт / запізнілий fill), читання позиції триває ~300 мс: повний бюджет читання —
+    нативний SL підтверджено, примусового закриття немає (блокер 3 рев'ю)."""
+    from tests.protection.test_positions_db import _apply
+
+    _, result = await slow.entry(native=True, notify=False)
+    await _apply(slow.world, result.order_id)
+    slow.adapter.read_latency_ticks = 30
+    fake_clock.advance(3 * TIMEOUT_MS)
+    await slow.ppm.start()
+    await slow.settle()
+
+    assert (await slow.position()).protection_status == "PROTECTED"
+    assert slow.close_orders() == []
+    assert await slow.bot_status() == "RUNNING"
+
+
+async def test_fresh_fill_with_read_latency_is_protected_by_native_stop(slow: Harness) -> None:
+    slow.adapter.read_latency_ticks = 30
+    await slow.entry(native=True)
+    await slow.settle()
+    assert (await slow.position()).protection_status == "PROTECTED"
+    assert slow.close_orders() == []
+
+
+async def test_entry_fill_without_position_is_adopted_at_start(h: Harness) -> None:
+    """Fill входу записано, а позицію — ні (рестарт між транзакціями): `start()` створює позицію й захищає її
+    (блокер 2 рев'ю)."""
+    fill, _ = await h.entry(native=False, notify=False)
+    await h.ppm.start()
+    await h.settle()
+
+    row = await h.position()
+    assert (row.status, row.protection_status) == ("OPEN", "PROTECTED")
+    [call] = h.fake.calls_to("set_position_protection")
+    assert call.ts_ms <= _deadline(fill.ts_ms)
+
+
+async def test_failed_job_is_retried_and_the_position_still_protected(h: Harness) -> None:
+    """Збій БД у задачі fill: CRITICAL, повторна перевірка символу через `SL_BACKOFF_MS` створює позицію й ставить
+    SL до дедлайну (блокер 1 рев'ю)."""
+    fill, result = await h.entry(native=False, notify=False)
+    h.flaky.fail_next(1)
+    with capture_logs() as logs:
+        h.ppm.fill_recorded(account_id=h.world.account, fill=fill, result=result)
+
+        async def protected() -> bool:
+            try:
+                return (await h.position()).protection_status == "PROTECTED"
+            except NoResultFound:
+                return False
+
+        await _until(protected)
+        await h.settle()
+    assert any(e["event"] == "protection_job_failed" and e["log_level"] == "critical" for e in logs)
+    assert h.reconciles == ["protection_job_failed"]
+    assert h.fake.calls_to("set_position_protection")[0].ts_ms <= _deadline(fill.ts_ms)
+    assert h.close_orders() == []
+    assert not h.ppm.degraded(h.world.account)
+
+
+async def test_failed_backfill_never_finalizes_a_flip(h: Harness) -> None:
+    """Виходи за fills більші за входи, а дозавантаження впало: позиція лишається `OPEN`,
+    не `FLIPPED` (зауваження 6)."""
+    from tests.protection.test_positions_db import _apply
+    from tests.protection.world import exchange_fill, open_order, record
+
+    entry = await open_order(h.world, side="BUY", qty="0.010")
+    opened = await record(h.world, exchange_fill(entry, side="BUY", qty="0.004"))
+    await _apply(h.world, opened.order_id)
+    exit_order = await open_order(h.world, side="SELL", qty="0.010", reduce_only=True)
+    closing_fill = exchange_fill(exit_order, side="SELL", qty="0.010", ts=FAKE_NOW_MS + 10)
+    closing = await record(h.world, closing_fill)
+    h.fake.fail_next("fetch_executions", Fault.unavailable(), times=5)
+    h.ppm.fill_recorded(account_id=h.world.account, fill=closing_fill, result=closing)
+    await h.settle()
+
+    row = await h.position()
+    assert row.status == "OPEN"
+    assert row.close_reason is None
+
+
+async def test_stop_behind_the_confirmed_one_is_not_recorded_and_is_restored(h: Harness) -> None:
+    """Застарілий кадр чи ручне віддалення: SL біржі далі за підтверджений — `positions.sl_price` не регресує, SL
+    повертається до підтвердженого (зауваження 9)."""
+    await h.entry(native=True, sl="59000")
+    await h.settle()
+    assert await h.ppm.tighten_stop_loss(SYMBOL, D("59500")) is True
+    exchange = h.exchange_position()
+    assert exchange is not None
+    stale = exchange.model_copy(update={"stop_loss": D("59000")})
+    h.ppm.position_updated(account_id=h.world.account, update=PositionUpdate(symbol=SYMBOL, position=stale))
+    await h.settle()
+
+    assert (await h.position()).sl_price == D("59500")
+    restored = h.exchange_position()
+    assert restored is not None
+    assert restored.stop_loss == D("59500")
+    assert not h.ppm.degraded(h.world.account)
+
+
+async def test_rejected_take_profit_does_not_block_the_stop(h: Harness) -> None:
+    """Біржа відхилила `trading-stop` (напр. ціна вже пройшла TP): наступна спроба — лише SL (зауваження 11)."""
+    fill, result = await h.entry(native=False, notify=False)
+    h.fake.fail_next("set_position_protection", Fault.rejected(code="TP_INVALID"))
+    h.ppm.fill_recorded(account_id=h.world.account, fill=fill, result=result)
+    await h.settle()
+
+    first, second = h.fake.calls_to("set_position_protection")
+    assert protection_request(first).take_profit == D("62000")
+    assert protection_request(second).take_profit is None
+    assert (await h.position()).protection_status == "PROTECTED"
+
+
+async def test_after_failed_close_the_manager_keeps_trying_the_stop(h: Harness) -> None:
+    """Закриття не вдалося → Emergency Stop; далі PPM лише ставить SL і досягає `PROTECTED` (зауваження 8)."""
+    fill, result = await h.entry(native=False, notify=False)
+    h.fake.fail_next("set_position_protection", Fault.rejected(code="BAD_SL"), times=4)
+    h.fake.fail_next("place_order", Fault.rejected(code="10001"), times=4)
+    h.ppm.fill_recorded(account_id=h.world.account, fill=fill, result=result)
+
+    async def protected() -> bool:
+        try:
+            return (await h.position()).protection_status == "PROTECTED"
+        except NoResultFound:  # задача fill ще не створила позицію
+            return False
+
+    await _until(protected, seconds=15)
+    await h.settle()
+    assert await h.emergency_run() is not None
+    assert len(h.close_orders()) == 4  # після Emergency Stop нових закриттів PPM не відправляє
+    exchange = h.exchange_position()
+    assert exchange is not None
+    assert exchange.stop_loss == D("59000")
+
+
+async def test_late_close_fill_of_a_force_closed_position_is_not_critical(h: Harness) -> None:
+    """Fill закриття приходить з WS після того, як PPM уже закрив позицію дозавантаженням: штатно, без CRITICAL
+    (зауваження 12)."""
+    from app.trading.fills import FillOutcome, FillResult
+
+    h.fake.fail_next("set_position_protection", Fault.rejected(code="BAD_SL"), times=50)
+    await h.entry(native=False)
+    await h.settle()
+    assert (await h.position()).status == "CLOSED"
+    close_fill = next(
+        f
+        for f in await h.fake.fetch_executions(priority=RequestPriority.RECONCILE, start_ms=0)
+        if f.client_order_id == place_request(h.close_orders()[0]).client_order_id
+    )
+    async with h.world.sessions() as session:
+        from sqlalchemy import select
+
+        from app.trading.models import Order
+
+        order_id = (
+            await session.execute(select(Order.id).where(Order.client_order_id == close_fill.client_order_id))
+        ).scalar_one()
+    with capture_logs() as logs:
+        h.ppm.fill_recorded(
+            account_id=h.world.account,
+            fill=close_fill,
+            result=FillResult(
+                outcome=FillOutcome.RECORDED, exec_id=close_fill.exec_id, order_id=order_id, order_state="FILLED"
+            ),
+        )
+        await h.settle()
+    assert not [e for e in logs if e["log_level"] == "critical"]
+    assert any(e["event"] == "fill_of_closed_position" for e in logs)
+
+
+async def test_stop_resolves_queued_tighten_waiters(slow: Harness) -> None:
+    await slow.entry(native=True)
+    await slow.settle()
+    slow.adapter.hang["set_position_protection"] = {SYMBOL}
+    first = asyncio.create_task(slow.ppm.tighten_stop_loss(SYMBOL, D("59500")))
+    second = asyncio.create_task(slow.ppm.tighten_stop_loss(SYMBOL, D("59600")))
+
+    async def hanging() -> bool:
+        return bool(slow.adapter.started)
+
+    await _until(hanging)
+    await slow.ppm.stop()
+    assert await first is False
+    assert await second is False
+
+
+# --- друге рев'ю T4.3 ---
+
+
+async def test_single_opposite_side_read_does_not_stop_the_timer(slow: Harness) -> None:
+    """Одне читання з протилежною стороною (застарілий стан) — опитування триває, SL ставиться (рев'ю 2, п. 1)."""
+    slow.adapter.flip_side_reads = 1
+    await slow.entry(native=False)
+    await slow.settle()
+    assert (await slow.position()).protection_status == "PROTECTED"
+    assert slow.close_orders() == []
+
+
+async def test_persistent_opposite_side_sends_no_close_and_asks_reconcile(slow: Harness) -> None:
+    slow.adapter.flip_side_reads = 10_000
+    await slow.entry(native=False)
+    await slow.settle()
+    assert slow.close_orders() == []
+    assert "position_side_mismatch" in slow.reconciles
+    assert slow.ppm.degraded(slow.world.account)
+
+
+async def test_repeated_job_failures_back_off_and_reconcile_once(h: Harness) -> None:
+    """Збій БД кілька разів поспіль: пауза повтору росте, тригер звірки — один на серію (рев'ю 2, п. 2)."""
+    fill, result = await h.entry(native=True, notify=False)
+    h.flaky.fail_next(4)
+    h.ppm.fill_recorded(account_id=h.world.account, fill=fill, result=result)
+
+    async def protected() -> bool:
+        try:
+            return (await h.position()).protection_status == "PROTECTED"
+        except NoResultFound:
+            return False
+
+    await _until(protected, seconds=15)
+    await h.settle()
+    assert h.reconciles == ["protection_job_failed"]
+    backoffs = [ms for ms in h.sleep.slept if ms in (250, 500, 1000, 2000)]
+    assert backoffs[:4] == [250, 500, 1000, 2000]
+    assert h.close_orders() == []
+
+
+async def test_orphan_entry_anomaly_is_reported_once(h: Harness) -> None:
+    """Вхід `ORPHAN` без бота з fills: позицію PPM не створює, CRITICAL і звірка — один раз (рев'ю 2, п. 3)."""
+    from tests.db.factories import make_order
+    from tests.protection.world import exchange_fill, record
+
+    cid = new_client_order_id("aa")
+    async with h.world.engine.begin() as conn:
+        await make_order(
+            conn,
+            h.world.account,
+            "demo",
+            None,
+            origin="ORPHAN",
+            state="OPEN",
+            exchange_order_id="ex-orphan",
+            client_order_id=cid,
+        )
+    await record(
+        h.world, exchange_fill(None, side="BUY", qty="0.010", exchange_order_id="ex-orphan", client_order_id=cid)
+    )
+    with capture_logs() as logs:
+        await h.ppm.start()
+        await h.settle()
+        h.ppm.check_symbol(SYMBOL, reason="test")
+        await h.settle()
+        await h.ppm.start()
+        await h.settle()
+    anomalies = [e for e in logs if e["event"] == "protection_position_anomaly" and e["log_level"] == "critical"]
+    assert len(anomalies) == 1
+    assert h.reconciles == ["position_anomaly"]
+
+
+async def test_leftover_conditional_orders_filter(slow: Harness) -> None:
+    """Скасовуються лише умовні ордери біржі (без `clientOrderId`), створені не пізніше закриття (рев'ю 2)."""
+    from app.exchange.types import ExchangeOrderStatus, OrderType, Side, StopOrderType, TimeInForce
+    from app.exchange.types import Order as ExchangeOrder
+
+    await slow.entry(native=True, sl="59000")
+    await slow.settle()
+    slow.fake.set_price(SYMBOL, last=D("58900"), mark=D("58900"))  # SL спрацював
+    closed_at = slow.clock.now_ms()
+
+    def conditional(order_id: str, *, created: int, client: str | None) -> ExchangeOrder:
+        return ExchangeOrder(
+            symbol=SYMBOL,
+            exchange_order_id=order_id,
+            client_order_id=client,
+            side=Side.SELL,
+            order_type=OrderType.MARKET,
+            status=ExchangeOrderStatus.UNTRIGGERED,
+            qty=D("0.010"),
+            filled_qty=D(0),
+            avg_fill_price=None,
+            price=None,
+            trigger_price=D("62000"),
+            stop_order_type=StopOrderType.TAKE_PROFIT,
+            time_in_force=TimeInForce.IOC,
+            reduce_only=True,
+            created_at_ms=created,
+            updated_at_ms=created,
+        )
+
+    slow.adapter.extra_open_orders = [
+        conditional("left-old", created=closed_at - 1_000, client=None),
+        conditional("new-position", created=closed_at + 1_000, client=None),
+        conditional("manual", created=closed_at - 1_000, client=new_client_order_id("aa")),
+    ]
+    await slow.ingest_new_fills()
+    await slow.settle()
+
+    assert (await slow.position()).status == "CLOSED"
+    canceled = [c.args["exchange_order_id"] for c in slow.fake.calls_to("cancel_order")]
+    assert canceled == ["left-old"]
+
+
+async def test_failed_close_of_protected_position_is_not_repeated_after_emergency(h: Harness) -> None:
+    """SL зник, mark уже за SL, закриття не вдалося → Emergency Stop; повторні перевірки нових закриттів не шлють
+    (рев'ю 2, п. 7)."""
+    await h.entry(native=True, sl="59000")
+    await h.settle()
+    h.fake.clear_position_protection(SYMBOL)
+    h.fake.set_price(SYMBOL, last=D("58500"), mark=D("58500"))
+    h.fake.fail_next("place_order", Fault.rejected(code="10001"), times=50)
+    exchange = h.exchange_position()
+    h.ppm.position_updated(account_id=h.world.account, update=PositionUpdate(symbol=SYMBOL, position=exchange))
+    await h.settle()
+    assert len(h.close_orders()) == 4
+    assert await h.emergency_run() is not None
+
+    # Далі PPM перевіряє символ кожні `protection_retry_s` безкінечно (лише SL): `settle()` не дочекається порожньої
+    # черги, тож чекаємо кількох повторних перевірок.
+    reads = len(h.fake.calls_to("fetch_positions"))
+
+    async def rechecked() -> bool:
+        return len(h.fake.calls_to("fetch_positions")) >= reads + 3
+
+    h.ppm.check_symbol(SYMBOL, reason="test")
+    await _until(rechecked)
+    assert len(h.close_orders()) == 4
+
+
+async def test_real_loosened_stop_with_mark_beyond_confirmed_closes(h: Harness) -> None:
+    """SL на біржі віддалено вручну, а mark уже за підтвердженим SL: ризик більший за розрахований — закриття."""
+    from app.exchange.types import PositionProtection, PositionSide
+
+    await h.entry(native=True, sl="59000")
+    await h.settle()
+    await h.fake.set_position_protection(
+        PositionProtection(symbol=SYMBOL, position_side=PositionSide.LONG, stop_loss=D("57000"))
+    )
+    h.fake.set_price(SYMBOL, last=D("58500"), mark=D("58500"))
+    exchange = h.exchange_position()
+    h.ppm.position_updated(account_id=h.world.account, update=PositionUpdate(symbol=SYMBOL, position=exchange))
+    await h.settle()
+    assert len(h.close_orders()) == 1
+    assert (await h.position()).status == "CLOSED"
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["fallback", "native"])
+async def test_minimal_timeout_still_protects_or_closes_in_time(
+    engine: AsyncEngine, fake_clock: FakeClock, native: bool
+) -> None:
+    """`protection_timeout_s = 3`: вікно спроб 500 мс — хоч одна спроба SL; закриття — до дедлайну."""
+    h = await make_harness(engine, fake_clock, timeout_ms=3_000)
+    try:
+        await h.entry(native=native)
+        await h.settle()
+        assert (await h.position()).protection_status == "PROTECTED"
+        if not native:
+            assert h.fake.calls_to("set_position_protection")
+        failing = await make_harness(engine, fake_clock, timeout_ms=3_000)
+        failing.fake.fail_next("set_position_protection", Fault.rejected(code="BAD_SL"), times=50)
+        bad_fill, _ = await failing.entry(native=False)
+        await failing.settle()
+        [close] = failing.close_orders()
+        assert close.ts_ms <= bad_fill.ts_ms + 3_000
+        await failing.ppm.stop()
+    finally:
+        await h.ppm.stop()
+
+
+async def test_flat_on_exchange_retries_back_off_and_reconcile_once(h: Harness) -> None:
+    """Біржа не бачить позиції, а fills закриття не записуються: повтори рідшають до `protection_retry_s`, звірка — один
+    раз, без закриттів і `ERROR` (рев'ю 3, п. 1)."""
+    _, result = await h.entry(native=False, notify=False)
+    from tests.protection.test_positions_db import _apply
+
+    await _apply(h.world, result.order_id)
+    h.fake.close_position_externally(SYMBOL)
+    h.fake.fail_next("fetch_executions", Fault.unavailable(), times=10_000)
+    h.ppm.check_symbol(SYMBOL, reason="test")
+
+    async def slowed_down() -> bool:
+        return h.sleep.slept.count(5_000) >= 3
+
+    await _until(slowed_down, seconds=20)
+    # Опитування у вікні дедлайну — по 250 мс; далі повторні перевірки: 250 → 500 → 1000 → 2000 → 4000 → 5000.
+    growth = [h.sleep.slept.index(ms) for ms in (500, 1_000, 2_000, 4_000, 5_000)]
+    assert growth == sorted(growth)
+    assert h.reconciles == ["position_flat_on_exchange"]
+    assert h.close_orders() == []
+    assert await h.bot_status() == "RUNNING"
+
+
+async def test_persistent_size_mismatch_backs_off_and_reconciles_once(h: Harness) -> None:
+    """Розмір біржі ≠ fills назавжди (ручна угода з власним id — fill не пишеться): повтори рідшають, звірка —
+    одна на серію (рев'ю 4, п. 1)."""
+    from app.exchange.types import Side
+
+    await h.entry(native=True)
+    await h.settle()
+    h.fake.place_external_order(
+        symbol=SYMBOL, side=Side.BUY, qty=D("0.005"), price=D("60000"), client_order_id="manual-1"
+    )
+    h.fake.fill_order(client_order_id="manual-1")
+    exchange = h.exchange_position()
+    assert exchange is not None
+    assert exchange.qty == D("0.015")
+    h.ppm.position_updated(account_id=h.world.account, update=PositionUpdate(symbol=SYMBOL, position=exchange))
+
+    async def slowed_down() -> bool:
+        return h.sleep.slept.count(5_000) >= 3
+
+    await _until(slowed_down, seconds=20)
+    growth = [h.sleep.slept.index(ms) for ms in (250, 500, 1_000, 2_000, 4_000, 5_000)]
+    assert growth == sorted(growth)
+    assert h.reconciles == ["position_size_mismatch"]
+
+
+async def test_failing_adoption_next_to_protected_position_backs_off(h: Harness) -> None:
+    """Вхід без позиції, який детерміновано не вдається усиновити (комісія не в USDT), поруч із захищеною позицією:
+    CRITICAL один раз, повтори рідшають (рев'ю 4, п. 2)."""
+    from tests.protection.world import exchange_fill, open_order, record
+
+    await h.entry(native=True)
+    await h.settle()
+    other = await open_order(h.world, side="BUY", qty="0.001")
+    await record(h.world, exchange_fill(other, side="BUY", qty="0.001", fee_currency="BTC", ts=FAKE_NOW_MS + 5))
+    with capture_logs() as logs:
+        h.ppm.check_symbol(SYMBOL, reason="test")
+
+        async def slowed_down() -> bool:
+            return h.sleep.slept.count(5_000) >= 3
+
+        await _until(slowed_down, seconds=20)
+    failed = [e for e in logs if e["event"] == "protection_adopt_failed"]
+    assert [e["log_level"] for e in failed][:2] == ["critical", "warning"]
+    growth = [h.sleep.slept.index(ms) for ms in (250, 500, 1_000, 2_000, 4_000, 5_000)]
+    assert growth == sorted(growth)
+
+
+async def test_failing_adoption_without_position_backs_off(h: Harness) -> None:
+    """Вхід без позиції, який детерміновано не вдається усиновити, а позиції на символі немає: серія не скидається,
+    CRITICAL один раз, повтори рідшають (рев'ю 5)."""
+    from tests.protection.world import exchange_fill, open_order, record
+
+    entry = await open_order(h.world, side="BUY", qty="0.001")
+    await record(h.world, exchange_fill(entry, side="BUY", qty="0.001", fee_currency="BTC"))
+    with capture_logs() as logs:
+        h.ppm.check_symbol(SYMBOL, reason="test")
+
+        async def slowed_down() -> bool:
+            return h.sleep.slept.count(5_000) >= 2
+
+        await _until(slowed_down, seconds=20)
+    levels = [e["log_level"] for e in logs if e["event"] == "protection_adopt_failed"]
+    assert levels[0] == "critical"
+    assert set(levels[1:]) == {"warning"}
+    assert h.ppm.degraded(h.world.account)

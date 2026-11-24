@@ -7,40 +7,52 @@ WS і з дозавантаження — і кожен `PositionUpdate`), тр�
 
 Черга символу виконує задачі строго по одній (це і є «лок символу» Б1 §6.2): трейлінг, відновлення, перевірка
 розміру й захист нової позиції не перетинаються, а довга задача одного символу не затримує інший. Хуки синхронні:
-лише ставлять задачу, диспетчер потоку на захист не чекає.
+лише ставлять задачу, диспетчер потоку на захист не чекає. Прибирання після закриття (залишкові умовні ордери) іде
+окремою задачею поза чергою, щоб не затримати захист наступної позиції символу. Задача, що впала з винятком, — CRITICAL,
+«захист погіршений» і повторна перевірка символу через `SL_BACKOFF_MS` (захист не зупиняється мовчки).
 
 **Нова позиція** (`ENTRY_FILLED_UNPROTECTED`, `positions.py`). Задача `_protect_new` — це і таймер дедлайну: вона
-стартує з першим fill входу (або при `start()` для позицій, що лишилися з минулого запуску) і не чекає подій.
+стартує з першим fill входу (або при `start()` / перевірці символу — для позицій і виконаних входів без позиції, що
+лишилися з минулого запуску чи після збою) і не чекає подій.
 1. Читання позиції (REST, `PROTECTION`): ненульовий `stop_loss` → `PROTECTED` (нативний SL входу, ТЗ §9.1).
-2. Немає — fallback `set_position_protection` з `orders.sl_price` входу; до `SL_RETRIES` повторів з backoff, кожен
-   виклик обмежений залишком вікна; `RequestRejected(ZERO_POSITION)` — лише перечитати позицію (REST ще не бачить її
-   одразу після fill); підтвердження — лише з позиції.
+2. Немає — fallback `set_position_protection` з `orders.sl_price` входу (TP — лише поки біржа його не відхилила); до
+   `SL_RETRIES` повторів з backoff, кожен виклик обмежений залишком вікна; `RequestRejected(ZERO_POSITION)` — лише
+   перечитати позицію (REST ще не бачить її одразу після fill); підтвердження — лише з позиції.
 3. Mark-ціна вже за SL — закриття одразу.
-4. За `DEADLINE_READ_MS` до дедлайну поточна спроба скасовується; одне REST-читання (SL є → `PROTECTED`); немає SL або
-   читання не вдалося → примусове закриття `reduceOnly` market (`submit_order(priority=PROTECTION)`) — відправляється
-   **не пізніше дедлайну**. Біржа вже не бачить позиції → спершу дозавантаження fills: позиція закрилась (SL/TP
-   спрацював) — без закриття й без `ERROR`.
+4. Вікно спроб закінчується за `DEADLINE_READ_MS + SEND_MARGIN_MS` до дедлайну: поточна спроба скасовується; одне
+   REST-читання з бюджетом `DEADLINE_READ_MS` (SL є → `PROTECTED`); немає SL або читання не вдалося → примусове
+   закриття `reduceOnly` market (`submit_order(priority=PROTECTION)`), на запис і чергу лімітера лишається
+   `SEND_MARGIN_MS` — відправка не пізніше дедлайну. Дедлайн уже минув (рестарт, запізнілий fill) — читання все одно
+   з повним бюджетом: позицію з нативним SL не закриваємо через короткий таймаут. Біржа вже не бачить позиції →
+   спершу дозавантаження fills: позиція закрилась (SL/TP спрацював) — без закриття й без `ERROR`.
 
 **Примусове закриття** (`_force_close`): бот → `ERROR` і CRITICAL одразу після першої відправки; `ACCEPTED`/`FOUND`
-не означає «закрито» — позицію PPM читає сам; ще є → повтор новим `clientOrderId` кожні `protection_retry_s`, усього
-до `1 + CLOSE_RETRIES` спроб; далі — Emergency Stop акаунта `CRITICAL_ERROR` (`emergency.request_emergency_stop`),
-захист погіршений і повтори відновлення SL.
+не означає «закрито» — позицію PPM читає сам; ще є → повтор новим `clientOrderId` через `protection_retry_s`, усього
+`1 + CLOSE_RETRIES` відправок; далі — Emergency Stop акаунта `CRITICAL_ERROR` (`emergency.request_emergency_stop`),
+«захист погіршений» і повтори постановки SL (без нових закриттів: закриває протокол Emergency Stop, рішення 0031 п. 5).
+Позиція біржі протилежної сторони — нічого не відправляємо: CRITICAL і звірка.
 
 **Захищена позиція.** Кожен fill і кожен `PositionUpdate` звіряють розмір і SL: SL зник → «захист погіршений»
 (`degraded` — `RiskGate` блокує нові входи акаунта, п. 3), відновлення з останнього **підтвердженого**
-`positions.sl_price` кожні `protection_retry_s`, CRITICAL; розмір біржі ≠ розміру з fills → дозавантаження fills
-символу; не зійшлося — тригер звірки.
+`positions.sl_price` кожні `protection_retry_s`, CRITICAL; SL біржі далі за підтверджений (ручне віддалення чи
+застарілий кадр) — не записується, SL повертається до підтвердженого; розмір біржі ≠ розміру з fills →
+дозавантаження fills символу; не зійшлося — тригер звірки.
 
 **Рух SL** (`tighten_stop_loss`) — лише в бік зменшення ризику (LONG — вгору, SHORT — вниз), перевірка до виклику
-біржі з поточним SL позиції біржі; під активним Emergency Stop — відмова (рішення 0031 п. 5: лише постановка й
-відновлення). Невдача → «захист погіршений», повтори кожні `protection_retry_s` до підтвердження.
+біржі з поточним SL позиції біржі; ціну викликач округлює до `tickSize` у бік меншого ризику; підтвердженим вважається
+SL біржі, не гірший за цільовий. Під активним Emergency Stop — відмова (рішення 0031 п. 5). Невдача → «захист
+погіршений», повтори кожні `protection_retry_s` до підтвердження.
 
 **Позицію закрито** (`PositionUpdate` без позиції, REST 0): дозавантаження fills символу і фіналізація з fills
-(`CLOSED` лише коли виходи = входам), знімок капіталу (`EquityRecorder.request()`, `COOLDOWN` без чекання хвилини),
-далі — скасування залишкових умовних ордерів символу, якщо на ньому вже немає позиції ні на біржі, ні в БД.
+(`CLOSED` лише коли виходи = входам; `FLIPPED` — лише якщо дозавантаження вдалося, і тоді звірка), знімок капіталу
+(`EquityRecorder.request()`, `COOLDOWN` без чекання хвилини), далі — скасування залишкових умовних ордерів біржі
+(`client_order_id` порожній), створених не пізніше закриття, якщо символ порожній і на біржі, і в БД.
 
 Транзакції PPM не оновлюють `bots` разом із позицією чи ордером (статус бота — окремо, модулем статусів); повтор при
 `40P01`/`40001`/`23505`. Лок входів акаунта PPM не бере. Мережевий виклик — ніколи у відкритій транзакції.
+Залишковий ризик: дедлайн рахується від часу fill біржі за локальним годинником (розсинхрон до 1 с — `ClockGuard`)
+і `SEND_MARGIN_MS` покриває його разом із записом write-ahead; довша черга лімітера `PROTECTION` (хвиля запитів кількох
+акаунтів, T3.8) може відсунути саму відправку.
 """
 
 from __future__ import annotations
@@ -51,9 +63,10 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from decimal import Decimal
+from enum import Enum
 from typing import Any, Final, Protocol, TypeVar
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -80,8 +93,8 @@ from app.protection.positions import (
 )
 from app.risk.models import SystemState
 from app.trading.bot_status import mark_error
-from app.trading.fills import FillResult, backfill_fills
-from app.trading.models import Order, Position
+from app.trading.fills import FillOutcome, FillResult, ingest_fill
+from app.trading.models import Fill, Order, Position
 from app.trading.order_state import NewOrder, create_order
 from app.trading.submission import Sleep, SubmissionPolicy, SubmitOutcome, submit_order
 
@@ -90,11 +103,18 @@ _T = TypeVar("_T")
 
 # До 3 повторів `set_position_protection` у вікні `protection_timeout_s` (ТЗ §9.2 п. 1) — разом 1 + 3 виклики.
 SL_RETRIES: Final = 3
-# Перша пауза між спробами SL; далі подвоюється (250, 500, 1000 мс) і не виходить за вікно.
+# Перша пауза між спробами SL; далі подвоюється (250, 500, 1000 мс) і не виходить за вікно. Та сама пауза — перед
+# повторною перевіркою символу після задачі, що впала.
 SL_BACKOFF_MS: Final = 250
-# За скільки до дедлайну починається останнє читання позиції: читання обмежене цим бюджетом, тож закриття
-# відправляється не пізніше дедлайну (Б1 §6.2, рев'ю T4.0).
+# Бюджет останнього читання позиції перед закриттям (Б1 §6.2, рев'ю T4.0).
 DEADLINE_READ_MS: Final = 1_000
+# Запас між кінцем останнього читання і дедлайном: write-ahead ордера закриття (два коміти), черга лімітера
+# `PROTECTION` і розсинхрон годинника з біржею до 1 с (`CLOCK_DRIFT_LIMIT_MS`, ТЗ §4.3).
+SEND_MARGIN_MS: Final = 1_500
+# Межа для викликів біржі в черзі символу поза вікном дедлайну (перевірка, відновлення/рух SL, читання при закритті,
+# мережева частина дозавантаження fills): задача символу не тримає чергу довше, ніж треба, — позаду може стояти
+# fill нової позиції (рев'ю T4.3). Не вклалося — «не підтверджено» і повтор.
+CALL_BUDGET_MS: Final = 2_000
 # Повтори примусового закриття новим ордером після першої відправки; далі — Emergency Stop (ТЗ §9.2 п. 2).
 CLOSE_RETRIES: Final = 3
 # Перекриття дозавантаження fills символу назад від початку позиції (як у супервізора потоку, Б1 §3).
@@ -118,24 +138,42 @@ ReconcileTrigger = Callable[[str], Awaitable[None]]
 
 @dataclass(frozen=True, slots=True)
 class ProtectionPolicy:
-    """Часові параметри PPM, мс. `from_settings` — з `protection_timeout_s` / `protection_retry_s`."""
+    """Часові параметри PPM, мс. `from_settings` — з `protection_timeout_s` / `protection_retry_s`.
+
+    Вікно спроб SL = `timeout_ms − deadline_read_ms − send_margin_ms` (за замовчуванням 5000 − 1000 − 1500 = 2500 мс;
+    за найменшого `protection_timeout_s` = 3 с — 500 мс): воно має бути додатним."""
 
     timeout_ms: int
     retry_ms: int
     deadline_read_ms: int = DEADLINE_READ_MS
+    send_margin_ms: int = SEND_MARGIN_MS
     sl_retries: int = SL_RETRIES
     sl_backoff_ms: int = SL_BACKOFF_MS
     close_retries: int = CLOSE_RETRIES
 
     def __post_init__(self) -> None:
-        for name in ("timeout_ms", "retry_ms", "deadline_read_ms", "sl_retries", "sl_backoff_ms", "close_retries"):
+        names = (
+            "timeout_ms",
+            "retry_ms",
+            "deadline_read_ms",
+            "send_margin_ms",
+            "sl_retries",
+            "sl_backoff_ms",
+            "close_retries",
+        )
+        for name in names:
             value = getattr(self, name)
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} має бути невід'ємний int")
-        if self.timeout_ms <= 0 or self.retry_ms <= 0 or self.deadline_read_ms <= 0:
-            raise ValueError("timeout_ms, retry_ms і deadline_read_ms мають бути > 0")
-        if self.deadline_read_ms >= self.timeout_ms:
-            raise ValueError("deadline_read_ms має бути меншим за timeout_ms: інакше на SL не лишається часу")
+        if self.timeout_ms <= 0 or self.retry_ms <= 0 or self.deadline_read_ms <= 0 or self.sl_backoff_ms <= 0:
+            raise ValueError("timeout_ms, retry_ms, deadline_read_ms і sl_backoff_ms мають бути > 0")
+        if self.deadline_read_ms + self.send_margin_ms >= self.timeout_ms:
+            raise ValueError("deadline_read_ms + send_margin_ms має бути меншим за timeout_ms: інакше на SL немає часу")
+
+    @property
+    def window_ms(self) -> int:
+        """Скільки від першого fill триває вікно спроб SL."""
+        return self.timeout_ms - self.deadline_read_ms - self.send_margin_ms
 
     @classmethod
     def from_settings(cls, settings: Settings) -> ProtectionPolicy:
@@ -175,9 +213,15 @@ class _Symbol:
     queue: asyncio.Queue[_Job] = field(default_factory=asyncio.Queue)
     task: asyncio.Task[None] | None = None
     recheck: asyncio.Task[None] | None = None
+    recheck_due_ms: int | None = None
     # SL, до якого PPM підтягує стоп, але біржа ще не підтвердила (рух не вдався, §9.4).
     pending_sl: Decimal | None = None
     mismatches: int = 0
+    # Серія проблемних повторних перевірок символу (збій задачі, біржа не бачить позиції, протилежна сторона, …):
+    # пауза росте від `sl_backoff_ms` до `retry_ms`, CRITICAL і звірка — раз на серію. Скидається, лише коли символ
+    # знову здоровий (SL підтверджено, позицію закрито, позиції немає).
+    streak: int = 0
+    reconcile_sent: bool = False
 
 
 class _Unknown:
@@ -186,6 +230,13 @@ class _Unknown:
 
 _UNKNOWN: Final = _Unknown()
 _Read = ExchangePosition | None | _Unknown
+
+
+class _SetResult(Enum):
+    ACCEPTED = "ACCEPTED"
+    ZERO_POSITION = "ZERO_POSITION"  # REST ще не бачить позицію — лише перечитати
+    REJECTED = "REJECTED"  # біржа відмовила (напр. ціна TP вже пройдена)
+    FAILED = "FAILED"  # таймаут, 5xx, бюджет вичерпано — результат невідомий
 
 
 class ProtectionManager:
@@ -217,35 +268,54 @@ class ProtectionManager:
         self._emergency = emergency
         self._symbols: dict[str, _Symbol] = {}
         self._degraded: set[str] = set()
+        # Позиції, для яких примусове закриття не вдалося (запущено Emergency Stop): далі — лише постановка SL.
+        self._close_failed: set[uuid.UUID] = set()
+        self._background: set[asyncio.Task[None]] = set()
+        # Ордери, fills яких не вкладаються в позицію бота (`PositionAnomaly`): CRITICAL і звірка — один раз на ордер.
+        self._anomalies: set[uuid.UUID] = set()
         self._closed = False
 
     # --- життєвий цикл ---
 
     async def start(self) -> None:
-        """Перевірити всі `OPEN`-позиції акаунта з БД (рестарт: незахищені — одразу за своїм дедлайном)."""
+        """Перевірити кожен символ акаунта з `OPEN`-позицією або виконаним входом без позиції (рестарт, збій між
+        записом fill і позиції): незахищені — одразу за своїм дедлайном."""
         async with self._sessions() as session:
-            symbols = (
+            positions = (
                 await session.execute(
                     select(Position.symbol).where(Position.account_id == self._account_id, Position.status == "OPEN")
                 )
             ).scalars()
-            for symbol in sorted(set(symbols)):
-                self._enqueue(symbol, _CheckJob("start"))
+            entries = (
+                await session.execute(_unlinked_entries(self._account_id).with_only_columns(Order.symbol))
+            ).scalars()
+            symbols = sorted(set(positions) | set(entries))
+        for symbol in symbols:
+            self._enqueue(symbol, _CheckJob("start"))
 
     async def stop(self) -> None:
-        """Зупинити черги (процес завершується; SL лишається на біржі)."""
+        """Зупинити черги (процес завершується; SL лишається на біржі). Очікувачі `tighten_stop_loss` — `False`."""
         self._closed = True
         tasks = [t for state in self._symbols.values() for t in (state.task, state.recheck) if t is not None]
+        tasks += list(self._background)
         for task in tasks:
             task.cancel()
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
+        for state in self._symbols.values():
+            while not state.queue.empty():
+                job = state.queue.get_nowait()
+                if isinstance(job, _TightenJob):
+                    _resolve(job.done, False)
+                state.queue.task_done()
 
     async def idle(self) -> None:
-        """Дочекатися, поки всі черги символів порожні (тести, акуратна зупинка)."""
+        """Дочекатися, поки всі черги символів порожні й фонове прибирання завершене (тести, акуратна зупинка)."""
         for state in list(self._symbols.values()):
             await state.queue.join()
+        while self._background:
+            await asyncio.gather(*list(self._background), return_exceptions=True)
 
     # --- ProtectionHooks (синхронні: лише ставлять задачу) ---
 
@@ -272,10 +342,11 @@ class ProtectionManager:
     # --- рух SL ---
 
     async def tighten_stop_loss(self, symbol: str, stop_loss: Decimal) -> bool:
-        """Підтягнути SL відкритої позиції в бік зменшення ризику. `True` — біржа підтвердила новий SL.
+        """Підтягнути SL відкритої позиції в бік зменшення ризику. `True` — біржа підтвердила SL, не гірший за цей.
 
-        Віддалення SL, SL з того боку від mark-ціни, відсутність позиції чи активний Emergency Stop — `False` без
-        виклику біржі. Невдача запису — «захист погіршений» і повтори кожні `protection_retry_s` (§9.4)."""
+        Ціну округлює до `tickSize` викликач (у бік меншого ризику). Віддалення SL, SL з того боку від mark-ціни,
+        відсутність захищеної позиції чи активний Emergency Stop — `False` без запису на біржу. Невдача запису —
+        «захист погіршений» і повтори кожні `protection_retry_s` (§9.4)."""
         if type(stop_loss) is not Decimal or not stop_loss.is_finite() or stop_loss <= 0:
             raise ValueError("stop_loss має бути додатний скінченний Decimal")
         done: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
@@ -292,8 +363,8 @@ class ProtectionManager:
 
     def _enqueue(self, symbol: str, job: _Job) -> None:
         if self._closed:
-            if isinstance(job, _TightenJob) and not job.done.done():
-                job.done.set_result(False)
+            if isinstance(job, _TightenJob):
+                _resolve(job.done, False)
             return
         state = self._symbols.get(symbol)
         if state is None:
@@ -308,8 +379,8 @@ class ProtectionManager:
             try:
                 await self._run(symbol, job)
             except asyncio.CancelledError:
-                if isinstance(job, _TightenJob) and not job.done.done():
-                    job.done.set_result(False)
+                if isinstance(job, _TightenJob):
+                    _resolve(job.done, False)
                 raise
             except Exception as exc:  # noqa: BLE001 — захист не має права мовчки зупинитися: CRITICAL і повтор
                 _LOG.critical(
@@ -320,24 +391,67 @@ class ProtectionManager:
                     error_type=type(exc).__name__,
                     error=str(exc),
                 )
-                if isinstance(job, _TightenJob) and not job.done.done():
-                    job.done.set_result(False)
+                if isinstance(job, _TightenJob):
+                    _resolve(job.done, False)
                 self._degrade(symbol, "job_failed")
-                await self._trigger_reconcile("protection_job_failed")
+                # Незахищена позиція чекати `protection_retry_s` не може: перший повтор майже одразу (дедлайн той
+                # самий), далі пауза подвоюється до `protection_retry_s` — детермінований збій не крутить цикл.
+                self._retry(symbol, "job_failed")
+                await self._reconcile_once(symbol, "protection_job_failed")
             finally:
                 state.queue.task_done()
 
-    def _schedule_check(self, symbol: str, reason: str) -> None:
-        """Перевірка символу через `protection_retry_s` (одна відкладена на символ)."""
+    def _schedule_check(self, symbol: str, reason: str, *, delay_ms: int | None = None) -> None:
+        """Перевірка символу через `delay_ms` (за замовчуванням `protection_retry_s`). На символ — одна відкладена;
+        раніша заміняє пізнішу."""
+        delay = self._policy.retry_ms if delay_ms is None else delay_ms
         state = self._symbols.setdefault(symbol, _Symbol())
-        if self._closed or (state.recheck is not None and not state.recheck.done()):
+        due = now_ms() + delay
+        if self._closed:
             return
+        if state.recheck is not None and not state.recheck.done():
+            if state.recheck_due_ms is not None and state.recheck_due_ms <= due:
+                return
+            state.recheck.cancel()
 
         async def later() -> None:
-            await self._sleep(self._policy.retry_ms)
+            await self._sleep(delay)
+            state.recheck_due_ms = None
             self._enqueue(symbol, _CheckJob(reason))
 
+        state.recheck_due_ms = due
         state.recheck = asyncio.create_task(later(), name=f"ppm-recheck:{symbol}")
+
+    def _retry(self, symbol: str, reason: str) -> None:
+        """Повторна перевірка проблемного символу з паузою, що росте: `sl_backoff_ms` → … → `retry_ms`."""
+        state = self._symbols.setdefault(symbol, _Symbol())
+        state.streak += 1
+        delay = min(self._policy.sl_backoff_ms * 2 ** min(state.streak - 1, 16), self._policy.retry_ms)
+        self._schedule_check(symbol, reason, delay_ms=delay)
+
+    def _healthy(self, symbol: str) -> None:
+        """Символ знову здоровий: серія повторів і «звірку вже просили» скидаються."""
+        state = self._symbols.setdefault(symbol, _Symbol())
+        state.streak = 0
+        state.reconcile_sent = False
+
+    async def _reconcile_once(self, symbol: str, reason: str) -> bool:
+        """Тригер звірки — раз на серію проблем символу. `True` — це перший у серії (викликач пише CRITICAL)."""
+        state = self._symbols.setdefault(symbol, _Symbol())
+        if state.reconcile_sent:
+            return False
+        state.reconcile_sent = True
+        await self._trigger_reconcile(reason)
+        return True
+
+    def _spawn(self, work: Coroutine[Any, Any, None], name: str) -> None:
+        """Фонова задача поза чергою символу (прибирання після закриття)."""
+        if self._closed:
+            work.close()
+            return
+        task = asyncio.create_task(work, name=name)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     async def _run(self, symbol: str, job: _Job) -> None:
         if isinstance(job, _FillJob):
@@ -347,7 +461,7 @@ class ProtectionManager:
         elif isinstance(job, _CheckJob):
             await self._check(symbol, reason=job.reason)
         else:
-            job.done.set_result(await self._tighten(symbol, job.stop_loss))
+            _resolve(job.done, await self._tighten(symbol, job.stop_loss))
 
     # --- обробники ---
 
@@ -355,31 +469,43 @@ class ProtectionManager:
         order_id = job.result.order_id
         if order_id is None:  # UNKNOWN_ORDER не потрапляє сюди (лише RECORDED), але не довіряємо
             return
+        change = await self._apply(symbol, order_id, since_ms=job.fill.ts_ms)
+        if change is not None:
+            await self._after_change(symbol, change, reason="fill")
+
+    async def _apply(self, symbol: str, order_id: uuid.UUID, *, since_ms: int) -> PositionChange | None:
+        """`apply_fill` у власній транзакції; виходи більші за входи — дозавантаження і, лише якщо воно вдалося,
+        фіналізація розвороту. Аномалія — CRITICAL і звірка."""
         try:
             change = await self._tx(lambda s: apply_fill(s, account_id=self._account_id, order_id=order_id))
             if change is not None and change.needs_backfill:
-                await self._backfill(symbol, since_ms=job.fill.ts_ms)
+                if not await self._backfill(symbol, since_ms=since_ms):
+                    self._retry(symbol, "backfill_failed")
+                    return change
                 change = await self._tx(
                     lambda s: apply_fill(s, account_id=self._account_id, order_id=order_id, finalize_flip=True)
                 )
         except PositionAnomaly as exc:
-            _LOG.critical(
+            first = order_id not in self._anomalies
+            self._anomalies.add(order_id)
+            (_LOG.critical if first else _LOG.debug)(
                 "protection_position_anomaly",
                 account_id=str(self._account_id),
                 symbol=symbol,
-                exec_id=job.fill.exec_id,
                 order_id=str(order_id),
                 problem=str(exc),
             )
-            await self._trigger_reconcile("position_anomaly")
-            return
-        if change is None:
-            return
-        await self._after_change(symbol, change, reason="fill")
+            if first:
+                await self._trigger_reconcile("position_anomaly")
+            return None
+        return change
 
     async def _after_change(self, symbol: str, change: PositionChange, *, reason: str) -> None:
         if change.closed:
-            await self._after_close(symbol, change)
+            if change.newly_closed:
+                await self._after_close(symbol, change)
+        elif change.needs_backfill:
+            return  # чекає на fills (повторна перевірка вже запланована)
         elif change.protection_status == UNPROTECTED:
             await self._protect_new(symbol, change.position_id)
         else:
@@ -398,24 +524,28 @@ class ProtectionManager:
             return
         if current.protection_status == UNPROTECTED:
             if exchange.stop_loss is not None:
-                await self._confirm(symbol, current.id, exchange)
+                if await self._confirm(symbol, current, exchange):
+                    self._healthy(symbol)  # нова позиція захищена: попередня серія проблем символу завершена
             else:
                 await self._protect_new(symbol, current.id)
             return
         await self._verify(symbol, current, exchange)
 
     async def _check(self, symbol: str, *, reason: str) -> None:
+        adopted = await self._adopt_entries(symbol)
         current = await self._load_open(symbol)
         if current is None:
-            self._degraded.discard(symbol)
+            if adopted:
+                self._degraded.discard(symbol)
+                self._healthy(symbol)
             return
         if current.protection_status == UNPROTECTED:
             await self._protect_new(symbol, current.id)
             return
-        read = await self._read(symbol, budget_ms=None)
+        read = await self._read(symbol, budget_ms=CALL_BUDGET_MS)
         if isinstance(read, _Unknown):
             self._degrade(symbol, "position_unreadable")
-            self._schedule_check(symbol, "position_unreadable")
+            self._retry(symbol, "position_unreadable")
             return
         if read is None:
             await self._closed_on_exchange(symbol, current)
@@ -423,11 +553,61 @@ class ProtectionManager:
         if read.side.value != current.side:
             await self._side_mismatch(symbol, current, read)
             return
-        await self._verify(symbol, current, read)
+        await self._verify(symbol, current, read, adopted=adopted)
         _LOG.debug("protection_checked", account_id=str(self._account_id), symbol=symbol, reason=reason)
 
-    async def _verify(self, symbol: str, current: Position, exchange: ExchangePosition) -> None:
-        """Захищена позиція: SL є, розмір збігається з fills; інакше — відновлення / дозавантаження / звірка."""
+    async def _adopt_entries(self, symbol: str) -> bool:
+        """Виконані входи символу без позиції (`filled_qty > 0`, `position_id IS NULL` — той самий предикат, що в
+        `RiskGate`): fill записано, а позицію — ні (збій чи рестарт між транзакціями). Створити позицію зараз."""
+        async with self._sessions() as session:
+            rows = (
+                await session.execute(
+                    _unlinked_entries(self._account_id)
+                    .where(Order.symbol == symbol)
+                    .with_only_columns(
+                        Order.id, select(func.min(Fill.ts_ms)).where(Fill.order_id == Order.id).scalar_subquery()
+                    )
+                    .order_by(Order.created_at_ms, Order.id)
+                )
+            ).all()
+        adopted = True
+        for order_id, first_fill_ms in rows:
+            if order_id in self._anomalies:
+                continue
+            _LOG.warning(
+                "protection_entry_without_position",
+                account_id=str(self._account_id),
+                symbol=symbol,
+                order_id=str(order_id),
+            )
+            try:
+                change = await self._apply(symbol, order_id, since_ms=first_fill_ms or now_ms())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — збій одного входу не блокує захист відкритої позиції символу
+                adopted = False
+                first = self._symbols.setdefault(symbol, _Symbol()).streak == 0
+                (_LOG.critical if first else _LOG.warning)(
+                    "protection_adopt_failed",
+                    account_id=str(self._account_id),
+                    symbol=symbol,
+                    order_id=str(order_id),
+                    error_type=type(exc).__name__,
+                )
+                self._degrade(symbol, "adopt_failed")
+                self._retry(symbol, "adopt_failed")
+                continue
+            if change is not None and change.newly_closed:
+                await self._after_close(symbol, change)
+        return adopted
+
+    async def _verify(
+        self, symbol: str, current: Position, exchange: ExchangePosition, *, adopted: bool = True
+    ) -> None:
+        """Захищена позиція: SL є, розмір збігається з fills; інакше — відновлення / дозавантаження / звірка.
+
+        Серія повторів символу скидається лише тут і лише після повної перевірки: SL підтверджено, цілі
+        підтягування немає, розмір збігається, усиновлення входів не впало (`adopted`)."""
         state = self._symbols.setdefault(symbol, _Symbol())
         if exchange.stop_loss is None:
             await self._restore(symbol, current, exchange)
@@ -436,11 +616,14 @@ class ProtectionManager:
         if target is not None and _reduces_risk(current.side, current=exchange.stop_loss, new=target):
             await self._apply_sl(symbol, current, exchange, target, reason="tighten_retry")
             return
-        await self._confirm(symbol, current.id, exchange)
+        if not await self._confirm(symbol, current, exchange):
+            return
         if exchange.qty != current.qty:
             await self._size_mismatch(symbol, current, exchange)
-        else:
-            state.mismatches = 0
+            return
+        state.mismatches = 0
+        if adopted and state.pending_sl is None:
+            self._healthy(symbol)
 
     # --- нова позиція: дедлайн ---
 
@@ -450,53 +633,59 @@ class ProtectionManager:
             return
         if current.unprotected_since_ms is None:  # pragma: no cover — CHECK `unprotected_has_since`
             raise RuntimeError("незахищена позиція без unprotected_since_ms")
+        if position_id in self._close_failed:
+            await self._repair_after_failed_close(symbol, current)
+            return
         deadline = current.unprotected_since_ms + self._policy.timeout_ms
-        read_at = deadline - self._policy.deadline_read_ms
+        window_end = current.unprotected_since_ms + self._policy.window_ms
         sl_price, tp_price = await self._entry_protection(current)
         context = {"account_id": str(self._account_id), "symbol": symbol, "position_id": str(position_id)}
         attempts = 0
-        close_now = False
-        while now_ms() < read_at:
-            read = await self._read(symbol, budget_ms=read_at - now_ms())
+        while now_ms() < window_end:
+            read = await self._read(symbol, budget_ms=window_end - now_ms())
             if isinstance(read, ExchangePosition) and read.side.value == current.side:
                 if read.stop_loss is not None:
-                    await self._confirm(symbol, position_id, read)
+                    if await self._confirm(symbol, current, read):
+                        self._healthy(symbol)
                     return
                 if sl_price is None:
                     _LOG.critical("protection_no_stop_price", **context)
-                    close_now = True
                     break
                 if _beyond_stop(current.side, mark=read.mark_price, stop=sl_price):
                     _LOG.critical("protection_mark_beyond_stop", mark=str(read.mark_price), sl=str(sl_price), **context)
-                    close_now = True
                     break
                 if attempts > self._policy.sl_retries:
                     _LOG.error("protection_sl_retries_exhausted", attempts=attempts, **context)
-                    close_now = True
                     break
                 attempts += 1
-                accepted = await self._set_protection(
-                    symbol, current.side, sl_price, tp_price, budget_ms=read_at - now_ms()
+                result = await self._set_protection(
+                    symbol, current.side, sl_price, tp_price, budget_ms=window_end - now_ms()
                 )
-                if not accepted and now_ms() >= read_at:
-                    break
+                if result is _SetResult.REJECTED and tp_price is not None:
+                    _LOG.warning("protection_retry_without_take_profit", **context)
+                    tp_price = None  # можливо, ціна вже пройшла TP: SL важливіший
             elif isinstance(read, ExchangePosition):
-                _LOG.critical("protection_side_mismatch", exchange_side=read.side.value, **context)
-            pause = min(self._policy.sl_backoff_ms * 2 ** max(attempts - 1, 0), read_at - now_ms())
+                # Одне читання протилежної сторони (застарілий стан попередньої позиції?) не зупиняє таймер:
+                # опитування триває до кінця вікна, рішення — на останньому читанні.
+                _LOG.warning("protection_side_mismatch_read", exchange_side=read.side.value, **context)
+            pause = min(self._policy.sl_backoff_ms * 2 ** max(attempts - 1, 0), window_end - now_ms())
             if pause > 0:
                 await self._sleep(pause)
-        final = await self._read(symbol, budget_ms=max(deadline - now_ms(), 1))
-        if isinstance(final, ExchangePosition) and final.side.value == current.side and final.stop_loss is not None:
-            await self._confirm(symbol, position_id, final)
+        # Повний бюджет і тоді, коли дедлайн уже минув: позицію з SL не закриваємо через короткий таймаут читання.
+        final = await self._read(symbol, budget_ms=self._policy.deadline_read_ms)
+        if isinstance(final, ExchangePosition) and final.side.value != current.side:
+            await self._side_mismatch(symbol, current, final)
             return
-        if final is None and not close_now:
-            # Біржа не бачить позиції: найімовірніше, її вже закрив SL/TP — дозавантажити fills і перевірити.
-            await self._backfill(symbol, since_ms=current.opened_at_ms)
-            after = await self._tx(lambda s: self._refresh(s, position_id))
-            if after is None or after.closed:
-                if after is not None:
-                    await self._after_close(symbol, after)
-                return
+        if isinstance(final, ExchangePosition) and final.stop_loss is not None:
+            if await self._confirm(symbol, current, final):
+                self._healthy(symbol)
+            return
+        if final is None:
+            # Біржа підтвердила, що позиції немає: закривати нічого (reduceOnly біржа відхилить). Найімовірніше, її
+            # закрив SL/TP — дозавантажити fills і фіналізувати; не вийшло — швидка повторна перевірка.
+            _LOG.warning("protection_deadline_flat", deadline_ms=deadline, attempts=attempts, **context)
+            await self._closed_on_exchange(symbol, current)
+            return
         _LOG.critical(
             "protection_deadline_unprotected",
             deadline_ms=deadline,
@@ -506,6 +695,31 @@ class ProtectionManager:
             **context,
         )
         await self._force_close(symbol, current, final, reason="protection_timeout")
+
+    async def _repair_after_failed_close(self, symbol: str, current: Position) -> None:
+        """Закриття не вдалося, Emergency Stop запущено: PPM лише ставить SL (рішення 0031 п. 5), повтори кожні
+        `protection_retry_s` до підтвердження."""
+        context = {"account_id": str(self._account_id), "symbol": symbol, "position_id": str(current.id)}
+        self._degrade(symbol, "force_close_failed")
+        sl_price, _ = await self._entry_protection(current)
+        read = await self._read(symbol, budget_ms=self._policy.deadline_read_ms)
+        if read is None:
+            await self._closed_on_exchange(symbol, current)
+            return
+        if isinstance(read, ExchangePosition) and read.side.value == current.side:
+            if read.stop_loss is not None:
+                await self._confirm(symbol, current, read)
+                return
+            if sl_price is not None and not _beyond_stop(current.side, mark=read.mark_price, stop=sl_price):
+                await self._set_protection(
+                    symbol, current.side, sl_price, None, budget_ms=self._policy.deadline_read_ms
+                )
+                after = await self._read(symbol, budget_ms=self._policy.deadline_read_ms)
+                if isinstance(after, ExchangePosition) and after.stop_loss is not None:
+                    await self._confirm(symbol, current, after)
+                    return
+        _LOG.critical("protection_unprotected_after_failed_close", **context)
+        self._schedule_check(symbol, "unprotected_after_failed_close")
 
     async def _entry_protection(self, position: Position) -> tuple[Decimal | None, Decimal | None]:
         """SL і TP першої постановки: SL — `orders.sl_price` входу, TP — позиції чи входу (Б1 §6.2)."""
@@ -528,8 +742,8 @@ class ProtectionManager:
 
     async def _set_protection(
         self, symbol: str, side: str, stop_loss: Decimal, take_profit: Decimal | None, *, budget_ms: int | None
-    ) -> bool:
-        """Один виклик `set_position_protection`. `True` — біржа прийняла (підтвердження — лише читанням)."""
+    ) -> _SetResult:
+        """Один виклик `set_position_protection` (підтвердження — лише читанням позиції)."""
         if take_profit is not None and not _tp_on_profit_side(side, stop=stop_loss, take_profit=take_profit):
             take_profit = None
         request = PositionProtection(
@@ -540,16 +754,18 @@ class ProtectionManager:
             await self._bounded(self._adapter.set_position_protection(request), budget_ms)
         except TimeoutError:
             _LOG.warning("protection_set_timeout", **context)
-            return False
+            return _SetResult.FAILED
         except RequestRejected as exc:
-            level = _LOG.warning if exc.code == ZERO_POSITION_CODE else _LOG.error
-            level("protection_set_rejected", code=exc.code, **context)
-            return False
+            if exc.code == ZERO_POSITION_CODE:
+                _LOG.warning("protection_set_rejected", code=exc.code, **context)
+                return _SetResult.ZERO_POSITION
+            _LOG.error("protection_set_rejected", code=exc.code, **context)
+            return _SetResult.REJECTED
         except ExchangeError as exc:
             _LOG.warning("protection_set_failed", error_type=type(exc).__name__, **context)
-            return False
+            return _SetResult.FAILED
         _LOG.info("protection_set_accepted", **context)
-        return True
+        return _SetResult.ACCEPTED
 
     # --- примусове закриття ---
 
@@ -561,32 +777,44 @@ class ProtectionManager:
             "bot_id": str(position.bot_id),
             "reason": reason,
         }
+        if position.id in self._close_failed:
+            # Emergency Stop уже запущено через невдале закриття: закриває протокол, PPM — лише SL (рішення 0031 п. 5).
+            _LOG.warning("protection_force_close_skipped_emergency", **context)
+            self._degrade(symbol, "force_close_failed")
+            self._schedule_check(symbol, "force_close_failed")
+            return
         _LOG.critical("protection_force_close", **context)
         bot_marked = False
         for attempt in range(1 + self._policy.close_retries):
-            qty = read.qty if isinstance(read, ExchangePosition) else await self._db_qty(position.id)
-            if qty is None or qty <= 0:
-                break
-            outcome = await self._send_close(position, qty, attempt=attempt, context=context)
-            if not bot_marked:
-                bot_marked = True
-                await self._bot_error(position.bot_id, reason=reason)
-            read = await self._read(symbol, budget_ms=None)
-            if read is not None and outcome in (SubmitOutcome.ACCEPTED, SubmitOutcome.FOUND):
-                # Market-ордер прийнято, а позиція ще є: дати біржі час виконати, потім читати знову.
+            if attempt > 0:
                 await self._sleep(self._policy.retry_ms)
-                read = await self._read(symbol, budget_ms=None)
+                read = await self._read(symbol, budget_ms=CALL_BUDGET_MS)
             if read is None:
                 _LOG.warning("protection_force_close_flat", attempt=attempt, **context)
                 await self._sync_closed(symbol, position.id)
                 return
-            if attempt < self._policy.close_retries:
-                await self._sleep(self._policy.retry_ms)
-                read = await self._read(symbol, budget_ms=None)
+            if isinstance(read, ExchangePosition) and read.side.value != position.side:
+                await self._side_mismatch(symbol, position, read)
+                return
+            qty = read.qty if isinstance(read, ExchangePosition) else await self._db_qty(position.id)
+            if qty is None:
+                _LOG.info("protection_force_close_position_closed_in_db", attempt=attempt, **context)
+                return
+            outcome = await self._send_close(position, qty, attempt=attempt, context=context)
+            if not bot_marked:
+                bot_marked = True
+                await self._bot_error(position.bot_id, reason=reason)
+            if outcome in (SubmitOutcome.ACCEPTED, SubmitOutcome.FOUND):
+                read = await self._read(symbol, budget_ms=CALL_BUDGET_MS)
                 if read is None:
                     await self._sync_closed(symbol, position.id)
                     return
+        read = await self._read(symbol, budget_ms=CALL_BUDGET_MS)
+        if read is None:
+            await self._sync_closed(symbol, position.id)
+            return
         _LOG.critical("protection_force_close_failed", attempts=1 + self._policy.close_retries, **context)
+        self._close_failed.add(position.id)
         self._degrade(symbol, "force_close_failed")
         try:
             await request_emergency_stop(
@@ -671,21 +899,29 @@ class ProtectionManager:
     ) -> bool:
         context = {"account_id": str(self._account_id), "symbol": symbol, "sl": str(target), "reason": reason}
         if _beyond_stop(current.side, mark=exchange.mark_price, stop=target):
-            if exchange.stop_loss is None:
+            if exchange.stop_loss is None or reason == "stop_loosened":
+                # SL немає, або підтверджений SL уже пройдено, а на біржі ширший: ризик більший за розрахований.
                 _LOG.critical("protection_mark_beyond_stop", mark=str(exchange.mark_price), **context)
                 await self._force_close(symbol, current, exchange, reason="mark_beyond_stop")
             else:
+                # Підтягування запізнилося (ціна вже за цільовим SL): ціль знято, наявний SL перевірить повтор.
                 _LOG.error("protection_tighten_beyond_mark", mark=str(exchange.mark_price), **context)
                 self._symbols.setdefault(symbol, _Symbol()).pending_sl = None
-                self._degraded.discard(symbol)
+                self._retry(symbol, reason)
             return False
-        accepted = await self._set_protection(symbol, current.side, target, None, budget_ms=None)
-        read = await self._read(symbol, budget_ms=None) if accepted else _UNKNOWN
-        if isinstance(read, ExchangePosition) and read.stop_loss == target:
+        accepted = await self._set_protection(symbol, current.side, target, None, budget_ms=CALL_BUDGET_MS)
+        read = await self._read(symbol, budget_ms=CALL_BUDGET_MS) if accepted is _SetResult.ACCEPTED else _UNKNOWN
+        if (
+            isinstance(read, ExchangePosition)
+            and read.stop_loss is not None
+            and not _reduces_risk(current.side, current=read.stop_loss, new=target)
+        ):
             state = self._symbols.setdefault(symbol, _Symbol())
-            if state.pending_sl is not None and not _reduces_risk(current.side, current=target, new=state.pending_sl):
+            if state.pending_sl is not None and not _reduces_risk(
+                current.side, current=read.stop_loss, new=state.pending_sl
+            ):
                 state.pending_sl = None  # підтверджений SL не гірший за той, до якого підтягували
-            await self._confirm(symbol, current.id, read)
+            await self._confirm(symbol, current, read)
             return True
         _LOG.critical("protection_sl_not_confirmed", **context)
         self._degrade(symbol, reason)
@@ -701,35 +937,33 @@ class ProtectionManager:
         if current is None or current.protection_status != PROTECTED:
             _LOG.warning("protection_tighten_no_protected_position", **context)
             return False
-        read = await self._read(symbol, budget_ms=None)
+        read = await self._read(symbol, budget_ms=CALL_BUDGET_MS)
         if not isinstance(read, ExchangePosition) or read.side.value != current.side:
             _LOG.warning("protection_tighten_position_unreadable", **context)
             return False
-        reference = read.stop_loss if read.stop_loss is not None else current.sl_price
-        if reference is None or not _reduces_risk(current.side, current=reference, new=stop_loss):
+        references = [p for p in (read.stop_loss, current.sl_price) if p is not None]
+        if not references or not all(_reduces_risk(current.side, current=ref, new=stop_loss) for ref in references):
             _LOG.error(
                 "protection_tighten_refused_direction",
                 side=current.side,
-                current_sl=None if reference is None else str(reference),
+                exchange_sl=None if read.stop_loss is None else str(read.stop_loss),
+                confirmed_sl=None if current.sl_price is None else str(current.sl_price),
                 **context,
             )
             return False
         state = self._symbols.setdefault(symbol, _Symbol())
         state.pending_sl = stop_loss
-        if await self._apply_sl(symbol, current, read, stop_loss, reason="tighten"):
-            state.pending_sl = None
-            return True
-        return False
+        return await self._apply_sl(symbol, current, read, stop_loss, reason="tighten")
 
     # --- закриття позиції ---
 
     async def _closed_on_exchange(self, symbol: str, current: Position) -> None:
-        await self._backfill(symbol, since_ms=current.opened_at_ms)
+        backfilled = await self._backfill(symbol, since_ms=current.opened_at_ms)
         change = await self._tx(lambda s: self._refresh(s, current.id))
-        if change is not None and change.needs_backfill:
+        if change is not None and change.needs_backfill and backfilled:
             change = await self._tx(lambda s: self._refresh(s, current.id, finalize_flip=True))
         if change is None or change.closed:
-            if change is not None:
+            if change is not None and change.newly_closed:
                 await self._after_close(symbol, change)
             return
         state = self._symbols.setdefault(symbol, _Symbol())
@@ -742,10 +976,9 @@ class ProtectionManager:
             attempt=state.mismatches,
         )
         if state.mismatches >= MISMATCH_RECHECKS:
-            state.mismatches = 0
-            await self._trigger_reconcile("position_flat_on_exchange")
-        else:
-            self._schedule_check(symbol, "flat_on_exchange")
+            await self._reconcile_once(symbol, "position_flat_on_exchange")
+        # Біржа вже підтвердила, що позиції немає: поспішати нікуди, пауза росте до `protection_retry_s`.
+        self._retry(symbol, "flat_on_exchange")
 
     async def _sync_closed(self, symbol: str, position_id: uuid.UUID) -> None:
         current = await self._load(position_id)
@@ -756,29 +989,48 @@ class ProtectionManager:
         state = self._symbols.setdefault(symbol, _Symbol())
         state.pending_sl = None
         state.mismatches = 0
+        self._close_failed.discard(change.position_id)
         self._degraded.discard(symbol)
+        self._healthy(symbol)
         if self._equity is not None:
             self._equity.request()
-        await self._cancel_leftovers(symbol)
+        if change.flipped:
+            await self._trigger_reconcile("position_flipped")
+        if change.closed_at_ms is not None:
+            self._spawn(self._cancel_leftovers(symbol, closed_at_ms=change.closed_at_ms), f"ppm-leftovers:{symbol}")
 
-    async def _cancel_leftovers(self, symbol: str) -> None:
-        """§9.4: після закриття — скасувати залишкові умовні ордери символу (TP/SL позиції Bybit деактивує сам,
-        рішення 0035; тут — лише те, що лишилось активним). Не чіпаємо нічого, поки на символі є позиція (нова позиція
-        має власні TP/SL з тим самим виглядом)."""
+    async def _cancel_leftovers(self, symbol: str, *, closed_at_ms: int) -> None:
+        """§9.4: після закриття — скасувати залишкові умовні ордери біржі (TP/SL позиції Bybit деактивує сам,
+        рішення 0035; тут — лише те, що лишилось активним). Не чіпаємо нічого, поки на символі є позиція, і лише ордери,
+        створені не пізніше закриття: TP/SL нової позиції мають той самий вигляд, але з'являються після її входу."""
         context = {"account_id": str(self._account_id), "symbol": symbol}
-        if await self._load_open(symbol) is not None:
-            return
         try:
+            if await self._load_open(symbol) is not None:
+                return
             positions = await self._adapter.fetch_positions(priority=RequestPriority.RECONCILE, symbols=[symbol])
             if any(p.symbol == symbol for p in positions):
                 return
             orders = await self._adapter.fetch_open_orders(priority=RequestPriority.RECONCILE, symbol=symbol)
+            leftovers = [
+                order
+                for order in orders
+                if order.symbol == symbol
+                and order.stop_order_type is not None
+                and order.client_order_id is None
+                and order.created_at_ms <= closed_at_ms
+            ]
+            if not leftovers:
+                return
+            positions = await self._adapter.fetch_positions(priority=RequestPriority.RECONCILE, symbols=[symbol])
+            if any(p.symbol == symbol for p in positions) or await self._load_open(symbol) is not None:
+                return
         except ExchangeError as exc:
             _LOG.warning("protection_leftovers_unreadable", error_type=type(exc).__name__, **context)
             return
-        for order in orders:
-            if order.stop_order_type is None or order.symbol != symbol:
-                continue
+        except Exception as exc:  # noqa: BLE001 — фонове прибирання: збій не зачіпає захист
+            _LOG.error("protection_leftovers_failed", error_type=type(exc).__name__, **context)
+            return
+        for order in leftovers:
             try:
                 await self._adapter.cancel_order(
                     priority=RequestPriority.RECONCILE, symbol=symbol, exchange_order_id=order.exchange_order_id
@@ -797,7 +1049,7 @@ class ProtectionManager:
         change = await self._tx(lambda s: self._refresh(s, current.id))
         if change is not None and (change.closed or change.qty == exchange.qty):
             state.mismatches = 0
-            if change.closed:
+            if change.newly_closed:
                 await self._after_close(symbol, change)
             return
         state.mismatches += 1
@@ -810,13 +1062,16 @@ class ProtectionManager:
             attempt=state.mismatches,
         )
         if state.mismatches >= MISMATCH_RECHECKS:
-            state.mismatches = 0
-            await self._trigger_reconcile("position_size_mismatch")
-        else:
-            self._schedule_check(symbol, "size_mismatch")
+            await self._reconcile_once(symbol, "position_size_mismatch")
+        self._retry(symbol, "size_mismatch")
 
     async def _side_mismatch(self, symbol: str, current: Position, exchange: ExchangePosition) -> None:
-        _LOG.critical(
+        """Сторона біржі ≠ стороні позиції в БД: reduceOnly-закриття не має сенсу (біржа відхилить чи збільшить
+        ризик) — нічого не відправляємо. CRITICAL і звірка — раз на серію; повторна перевірка зі зростаючою паузою
+        (перша — швидко: разове застаріле читання не має відсунути захист на `protection_retry_s`)."""
+        self._degrade(symbol, "side_mismatch")
+        first = await self._reconcile_once(symbol, "position_side_mismatch")
+        (_LOG.critical if first else _LOG.warning)(
             "protection_side_mismatch",
             account_id=str(self._account_id),
             symbol=symbol,
@@ -824,8 +1079,7 @@ class ProtectionManager:
             db_side=current.side,
             exchange_side=exchange.side.value,
         )
-        self._degrade(symbol, "side_mismatch")
-        await self._trigger_reconcile("position_side_mismatch")
+        self._retry(symbol, "side_mismatch")
 
     # --- допоміжне: біржа ---
 
@@ -861,31 +1115,46 @@ class ProtectionManager:
             timer.cancel()
             if not task.done():
                 task.cancel()
-            for pending in (task, timer):
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await pending
+            # Не `suppress(CancelledError)`: скасування самої задачі символу (зупинка PPM) має пройти далі, інакше
+            # задача житиме після `stop()`, а `stop()` чекатиме її вічно. Винятки дочірніх — у результаті gather.
+            await asyncio.gather(task, timer, return_exceptions=True)
         if task.cancelled():
             raise TimeoutError
         return task.result()
 
-    async def _backfill(self, symbol: str, *, since_ms: int) -> None:
+    async def _backfill(self, symbol: str, *, since_ms: int) -> bool:
+        """Дозавантажити fills символу: мережева частина обмежена `CALL_BUDGET_MS` (черга символу не тримається
+        повільною біржею), запис — `fills.ingest_fill` по одному. `False` — не вдалося (повтор пізніше, без
+        фіналізації)."""
+        context = {"account_id": str(self._account_id), "symbol": symbol}
         try:
-            await backfill_fills(
-                self._sessions,
-                self._adapter,
-                account_id=self._account_id,
-                start_ms=max(since_ms - BACKFILL_OVERLAP_MS, 0),
-                symbol=symbol,
-                priority=RequestPriority.RECONCILE,
-                on_recorded=None if self._equity is None else self._equity.request,
+            fills = await self._bounded(
+                self._adapter.fetch_executions(
+                    priority=RequestPriority.RECONCILE, start_ms=max(since_ms - BACKFILL_OVERLAP_MS, 0), symbol=symbol
+                ),
+                CALL_BUDGET_MS,
             )
-        except Exception as exc:  # noqa: BLE001 — дозавантаження не вдалося: позиція лишається як є, повтор пізніше
-            _LOG.warning(
-                "protection_backfill_failed",
-                account_id=str(self._account_id),
-                symbol=symbol,
-                error_type=type(exc).__name__,
-            )
+        except (TimeoutError, ExchangeError) as exc:
+            _LOG.warning("protection_backfill_failed", error_type=type(exc).__name__, **context)
+            return False
+        ok = True
+        recorded = False
+        for fill in fills:
+            try:
+                result = await ingest_fill(self._sessions, account_id=self._account_id, fill=fill, source="REST")
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — `ingest_fill` уже CRITICAL; решта fills записується
+                ok = False
+                continue
+            recorded = recorded or result.outcome is FillOutcome.RECORDED
+        if recorded:
+            if self._equity is not None:
+                self._equity.request()
+            # Записані тут fills у `_on_fill` не потрапляють (потік потім бачить `DUPLICATE` без хука): перевірка
+            # символу підхопить вхід без позиції (`_adopt_entries`).
+            self._schedule_check(symbol, "backfill_recorded", delay_ms=self._policy.sl_backoff_ms)
+        return ok
 
     # --- допоміжне: БД ---
 
@@ -910,15 +1179,50 @@ class ProtectionManager:
             return None
         return await refresh_position(session, position, finalize_flip=finalize_flip)
 
-    async def _confirm(self, symbol: str, position_id: uuid.UUID, exchange: ExchangePosition) -> None:
-        if exchange.stop_loss is None:  # pragma: no cover — викликачі перевіряють
-            raise ValueError("підтвердження без SL")
+    async def _confirm(
+        self, symbol: str, current: Position, exchange: ExchangePosition, *, fresh: bool = False
+    ) -> bool:
+        """Записати підтверджений біржею SL. SL біржі далі за останній підтверджений (ручне віддалення, застарілий
+        кадр WS) не записується (ТЗ §9.4): рішення — за свіжим REST-читанням (кадр міг застаріти, і за його mark-ціною
+        закривати не можна); віддалення підтвердилось — SL повертається до підтвердженого. `True` — записано."""
         stop_loss = exchange.stop_loss
+        if stop_loss is None:  # pragma: no cover — викликачі перевіряють
+            raise ValueError("підтвердження без SL")
+        confirmed = current.sl_price
+        if (
+            current.protection_status == PROTECTED
+            and confirmed is not None
+            and _reduces_risk(current.side, current=stop_loss, new=confirmed)
+        ):
+            if not fresh:
+                read = await self._read(symbol, budget_ms=CALL_BUDGET_MS)
+                if (
+                    isinstance(read, ExchangePosition)
+                    and read.side.value == current.side
+                    and read.stop_loss is not None
+                ):
+                    return await self._confirm(symbol, current, read, fresh=True)
+                _LOG.warning(
+                    "protection_stop_behind_confirmed_unverified", account_id=str(self._account_id), symbol=symbol
+                )
+                self._retry(symbol, "stop_behind_confirmed")
+                return False
+            _LOG.error(
+                "protection_stop_behind_confirmed",
+                account_id=str(self._account_id),
+                symbol=symbol,
+                exchange_sl=str(stop_loss),
+                confirmed_sl=str(confirmed),
+            )
+            self._degrade(symbol, "stop_loss_loosened")
+            await self._apply_sl(symbol, current, exchange, confirmed, reason="stop_loosened")
+            return False
         await self._tx(
-            lambda s: mark_protected(s, position_id=position_id, stop_loss=stop_loss, take_profit=exchange.take_profit)
+            lambda s: mark_protected(s, position_id=current.id, stop_loss=stop_loss, take_profit=exchange.take_profit)
         )
         if self._symbols.setdefault(symbol, _Symbol()).pending_sl is None:
             self._degraded.discard(symbol)
+        return True
 
     async def _load(self, position_id: uuid.UUID) -> Position:
         async with self._sessions() as session:
@@ -975,6 +1279,23 @@ class ProtectionManager:
 
 
 # --- чисті правила ---
+
+
+def _unlinked_entries(account_id: uuid.UUID) -> Any:
+    """Виконані вхідні ордери акаунта без позиції — той самий предикат, що «вхід без позиції» в `RiskGate` (п. 3)."""
+    return select(Order.id).where(
+        Order.account_id == account_id,
+        Order.reduce_only.is_(False),
+        Order.origin != "EXCHANGE",
+        Order.filled_qty > 0,
+        Order.position_id.is_(None),
+    )
+
+
+def _resolve(done: asyncio.Future[bool], value: bool) -> None:
+    """Віддати результат `tighten_stop_loss`, якщо очікувач ще чекає (скасований — ігнор)."""
+    if not done.done():
+        done.set_result(value)
 
 
 def _reduces_risk(side: str, *, current: Decimal, new: Decimal) -> bool:
