@@ -90,6 +90,7 @@ from app.protection.positions import (
     mark_protected,
     open_position,
     refresh_position,
+    unlinked_entries,
 )
 from app.risk.models import SystemState
 from app.trading.bot_status import mark_error
@@ -287,7 +288,7 @@ class ProtectionManager:
                 )
             ).scalars()
             entries = (
-                await session.execute(_unlinked_entries(self._account_id).with_only_columns(Order.symbol))
+                await session.execute(unlinked_entries(self._account_id).with_only_columns(Order.symbol))
             ).scalars()
             symbols = sorted(set(positions) | set(entries))
         for symbol in symbols:
@@ -562,7 +563,7 @@ class ProtectionManager:
         async with self._sessions() as session:
             rows = (
                 await session.execute(
-                    _unlinked_entries(self._account_id)
+                    unlinked_entries(self._account_id)
                     .where(Order.symbol == symbol)
                     .with_only_columns(
                         Order.id, select(func.min(Fill.ts_ms)).where(Fill.order_id == Order.id).scalar_subquery()
@@ -1279,17 +1280,6 @@ class ProtectionManager:
 
 
 # --- чисті правила ---
-
-
-def _unlinked_entries(account_id: uuid.UUID) -> Any:
-    """Виконані вхідні ордери акаунта без позиції — той самий предикат, що «вхід без позиції» в `RiskGate` (п. 3)."""
-    return select(Order.id).where(
-        Order.account_id == account_id,
-        Order.reduce_only.is_(False),
-        Order.origin != "EXCHANGE",
-        Order.filled_qty > 0,
-        Order.position_id.is_(None),
-    )
 
 
 def _resolve(done: asyncio.Future[bool], value: bool) -> None:

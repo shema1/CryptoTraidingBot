@@ -20,6 +20,7 @@ from app.trading.bot_status import (
     BotStatusViolation,
     check_status_transition,
     escalate_error,
+    process_start,
     reconcile_trigger,
     resume_after_reconcile,
     with_pause_reason,
@@ -138,6 +139,27 @@ def test_reconcile_trigger(before: BotState, after: BotState) -> None:
     assert reconcile_trigger(before) == after
 
 
+# --- Старт процесу (рішення 0031 п. 8, Б1 §4; T4.4) ---
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (_state("RUNNING"), _state("STARTING")),
+        (_state("PAUSED", "UNKNOWN_POSITION"), _state("STARTING", "UNKNOWN_POSITION")),
+        (_state("RECONCILING", "DAILY_LOSS"), _state("STARTING", "DAILY_LOSS")),
+        (_state("STARTING", "MANUAL"), _state("STARTING", "MANUAL")),
+        (_state("ERROR", "DRIFT"), _state("ERROR", "DRIFT")),
+        (_state("EMERGENCY_STOP"), _state("EMERGENCY_STOP")),
+        (_state("STOPPED"), _state("STOPPED")),
+    ],
+)
+def test_process_start(before: BotState, after: BotState) -> None:
+    """До запуску потоку й циклів активні боти — `STARTING` з тими самими причинами; `ERROR`, `EMERGENCY_STOP` і
+    `STOPPED` лишаються (ТЗ §6.1)."""
+    assert process_start(before) == after
+
+
 # --- Вихід зі звірки — у попередній статус (рішення 0031 п. 1, 8) ---
 
 
@@ -244,6 +266,7 @@ def test_unknown_reason_is_rejected(reason: str) -> None:
 _TRIGGERS = (
     ("reconcile", reconcile_trigger),
     ("error", escalate_error),
+    ("process_start", process_start),
     *((f"pause:{r}", lambda s, r=r: with_pause_reason(s, r)) for r in PAUSE_REASONS),
 )
 _ALL_OPS = (

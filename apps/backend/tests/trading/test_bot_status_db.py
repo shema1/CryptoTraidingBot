@@ -16,6 +16,7 @@ from app.trading.bot_status import (
     add_pause_reason,
     mark_account_reconciling,
     mark_error,
+    mark_process_start,
     mark_reconciling,
     remove_pause_reason,
     resume_from_reconcile,
@@ -161,3 +162,40 @@ async def test_a_manual_reason_is_not_removed_and_nothing_is_written(conn: Async
         async with _sessions(conn)() as session, session.begin():
             await remove_pause_reason(session, bot, "MANUAL", now_ms_value=NOW)
     assert (await _state(conn, bot))[:3] == ("PAUSED", ["MANUAL"], 1)
+
+
+async def test_process_start_moves_active_bots_of_that_account_to_starting(conn: AsyncConnection) -> None:
+    """Старт процесу (T4.4): `RUNNING`/`PAUSED`/`RECONCILING` акаунта → `STARTING` з тими самими причинами, кожен —
+    з новою версією; `STARTING`, `ERROR`, `EMERGENCY_STOP`, `STOPPED` і боти іншого акаунта не змінюються."""
+    account = await make_account(conn)
+    other = await make_account(conn)
+    running = await make_bot(conn, account, symbol="BTC/USDT:USDT")
+    paused = await make_bot(conn, account, symbol="ETH/USDT:USDT", status="PAUSED", pause_reasons=["UNKNOWN_POSITION"])
+    reconciling = await make_bot(conn, account, symbol="SOL/USDT:USDT", status="RECONCILING")
+    starting = await make_bot(conn, account, symbol="XRP/USDT:USDT", status="STARTING")
+    error = await make_bot(conn, account, symbol="ADA/USDT:USDT", status="ERROR")
+    emergency = await make_bot(conn, account, symbol="DOT/USDT:USDT", status="EMERGENCY_STOP")
+    stopped = await make_bot(conn, account, symbol="LTC/USDT:USDT", status="STOPPED")
+    foreign = await make_bot(conn, other, symbol="BTC/USDT:USDT")
+    versions = {bot: (await _state(conn, bot))[2] for bot in (running, paused, reconciling)}
+    untouched = {bot: await _state(conn, bot) for bot in (starting, error, emergency, stopped, foreign)}
+    async with _sessions(conn)() as session, session.begin():
+        changes = await mark_process_start(session, account, now_ms_value=NOW)
+    assert {c.bot_id for c in changes} == {running, paused, reconciling}
+    assert all(c.status_after == "STARTING" for c in changes)
+    assert (await _state(conn, running))[:2] == ("STARTING", [])
+    assert (await _state(conn, paused))[:2] == ("STARTING", ["UNKNOWN_POSITION"])
+    assert (await _state(conn, reconciling))[:2] == ("STARTING", [])
+    for bot, version in versions.items():
+        assert (await _state(conn, bot))[2:] == (version + 1, NOW)
+    assert {bot: await _state(conn, bot) for bot in untouched} == untouched
+
+
+async def test_process_start_retries_a_lost_race_on_the_fresh_row(conn: AsyncConnection) -> None:
+    """Програна гонка OCC: інший писач поставив `PAUSED` (`MANUAL`) — старт застосовується до свіжого рядка."""
+    account = await make_account(conn)
+    bot = await make_bot(conn, account)
+    async with _sessions(conn, races=1, bot_id=bot)() as session, session.begin():
+        changes = await mark_process_start(session, account, now_ms_value=NOW)
+    assert [c.bot_id for c in changes] == [bot]
+    assert (await _state(conn, bot))[:2] == ("STARTING", ["MANUAL"])

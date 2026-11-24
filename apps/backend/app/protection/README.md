@@ -34,6 +34,11 @@
     позиції — `None` (невідома експозиція — звірка, ТЗ §11.4);
   - вхід проти відкритої позиції іншої сторони чи іншого бота, вхід без бота — `PositionAnomaly` (нічого не записано;
     викликач — CRITICAL і звірка).
+- `unlinked_entries(account_id)` — `SELECT orders.id` виконаних входів акаунта без позиції (`filled_qty > 0`,
+  `position_id IS NULL`, не `EXCHANGE`) — той самий предикат, що «вхід без позиції» в `RiskGate` (п. 3). Fill записано,
+  а позицію — ні (збій чи рестарт між транзакціями, сирота після імпорту): позицію створить `apply_fill`. Ним
+  користуються PPM (`start()`, перевірка символу) і звірка (T4.4/T4.5). Вхід-сирота (`ORPHAN`) з ботом символу
+  усиновлюється так само, як вхід бота; без бота — `PositionAnomaly` (рішення 0039).
 - `refresh_position` — перерахунок з fills (`load_position_legs`: fills символу від початку позиції, крім ордерів
   іншої позиції). Сума виходів = сумі входів → `CLOSED`, `realized_pnl` = реалізований − комісії + funding з
   `ledger` (`(opened_at_ms, closed_at_ms]`), `closed_at_ms` — час fill, що закрив, `qty` — розмір угоди,
@@ -99,4 +104,5 @@
 | Задача | Статус | Що зроблено |
 | --- | --- | --- |
 | T4.3 | `[x]` | PPM (`manager.py`), позиція з fills (`positions.py`), крок 1 Emergency Stop (`emergency.py`), `order_state.link_position`, параметри `protection_timeout_s` / `protection_retry_s` |
+| T4.4 | `[~]` | частина 1/3: предикат «вхід без позиції» винесено в `positions.unlinked_entries` (PPM і звірка) |
 | T4.6 | `[ ]` | Протокол Emergency Stop |

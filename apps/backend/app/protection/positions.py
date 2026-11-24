@@ -148,6 +148,20 @@ class PositionAnomaly(Exception):
     Нічого не записано; викликач — CRITICAL і тригер звірки (ТЗ §11.4)."""
 
 
+def unlinked_entries(account_id: uuid.UUID) -> Any:
+    """`SELECT orders.id` виконаних вхідних ордерів акаунта без позиції (`filled_qty > 0`, `position_id IS NULL`, не
+    `EXCHANGE`) — той самий предикат, що «вхід без позиції» в `RiskGate` (п. 3). Fill записано, а позицію — ні (збій
+    чи рестарт між транзакціями, сирота після імпорту): позицію створить `apply_fill`. Користуються PPM (`start()`,
+    перевірка символу) і звірка (T4.4/T4.5); колонки й фільтри додає викликач."""
+    return select(Order.id).where(
+        Order.account_id == account_id,
+        Order.reduce_only.is_(False),
+        Order.origin != "EXCHANGE",
+        Order.filled_qty > 0,
+        Order.position_id.is_(None),
+    )
+
+
 async def apply_fill(
     session: AsyncSession, *, account_id: uuid.UUID, order_id: uuid.UUID, finalize_flip: bool = False
 ) -> PositionChange | None:

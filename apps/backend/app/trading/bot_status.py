@@ -11,6 +11,9 @@ version` (OCC). Програна гонка — перечитати рядок 
 - вихід зі звірки (`resume_after_reconcile` / `resume_from_reconcile`): `RECONCILING`/`STARTING` → попередній статус за
   `pause_reasons` — без причин `RUNNING`, з причинами `PAUSED` (рішення 0031 п. 1, 8). Умови виходу (успішна звірка
   в поточному поколінні, потік, годинник, немає невизначених ордерів) перевіряє викликач — T4.4 і T4.5;
+- старт процесу (`process_start` / `mark_process_start`, T4.4): до запуску потоку й циклів `RUNNING`/`PAUSED`/
+  `RECONCILING` → `STARTING`, причини лишаються; `ERROR`, `EMERGENCY_STOP`, `STOPPED` і `STARTING` не змінюються
+  (ТЗ §6.1, рішення 0031 п. 8). Вихід — та сама `resume_from_reconcile` після стартової звірки;
 - ескалація (`escalate_error` / `mark_error`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` → `ERROR`, причини лишаються;
 - причина паузи (`with_pause_reason` / `add_pause_reason`): дописується за будь-якого статусу, `RUNNING` → `PAUSED`;
 - зняття причини (`without_pause_reason` / `remove_pause_reason`): лише причини з автоматичним виходом
@@ -20,8 +23,8 @@ version` (OCC). Програна гонка — перечитати рядок 
 `ERROR`, пауза) ніколи не послаблює статус. `STOPPED` тригери не змінюють (інакше порушився б
 `uq_bots_account_id_symbol_active`); виняток — `OPEN`-позиція `STOPPED`-бота (T4.4), ребро `STOPPED → ERROR` у графі.
 
-Життєвий цикл (`STOPPED → STARTING`, ручні `PAUSED ⇄ RUNNING`, `→ STOPPED`) — T5.1; `EMERGENCY_STOP` — T4.6; старт
-процесу (`→ STARTING`) — T4.4. Їхні ребра вже в графі, операції додають ці задачі.
+Життєвий цикл (`STOPPED → STARTING`, ручні `PAUSED ⇄ RUNNING`, `→ STOPPED`) — T5.1; `EMERGENCY_STOP` — T4.6. Їхні
+ребра вже в графі, операції додають ці задачі.
 
 Модуль не комітить і не логує: транзакція й лог — за викликачем (лог — після коміту, щоб відкат не лишав запису
 про статус, якого в БД немає).
@@ -54,7 +57,9 @@ __all__ = [
     "escalate_error",
     "mark_account_reconciling",
     "mark_error",
+    "mark_process_start",
     "mark_reconciling",
+    "process_start",
     "reconcile_trigger",
     "remove_pause_reason",
     "resume_after_reconcile",
@@ -108,6 +113,7 @@ AUTO_EXIT_REASONS: Final[frozenset[str]] = frozenset(
 STATUS_WRITE_ATTEMPTS: Final = 5
 
 _RECONCILE_FROM: Final = frozenset({"RUNNING", "PAUSED"})
+_PROCESS_START_FROM: Final = frozenset({"RUNNING", "PAUSED", "RECONCILING"})
 _RESUME_FROM: Final = frozenset({"RECONCILING", "STARTING"})
 _ERROR_FROM: Final = frozenset(_ACTIVE)
 
@@ -161,6 +167,13 @@ def reconcile_trigger(state: BotState) -> BotState:
     """Тригер звірки: `RUNNING`/`PAUSED` → `RECONCILING`, причини лишаються. Інші статуси не змінюються."""
     if state.status in _RECONCILE_FROM:
         return BotState(status="RECONCILING", pause_reasons=state.pause_reasons)
+    return state
+
+
+def process_start(state: BotState) -> BotState:
+    """Старт процесу: `RUNNING`/`PAUSED`/`RECONCILING` → `STARTING`, причини лишаються. Інші статуси не змінюються."""
+    if state.status in _PROCESS_START_FROM:
+        return BotState(status="STARTING", pause_reasons=state.pause_reasons)
     return state
 
 
@@ -301,6 +314,25 @@ async def mark_account_reconciling(
         await session.scalars(select(Bot.id).where(Bot.account_id == account_id, Bot.status.in_(_RECONCILE_FROM)))
     ).all()
     return await _each(session, bot_ids, reconcile_trigger, attempts=attempts, now_ms_value=current)
+
+
+async def mark_process_start(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    *,
+    attempts: int = STATUS_WRITE_ATTEMPTS,
+    now_ms_value: int | None = None,
+) -> tuple[BotStatusChange, ...]:
+    """Старт процесу для всіх ботів акаунта (`process_start`; T4.4): до запуску потоку й циклів, до стартової звірки.
+
+    Кожен бот — окремий OCC-запис у транзакції викликача. Програна гонка застосовує ту саму операцію до свіжого
+    рядка: бот, якого інший писач тим часом перевів у `ERROR`/`STOPPED`, лишається там.
+    """
+    current = _now(now_ms_value)
+    bot_ids = (
+        await session.scalars(select(Bot.id).where(Bot.account_id == account_id, Bot.status.in_(_PROCESS_START_FROM)))
+    ).all()
+    return await _each(session, bot_ids, process_start, attempts=attempts, now_ms_value=current)
 
 
 async def _each(

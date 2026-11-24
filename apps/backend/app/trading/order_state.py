@@ -25,6 +25,10 @@ Fills (T3.4, `app/trading/fills.py`): ордер, створений самою 
 відомий лише з виконання, — `import_exchange_order` (`origin = 'EXCHANGE'`, одразу `FILLED`); кеш `filled_qty`
 (і `qty` ордера біржі, що лише зростає) — `sync_filled_qty`. Обидва пишуть лише тут.
 
+Звірка (T4.4, ТЗ §11.4 рядок 1): ордер з нашим `tb` + `HOST_ID`, якого немає в БД, — `import_orphan_order`
+(`origin = 'ORPHAN'`, стан — за статусом біржі, далі його ведуть fills; вхід прив'язується до активного бота символу,
+рішення власника 2026-11-24).
+
 `exchange_target` — у який стан веде статус ордера біржі (`ExchangeOrderStatus`). Як застосувати статус, що
 «перестрибує» стан (напр. `SUBMITTING` + `FILLED` — через `OPEN`) або застарів, вирішує той, хто обробляє події
 біржі (T3.3, T3.4).
@@ -47,7 +51,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
-from app.exchange.types import ExchangeOrderStatus, PositionSide, new_client_order_id
+from app.exchange.types import (
+    ClientOrderIdOrigin,
+    ExchangeOrderStatus,
+    OrderType,
+    PositionSide,
+    client_order_host_id,
+    client_order_id_origin,
+    new_client_order_id,
+)
 from app.exchange.types import Order as ExchangeOrder
 from app.risk.models import SystemState
 from app.risk.permit import EntryPermit, PermitError
@@ -360,23 +372,7 @@ async def create_order(
             permit = None
     else:
         _require_entry_permit(order, permit)
-    allowed_host = await session.scalar(
-        select(ExchangeAccount.allowed_host_id).where(ExchangeAccount.id == order.account_id)
-    )
-    if allowed_host is None:
-        raise InvariantViolation(
-            f"акаунт {order.account_id} не знайдено: ордер не створено",
-            from_state="",
-            to_state="CREATED",
-            source="LOCAL",
-        )
-    if allowed_host != host_id:
-        raise InvariantViolation(
-            f"HOST_ID {host_id!r} ≠ allowed_host_id {allowed_host!r} акаунта {order.account_id}: ордер не створено",
-            from_state="",
-            to_state="CREATED",
-            source="LOCAL",
-        )
+    await _require_account_host(session, order.account_id, host_id, to_state="CREATED", source="LOCAL")
     client_order_id = new_client_order_id(host_id)
     now = now_ms()
     # Ордер і його перша подія — одне ціле: savepoint відкочує обидва, якщо друга вставка впала.
@@ -747,6 +743,153 @@ async def link_position(session: AsyncSession, *, order_id: uuid.UUID, position_
         symbol=row.symbol,
     )
     return True
+
+
+async def _require_account_host(
+    session: AsyncSession, account_id: uuid.UUID, host_id: str, *, to_state: str, source: str
+) -> None:
+    """`host_id` = `allowed_host_id` акаунта, інакше `InvariantViolation` (ТЗ §6.4, AGENTS.md інваріант 13)."""
+    allowed_host = await session.scalar(select(ExchangeAccount.allowed_host_id).where(ExchangeAccount.id == account_id))
+    if allowed_host is None:
+        raise InvariantViolation(
+            f"акаунт {account_id} не знайдено: ордер не записано", from_state="", to_state=to_state, source=source
+        )
+    if allowed_host != host_id:
+        raise InvariantViolation(
+            f"HOST_ID {host_id!r} ≠ allowed_host_id {allowed_host!r} акаунта {account_id}: ордер не записано",
+            from_state="",
+            to_state=to_state,
+            source=source,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class OrphanOrderImport:
+    """Ордер біржі з нашим `clientOrderId` (`tb` + наш `HOST_ID`), якого немає в БД (ТЗ §11.4 рядок 1; T4.4).
+
+    `order` — факт біржі (`fetch_open_orders` / `fetch_order_by_client_id`). `bot_id` — активний бот акаунта на символі
+    ордера або `None` (рішення власника 2026-11-24: вхід-сирота з ботом усиновлює PPM, без бота — невідома позиція).
+    """
+
+    account_id: uuid.UUID
+    mode: str
+    bot_id: uuid.UUID | None
+    order: ExchangeOrder
+
+
+async def import_orphan_order(
+    session: AsyncSession,
+    orphan: OrphanOrderImport,
+    *,
+    host_id: str,
+    source: str,
+    reason: str,
+    payload: Mapping[str, Any] | None = None,
+) -> OrderRef:
+    """Записати ордер-сироту (`origin = 'ORPHAN'`) у стані, в який веде його статус біржі (`exchange_target`), з
+    подією `None → стан` від біржі (`WS`/`REST`). Сесія й коміт — викликача; ордер і подія — в одному savepoint.
+
+    - `clientOrderId` має бути точно нашого формату й з **нашим** `HOST_ID` (`host_id` = `allowed_host_id` акаунта):
+      ручний або неточного формату — `ValueError`, чужого комп'ютера — `InvariantViolation` (такий ордер не чіпають,
+      ТЗ §11.4 рядок 2). Статус біржі `UNKNOWN` — `ValueError` (звірка — CRITICAL).
+    - `bot_id`, якщо задано, — бот того самого акаунта й символу, не `STOPPED`, інакше `InvariantViolation`.
+    - `filled_qty` = 0: кеш і стан далі ведуть fills (`record_fill` знаходить ордер за `clientOrderId`), бо PnL і
+      розмір — лише з `fills` (AGENTS.md інваріант 8). Ціна — лише для `LIMIT` (як `import_exchange_order`).
+    - Ордер на біржі вже існує: на біржу він не відправляється (CHECK `imported_not_submittable`), сигналу не має.
+    - Повторний імпорт того самого ордера — `IntegrityError` (`client_order_id UNIQUE`).
+    """
+    if type(orphan) is not OrphanOrderImport or type(orphan.order) is not ExchangeOrder:
+        raise ValueError("orphan має бути OrphanOrderImport з app.exchange.types.Order")
+    order = orphan.order
+    if source not in _EXCHANGE:
+        raise ValueError("сирота імпортується лише з подією біржі (WS/REST)")
+    target = exchange_target(order.status)
+    if target is None:
+        raise ValueError(f"статус біржі {order.status.value} невідомий: стан ордера не визначити (UNKNOWN)")
+    if client_order_id_origin(order.client_order_id) is not ClientOrderIdOrigin.BOT:
+        raise ValueError(f"clientOrderId {order.client_order_id!r} не нашого формату: це не сирота бота")
+    order_host = client_order_host_id(order.client_order_id)
+    if order_host != host_id:
+        raise InvariantViolation(
+            f"ордер {order.client_order_id} іншого комп'ютера ({order_host!r} ≠ {host_id!r}): не імпортується",
+            from_state="",
+            to_state=target,
+            source=source,
+        )
+    await _require_account_host(session, orphan.account_id, host_id, to_state=target, source=source)
+    if orphan.bot_id is not None:
+        bot = (
+            await session.execute(select(Bot.account_id, Bot.symbol, Bot.status).where(Bot.id == orphan.bot_id))
+        ).one_or_none()
+        if bot is None or bot.account_id != orphan.account_id or bot.symbol != order.symbol or bot.status == "STOPPED":
+            raise InvariantViolation(
+                f"бот {orphan.bot_id} не може вести сироту {order.client_order_id} ({order.symbol}): потрібен "
+                "активний бот того самого акаунта й символу",
+                from_state="",
+                to_state=target,
+                source=source,
+            )
+    price = order.price if order.order_type is OrderType.LIMIT else None
+    event_payload = _payload(
+        {
+            "exchange_status": order.status.value,
+            "exchange_filled_qty": order.filled_qty,
+            **(payload or {}),
+        }
+    )
+    now = now_ms()
+    async with session.begin_nested():
+        order_id: uuid.UUID = (
+            await session.execute(
+                insert(Order)
+                .values(
+                    account_id=orphan.account_id,
+                    mode=orphan.mode,
+                    bot_id=orphan.bot_id,
+                    origin="ORPHAN",
+                    position_id=None,
+                    client_order_id=order.client_order_id,
+                    exchange_order_id=order.exchange_order_id,
+                    symbol=order.symbol,
+                    side=order.side.value,
+                    order_type=order.order_type.value,
+                    reduce_only=order.reduce_only,
+                    time_in_force=None if order.time_in_force is None else order.time_in_force.value,
+                    qty=order.qty,
+                    price=price,
+                    state=target,
+                    reject_reason=order.reject_reason if target == "REJECTED" else None,
+                    version=1,
+                    created_at_ms=now,
+                    updated_at_ms=now,
+                )
+                .returning(Order.id)
+            )
+        ).scalar_one()
+        await _insert_event(
+            session,
+            order_id=order_id,
+            from_state=None,
+            to_state=target,
+            source=source,
+            reason=reason,
+            payload=event_payload,
+            ts_ms=now,
+        )
+    _LOG.warning(
+        "orphan_order_imported",
+        order_id=str(order_id),
+        client_order_id=order.client_order_id,
+        exchange_order_id=order.exchange_order_id,
+        bot_id=None if orphan.bot_id is None else str(orphan.bot_id),
+        symbol=order.symbol,
+        side=order.side.value,
+        reduce_only=order.reduce_only,
+        state=target,
+        source=source,
+        reason=reason,
+    )
+    return OrderRef(id=order_id, client_order_id=order.client_order_id, state=target, version=1)
 
 
 @dataclass(frozen=True, slots=True)
