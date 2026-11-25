@@ -90,10 +90,19 @@ UNKNOWN_ESCALATION_MAX_S: Final = 600
 DEFAULT_WS_STALE_S: Final = 30
 WS_STALE_MIN_S: Final = 10
 WS_STALE_MAX_S: Final = 120
+# Періодична REST-звірка акаунта (ТЗ §11.2: кожні 15–30 с, налаштовується; документ блоку Б1, розділ 9; T4.5).
+DEFAULT_RECONCILE_INTERVAL_S: Final = 20
+RECONCILE_INTERVAL_MIN_S: Final = 15
+RECONCILE_INTERVAL_MAX_S: Final = 30
+# Звірка не вдається довше — CRITICAL (ТЗ §11.2 п. 5: 60 с за замовчуванням; межі — власник, 2026-11-25). Нижня межа —
+# півтора інтервали звірки, верхня — щоб невдала звірка не лишалась без сповіщення понад 10 хвилин.
+DEFAULT_RECONCILE_ESCALATION_S: Final = 60
+RECONCILE_ESCALATION_MIN_S: Final = 30
+RECONCILE_ESCALATION_MAX_S: Final = 600
 # RiskGate, ТЗ §8.4 п. 6 (документ блоку Б1, розділ 9; значення затвердив власник 2026-11-18). Остання успішна звірка
 # акаунта старша — нових входів немає. Нижня межа — 2 × найбільший `reconcile_interval_s` ТЗ §11.2 (20 с за
-# замовчуванням): один пропущений цикл звірки не блокує входи; перехресну перевірку з самим `reconcile_interval_s`
-# додає T4.5. Верхня — щоб вхід не йшов на звірці, старшій за 10 хвилин.
+# замовчуванням): один пропущений цикл звірки не блокує входи; перехресна перевірка з самим `reconcile_interval_s` —
+# валідатор `Settings` (T4.5). Верхня — щоб вхід не йшов на звірці, старшій за 10 хвилин.
 DEFAULT_MAX_RECONCILE_AGE_S: Final = 60
 MAX_RECONCILE_AGE_MIN_S: Final = 40
 MAX_RECONCILE_AGE_MAX_S: Final = 600
@@ -206,6 +215,16 @@ class Settings(BaseSettings):
     # Скільки секунд без жодного кадру приватного потоку означає розрив (10 … 120):
     # `BybitAdapter(ws_stale_ms=ws_stale_s * 1000)`.
     ws_stale_s: Annotated[int, Field(ge=WS_STALE_MIN_S, le=WS_STALE_MAX_S)] = DEFAULT_WS_STALE_S
+
+    # --- Періодична звірка (ТЗ §11.2, T4.5) ---
+    # Інтервал REST-звірки акаунта, секунди (15 … 30); тригер (розрив WS, `SUBMISSION_UNKNOWN`, аномалія) — одразу.
+    reconcile_interval_s: Annotated[int, Field(ge=RECONCILE_INTERVAL_MIN_S, le=RECONCILE_INTERVAL_MAX_S)] = (
+        DEFAULT_RECONCILE_INTERVAL_S
+    )
+    # Звірка акаунта не вдається довше стількох секунд — CRITICAL (30 … 600). Нові входи заблоковані весь цей час.
+    reconcile_escalation_s: Annotated[int, Field(ge=RECONCILE_ESCALATION_MIN_S, le=RECONCILE_ESCALATION_MAX_S)] = (
+        DEFAULT_RECONCILE_ESCALATION_S
+    )
 
     # --- RiskGate (ТЗ §8.4 п. 6, T4.1) ---
     # Скільки секунд після останньої успішної звірки акаунта ще дозволені нові входи (40 … 600).
@@ -349,6 +368,16 @@ class Settings(BaseSettings):
             raise ValueError(
                 "RATE_LIMIT_SHARE_TRADING_PCT, RATE_LIMIT_SHARE_WORKER_PCT і "
                 f"RATE_LIMIT_SHARE_COLLECTOR_PCT мають давати в сумі 100 (зараз {total})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _reconcile_age_covers_two_intervals(self) -> Settings:
+        # Документ блоку Б1, розділ 9: один пропущений прохід звірки не має блокувати входи (`RiskGate` п. 6).
+        if self.max_reconcile_age_s < 2 * self.reconcile_interval_s:
+            raise ValueError(
+                f"MAX_RECONCILE_AGE_S ({self.max_reconcile_age_s}) має бути не менше 2 × RECONCILE_INTERVAL_S "
+                f"({2 * self.reconcile_interval_s})"
             )
         return self
 

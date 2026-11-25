@@ -97,7 +97,7 @@ from app.trading.bot_status import mark_error
 from app.trading.fills import FillOutcome, FillResult, ingest_fill
 from app.trading.models import Fill, Order, Position
 from app.trading.order_state import NewOrder, create_order
-from app.trading.submission import Sleep, SubmissionPolicy, SubmitOutcome, submit_order
+from app.trading.submission import ReconcileTrigger, Sleep, SubmissionPolicy, SubmitOutcome, submit_order
 
 _LOG = get_logger("app.protection.manager")
 _T = TypeVar("_T")
@@ -132,9 +132,6 @@ class EquityRequester(Protocol):
     """`EquityRecorder.request()` — позачерговий знімок капіталу (T3.4)."""
 
     def request(self) -> None: ...
-
-
-ReconcileTrigger = Callable[[str], Awaitable[None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -856,6 +853,7 @@ class ProtectionManager:
                 policy=self._submission_policy,
                 sleeper=self._sleep,
                 host_id=self._host_id,
+                reconcile=self._reconcile,
             )
         except asyncio.CancelledError:
             raise

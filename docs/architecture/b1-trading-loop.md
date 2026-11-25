@@ -42,6 +42,8 @@
 | Монітор лімітів акаунта (`risk_status`, паузи §8.5) | `app/risk/monitor.py` | T4.2 |
 | Position Protection Manager | `app/protection/manager.py` | T4.3 |
 | Стартова звірка | `app/reconcile/startup.py` | T4.4 |
+| Спільні кроки звірки (3, 5 — допоміжне, 6, 7, 9–10), стан відомих ордерів | `app/reconcile/common.py` | T4.4, T4.5 (є) |
+| Правило «стан ордера біржі → БД» (одне для `OrderUpdate` і REST-звірки) | `app/reconcile/orders.py` | T3.5, T4.5 (є) |
 | Періодична звірка, повтор time-stop | `app/reconcile/periodic.py` | T4.5 |
 | Emergency Stop | `app/protection/emergency.py` | T4.6 |
 
@@ -49,7 +51,8 @@
 - допуск gate прокидається в `begin_submission` (`submit_order(..., permit=)`; `order_state.create_order` /
   `begin_submission` вимагають його для входу, T4.1, рішення 0036);
 - `_bot_error` переходить на модуль статусів (T3.5);
-- тригер `RECONCILING` при `SUBMISSION_UNKNOWN` (T4.5);
+- тригер `RECONCILING` при `SUBMISSION_UNKNOWN` (T4.5, є: `submit_order(..., reconcile=AccountStream.trigger)`, причина
+  `submission_unknown`; збій тригера — CRITICAL, розв'язання йде далі; PPM і стартова звірка передають свій тригер);
 - повторна перевірка «Emergency Stop / статус бота» між write-ahead і `place_order` входу (T4.6).
 
 Решта наявного коду лише споживається:
@@ -138,8 +141,8 @@
 
 > Реалізовано: T3.5 (модуль статусів `app/trading/bot_status.py`, покоління, тригери WS і `ClockGuard.run(on_jump=...)`
 > через `guard_clock`; завершення `ClockGuard.run` — блок входів), T4.4 (старт процесу, вихід зі `STARTING` після стартової
-> звірки, `OPEN`-позиція `STOPPED`-бота → `ERROR`). Заплановано: T4.5 (тригер `SUBMISSION_UNKNOWN`, вихід із `RECONCILING`),
-> T4.6 (власні рядки таблиці). Реалізовано: T4.2 (`risk_status`, `DAILY_LOSS`, `COOLDOWN`), T4.3 (`ENTRY_FILLED_UNPROTECTED`,
+> звірки, `OPEN`-позиція `STOPPED`-бота → `ERROR`), T4.5 (тригер `SUBMISSION_UNKNOWN`). Заплановано: T4.5 (вихід із
+> `RECONCILING`), T4.6 (власні рядки таблиці). Реалізовано: T4.2 (`risk_status`, `DAILY_LOSS`, `COOLDOWN`), T4.3 (`ENTRY_FILLED_UNPROTECTED`,
 > «захист погіршений»).
 
 ## 5. `RiskGate`
@@ -378,7 +381,8 @@
 
 ### 6.3. Звірка
 > Реалізовано: T4.4 — старт процесу (`app/reconcile/startup.py`, `StartupReconcile`, кроки 0–10; README модуля;
-> runbook `docs/runbooks/startup-reconcile.md`). Заплановано: T4.5 (періодична); запуск стартової звірки в процесі і її
+> runbook `docs/runbooks/startup-reconcile.md`); T4.5, частина 1/3 — спільні кроки обох звірок (`app/reconcile/common.py`)
+> і стан відомих ордерів у кроці 3. Заплановано: T4.5 (періодична); запуск стартової звірки в процесі і її
 > повтор — T5.1.
 
 Одна процедура на акаунт за таблицею §11.4. Звірка стартує в поточному поколінні й не раніше `connected_at_ms`.
@@ -397,8 +401,11 @@
    - ордер біржі без id імпортується з `reduce_only=False` (крім ліквідації та ADL) — це роблять fills (крок 5);
      відкриті умовні TP/SL позиції біржі — не сироти й не ручні;
    - статус `UNKNOWN`, ордер у БД `CREATED`/`REJECTED` чи термінальний → CRITICAL, звірка невдала.
-   Стан відомих ордерів (активний у БД, а на біржі вже ні) — REST-звірка ордерів T4.5, спільна з цим кроком. До неї
-   такий ордер лишається «в дорозі»: консервативно (gate не пускає входи бота), не небезпечно.
+   **Стан відомих ордерів** (T4.5, спільний крок обох звірок): ордер, активний у БД (`OPEN` / `PARTIALLY_FILLED` /
+   `PENDING_CANCEL`, створений до знімка відкритих), якого серед відкритих немає, — `fetch_order_by_client_id` і те саме
+   правило, що `OrderUpdate` (`app/reconcile/orders.apply_exchange_order`, джерело `REST`, з урізаним виходом). Біржа
+   показує більше виконаного, ніж fills у БД, — адресне дозавантаження символу; лаг лишився — аномалія. Біржа ордера
+   не знає чи факт суперечить запису — CRITICAL, звірка невдала.
 4. Лише ордери попереднього процесу (`created_at_ms` < старту процесу; ордери цього процесу, напр. закриття PPM, що
    стартує до звірки, — справа `submission`): `resolve_unknown(process_restarted=True)` для `SUBMITTING` і
    `SUBMISSION_UNKNOWN`; `Resolution.retry` виконує
@@ -573,9 +580,9 @@
 | `ws_stale_s` | 30 | ТЗ §11.2 | T3.5 |
 | `protection_timeout_s` | 5 (3…30) | ТЗ §9.2; межі — власник, 2026-11-23 | T4.3 (є) |
 | `protection_retry_s` | 5 (1…60) | власник, 2026-11-18; межі — 2026-11-23 | T4.3 (є) |
-| `reconcile_interval_s` | 20 (15–30) | ТЗ §11.2 | T4.5 |
-| `reconcile_escalation_s` | 60 | ТЗ §11.2 | T4.5 |
-| `max_reconcile_age_s` | 60 (40…600; валідатор ≥ 2 × `reconcile_interval_s` — T4.5) | власник, 2026-11-18 | T4.1 (є) |
+| `reconcile_interval_s` | 20 (15…30) | ТЗ §11.2 | T4.5 (є) |
+| `reconcile_escalation_s` | 60 (30…600) | ТЗ §11.2; межі — власник, 2026-11-25 | T4.5 (є) |
+| `max_reconcile_age_s` | 60 (40…600; валідатор ≥ 2 × `reconcile_interval_s` — T4.5, є) | власник, 2026-11-18 | T4.1 (є) |
 | `equity_snapshot_max_age_s` | 180 (3 інтервали знімка; 120…900) | власник, 2026-11-18 | T4.1 (є) |
 | `emergency_max_attempts` | 5 | власник, 2026-11-18 | T4.6 |
 | `emergency_alert_interval_s` | 300 | власник, 2026-11-18 | T4.6 |

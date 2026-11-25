@@ -11,9 +11,10 @@
 3. `place_order` поза транзакцією (вхід — не пізніше `created_at_ms + ENTRY_SEND_TIMEOUT_MS`, щоб застряглий у черзі
    лімітера вхід не пішов на біржу на застарілому сигналі); `OrderAck` → `OPEN`, відмова з allowlist
    (`is_definite_rejection`) → `REJECTED` (для входу — сигнал `EXPIRED_UNEXECUTED`), будь-що інше (таймаут, 5xx,
-   ліміт, дубль id, retCode 10002, навіть помилка коду) → `SUBMISSION_UNKNOWN` і `resolve_unknown`. Скасування задачі
-   посеред відправки лишає ордер `SUBMISSION_UNKNOWN` (розв'яже звірка, T4.5); збій БД після відправки — лог
-   CRITICAL `submission_record_failed` і (якщо БД дозволяє) бот `ERROR`;
+   ліміт, дубль id, retCode 10002, навіть помилка коду) → `SUBMISSION_UNKNOWN`, тригер звірки акаунта (`reconcile`,
+   T4.5: нове покоління, боти → `RECONCILING`) і `resolve_unknown`. Скасування задачі посеред відправки лишає ордер
+   `SUBMISSION_UNKNOWN` (тригер — теж; розв'яже звірка, T4.5); збій БД після відправки — лог CRITICAL
+   `submission_record_failed` і (якщо БД дозволяє) бот `ERROR`;
 4. вихід, що виявився `REJECTED` при розв'язанні («не знайдено» чи відхилено біржею), при відкритій позиції
    повторюється **новим** ордером з новим `clientOrderId` (не більше `MAX_EXIT_RETRIES`). Вхід не повторюється ніколи.
 
@@ -80,6 +81,10 @@ _LOG = get_logger("app.trading.submission")
 _T = TypeVar("_T")
 
 Sleep = Callable[[int], Awaitable[None]]
+# Тригер звірки акаунта (`AccountStream.trigger`): нове покоління, боти → `RECONCILING` (Б1 §4). Аргумент — причина.
+ReconcileTrigger = Callable[[str], Awaitable[None]]
+# Причина тригера звірки, коли ордер став невизначеним (ТЗ §6.1, §11.2).
+UNKNOWN_RECONCILE_REASON: Final = "submission_unknown"
 
 # Код відхилення «ордера на біржі немає після вікна перевірки» (ТЗ §7.2 крок 4; перехід `LOCAL`).
 NOT_FOUND_CODE: Final = "NOT_FOUND"
@@ -201,8 +206,13 @@ async def submit_order(
     sleeper: Sleep,
     host_id: str,
     permit: EntryPermit | None = None,
+    reconcile: ReconcileTrigger | None = None,
 ) -> SubmitResult:
     """Відправити ордер `ref` (`CREATED`) і довести до відомого результату (див. docstring модуля).
+
+    `reconcile` — тригер звірки акаунта (`AccountStream.trigger`): викликається щоразу, коли ордер ланцюжка стає
+    `SUBMISSION_UNKNOWN`, до розв'язання. Збій тригера — CRITICAL, розв'язання йде далі (входи однаково блокує
+    `RiskGate` п. 5); без тригера — CRITICAL `submission_reconcile_not_connected` (дефект підключення).
 
     Вхід — лише з допуском `RiskGate` цього ордера (`permit`, той самий, що в `create_order`; рішення 0036): без нього
     `begin_submission` дає `SubmissionBlocked`, і вхід закривається `NOT_SENT` — так і після рестарту процесу.
@@ -223,6 +233,7 @@ async def submit_order(
             policy=policy,
             sleeper=sleeper,
             permit=permit if current is ref else None,
+            reconcile=reconcile,
         )
         if retry is None:
             return result
@@ -266,6 +277,7 @@ async def _submit_once(
     policy: SubmissionPolicy,
     sleeper: Sleep,
     permit: EntryPermit | None,
+    reconcile: ReconcileTrigger | None,
 ) -> tuple[SubmitResult, NewOrder | None]:
     row = await _load(sessions, ref.id)
     if row.client_order_id != ref.client_order_id:
@@ -296,7 +308,7 @@ async def _submit_once(
         return await _not_sent(sessions, row, reason=blocked.reason, blocking=blocked.blocking), None
     except asyncio.CancelledError:
         # Скасування могло прийти вже після коміту write-ahead: `SUBMITTING` без відправки не має лишатися.
-        await asyncio.shield(_settle_cancelled_write_ahead(sessions, row.id))
+        await asyncio.shield(_settle_cancelled_write_ahead(sessions, row.id, reconcile=reconcile))
         raise
     try:
         if entry:
@@ -309,6 +321,7 @@ async def _submit_once(
     except asyncio.CancelledError:
         # Задачу скасовано посеред відправки: запит міг піти. Записати невизначеність, навіть якщо скасують ще раз.
         await _record(sessions, row, _apply(sessions, submitting, "SUBMISSION_UNKNOWN", reason="cancelled"))
+        await asyncio.shield(_trigger_reconcile(reconcile, row))
         raise
     except Exception as exc:  # noqa: BLE001 — будь-що, крім відмови з allowlist, — невизначеність (ТЗ §7.2)
         if is_definite_rejection(exc) and isinstance(exc, RequestRejected):
@@ -338,6 +351,7 @@ async def _submit_once(
             error_type=type(exc).__name__,
         )
         await _record(sessions, row, _apply(sessions, submitting, "SUBMISSION_UNKNOWN", reason=type(exc).__name__))
+        await _trigger_reconcile(reconcile, row)
         resolution = await resolve_unknown(
             sessions, adapter, ref.id, policy=policy, sleeper=sleeper, priority=_check_priority(priority)
         )
@@ -577,20 +591,49 @@ async def _not_sent(
     return SubmitResult(SubmitOutcome.NOT_SENT if applied else SubmitOutcome.ALREADY_RESOLVED, ref)
 
 
-async def _settle_cancelled_write_ahead(sessions: async_sessionmaker[AsyncSession], order_id: uuid.UUID) -> None:
+async def _settle_cancelled_write_ahead(
+    sessions: async_sessionmaker[AsyncSession], order_id: uuid.UUID, *, reconcile: ReconcileTrigger | None
+) -> None:
     """Скасування під час `begin_submission`: закомічений `SUBMITTING` (відправки не було, але це видно лише тут) →
-    `SUBMISSION_UNKNOWN`; вхід, що лишився `CREATED`, — `NOT_SENT` (після рестарту він однаково застарів би)."""
+    `SUBMISSION_UNKNOWN` і тригер звірки; вхід, що лишився `CREATED`, — `NOT_SENT` (після рестарту він однаково
+    застарів би)."""
     row: Order | None = None
     try:
         row = await _load(sessions, order_id)
         if row.state == "SUBMITTING":
             await _apply(sessions, _ref(row), "SUBMISSION_UNKNOWN", reason="cancelled")
+            await _trigger_reconcile(reconcile, row)
         elif row.state == "CREATED" and not row.reduce_only:
             await _not_sent(sessions, row, reason="cancelled")
     except Exception as exc:  # noqa: BLE001 — скасування вже летить назовні; збій запису — CRITICAL і спроба ERROR
         _LOG.critical("submission_cancel_record_failed", order_id=str(order_id), error_type=type(exc).__name__)
         bot_id = None if row is None else row.bot_id
         await _bot_error_best_effort(sessions, bot_id, order_id=order_id, reason="cancel_record_failed")
+
+
+async def _trigger_reconcile(reconcile: ReconcileTrigger | None, row: Order) -> None:
+    """Тригер звірки акаунта після `SUBMISSION_UNKNOWN` (ТЗ §6.1: бот → `RECONCILING`). Не кидає, крім скасування:
+    розв'язання не має чекати чи падати через тригер."""
+    log = {
+        "order_id": str(row.id),
+        "client_order_id": row.client_order_id,
+        "account_id": str(row.account_id),
+        "bot_id": None if row.bot_id is None else str(row.bot_id),
+        "symbol": row.symbol,
+    }
+    if reconcile is None:
+        _LOG.critical(
+            "submission_reconcile_not_connected",
+            hint="тригер звірки не передано: бот не перейде в RECONCILING (входи блокує RiskGate п. 5)",
+            **log,
+        )
+        return
+    try:
+        await reconcile(UNKNOWN_RECONCILE_REASON)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — тригер не мав би кидати; розв'язання продовжується
+        _LOG.critical("submission_reconcile_trigger_failed", error_type=type(exc).__name__, **log)
 
 
 def _exit_retry(row: Order, positions: list[Position]) -> NewOrder | None:

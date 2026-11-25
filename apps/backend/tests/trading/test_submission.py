@@ -169,7 +169,13 @@ def _exit(world: World, **overrides: object) -> NewOrder:
     return NewOrder(**fields)  # type: ignore[arg-type]
 
 
-async def _submit(world: World, ref: OrderRef, *, priority: RequestPriority = RequestPriority.DATA) -> SubmitResult:
+async def _submit(
+    world: World,
+    ref: OrderRef,
+    *,
+    priority: RequestPriority = RequestPriority.DATA,
+    reconcile: Callable[[str], Awaitable[None]] | None = None,
+) -> SubmitResult:
     return await submit_order(
         world.sessions,
         world.fake,
@@ -179,7 +185,24 @@ async def _submit(world: World, ref: OrderRef, *, priority: RequestPriority = Re
         sleeper=world.sleep,
         host_id=HOST,
         permit=world.permits.get(ref.id),
+        reconcile=reconcile,
     )
+
+
+class _Trigger:
+    """Тригер звірки акаунта (`AccountStream.trigger`): записує причину і стан ордера в БД на момент виклику."""
+
+    def __init__(self, world: World, order_id: uuid.UUID | None = None, *, error: BaseException | None = None) -> None:
+        self.world = world
+        self.order_id = order_id
+        self.error = error
+        self.calls: list[tuple[str, str | None]] = []
+
+    async def __call__(self, reason: str) -> None:
+        state = None if self.order_id is None else (await _order(self.world, self.order_id)).state
+        self.calls.append((reason, state))
+        if self.error is not None:
+            raise self.error
 
 
 async def _order(world: World, order_id: uuid.UUID) -> Order:
@@ -794,6 +817,90 @@ async def test_cancelled_task_leaves_the_order_unknown_not_submitting(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert (await _events(world, ref.id))[-1] == ("SUBMITTING", "SUBMISSION_UNKNOWN", "LOCAL", "cancelled")
+
+
+# --- T4.5: тригер звірки при `SUBMISSION_UNKNOWN` (ТЗ §6.1, §11.2; Б1 §2, §4) ---
+
+
+@pytest.mark.parametrize("entry", [True, False], ids=["entry", "exit"])
+async def test_submission_unknown_triggers_the_account_reconcile_before_resolution(world: World, entry: bool) -> None:
+    """Невизначеність — тригер звірки акаунта (бот → `RECONCILING`) одразу після запису `SUBMISSION_UNKNOWN`, ще до
+    розв'язання: входи акаунта заблоковані, поки звірка не пройде."""
+    if entry:
+        ref = await _create(world, _entry(world, await _signal(world)))
+    else:
+        world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=QTY)
+        ref = await _create(world, _exit(world))
+    trigger = _Trigger(world, ref.id)
+    world.fake.fail_next("place_order", Fault.timeout(applied=True))
+    result = await _submit(world, ref, reconcile=trigger)
+    assert result.outcome is SubmitOutcome.FOUND
+    assert trigger.calls == [("submission_unknown", "SUBMISSION_UNKNOWN")]
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [None, Fault.rejected(code="110007", reason="insufficient")],
+    ids=["accepted", "definite-rejection"],
+)
+async def test_known_answer_does_not_trigger_a_reconcile(world: World, fault: Fault | None) -> None:
+    ref = await _create(world, _entry(world, await _signal(world)))
+    if fault is not None:
+        world.fake.fail_next("place_order", fault)
+    trigger = _Trigger(world)
+    await _submit(world, ref, reconcile=trigger)
+    assert trigger.calls == []
+
+
+async def test_not_sent_entry_does_not_trigger_a_reconcile(world: World) -> None:
+    ref = await _create(world, _entry(world, await _signal(world)))
+    world.permits.clear()  # без допуску — `NOT_SENT`, на біржу не йшло
+    trigger = _Trigger(world)
+    result = await _submit(world, ref, reconcile=trigger)
+    assert result.outcome is SubmitOutcome.NOT_SENT
+    assert trigger.calls == []
+
+
+async def test_cancelled_send_still_triggers_the_reconcile(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Скасування посеред відправки лишає `SUBMISSION_UNKNOWN`, який розв'язує звірка: тригер — і тут."""
+    ref = await _create(world, _exit(world))
+    entered = asyncio.Event()
+
+    async def slow(request: object, *, priority: RequestPriority) -> object:
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("недосяжно")
+
+    monkeypatch.setattr(world.fake, "place_order", slow)
+    trigger = _Trigger(world, ref.id)
+    task = asyncio.create_task(_submit(world, ref, priority=RequestPriority.PROTECTION, reconcile=trigger))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert trigger.calls == [("submission_unknown", "SUBMISSION_UNKNOWN")]
+
+
+async def test_failing_trigger_does_not_stop_the_resolution(world: World) -> None:
+    """Тригер не блокує розв'язання: збій — CRITICAL, а входи однаково блокує gate (невизначений ордер акаунта)."""
+    ref = await _create(world, _entry(world, await _signal(world)))
+    world.fake.fail_next("place_order", Fault.timeout(applied=True))
+    trigger = _Trigger(world, error=RuntimeError("boom"))
+    with capture_logs() as logs:
+        result = await _submit(world, ref, reconcile=trigger)
+    assert result.outcome is SubmitOutcome.FOUND
+    failed = [item for item in logs if item["event"] == "submission_reconcile_trigger_failed"]
+    assert [item["log_level"] for item in failed] == ["critical"]
+
+
+async def test_unknown_without_a_reconcile_trigger_is_critical(world: World) -> None:
+    ref = await _create(world, _entry(world, await _signal(world)))
+    world.fake.fail_next("place_order", Fault.timeout(applied=True))
+    with capture_logs() as logs:
+        result = await _submit(world, ref)
+    assert result.outcome is SubmitOutcome.FOUND
+    missing = [item for item in logs if item["event"] == "submission_reconcile_not_connected"]
+    assert [item["log_level"] for item in missing] == ["critical"]
 
 
 async def test_a_bug_while_sending_is_an_unknown_not_a_rejection(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1588,6 +1695,7 @@ async def test_ws_resolving_right_after_the_exchange_id_is_recorded_wins(
             sleeper=world.sleep,
             host_id=HOST,
             permit=world.permits.get(ref.id),
+            reconcile=_Trigger(world),  # як у торговому процесі (T4.5): без тригера — CRITICAL «не підключено»
         )
     assert result.outcome is SubmitOutcome.ALREADY_RESOLVED
     assert (await _order(world, ref.id)).state == "FILLED"

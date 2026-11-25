@@ -566,6 +566,74 @@ def test_risk_gate_age_boundaries_are_accepted(field: str, value: int) -> None:
     assert getattr(_settings(**{field: value}), field) == value
 
 
+# --- T4.5: періодична звірка (ТЗ §11.2, документ блоку Б1, розділ 9) ---
+
+
+def test_periodic_reconcile_defaults_follow_the_spec() -> None:
+    from app.core.config import (
+        DEFAULT_RECONCILE_ESCALATION_S,
+        DEFAULT_RECONCILE_INTERVAL_S,
+        RECONCILE_ESCALATION_MAX_S,
+        RECONCILE_ESCALATION_MIN_S,
+        RECONCILE_INTERVAL_MAX_S,
+        RECONCILE_INTERVAL_MIN_S,
+    )
+
+    settings = _settings()
+    assert settings.reconcile_interval_s == DEFAULT_RECONCILE_INTERVAL_S == 20
+    assert settings.reconcile_escalation_s == DEFAULT_RECONCILE_ESCALATION_S == 60
+    # ТЗ §11.2: REST-звірка кожні 15–30 с; межі ескалації — власник, 2026-11-25.
+    assert (RECONCILE_INTERVAL_MIN_S, RECONCILE_INTERVAL_MAX_S) == (15, 30)
+    assert (RECONCILE_ESCALATION_MIN_S, RECONCILE_ESCALATION_MAX_S) == (30, 600)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("reconcile_interval_s", 14),
+        ("reconcile_interval_s", 31),
+        ("reconcile_interval_s", 0),
+        ("reconcile_escalation_s", 29),
+        ("reconcile_escalation_s", 601),
+        ("reconcile_escalation_s", -1),
+    ],
+)
+def test_periodic_reconcile_bounds(field: str, value: int) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("reconcile_interval_s", 15),
+        ("reconcile_interval_s", 30),
+        ("reconcile_escalation_s", 30),
+        ("reconcile_escalation_s", 600),
+    ],
+)
+def test_periodic_reconcile_boundaries_are_accepted(field: str, value: int) -> None:
+    # `max_reconcile_age_s` за замовчуванням (60) покриває 2 × 30.
+    assert getattr(_settings(**{field: value}), field) == value
+
+
+@pytest.mark.parametrize(
+    ("interval", "max_age"),
+    [(30, 59), (25, 49), (21, 41)],
+    ids=["30-59", "25-49", "21-41"],
+)
+def test_reconcile_age_must_cover_two_intervals(interval: int, max_age: int) -> None:
+    """Б1 §9: `max_reconcile_age_s ≥ 2 × reconcile_interval_s` — один пропущений прохід не блокує входи."""
+    with pytest.raises(ValidationError, match="MAX_RECONCILE_AGE_S"):
+        _settings(reconcile_interval_s=interval, max_reconcile_age_s=max_age)
+
+
+@pytest.mark.parametrize(("interval", "max_age"), [(30, 60), (20, 40), (15, 40)], ids=["30-60", "20-40", "15-40"])
+def test_reconcile_age_covering_two_intervals_is_accepted(interval: int, max_age: int) -> None:
+    settings = _settings(reconcile_interval_s=interval, max_reconcile_age_s=max_age)
+    assert (settings.reconcile_interval_s, settings.max_reconcile_age_s) == (interval, max_age)
+
+
 # --- T3.6: HOST_ID і ключі всіх режимів ---
 
 

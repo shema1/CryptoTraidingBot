@@ -31,7 +31,8 @@
   тригер і повтор з backoff;
 - `FillUpdate` — `ingest_fill(source="WS")`; новий fill — знімок капіталу й PPM символу; `UNKNOWN_ORDER`,
   `contradicts_order_state`, будь-який збій запису — тригер (CRITICAL уже в `fills`);
-- `OrderUpdate` — ордер акаунта за id біржі, далі за `clientOrderId`:
+- `OrderUpdate` — ордер акаунта за id біржі, далі за `clientOrderId` (`reconcile/orders.apply_exchange_order` — те
+  саме правило застосовує REST-звірка відомих ордерів):
   - `OPEN`/`CANCELED` — `transition_order(WS)` з актуальним ref (на першому факті — той самий id біржі); `SUBMITTING`
     + «Cancelled» (IOC без виконання раніше за відповідь REST) — `SUBMITTING → OPEN → CANCELED`; програна гонка
     (`OrderConflict`) — перечитати рядок і повторити, застарілий статус — без переходу;
@@ -59,7 +60,6 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from enum import StrEnum
 from typing import Final, Protocol
 
 from sqlalchemy import func, select
@@ -74,31 +74,22 @@ from app.exchange.errors import ExchangeError
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import (
     BalanceUpdate,
-    ClientOrderIdOrigin,
     ExchangeOrderStatus,
     FillUpdate,
     OrderUpdate,
     PositionUpdate,
     PrivateStreamEvent,
     StreamConnected,
-    client_order_id_origin,
 )
 from app.exchange.types import Fill as ExchangeFill
 from app.exchange.types import Order as ExchangeOrder
+from app.reconcile.orders import OrderApplyOutcome, apply_exchange_order, order_log
 from app.risk.equity import EquityRecorder
 from app.risk.monitor import RiskMonitor
 from app.trading.bot_status import BotStatusChange, BotStatusConflict, mark_account_reconciling
 from app.trading.fills import FillIngestError, FillOutcome, FillResult, backfill_fills, ingest_fill
 from app.trading.models import Fill, Order
-from app.trading.order_state import (
-    EXCHANGE_ID_EDGES,
-    TRANSITION_SOURCES,
-    OrderConflict,
-    OrderRef,
-    exchange_target,
-    transition_order,
-    truncated_exit_filled,
-)
+from app.trading.order_state import OrderConflict
 
 __all__ = [
     "BACKFILL_ALERT_FAILURES",
@@ -132,8 +123,6 @@ STABLE_CONNECTION_MS: Final = 60_000
 _ORDER_UPDATE_ATTEMPTS: Final = 3
 # Кожні стільки невдалих повних дозавантажень поспіль — CRITICAL `fills_backfill_failing`.
 BACKFILL_ALERT_FAILURES: Final = 5
-# Ордер у цих станах біржа мати не може: `CREATED` — ще не відправлено, `REJECTED` — «не знайдено»/відхилено.
-_NEVER_ON_EXCHANGE: Final = frozenset({"CREATED", "REJECTED"})
 _RETRYABLE_SQLSTATES: Final = frozenset({"40P01", "40001", "55P03"})
 _TRIGGER_WRITE_ATTEMPTS: Final = 3
 _CLOCK_RECHECK_REASON: Final = "private_ws_reconnect"
@@ -238,13 +227,6 @@ class _Backfilled:
 
     reached: bool
     failed_from_ms: int | None = None
-
-
-class _OrderOutcome(StrEnum):
-    APPLIED = "APPLIED"
-    UNCHANGED = "UNCHANGED"
-    NOT_OURS = "NOT_OURS"
-    ANOMALY = "ANOMALY"
 
 
 _QueueItem = PrivateStreamEvent | _Connected | _Lost | _FillCheck
@@ -754,7 +736,7 @@ class AccountStream:
 
     async def _order(self, order: ExchangeOrder) -> None:
         outcome = await self._apply_order_retrying(order)
-        if outcome is not _OrderOutcome.NOT_OURS and order.filled_qty > 0:
+        if outcome is not OrderApplyOutcome.NOT_OURS and order.filled_qty > 0:
             # І для аномалії: fills ордера, який вважали «не знайденим», — найцінніше для звірки.
             # Після подій, що вже в черзі: FillUpdate цього ж пакета зазвичай іде поруч.
             reapply = order if order.status is ExchangeOrderStatus.FILLED and order.reduce_only else None
@@ -764,13 +746,13 @@ class AccountStream:
                     symbol=order.symbol,
                     exchange_filled_qty=order.filled_qty,
                     since_ms=order.created_at_ms,
-                    reapply=None if outcome is _OrderOutcome.ANOMALY else reapply,
+                    reapply=None if outcome is OrderApplyOutcome.ANOMALY else reapply,
                 )
             )
 
-    async def _apply_order_retrying(self, order: ExchangeOrder) -> _OrderOutcome:
+    async def _apply_order_retrying(self, order: ExchangeOrder) -> OrderApplyOutcome:
         """`_apply_order` з повтором програної гонки; аномалія — тригер звірки."""
-        outcome = _OrderOutcome.UNCHANGED
+        outcome = OrderApplyOutcome.UNCHANGED
         for _attempt in range(_ORDER_UPDATE_ATTEMPTS):
             try:
                 outcome = await self._apply_order(order)
@@ -778,102 +760,19 @@ class AccountStream:
             except OrderConflict:
                 continue  # стан змінив інший обробник: перечитати рядок і застосувати подію до свіжого стану
         else:
-            _LOG.error("order_update_conflict", account_id=str(self._account_id), **_order_log(order))
-            outcome = _OrderOutcome.ANOMALY
-        if outcome is _OrderOutcome.ANOMALY:
+            _LOG.error("order_update_conflict", account_id=str(self._account_id), **order_log(order))
+            outcome = OrderApplyOutcome.ANOMALY
+        if outcome is OrderApplyOutcome.ANOMALY:
             await self.trigger("order_anomaly")
         return outcome
 
-    async def _apply_order(self, order: ExchangeOrder) -> _OrderOutcome:
-        """Одна спроба застосувати `OrderUpdate`. Програна гонка — `OrderConflict` (викликач повторює)."""
-        log = {"account_id": str(self._account_id), **_order_log(order)}
+    async def _apply_order(self, order: ExchangeOrder) -> OrderApplyOutcome:
+        """Одна спроба застосувати `OrderUpdate` (`reconcile/orders.apply_exchange_order` — те саме правило, що в
+        REST-звірці). Програна гонка — `OrderConflict` (викликач повторює)."""
         async with self._sessions() as session, session.begin():
-            row = await self._find_order(session, order)
-            if row is None:
-                if order.client_order_id is None:
-                    # Ордер біржі (спрацювання SL/TP, ліквідація, ADL): fills імпортують його (`fills`).
-                    return _OrderOutcome.UNCHANGED
-                if client_order_id_origin(order.client_order_id) is ClientOrderIdOrigin.NOT_BOT:
-                    return _OrderOutcome.NOT_OURS  # ручний ордер з власним id — звірка (§11.4)
-                _LOG.critical("order_update_unknown_order", **log)
-                return _OrderOutcome.ANOMALY
-            if (
-                row.symbol != order.symbol
-                or row.side != order.side.value
-                # Ордер біржі імпортують fills з `reduce_only` лише для ліквідації/ADL (T3.4) — для нього не порівнюємо.
-                or (row.origin != "EXCHANGE" and row.reduce_only != order.reduce_only)
-                or (row.exchange_order_id is not None and row.exchange_order_id != order.exchange_order_id)
-                or (
-                    row.client_order_id is not None
-                    and order.client_order_id is not None
-                    and row.client_order_id != order.client_order_id
-                )
-            ):
-                _LOG.critical("order_update_mismatch", order_id=str(row.id), state=row.state, **log)
-                return _OrderOutcome.ANOMALY
-            target = exchange_target(order.status)
-            if target is None:
-                _LOG.critical("order_update_unknown_status", order_id=str(row.id), state=row.state, **log)
-                return _OrderOutcome.ANOMALY
-            if row.state in _NEVER_ON_EXCHANGE and target != "REJECTED":
-                # Ордер «не відправлено» / «не знайдено → REJECTED», а біржа його має: можлива подвійна позиція.
-                _LOG.critical("order_update_contradicts_state", order_id=str(row.id), state=row.state, **log)
-                return _OrderOutcome.ANOMALY
-            truncated = target == "FILLED" and truncated_exit_filled(row, order)
-            if target not in ("OPEN", "CANCELED") and not truncated:
-                # FILLED / PARTIALLY_FILLED ведуть fills (крім урізаного виходу, рішення 0035); REJECTED — `submission`.
-                return _OrderOutcome.UNCHANGED
-            path = [target]
-            if row.state == "SUBMITTING" and target == "CANCELED":
-                # IOC без виконання: «Cancelled» прийшов раніше за відповідь REST. Обидва ребра — факти біржі.
-                path = ["OPEN", "CANCELED"]
-            ref = OrderRef(id=row.id, client_order_id=row.client_order_id, state=row.state, version=row.version)
-            known_id = row.exchange_order_id
-            for step in path:
-                sources = TRANSITION_SOURCES.get((ref.state, step))
-                if sources is None or "WS" not in sources:
-                    return _OrderOutcome.UNCHANGED  # застарілий чи той самий статус
-                first_fact = known_id is None or (ref.state, step) in EXCHANGE_ID_EDGES
-                ref = await transition_order(
-                    session,
-                    ref,
-                    step,
-                    source="WS",
-                    reason="ws_order_update",
-                    exchange_order_id=order.exchange_order_id if first_fact else None,
-                    payload={"exchange_status": order.status.value, "filled_qty": order.filled_qty}
-                    | ({"exchange_qty": order.qty} if truncated else {}),
-                )
-                known_id = order.exchange_order_id
-        _LOG.info("order_update_applied", order_id=str(row.id), state=ref.state, **log)
-        return _OrderOutcome.APPLIED
-
-    async def _find_order(self, session: AsyncSession, order: ExchangeOrder) -> Order | None:
-        found = (
-            await session.execute(
-                select(Order).where(
-                    Order.account_id == self._account_id, Order.exchange_order_id == order.exchange_order_id
-                )
+            return await apply_exchange_order(
+                session, account_id=self._account_id, order=order, source="WS", reason="ws_order_update"
             )
-        ).scalar_one_or_none()
-        if found is not None or order.client_order_id is None:
-            return found
-        return (
-            await session.execute(
-                select(Order).where(
-                    Order.account_id == self._account_id, Order.client_order_id == order.client_order_id
-                )
-            )
-        ).scalar_one_or_none()
-
-
-def _order_log(order: ExchangeOrder) -> dict[str, object]:
-    return {
-        "symbol": order.symbol,
-        "exchange_order_id": order.exchange_order_id,
-        "client_order_id": order.client_order_id,
-        "exchange_status": order.status.value,
-    }
 
 
 def clock_jump_handler(streams: Sequence[AccountStream]) -> Callable[[ClockJump], Awaitable[None]]:

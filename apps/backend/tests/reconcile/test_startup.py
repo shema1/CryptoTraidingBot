@@ -61,7 +61,7 @@ from app.risk.models import SystemState
 from app.risk.permit import EntryPermit, issue_entry_permit
 from app.trading.bot_status import add_pause_reason, mark_process_start
 from app.trading.fills import FillOutcome, FillResult, ingest_fill
-from app.trading.models import Bot, DecisionLog, Fill, Order, Position, Signal
+from app.trading.models import Bot, DecisionLog, Fill, Order, OrderEvent, Position, Signal
 from app.trading.order_state import NewOrder, OrderRef, begin_submission, create_order, transition_order
 from app.trading.submission import NOT_SENT_CODE, ResolutionOutcome
 from tests.db.dbutil import make_engine
@@ -167,6 +167,7 @@ class _Stream:
         self.connected_at_ms: int | None = FAKE_NOW_MS
         self.accept = True
         self.confirmed: list[ReconcileToken] = []
+        self.triggers: list[str] = []
 
     @property
     def account_id(self) -> uuid.UUID:
@@ -182,6 +183,10 @@ class _Stream:
         if self.accept:
             self.confirmed.append(token)
         return self.accept
+
+    async def trigger(self, reason: str) -> None:
+        """`AccountStream.trigger`: тригер звірки (напр. `SUBMISSION_UNKNOWN` повтору виходу, T4.5)."""
+        self.triggers.append(reason)
 
 
 class _Protection:
@@ -631,7 +636,8 @@ async def test_partially_filled_orphan_gets_its_older_fills_and_goes_to_protecti
             world.account,
             "demo",
             world.bot,
-            state="OPEN",
+            # Виконаний (термінальний): активний у БД ордер, якого біржа не знає, — аномалія кроку 3 (T4.5).
+            state="FILLED",
             exchange_order_id="ex-known",
             reduce_only=True,
             side="SELL",
@@ -745,6 +751,179 @@ async def test_exchange_has_an_order_the_db_rejected(world: World, logs: list[Mu
     report = await world.run()
     assert Anomaly.ORDER_CONTRADICTS_STATE in report.anomalies
     assert _events(logs, "startup_order_contradicts_state", "critical")
+
+
+# --- крок 3: стан відомих ордерів (REST-звірка, T4.5) ---
+
+
+async def _known(
+    world: World,
+    *,
+    side: str = "BUY",
+    reduce_only: bool = False,
+    qty: str = "0.010",
+    price: str = "50000",
+    exchange: bool = True,
+    stop_loss: str | None = None,
+) -> tuple[uuid.UUID, str, str]:
+    """Ордер попереднього процесу, у БД `OPEN` з id біржі. `exchange=True` — Fake має його (limit); інакше id вигаданий.
+    Повертає (id у БД, `clientOrderId`, id біржі)."""
+    cid = new_client_order_id(HOST)
+    if exchange:
+        placed = await _place(
+            world,
+            limit(Side(side), qty, price, client_order_id=cid, reduce_only=reduce_only, stop_loss=stop_loss),
+        )
+        exchange_id = placed.exchange_order_id
+    else:
+        exchange_id = f"ex-{uuid.uuid4().hex}"
+    async with world.engine.begin() as conn:
+        order_id = await make_order(
+            conn,
+            world.account,
+            "demo",
+            world.bot,
+            client_order_id=cid,
+            state="OPEN",
+            exchange_order_id=exchange_id,
+            side=side,
+            reduce_only=reduce_only,
+            order_type="LIMIT",
+            qty=D(qty),
+            price=D(price),
+            time_in_force="GTC",
+            created_at_ms=world.process_started_at_ms - 1,
+        )
+    return order_id, cid, exchange_id
+
+
+async def _state(world: World, order_id: uuid.UUID) -> tuple[str, Decimal]:
+    async with world.sessions() as session:
+        row = (await session.execute(select(Order).where(Order.id == order_id))).scalar_one()
+        return row.state, row.filled_qty
+
+
+async def test_known_order_canceled_on_the_exchange_is_closed_by_the_rest_reconcile(world: World) -> None:
+    """Б1 §6.3 крок 3 (T4.5): ордер активний у БД, а біржа його вже скасувала (кадр WS загубився) — той самий перехід,
+    що дав би `OrderUpdate`, джерело `REST`. Інакше ордер лишався б «в дорозі» (gate, Emergency Stop крок 6)."""
+    order_id, cid, _ = await _known(world)
+    await world.fake.cancel_order(priority=RequestPriority.RECONCILE, symbol=SYMBOL, client_order_id=cid)
+    report = await world.run()
+    assert await _state(world, order_id) == ("CANCELED", D("0"))
+    async with world.sessions() as session:
+        last = (
+            await session.execute(
+                select(OrderEvent.from_state, OrderEvent.to_state, OrderEvent.source)
+                .where(OrderEvent.order_id == order_id)
+                .order_by(OrderEvent.id.desc())
+                .limit(1)
+            )
+        ).one()
+    assert tuple(last) == ("OPEN", "CANCELED", "REST")
+    assert report.ok
+    assert report.known_orders == (order_id,)
+
+
+async def test_known_order_still_open_on_the_exchange_is_not_requested_again(world: World) -> None:
+    order_id, _, _ = await _known(world)
+    before = len(world.fake.calls_to("fetch_order_by_client_id"))  # `_place` сам перевіряє ордер на біржі
+    report = await world.run()
+    assert len(world.fake.calls_to("fetch_order_by_client_id")) == before
+    assert await _state(world, order_id) == ("OPEN", D("0"))
+    assert report.ok
+    assert report.known_orders == ()
+
+
+async def test_truncated_exit_whose_frame_was_lost_becomes_filled(world: World) -> None:
+    """Рішення 0035 (пункт T3.10): reduceOnly-вихід, урізаний біржею до позиції, `Filled` з `qty` біржі < `qty` наміру.
+    Fills ніколи не дійдуть до наміру — REST-звірка застосовує те саме правило `truncated_exit_filled`, що потік."""
+    order_id, cid, exchange_id = await _known(world, side="SELL", reduce_only=True, exchange=False)
+    world.fake.extra_by_client_id[cid] = _order(
+        client_order_id=cid,
+        exchange_order_id=exchange_id,
+        side=Side.SELL,
+        reduce_only=True,
+        status=ExchangeOrderStatus.FILLED,
+        qty=D("0.006"),
+        filled_qty=D("0.006"),
+        avg_fill_price=D("50000"),
+    )
+    world.fake.extra_fills.append(
+        _fill(client_order_id=cid, exchange_order_id=exchange_id, side=Side.SELL, qty=D("0.006"), price=D("50000"))
+    )
+    report = await world.run()
+    assert await _state(world, order_id) == ("FILLED", D("0.006"))
+    assert report.ok
+
+
+async def test_known_order_filled_on_the_exchange_gets_its_fills(world: World) -> None:
+    """Біржа показує більше виконаного, ніж fills у БД: адресне дозавантаження символу (як `OrderUpdate`), стан веде
+    fills. SL позиції на біржі є — звірка проходить."""
+    order_id, cid, _ = await _known(world, stop_loss="45000")
+    world.fake.fill_order(client_order_id=cid)
+    report = await world.run()
+    assert await _state(world, order_id) == ("FILLED", D("0.010"))
+    assert report.ok
+
+
+async def test_known_order_fills_that_do_not_arrive_fail_the_reconcile(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Біржа: виконано, а fills немає й після дозавантаження (журнал виконань відстає) — звірка невдала, повтор."""
+    order_id, cid, exchange_id = await _known(world, exchange=False)
+    world.fake.extra_by_client_id[cid] = _order(
+        client_order_id=cid,
+        exchange_order_id=exchange_id,
+        status=ExchangeOrderStatus.FILLED,
+        filled_qty=D("0.010"),
+        avg_fill_price=D("50000"),
+    )
+    report = await world.run()
+    assert Anomaly.ORDER_FILLS_LAG in report.anomalies
+    assert await _state(world, order_id) == ("OPEN", D("0"))
+    assert _events(logs, "startup_known_order_fills_lag", "critical")
+    assert await _bot(world) == ("STARTING", [])
+
+
+async def test_known_order_the_exchange_does_not_know_fails_the_reconcile(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Ордер з id біржі, а біржа не знаходить його за `clientOrderId`: факт суперечить БД — CRITICAL, звірка невдала;
+    стан ордера не змінюється (рішення людини)."""
+    order_id, _, _ = await _known(world, exchange=False)
+    report = await world.run()
+    assert Anomaly.KNOWN_ORDER_MISSING in report.anomalies
+    assert await _state(world, order_id) == ("OPEN", D("0"))
+    assert _events(logs, "startup_known_order_missing", "critical")
+
+
+@pytest.mark.parametrize(
+    ("override", "anomaly"),
+    [
+        ({"side": Side.SELL}, Anomaly.KNOWN_ORDER_MISMATCH),
+        ({"status": ExchangeOrderStatus.UNKNOWN}, Anomaly.ORDER_UNKNOWN_STATUS),
+    ],
+    ids=["side-mismatch", "unknown-status"],
+)
+async def test_known_order_contradicting_the_db_fails_the_reconcile(
+    world: World, override: dict[str, Any], anomaly: Anomaly
+) -> None:
+    order_id, cid, exchange_id = await _known(world, exchange=False)
+    fields: dict[str, Any] = {"status": ExchangeOrderStatus.CANCELED} | override
+    world.fake.extra_by_client_id[cid] = _order(client_order_id=cid, exchange_order_id=exchange_id, **fields)
+    report = await world.run()
+    assert anomaly in report.anomalies
+    assert await _state(world, order_id) == ("OPEN", D("0"))
+
+
+async def test_known_order_check_failure_is_an_expected_failure(world: World) -> None:
+    """Збій перевірки ордера на біржі — передбачений збій (Б1 §6.3): стан не змінюється, боти лишаються `STARTING`."""
+    order_id, _, _ = await _known(world, exchange=False)
+    world.fake.fail_next("fetch_order_by_client_id", Fault.timeout())
+    report = await world.run()
+    assert report.failure is StartupFailure.EXPECTED
+    assert await _state(world, order_id) == ("OPEN", D("0"))
+    assert await _bot(world) == ("STARTING", [])
 
 
 async def test_open_orders_failure_leaves_the_bots_starting(world: World) -> None:

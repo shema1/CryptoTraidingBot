@@ -38,6 +38,7 @@ from app.exchange.types import (
     new_client_order_id,
 )
 from app.exchange.types import Fill as ExchangeFill
+from app.reconcile import orders as reconcile_orders
 from app.reconcile.stream import (
     BACKFILL_ALERT_FAILURES,
     FILL_BACKFILL_OVERLAP_MS,
@@ -764,11 +765,11 @@ async def test_a_lost_race_is_retried_on_the_fresh_row(world: World, monkeypatch
     await world.fake.place_order(_far_limit(ref.client_order_id), priority=RequestPriority.RECONCILE)
     snapshot = await _snapshot(world, ref.client_order_id)
     stream = world.stream()
-    original = stream._find_order
+    original = reconcile_orders.find_account_order  # спільне правило потоку й REST-звірки (T4.5)
     raced: list[bool] = []
 
-    async def racing(session: AsyncSession, order: Any) -> Order | None:
-        row = await original(session, order)
+    async def racing(session: AsyncSession, account_id: uuid.UUID, order: Any) -> Order | None:
+        row = await original(session, account_id, order)
         if not raced:
             raced.append(True)
             async with world.sessions() as other:
@@ -776,7 +777,7 @@ async def test_a_lost_race_is_retried_on_the_fresh_row(world: World, monkeypatch
                 await other.commit()
         return row
 
-    monkeypatch.setattr(stream, "_find_order", racing)
+    monkeypatch.setattr(reconcile_orders, "find_account_order", racing)
     generation = stream.generation
     await stream.handle(OrderUpdate(order=snapshot))
     row = await _order(world, ref.id)
