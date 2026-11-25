@@ -415,6 +415,7 @@ cd apps/web && npm run dev    # http://127.0.0.1:5173
 | `python -m app.keys confirm` → код 21 / 22 | назву акаунта не введено (або мовчання 120 с) / запуск не з терміналу | запустити з інтерактивного терміналу й ввести назву точно |
 | key-check-тест → `немає ключа Bybit demo` | у `.env` немає `BYBIT_DEMO_API_KEY` / `_SECRET` | створити ключ у демо-акаунті Bybit, крок 5Б |
 | бот лишається `STARTING`, або `PAUSED` з `UNKNOWN_POSITION` / `FOREIGN_HOST_ORDERS` / `LEVERAGE_MISMATCH`, або `ERROR` після старту | стартова звірка знайшла розбіжність з біржею (запуск звірки в процесі — T5.1) | `docs/runbooks/startup-reconcile.md` — що означає кожне сповіщення і що робити |
+| бот у `RECONCILING` довго, лог `reconcile_escalated` / `periodic_…` | періодична звірка не вдається (розрив WS, біржа недоступна, розбіжність; запуск у процесі — T5.1) | `docs/runbooks/periodic-reconcile.md` |
 | health → 503, `"database": false` | БД недоступна | `docker compose ps`, крок 4 |
 | змінюючий запит → 503 `IDEMPOTENCY_STORE_UNAVAILABLE` | не застосовано міграції або БД недоступна | `uv run alembic upgrade head` |
 | 403 `HOST_NOT_ALLOWED` / `ORIGIN_NOT_ALLOWED` | запит не на `127.0.0.1:<API_PORT>` або UI з адреси поза `API_ALLOWED_ORIGINS` | відкривати UI з `http://127.0.0.1:5173` або додати адресу в `API_ALLOWED_ORIGINS` |

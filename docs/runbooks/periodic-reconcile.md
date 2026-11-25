@@ -1,0 +1,43 @@
+# Періодична звірка і розрив WS: що означають сповіщення і що робити
+
+Поки торговий процес працює, кожен акаунт звіряється з біржею кожні `RECONCILE_INTERVAL_S` (20 с) і одразу після
+тригера: розрив чи нове підключення приватного WebSocket, `SUBMISSION_UNKNOWN`, аномалія fills, стрибок годинника
+(ТЗ §11.2, §11.4; код — `apps/backend/app/reconcile/periodic.py`, кроки — `apps/backend/app/reconcile/README.md`;
+архітектура — Б1 §6.3). Після тригера боти акаунта в `RECONCILING`: **нові входи заборонені, біржовий SL і закриття
+працюють**. Успішна звірка повертає їх у попередній статус: без причин паузи — `RUNNING`, з причинами — `PAUSED`.
+
+> Заплановано: T5.1 — запуск звірки в торговому процесі; T5.6 — сповіщення в Telegram (зараз — лише лог
+> `logs/backend/`, рівень `critical`); T6.2 — кнопки в UI. T4.5, частина 3/3 — повторне закриття за time-stop.
+
+Розбіжності, спільні зі стартовою звіркою (сирота, ордери іншого комп'ютера, невідома позиція, розмір, сторона, SL,
+плече, `CLOSED_EXTERNALLY`), мають ті самі сповіщення з префіксом `periodic_` замість `startup_` — що робити, див.
+`docs/runbooks/startup-reconcile.md`, розділ «Сповіщення й рішення людини».
+
+## Розрив приватного WebSocket (ТЗ §11.2)
+
+1. Розрив виявлено (ping/pong, тиша довше `WS_STALE_S`) — лог `private_stream_lost`, `reconcile_triggered`.
+2. Усі боти акаунта → `RECONCILING` (причини паузи лишаються).
+3. Паралельно з реконектом іде REST-звірка: ордери, fills, позиції. Без потоку вона нічого не підтверджує
+   (`periodic_reconcile_started … stream_connected=false`).
+4. Потік підключився (`private_stream_connected`) — новий прохід; успіх — боти в попередній статус.
+5. Звірка не вдається довше `RECONCILE_ESCALATION_S` (60 с) — CRITICAL `reconcile_escalated` (раз на серію). Позиції
+   весь час під біржовим SL.
+
+## Як читати лог
+
+| Що в лозі | Що зі статусом бота | Що робити |
+| --- | --- | --- |
+| `periodic_reconcile_resumed` | `RUNNING`, або `PAUSED` з причинами | нічого |
+| `periodic_reconcile_not_confirmed` (`anomalies=[…]`) | лишається `RECONCILING` | знайти попередні CRITICAL цього `account_id`; після усунення — наступний прохід |
+| `periodic_reconcile_generation_changed` | лишається `RECONCILING` | під час проходу був тригер або потік не підключений; буде новий прохід. Довго — дивитися `private_stream_down` |
+| `periodic_reconcile_failed` (warning) | лишається `RECONCILING` | збій біржі (мережа, 429) чи гонка в БД; прохід повториться |
+| `periodic_reconcile_crashed` (CRITICAL) | активні боти акаунта → `ERROR` | дефект або несумісні дані в БД: зберегти лог, повідомити розробника; вихід з `ERROR` — лише вручну |
+| `reconcile_triggered … reason=periodic_reconcile_failed` | `RUNNING` → `RECONCILING` | звичайний прохід знайшов розбіжність: входи заблоковано до успішної звірки; причина — у CRITICAL перед ним |
+| `reconcile_escalated` (CRITICAL) | `RECONCILING` | звірка не вдається довше 60 с: перевірити мережу й доступність Bybit, `private_stream_down`, `error_type` у `periodic_reconcile_failed`, аномалії. `reconcile_recovered` — минуло |
+| `periodic_reconcile_blocked` (CRITICAL) | — | ключ не перевірено цим процесом або акаунт іншого комп'ютера (`/system/keys`, getting-started §7) |
+| `periodic_account_config_invalid` | бот лишається `STARTING` | акаунт Bybit не UTA 2.0 / не isolated / не one-way (CRITICAL) — виправити в кабінеті (рішення 0033); `warning` — біржа не відповіла, повтор |
+| `periodic_submitting_stuck` (CRITICAL) | бот лишається `RECONCILING` | ордер завис у `SUBMITTING` довше `UNKNOWN_ESCALATION_S`: перевірити ордер на біржі за `client_order_id`; ордер попереднього процесу розв'яже стартова звірка (перезапуск), інакше — розробнику |
+| `submission_unknown_escalated` (CRITICAL, повторюється кожні 20 с) | бот `ERROR` | невизначений ордер не вдалося розв'язати: перевірити на біржі за `client_order_id` (runbook стартової звірки, «невизначений ордер») |
+| `periodic_position_of_entry_in_flight` (warning) | лишається `RECONCILING` | біржа вже показує позицію входу, а fill ще не записано (журнал виконань відстає): нічого, наступний прохід |
+| `periodic_resume_undone` (warning) | знову `RECONCILING` | тригер прийшов під час виходу зі звірки; наступний прохід |
+| `periodic_clock_blocks_entries` | лишається `RECONCILING` | годинник ОС розходиться з біржею ≥ 1 с — увімкнути синхронізацію часу ОС |

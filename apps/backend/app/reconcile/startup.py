@@ -88,10 +88,9 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Collection
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import ClassVar, Final, Protocol
+from typing import ClassVar, Final
 
 from sqlalchemy import and_, func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -107,10 +106,12 @@ from app.exchange.rate_limit import RequestPriority
 from app.reconcile.common import (
     EXECUTIONS_LAG_MS,
     ORPHAN_BACKFILL_ROUNDS,
+    AccountConfigCheck,
     AccountReconcile,
     Anomaly,
     PassState,
     ReconcileClock,
+    ReconcileFailure,
     ReconcileProtection,
     ReconcileStream,
     expected_failure,
@@ -118,7 +119,7 @@ from app.reconcile.common import (
 from app.reconcile.stream import FILL_BACKFILL_OVERLAP_MS, FIRST_BACKFILL_LOOKBACK_MS, ReconcileToken
 from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Fill, Order, Signal
-from app.trading.order_state import OrderRef, create_order
+from app.trading.order_state import create_order
 from app.trading.submission import (
     Resolution,
     ResolutionOutcome,
@@ -151,12 +152,6 @@ _UNRESOLVED: Final = ("SUBMITTING", "SUBMISSION_UNKNOWN")
 StartupProtection = ReconcileProtection
 
 
-class AccountConfigCheck(Protocol):
-    """Перевірка налаштувань акаунта біржі (`BybitAdapter.verify_account_config`, T3.6): UTA 2.0, isolated, one-way."""
-
-    async def verify_account_config(self, symbols: Collection[str]) -> None: ...
-
-
 class StartupBlock(StrEnum):
     """Чому стартова звірка не пішла далі допуску й конфігурації: боти акаунта не стартують."""
 
@@ -165,11 +160,8 @@ class StartupBlock(StrEnum):
     ACCOUNT_CONFIG = "ACCOUNT_CONFIG"  # `verify_account_config` кинув виняток
 
 
-class StartupFailure(StrEnum):
-    """Звірка обірвалась винятком (Б1 §6.3, останній пункт «Періодична»)."""
-
-    EXPECTED = "EXPECTED"  # біржа, гонка OCC, таймаут, `40P01`: боти лишаються `STARTING`, викликач повторює
-    UNEXPECTED = "UNEXPECTED"  # будь-що інше: CRITICAL і боти акаунта `ERROR`
+# Звірка обірвалась винятком (Б1 §6.3): тип спільний з періодичною звіркою.
+StartupFailure = ReconcileFailure
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,7 +323,8 @@ class StartupReconcile(AccountReconcile):
         await self._open_orders(run, bot_symbols=set(symbols))
 
         # --- крок 4: невизначені й невідправлені ордери ---
-        await self._close_created_entries(run)
+        # Лише наміри попереднього процесу: `CREATED` цього процесу відправляє його власник (цикл, PPM).
+        await self._close_created_entries(run, created_before_ms=self._process_started_at_ms, exits=True)
         await self._resolve_unknown(run)
 
         # --- крок 5: fills ---
@@ -409,52 +402,6 @@ class StartupReconcile(AccountReconcile):
         return report(confirmed=True, resumed=resumed)
 
     # --- крок 4 ---
-
-    async def _close_created_entries(self, run: PassState) -> None:
-        async with self._sessions() as session:
-            rows = (
-                await session.execute(
-                    select(Order.id, Order.client_order_id, Order.state, Order.version, Order.reduce_only, Order.symbol)
-                    # Лише наміри попереднього процесу: `CREATED` цього процесу відправляє його власник (цикл, PPM).
-                    .where(
-                        Order.account_id == self._account_id,
-                        Order.state == "CREATED",
-                        Order.created_at_ms < self._process_started_at_ms,
-                    )
-                    .order_by(Order.created_at_ms, Order.id)
-                )
-            ).all()
-        for row in rows:
-            log = {"account_id": str(self._account_id), "order_id": str(row.id), "symbol": row.symbol}
-            if row.reduce_only:
-                # Вихід без допуску: рішення звірки (крок 6) або PPM, не автоматична відправка намірів попереднього
-                # процесу.
-                _LOG.warning("startup_created_exit_left", client_order_id=row.client_order_id, **log)
-                continue
-            ref = OrderRef(id=row.id, client_order_id=row.client_order_id, state=row.state, version=row.version)
-            result = await submit_order(
-                self._sessions,
-                self._adapter,
-                ref,
-                priority=RequestPriority.RECONCILE,
-                policy=self._policy,
-                sleeper=self._sleeper,
-                host_id=run.host_id,
-                permit=None,
-                reconcile=self._stream.trigger,
-            )
-            if result.outcome is SubmitOutcome.NOT_SENT:
-                run.not_sent.append(row.id)
-                _LOG.warning("startup_created_entry_not_sent", client_order_id=row.client_order_id, **log)
-            elif result.outcome is not SubmitOutcome.ALREADY_RESOLVED:
-                # Без допуску `begin_submission` вхід не відправляє (рішення 0036): інший результат — дефект.
-                _LOG.critical(
-                    "startup_created_entry_not_closed",
-                    client_order_id=row.client_order_id,
-                    outcome=result.outcome,
-                    **log,
-                )
-                run.anomaly(Anomaly.CREATED_ENTRY_NOT_CLOSED)
 
     async def _resolve_unknown(self, run: PassState) -> None:
         async with self._sessions() as session:

@@ -3,15 +3,15 @@
 ## Призначення
 
 Звірка стану БД з біржею при старті та періодично, правила розбіжностей (§11.4), обробка розриву приватного
-WebSocket. Зараз є супервізор приватного потоку акаунта (`stream.py`, T3.5), стартова звірка (`startup.py`, T4.4) на
-спільних кроках звірки (`common.py`, T4.5 частина 1/3: кроки 3, 6, 7, 9–10 і REST-звірка стану відомих ордерів) і
-одне правило «стан ордера біржі → стан у БД» для потоку й REST-звірки (`orders.py`). Що робити людині зі
-сповіщеннями — `docs/runbooks/startup-reconcile.md`.
+WebSocket. Зараз є супервізор приватного потоку акаунта (`stream.py`, T3.5), стартова звірка (`startup.py`, T4.4) і
+періодична звірка (`periodic.py`, T4.5 частина 2/3) на спільних кроках звірки (`common.py`: кроки 3, 4 — невідправлені
+входи, 6, 7, 9–10 і REST-звірка стану відомих ордерів) і одне правило «стан ордера біржі → стан у БД» для потоку й
+REST-звірки (`orders.py`). Що робити людині зі сповіщеннями — `docs/runbooks/startup-reconcile.md` і
+`docs/runbooks/periodic-reconcile.md`.
 
-> Заплановано: T4.5 (частина 2/3 — періодична звірка `periodic.py` за інтервалом `reconcile_interval_s` і тригером
-> `reconcile_requested`, вихід з `RECONCILING` і зі `STARTING`, що лишився після невдалої стартової звірки,
-> ескалація `reconcile_escalation_s`; частина 3/3 — повтор time-stop). Запуск `AccountStream.run()`,
-> `guard_clock` і стартової звірки в торговому процесі (і її повтор після `failure = EXPECTED`) — T5.1.
+> Заплановано: T4.5 (частина 3/3 — повторне закриття за time-stop, `CLOSED_EXTERNALLY` у серії збитків). Запуск
+> `AccountStream.run()`, `guard_clock`, стартової звірки (і її повтор після `failure = EXPECTED`) і
+> `PeriodicReconcile.run()` у торговому процесі — T5.1.
 
 Архітектура блоку Б1: `docs/architecture/b1-trading-loop.md` (розділи 2–4, 7).
 
@@ -39,9 +39,13 @@ WebSocket. Зараз є супервізор приватного потоку 
 | `FILL_BACKFILL_OVERLAP_MS`, `FIRST_BACKFILL_LOOKBACK_MS` | `stream.py` | перекриття дозавантаження fills (60 с) і вікно першого дозавантаження акаунта без fills у БД (24 год); ті самі — у стартовій звірці |
 | `apply_exchange_order(session, *, account_id, order, source, reason)` → `OrderApplyOutcome` | `orders.py` | **одне правило** «факт біржі про ордер → стан у БД» для `OrderUpdate` потоку (`WS`) і REST-звірки відомих ордерів (`REST`): ордер акаунта за id біржі, далі за `clientOrderId` (`find_account_order`); `OPEN`/`CANCELED` — `transition_order` (`SUBMITTING` + «Cancelled» — `OPEN → CANCELED`), застарілий статус — без переходу; `FILLED`/`PARTIALLY_FILLED` веде `fills`, крім урізаного reduceOnly-виходу (`truncated_exit_filled`, рішення 0035); `REJECTED` — `submission`. `ANOMALY` (невідомий ордер `tb`, розбіжність символу/сторони/`reduceOnly`/id, `UNKNOWN`, факт біржі про `CREATED`/`REJECTED`) — CRITICAL `order_update_*`; `NOT_OURS` — ручний ордер з власним id. Транзакція — викликача; програна гонка — `OrderConflict` |
 | `AccountReconcile` | `common.py` | база звірки акаунта: спільні кроки стартової й періодичної звірки (той самий код, не копія). `_kind` — префікс подій логу й причин `check_symbol` (`startup_…`, `periodic_…`). Крок 3 — відкриті ордери + стан відомих ордерів (таблиця нижче); 5 (допоміжне) — дозавантаження за вікном і сироти за fills; 6 — позиції за ТЗ §11.4; 7 — плече; 9 — `last_reconcile_at_ms`; 10 — `_resume(statuses)` |
+| `AccountConfigCheck`, `ReconcileFailure` | `common.py` (реекспорт у `startup.py`; `StartupFailure` = `ReconcileFailure`) | `verify_account_config` (`BybitAdapter`, не входить в `ExchangeAdapter`); класифікація збою звірки: `EXPECTED` — повтор, `UNEXPECTED` — CRITICAL і боти акаунта `ERROR` |
+| `PeriodicReconcile(sessions, adapter, *, account_id, settings, account_check, clock, stream, process_started_at_ms, protection=None, sleeper=None, waiter=None)` | `periodic.py` | періодична звірка акаунта (розділ нижче). `run()` — проходи до скасування: одразу, далі кожні `reconcile_interval_s` або за `stream.reconcile_requested` (`waiter` — очікування, підміняється в тестах); скасування зупиняє фонові розв'язання. `run_pass()` → `PeriodicReport` (винятків не кидає, крім скасування). `settle()` / `close()` — дочекатись / скасувати фонові розв'язання `SUBMISSION_UNKNOWN`; `resolving` — ордери, які зараз розв'язуються. `stream` — `PeriodicStream` (`AccountStream`: + `reconcile_requested`, `generation`, `confirmed_generation`) |
+| `PeriodicReport` | `periodic.py` | `admitted` / `blocked` (крок 0), `stream_connected`, `starting_config_ok` (крок 1), квитки, `orphans`, `foreign_orders`, `manual_orders`, `not_sent`, `known_orders`, `resolving` (розв'язання, початі цим проходом), `stuck_submitting`, `anomalies`, `failure` (`ReconcileFailure`), `error_type`, `errored_bots`, `unknown_positions`, `entries_in_flight`, `closed_positions`, `closed_externally`, `stopped_bot_positions`, `protection_checks`, `leverage_lowered`, `leverage_mismatch`, `confirmed`, `resumed`, `triggered` (прохід сам поставив тригер), `escalated` (цей прохід дав CRITICAL ескалації); `ok` — допущено, без збою й аномалій, підтверджено |
+| `CREATED_ENTRY_MAX_AGE_MS` | `periodic.py` | 15 с — `CREATED`-вхід старший за це періодична звірка закриває `NOT_SENT` (допуск живе 5 с, рішення 0036) |
 | `Anomaly`, `PassState`, `ReconcileClock`, `ReconcileStream`, `ReconcileProtection`, `expected_failure` | `common.py` | аномалії (звірку не підтверджено), накопичувач проходу, залежності звірки: `ClockGuard` (`begin_reconcile`, `check_drift`, `confirm_reconciled`, `state`); `AccountStream` (`connected_at_ms`, `begin_reconcile`, `confirm_reconciled`, `trigger` — тригер звірки для `submit_order`); PPM (`ProtectionHooks` + `check_symbol`); класифікація збою (передбачений — біржа, `OrderConflict`, `BotStatusConflict`, таймаут, `40P01`/`40001`/`55P03`) |
 | `StartupReconcile(sessions, adapter, *, account_id, settings, account_check, clock, stream, process_started_at_ms, protection=None, sleeper=None).run()` | `startup.py` | стартова звірка акаунта, кроки 0–10 (Б1 §6.3). Кличеться після `bot_status.mark_process_start` і підключення потоку. Винятків не кидає (крім скасування). Повертає `StartupReport`: `blocked` (`StartupBlock`), `anomalies` (`Anomaly`), `failure` (`StartupFailure`: `EXPECTED` — біржа, `OrderConflict`, `BotStatusConflict`, таймаут, `40P01`/`40001`/`55P03`, боти лишаються `STARTING`, повтор за викликачем; `UNEXPECTED` — будь-що інше, CRITICAL `startup_reconcile_crashed` і активні боти акаунта `ERROR`, `errored_bots`), квитки `clock_ticket` / `stream_token`, `orphans`, `foreign_orders`, `manual_orders`, `not_sent`, `resolutions`, `known_orders` (відомі ордери, чий стан змінила REST-звірка, T4.5), `unknown_positions`, `closed_positions`, `closed_externally`, `stopped_bot_positions`, `protection_checks`, `leverage_lowered`, `leverage_mismatch`, `done_signals`, `expired_signals`, `confirmed` (покоління підтверджене), `resumed` (боти, що вийшли зі `STARTING`); `ok` — без блоку, збою й аномалій |
-| `AccountConfigCheck`, `StartupProtection` | `startup.py` | `verify_account_config` (`BybitAdapter`, не входить в `ExchangeAdapter`); `StartupProtection` = `common.ReconcileProtection` (назва T4.4) |
+| `StartupProtection` | `startup.py` | `StartupProtection` = `common.ReconcileProtection` (назва T4.4) |
 | `ORPHAN_BACKFILL_ROUNDS` | `common.py` (реекспорт у `startup.py`) | 3 раунди «fill без ордера → імпорт сироти → дозавантаження символу»; далі — аномалія `ORPHAN_FILLS_UNRESOLVED` |
 | `EXECUTIONS_LAG_MS` | `common.py` (реекспорт у `startup.py`) | 10 с — пауза перед `CLOSED_EXTERNALLY`: журнал виконань Bybit відстає від угоди (Demo 5–9 с, T3.7) |
 
@@ -59,7 +63,7 @@ WebSocket. Зараз є супервізор приватного потоку 
 | 7 | позиції, що збіглися стороною (бот у будь-якому статусі — зниження лише зменшує ризик): плече угоди — найменше `details.leverage` записів `decision_log` `RISK`/`APPROVE` входів позиції; біржа вище → `set_leverage` (`RECONCILE`), `startup_leverage_lowered`; нижче — `startup_leverage_below_trade` (не піднімаємо); плеча угоди немає (сирота) — `startup_leverage_unknown`. `LEVERAGE_MISMATCH` знімається з бота в `STARTING`, плече якого тепер не вище за угоду (або позиції немає) | `set_leverage` впав (будь-який `ExchangeError`) — CRITICAL `leverage_mismatch`, активний бот `PAUSED` (`LEVERAGE_MISMATCH`; не аномалія) |
 | 8 | сигнали `NEW`/`EXECUTING` ботів акаунта: вхідний ордер термінальний з виконанням → `DONE`; без виконання → `EXPIRED_UNEXECUTED` + `decision_log` (`ORDER`, `STARTUP_ORDER_<STATE>`); ордер живий — не чіпається; ордера немає й сигнал stale (`entry_is_stale` або від відкриття свічки входу > `DEFAULT_MAX_SIGNAL_AGE_MS`) → `EXPIRED_UNEXECUTED` + `decision_log` (`SIGNAL`, `STARTUP_SIGNAL_STALE`); свіжий — циклу бота (T5.2) | — |
 | 9 | лише без аномалій: `ClockGuard.check_drift()` → `confirm_reconciled(clock_ticket)` → `AccountStream.confirm_reconciled(stream_token)`; підтверджено → `system_state.last_reconcile_at_ms` = `max(старе, зараз)` (інші поля не змінюються) | аномалії — CRITICAL `startup_reconcile_not_confirmed`, нічого не підтверджується; покоління змінилось — `startup_reconcile_generation_changed`; немає `system_state` — `NO_SYSTEM_STATE` |
-| 10 | `ClockGuard.state(str(account_id)).entries_allowed`; кожен бот у `STARTING` без `SUBMITTING`/`SUBMISSION_UNKNOWN` → `bot_status.resume_from_reconcile` (без причин — `RUNNING`, з причинами — `PAUSED`) | годинник блокує — `startup_clock_blocks_entries`, боти лишаються `STARTING` (вихід — T4.5) |
+| 10 | `ClockGuard.state(str(account_id)).entries_allowed`; кожен бот у `STARTING` без `SUBMITTING`/`SUBMISSION_UNKNOWN` → `bot_status.resume_from_reconcile` (без причин — `RUNNING`, з причинами — `PAUSED`) | годинник блокує — `startup_clock_blocks_entries`, боти лишаються `STARTING` (вихід — періодичною звіркою) |
 
 Повторна звірка нічого не дублює (`client_order_id UNIQUE`, `exec_id UNIQUE`; гонка імпорту — `warning`
 `startup_orphan_already_recorded`; позиції й сигнали — OCC / умовний `UPDATE`). Статуси ботів — окремими транзакціями
@@ -68,6 +72,32 @@ WebSocket. Зараз є супервізор приватного потоку 
 у БД, а на біржі вже скасований/виконаний без fills, урізаний вихід) звіряє крок 3 (T4.5, спільний зі звіркою
 періодичною). Повтор виходу після розв'язання (крок 4) передає `submit_order` тригер звірки потоку
 (`reconcile=stream.trigger`): невизначений повтор піднімає покоління — бот лишається `STARTING` до наступної звірки.
+
+### Періодична звірка (`periodic.py`)
+
+Одна задача на акаунт (`run()`, запуск — T5.1). Прохід — кожні `reconcile_interval_s` (20 с, 15…30) і одразу за
+`AccountStream.reconcile_requested`; прапорець знімається **перед** проходом (тригер посеред проходу — ще один
+прохід). Події логу — з префіксом `periodic_`.
+
+| Крок | Що робить | Невдача |
+| --- | --- | --- |
+| 0 | `account_trading_block(..., checked_since_ms=process_started_at_ms)` — як у стартовій | блок — біржа не опитується, CRITICAL `periodic_reconcile_blocked` раз на серію, прохід невдалий |
+| 2 | квитки `ClockGuard` і потоку — до першого запиту; прохід іде й без підключеного потоку (ТЗ §11.2 п. 3) | без потоку покоління не підтверджується; `StreamConnected` — тригер, новий прохід |
+| 1 | лише якщо є боти `STARTING`: `verify_account_config(symbols)` | будь-який виняток — ці боти зі `STARTING` не виходять (рішення 0033), решта проходу йде; `AdapterConfigError` — CRITICAL, інше — `warning` (`periodic_account_config_invalid`) |
+| 3 | той самий, що в стартовій: відкриті ордери й стан відомих ордерів | аномалії — як у стартовій |
+| 4 | `CREATED`-входи старші за `CREATED_ENTRY_MAX_AGE_MS` → `NOT_SENT` (`CREATED`-виходи — PPM); `SUBMITTING` не чіпається; `SUBMISSION_UNKNOWN` → `resolve_unknown` **без** `process_restarted` фоновою задачею (одна на ордер; `Resolution.retry` — `create_order` + `submit_order(PROTECTION, reconcile=stream.trigger)`); розв'язано — `reconcile_requested` | `SUBMITTING` старший за `unknown_escalation_s` — CRITICAL `periodic_submitting_stuck` раз на ордер; ескальоване розв'язання нового проходу не будить (повтор — за інтервалом), збій задачі: передбачений — `warning`, інакше CRITICAL `periodic_resolution_crashed` і боти акаунта `ERROR` |
+| 5 | `backfill_fills` від REST-горизонту (час попереднього повного дозавантаження; перший раз — останній fill акаунта в БД або `FIRST_BACKFILL_LOOKBACK_MS`) мінус `FILL_BACKFILL_OVERLAP_MS` | fill, що не записався, горизонт не зсуває |
+| 6 | той самий, що в стартовій; позиція біржі без позиції в БД, а на символі вхід бота в дорозі (`CREATED`…`PENDING_CANCEL`) → дозавантаження fills символу від створення входу, усиновлення, звірка | позиції в БД досі немає — `POSITION_ENTRY_IN_FLIGHT` (`warning` `periodic_position_of_entry_in_flight`, PPM `check_symbol`), **без** паузи `UNKNOWN_POSITION` |
+| 7 | той самий; `LEVERAGE_MISMATCH` знімається одразу в `STARTING`/`RECONCILING`, у `PAUSED` — лише після підтвердження (крок 9) | — |
+| 9 | без аномалій: `check_drift()` → `confirm_reconciled` годинника й потоку → `last_reconcile_at_ms` | покоління змінилось / потік не підключений — `periodic_reconcile_generation_changed` |
+| 10 | `_resume(("STARTING", "RECONCILING"))` (без кроку 1 — лише `RECONCILING`) з перевіркою покоління до й після запису кожного бота | тригер між перевіркою й комітом — бот знову `RECONCILING` (`periodic_resume_undone`) |
+
+**Невдалий прохід** (блок, аномалія, збій, непідтверджене покоління): якщо покоління на кінець проходу ще
+підтверджене (боти `RUNNING`), прохід ставить тригер `periodic_reconcile_failed` — боти → `RECONCILING` (ТЗ §11.4:
+нові входи заблоковані); інакше лише повтор. Збій — `ReconcileFailure` (`EXPECTED` — `warning`
+`periodic_reconcile_failed`; `UNEXPECTED` — CRITICAL `periodic_reconcile_crashed`, активні боти акаунта `ERROR`). Серія
+невдалих проходів довше `reconcile_escalation_s` (60 с) — CRITICAL `reconcile_escalated` раз на серію; підтверджений
+прохід серію скидає (`reconcile_recovered`).
 
 ### Події диспетчера
 
@@ -87,4 +117,4 @@ WebSocket. Зараз є супервізор приватного потоку 
 | --- | --- | --- |
 | T3.5 | `[x]` | супервізор приватного потоку акаунта: реконект, диспетчер, дозавантаження fills, покоління звірки, годинник |
 | T4.4 | `[x]` | Звірка при старті: `startup.py`, кроки 0–10 (допуск, квитки, конфігурація акаунта, відкриті ордери й сироти, невизначені ордери, fills, позиції за ТЗ §11.4, плече, незавершені сигнали, підтвердження, вихід зі `STARTING`; класифікація збоїв) |
-| T4.5 | `[~]` | Періодична звірка і розрив WS. Частина 1/3: спільні кроки звірки (`common.py`), REST-звірка стану відомих ордерів (крок 3 обох звірок), правило `OrderUpdate` в `orders.py` (одне для потоку й звірки), тригер звірки в `submit_order`, `Settings.reconcile_interval_s` / `reconcile_escalation_s` і валідатор `max_reconcile_age_s ≥ 2 × reconcile_interval_s` |
+| T4.5 | `[~]` | Періодична звірка і розрив WS. Частина 2/3: `periodic.py` (`PeriodicReconcile`, `PeriodicReport`), спільний крок 4 (невідправлені входи), `ReconcileFailure` / `AccountConfigCheck` у `common.py`, вихід із `RECONCILING` з перевіркою покоління. Частина 1/3: спільні кроки звірки (`common.py`), REST-звірка стану відомих ордерів (крок 3 обох звірок), правило `OrderUpdate` в `orders.py` (одне для потоку й звірки), тригер звірки в `submit_order`, `Settings.reconcile_interval_s` / `reconcile_escalation_s` і валідатор `max_reconcile_age_s ≥ 2 × reconcile_interval_s` |

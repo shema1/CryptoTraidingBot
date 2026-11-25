@@ -11,13 +11,16 @@
   (`reconcile/orders.apply_exchange_order`, джерело `REST`, з `truncated_exit_filled`). Біржа показує більше
   виконаного, ніж fills у БД, — адресне дозавантаження символу (і для урізаного виходу — ще одне застосування);
   лаг лишився — аномалія `ORDER_FILLS_LAG`. Біржа ордера не знає — `KNOWN_ORDER_MISSING`; суперечність — аномалія;
+- **крок 4 (спільне)** — `CREATED`-входи, створені до межі викликача, → `NOT_SENT` (`submit_order` без допуску, рішення
+  0036): стартова — наміри попереднього процесу, періодична — старші за `CREATED_ENTRY_MAX_AGE_MS`;
 - **крок 5 (допоміжне)** — дозавантаження fills за вікном (`backfill_fills`, `REST`), сироти, знайдені за fills
   (`UNKNOWN_ORDER` → `fetch_order_by_client_id` → `ORPHAN`, до `ORPHAN_BACKFILL_ROUNDS` раундів);
 - **крок 6 — позиції** за ТЗ §11.4 (невідома, зникла → `CLOSED`/`CLOSED_EXTERNALLY`, сторона, розмір лише з fills, SL →
   PPM `check_symbol`, `OPEN`-позиція `STOPPED`-бота);
 - **крок 7 — плече** (лише знизити до плеча угоди; не вдалося — `LEVERAGE_MISMATCH`);
 - **крок 9** — `system_state.last_reconcile_at_ms` (лише вперед); **крок 10** — вихід ботів зі `STARTING` /
-  `RECONCILING` за умовами Б1 §4 (`_resume`).
+  `RECONCILING` за умовами Б1 §4 (`_resume`; з квитком — ще й «покоління не змінилось» до і після запису кожного
+  бота: тригер посеред виходу повертає бота в `RECONCILING`).
 
 Назви подій логу й причини `check_symbol` мають префікс виду звірки (`startup_…` / `periodic_…`, `_ev`). Мережевий
 виклик ніколи не йде у відкритій транзакції; статуси ботів — окремими транзакціями (модуль статусів); позиції — у
@@ -29,7 +32,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
@@ -72,6 +75,7 @@ from app.trading.bot_status import (
     BotStatusConflict,
     add_pause_reason,
     mark_error,
+    mark_reconciling,
     mark_stopped_position_error,
     remove_pause_reason,
     resume_from_reconcile,
@@ -80,6 +84,7 @@ from app.trading.fills import FillIngestError, FillResult, backfill_fills
 from app.trading.models import Bot, DecisionLog, Order, Position
 from app.trading.order_state import (
     OrderConflict,
+    OrderRef,
     OrphanOrderImport,
     exchange_target,
     import_orphan_order,
@@ -88,15 +93,19 @@ from app.trading.submission import (
     Resolution,
     Sleep,
     SubmissionPolicy,
+    SubmitOutcome,
+    submit_order,
 )
 
 __all__ = [
     "EXECUTIONS_LAG_MS",
     "ORPHAN_BACKFILL_ROUNDS",
+    "AccountConfigCheck",
     "AccountReconcile",
     "Anomaly",
     "PassState",
     "ReconcileClock",
+    "ReconcileFailure",
     "ReconcileProtection",
     "ReconcileStream",
     "expected_failure",
@@ -161,6 +170,19 @@ class ReconcileStream(Protocol):
     async def trigger(self, reason: str) -> None: ...
 
 
+class AccountConfigCheck(Protocol):
+    """Перевірка налаштувань акаунта біржі (`BybitAdapter.verify_account_config`, T3.6): UTA 2.0, isolated, one-way."""
+
+    async def verify_account_config(self, symbols: Collection[str]) -> None: ...
+
+
+class ReconcileFailure(StrEnum):
+    """Звірка обірвалась винятком (Б1 §6.3, останній пункт «Періодична»)."""
+
+    EXPECTED = "EXPECTED"  # біржа, гонка OCC, таймаут, `40P01`: боти лишаються `STARTING`/`RECONCILING`, повтор
+    UNEXPECTED = "UNEXPECTED"  # будь-що інше: CRITICAL і боти акаунта `ERROR`
+
+
 class ReconcileProtection(ProtectionHooks, Protocol):
     """PPM акаунта (`ProtectionManager`, T4.3): задачі символу й «PPM негайно» для позиції без SL."""
 
@@ -192,6 +214,9 @@ class Anomaly(StrEnum):
     KNOWN_ORDER_MISSING = "KNOWN_ORDER_MISSING"  # активний у БД ордер з id біржі, якого біржа не знаходить
     KNOWN_ORDER_MISMATCH = "KNOWN_ORDER_MISMATCH"  # ордер біржі не збігається з записом (символ, сторона, id, …)
     ORDER_FILLS_LAG = "ORDER_FILLS_LAG"  # біржа показує більше виконаного, ніж fills у БД, і після дозавантаження
+    # Позиція біржі без позиції в БД, а на символі є вхід бота в дорозі (fill ще не записано): періодична звірка не
+    # ставить паузу «лише вручну» `UNKNOWN_POSITION` на гонці з живим входом — лише не підтверджується (T4.5).
+    POSITION_ENTRY_IN_FLIGHT = "POSITION_ENTRY_IN_FLIGHT"
 
 
 @dataclass(slots=True)
@@ -223,6 +248,11 @@ class PassState:
     done_signals: list[uuid.UUID] = field(default_factory=list)
     expired_signals: list[uuid.UUID] = field(default_factory=list)
     known_orders: list[uuid.UUID] = field(default_factory=list)  # відомі ордери, чий стан звірка змінила (крок 3)
+    # Боти, чия позиція має плече не вище за угоду (або плече виправлено) — крок 7, зняття `LEVERAGE_MISMATCH`.
+    leverage_fixed: set[uuid.UUID] = field(default_factory=set)
+    resolving: list[uuid.UUID] = field(default_factory=list)  # `SUBMISSION_UNKNOWN`, розв'язання яких почато (T4.5)
+    stuck_submitting: list[uuid.UUID] = field(default_factory=list)  # `SUBMITTING`, що завис (T4.5)
+    entries_in_flight: list[str] = field(default_factory=list)  # символи `POSITION_ENTRY_IN_FLIGHT`
 
     def anomaly(self, anomaly: Anomaly) -> None:
         if anomaly not in self.anomalies:
@@ -244,6 +274,10 @@ class AccountReconcile:
     """
 
     _kind: ClassVar[str] = "reconcile"
+    # Статуси, у яких крок 7 знімає `LEVERAGE_MISMATCH` одразу після виправлення: вихід із них — лише за підтвердженим
+    # проходом (крок 10), тож зняття причини не відкриває входів раніше. `PAUSED` → `RUNNING` — лише після
+    # підтвердження (періодична звірка, T4.5).
+    _leverage_clear_statuses: ClassVar[tuple[str, ...]] = ("STARTING",)
 
     def __init__(
         self,
@@ -538,6 +572,55 @@ class AccountReconcile:
     async def _filled_qty(self, order_id: uuid.UUID) -> Decimal:
         async with self._sessions() as session:
             return (await session.execute(select(Order.filled_qty).where(Order.id == order_id))).scalar_one()
+
+    # --- крок 4 (спільне: невідправлені входи) ---
+
+    async def _close_created_entries(self, run: PassState, *, created_before_ms: int, exits: bool) -> None:
+        """`CREATED`-входи, створені раніше за `created_before_ms`, → `NOT_SENT` (`submit_order` без допуску: допуск
+        живе лише в пам'яті процесу й секунди, рішення 0036). `exits` — `CREATED`-виходи лише логуються (рішення звірки
+        чи PPM, не автоматична відправка); без нього виходи не вибираються."""
+        query = select(
+            Order.id, Order.client_order_id, Order.state, Order.version, Order.reduce_only, Order.symbol
+        ).where(
+            Order.account_id == self._account_id,
+            Order.state == "CREATED",
+            Order.created_at_ms < created_before_ms,
+        )
+        if not exits:
+            query = query.where(Order.reduce_only.is_(False))
+        async with self._sessions() as session:
+            rows = (await session.execute(query.order_by(Order.created_at_ms, Order.id))).all()
+        for row in rows:
+            log = {"account_id": str(self._account_id), "order_id": str(row.id), "symbol": row.symbol}
+            if row.reduce_only:
+                # Вихід без допуску: рішення звірки (крок 6) або PPM, не автоматична відправка намірів попереднього
+                # процесу.
+                _LOG.warning(self._ev("created_exit_left"), client_order_id=row.client_order_id, **log)
+                continue
+            ref = OrderRef(id=row.id, client_order_id=row.client_order_id, state=row.state, version=row.version)
+            result = await submit_order(
+                self._sessions,
+                self._adapter,
+                ref,
+                priority=RequestPriority.RECONCILE,
+                policy=self._policy,
+                sleeper=self._sleeper,
+                host_id=run.host_id,
+                permit=None,
+                reconcile=self._stream.trigger,
+            )
+            if result.outcome is SubmitOutcome.NOT_SENT:
+                run.not_sent.append(row.id)
+                _LOG.warning(self._ev("created_entry_not_sent"), client_order_id=row.client_order_id, **log)
+            elif result.outcome is not SubmitOutcome.ALREADY_RESOLVED:
+                # Без допуску `begin_submission` вхід не відправляє (рішення 0036): інший результат — дефект.
+                _LOG.critical(
+                    self._ev("created_entry_not_closed"),
+                    client_order_id=row.client_order_id,
+                    outcome=result.outcome,
+                    **log,
+                )
+                run.anomaly(Anomaly.CREATED_ENTRY_NOT_CLOSED)
 
     # --- крок 5 (спільне: дозавантаження за вікном і сироти, знайдені за fills) ---
 
@@ -1028,7 +1111,8 @@ class AccountReconcile:
             _LOG.warning(
                 self._ev("leverage_lowered"), exchange_leverage=str(exchange_leverage), trade=str(trade), **log
             )
-        await self._clear_leverage_reason(fixed)
+        run.leverage_fixed |= fixed
+        await self._clear_leverage_reason(fixed, statuses=self._leverage_clear_statuses)
 
     async def _trade_leverage(self, position_id: uuid.UUID) -> Decimal | None:
         """Плече угоди: найменше `details.leverage` допусків `RiskGate` (`decision_log` `RISK`/`APPROVE`) входів позиції
@@ -1057,17 +1141,16 @@ class AccountReconcile:
                 values.append(value)
         return min(values) if values else None
 
-    async def _clear_leverage_reason(self, fixed: set[uuid.UUID]) -> None:
+    async def _clear_leverage_reason(self, fixed: set[uuid.UUID], *, statuses: tuple[str, ...]) -> None:
         """`LEVERAGE_MISMATCH` знімається автоматично після успішного виправлення (ТЗ §6.1): у бота позиція з плечем
-        не вище за угоду або позиції немає."""
+        не вище за угоду або позиції немає. `statuses` — лише боти в цих статусах: `PAUSED` → `RUNNING` не можна
+        повертати в проході, який ще може не підтвердитись (`_leverage_clear_statuses`)."""
         async with self._sessions() as session:
             rows = (
                 await session.execute(
-                    # Лише `STARTING`: зняття причини не має повернути `PAUSED` → `RUNNING` у проході, який ще може не
-                    # підтвердитись (вихід зі `STARTING` — крок 10).
                     select(Bot.id, Bot.symbol).where(
                         Bot.account_id == self._account_id,
-                        Bot.status == "STARTING",
+                        Bot.status.in_(statuses),
                         Bot.pause_reasons.contains([_LEVERAGE_REASON]),
                     )
                 )
@@ -1114,9 +1197,16 @@ class AccountReconcile:
             return False
         return True
 
-    async def _resume(self, statuses: tuple[str, ...]) -> tuple[uuid.UUID, ...]:
+    async def _resume(
+        self, statuses: tuple[str, ...], *, generation: Callable[[], bool] | None = None
+    ) -> tuple[uuid.UUID, ...]:
         """Вихід ботів у `statuses` (`STARTING` / `RECONCILING`) за умовами Б1 §4: звірку підтверджено (викликач),
-        годинник дозволяє входи акаунта, у бота немає `SUBMITTING`/`SUBMISSION_UNKNOWN`."""
+        годинник дозволяє входи акаунта, у бота немає `SUBMITTING`/`SUBMISSION_UNKNOWN`.
+
+        `generation` — «покоління звірки досі те, яке підтвердив прохід» (Б1 §4, рев'ю T4.0). Перевіряється перед
+        записом кожного бота (змінилось — далі нікого не випускаємо) і після коміту: тригер, що встиг між перевіркою й
+        записом, міг не побачити бота (він ще `RECONCILING`), тож бот повертається в `RECONCILING` тут. Вікно між
+        перевіркою й записом закриває ще й `RiskGate` (п. 1: підтверджене покоління = поточне)."""
         scope = str(self._account_id)
         clock = self._clock.state(scope)
         if not clock.entries_allowed:
@@ -1135,6 +1225,9 @@ class AccountReconcile:
             ).all()
         resumed: list[uuid.UUID] = []
         for bot_id in bot_ids:
+            if generation is not None and not generation():
+                _LOG.warning(self._ev("resume_generation_changed"), account_id=scope, bot_id=str(bot_id))
+                break
             async with self._sessions() as session, session.begin():
                 unresolved = (
                     await session.execute(
@@ -1147,6 +1240,11 @@ class AccountReconcile:
                     _LOG.warning(self._ev("bot_has_unresolved_orders"), account_id=scope, bot_id=str(bot_id))
                     continue
                 change = await resume_from_reconcile(session, bot_id)
+            if change is not None and generation is not None and not generation():
+                # Тригер між перевіркою й комітом: його запис статусів міг пройти раніше за наш (бот ще був
+                # `RECONCILING`), тож повертаємо бота сам.
+                await self._back_to_reconciling(bot_id)
+                break
             if change is not None:
                 resumed.append(bot_id)
                 _LOG.info(
@@ -1157,6 +1255,23 @@ class AccountReconcile:
                     pause_reasons=list(change.reasons_after),
                 )
         return tuple(resumed)
+
+    async def _back_to_reconciling(self, bot_id: uuid.UUID) -> None:
+        for attempt in range(1, _PAUSE_WRITE_ATTEMPTS + 1):
+            try:
+                async with self._sessions() as session, session.begin():
+                    await mark_reconciling(session, bot_id)
+            except (BotStatusConflict, DBAPIError) as exc:
+                if not _retryable(exc, _RETRYABLE_SQLSTATES) or attempt == _PAUSE_WRITE_ATTEMPTS:
+                    raise
+                continue
+            _LOG.warning(
+                self._ev("resume_undone"),
+                account_id=str(self._account_id),
+                bot_id=str(bot_id),
+                hint="покоління змінилось під час виходу зі звірки: бот знову RECONCILING до наступного проходу",
+            )
+            return
 
 
 def _retryable(exc: BaseException, sqlstates: frozenset[str]) -> bool:
