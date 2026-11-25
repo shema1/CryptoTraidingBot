@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Collection, Iterator, MutableMapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator, MutableMapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -23,7 +23,7 @@ from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
 from app.core.config import Settings
-from app.data.time_sync import ReconcileTicket
+from app.data.time_sync import ClockBlockReason, ClockState, ReconcileTicket
 from app.exchange.accounts import TradingBlock, run_startup_key_checks
 from app.exchange.bybit import ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
@@ -37,6 +37,7 @@ from app.exchange.types import (
     ExecType,
     OrderType,
     PlaceOrderRequest,
+    PositionSide,
     PositionUpdate,
     Side,
     StopOrderType,
@@ -45,20 +46,26 @@ from app.exchange.types import (
 )
 from app.exchange.types import Fill as ExchangeFill
 from app.exchange.types import Order as ExchangeOrder
+from app.exchange.types import Position as ExchangePosition
+from app.protection.positions import apply_fill, mark_protected
 from app.reconcile.startup import (
+    EXECUTIONS_LAG_MS,
     Anomaly,
     StartupBlock,
+    StartupFailure,
     StartupReconcile,
     StartupReport,
 )
 from app.reconcile.stream import FILL_BACKFILL_OVERLAP_MS, FIRST_BACKFILL_LOOKBACK_MS, ReconcileToken
-from app.trading.bot_status import mark_process_start
-from app.trading.fills import FillOutcome, FillResult
-from app.trading.models import Bot, Fill, Order
-from app.trading.order_state import NewOrder, OrderRef, begin_submission, create_order
+from app.risk.models import SystemState
+from app.risk.permit import EntryPermit, issue_entry_permit
+from app.trading.bot_status import add_pause_reason, mark_process_start
+from app.trading.fills import FillOutcome, FillResult, ingest_fill
+from app.trading.models import Bot, DecisionLog, Fill, Order, Position, Signal
+from app.trading.order_state import NewOrder, OrderRef, begin_submission, create_order, transition_order
 from app.trading.submission import NOT_SENT_CODE, ResolutionOutcome
 from tests.db.dbutil import make_engine
-from tests.db.factories import make_bot, make_model, make_order
+from tests.db.factories import make_account, make_bot, make_model, make_order, make_signal, ok, position_values
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL, limit, make_fake, market
 from tests.permits import permit_for
 
@@ -119,14 +126,38 @@ class _ConfigCheck:
 
 
 class _Clock:
+    """Частина `ClockGuard`: квитки, вимір дрейфу, підтвердження; `blocked` — причини блоку входів області."""
+
     def __init__(self, events: list[str]) -> None:
         self.events = events
         self.scopes: list[str] = []
+        self.confirmed: list[ReconcileTicket] = []
+        self.blocked: tuple[ClockBlockReason, ...] = ()
 
     def begin_reconcile(self, scope: str) -> ReconcileTicket:
         self.events.append("clock.begin_reconcile")
         self.scopes.append(scope)
         return ReconcileTicket(scope=scope, epoch=0)
+
+    async def check_drift(self) -> ClockState:
+        self.events.append("clock.check_drift")
+        return self.state(None)
+
+    def confirm_reconciled(self, ticket: ReconcileTicket) -> None:
+        self.events.append("clock.confirm_reconciled")
+        self.confirmed.append(ticket)
+
+    def state(self, scope: str | None = None) -> ClockState:
+        return ClockState(
+            block_reasons=self.blocked,
+            offset_ms=0,
+            uncertainty_ms=5,
+            drift_bound_ms=0,
+            sample_age_ms=0,
+            jump_epoch=0,
+            scope=scope,
+            reconciled_epoch=0,
+        )
 
 
 class _Stream:
@@ -134,6 +165,8 @@ class _Stream:
         self._account_id = account_id
         self.events = events
         self.connected_at_ms: int | None = FAKE_NOW_MS
+        self.accept = True
+        self.confirmed: list[ReconcileToken] = []
 
     @property
     def account_id(self) -> uuid.UUID:
@@ -143,10 +176,21 @@ class _Stream:
         self.events.append("stream.begin_reconcile")
         return ReconcileToken(generation=1, started_at_ms=FAKE_NOW_MS, started_mono_ms=0)
 
+    def confirm_reconciled(self, token: ReconcileToken) -> bool:
+        """`AccountStream.confirm_reconciled`: `accept = False` — покоління змінилось під час звірки."""
+        self.events.append("stream.confirm_reconciled")
+        if self.accept:
+            self.confirmed.append(token)
+        return self.accept
+
 
 class _Protection:
     def __init__(self) -> None:
         self.fills: list[tuple[str, FillOutcome]] = []
+        self.checks: list[tuple[str, str]] = []
+
+    def check_symbol(self, symbol: str, *, reason: str) -> None:
+        self.checks.append((symbol, reason))
 
     def fill_recorded(self, *, account_id: uuid.UUID, fill: ExchangeFill, result: FillResult) -> None:
         self.fills.append((fill.exec_id, result.outcome))
@@ -161,6 +205,35 @@ class _Exchange(FakeExchangeAdapter):
     extra_open: list[ExchangeOrder]
     extra_fills: list[ExchangeFill]
     extra_by_client_id: dict[str, ExchangeOrder | None]
+    # Позиція біржі символу: `None` — біржа її не бачить; словник — поля, що відрізняються від позиції Fake.
+    position_overrides: dict[str, dict[str, Any] | None]
+    positions_error: BaseException | None
+    # Позиції, яких не видно лише в повному знімку (`symbols=None`) або лише в точковому перечитуванні символу.
+    snapshot_hidden: set[str]
+    reread_hidden: set[str]
+    on_reread: list[Callable[[], Awaitable[None]]]
+
+    async def fetch_positions(
+        self, *, priority: RequestPriority, symbols: Collection[str] | None = None
+    ) -> list[ExchangePosition]:
+        if self.positions_error is not None:
+            raise self.positions_error
+        if symbols is not None:
+            for hook in self.on_reread:
+                await hook()
+        positions = await super().fetch_positions(priority=priority, symbols=symbols)
+        hidden = self.snapshot_hidden if symbols is None else self.reread_hidden
+        result: list[ExchangePosition] = []
+        for position in positions:
+            if position.symbol in hidden:
+                continue
+            if position.symbol not in self.position_overrides:
+                result.append(position)
+                continue
+            override = self.position_overrides[position.symbol]
+            if override is not None:
+                result.append(position.model_copy(update=override))
+        return result
 
     async def fetch_open_orders(self, *, priority: RequestPriority, symbol: str | None = None) -> list[ExchangeOrder]:
         orders = await super().fetch_open_orders(priority=priority, symbol=symbol)
@@ -190,6 +263,11 @@ def _exchange() -> _Exchange:
     exchange.extra_open = []
     exchange.extra_fills = []
     exchange.extra_by_client_id = {}
+    exchange.position_overrides = {}
+    exchange.positions_error = None
+    exchange.snapshot_hidden = set()
+    exchange.reread_hidden = set()
+    exchange.on_reread = []
     return exchange
 
 
@@ -367,6 +445,14 @@ def _fill(**overrides: Any) -> ExchangeFill:
     return ExchangeFill(**fields)
 
 
+async def _from_previous_process(world: World, order_id: uuid.UUID) -> None:
+    """Ордер записав попередній процес: `created_at_ms` раніше за старт цього (крок 4 бере лише такі)."""
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(Order).where(Order.id == order_id).values(created_at_ms=world.process_started_at_ms - 1)
+        )
+
+
 async def _db_entry(world: World, *, state_path: tuple[str, ...] = ()) -> OrderRef:
     """Вхід бота (ручний тест Demo) у `CREATED`, далі за `state_path` (локальні/біржові переходи)."""
     order = NewOrder(
@@ -383,6 +469,7 @@ async def _db_entry(world: World, *, state_path: tuple[str, ...] = ()) -> OrderR
     async with world.sessions() as session:
         ref = await create_order(session, order, host_id=HOST, permit=permit_for(order))
         await session.commit()
+    await _from_previous_process(world, ref.id)
     return ref
 
 
@@ -406,6 +493,7 @@ async def _submitting(world: World, *, reduce_only: bool = False, side: str = "B
         ref = await create_order(session, order, host_id=HOST, permit=permit)
         await session.commit()
     submitting = await begin_submission(world.sessions, ref, permit=permit)
+    await _from_previous_process(world, ref.id)
     async with world.sessions() as session, session.begin():
         await mark_process_start(session, world.account)
     return submitting
@@ -529,22 +617,34 @@ async def test_orphan_without_an_active_symbol_bot_has_no_bot(
 
 
 async def test_partially_filled_orphan_gets_its_older_fills_and_goes_to_protection(world: World) -> None:
-    """Fills сироти могли бути старші за вікно акаунта: символ дозавантажується від створення сироти."""
-    request = limit(Side.BUY, "0.010", "59000")
+    """Fills сироти могли бути старші за вікно акаунта: символ дозавантажується від створення сироти. SL сироти на
+    біржі є — її позиція (усиновлена звіркою, рішення 0039) захищена, звірка проходить."""
+    request = limit(Side.BUY, "0.010", "59000", stop_loss="55000")
     await _place(world, request)
     partial = world.fake.fill_order(client_order_id=request.client_order_id, qty=D("0.004"))
     # Новіший fill попереднього процесу ставить горизонт акаунта пізніше за fill сироти.
     world.clock.advance(3 * 3_600_000)
     async with world.engine.begin() as conn:
-        known = await make_order(conn, world.account, "demo", world.bot, state="OPEN", exchange_order_id="ex-known")
+        # Вихід (`reduceOnly`) іншого символу: горизонт акаунта зсуває, а позицій не відкриває й не змінює.
+        known = await make_order(
+            conn,
+            world.account,
+            "demo",
+            world.bot,
+            state="OPEN",
+            exchange_order_id="ex-known",
+            reduce_only=True,
+            side="SELL",
+            symbol=OTHER_SYMBOL,
+        )
         await conn.execute(
             insert(Fill).values(
                 exec_id="e-known",
                 order_id=known,
                 account_id=world.account,
                 mode="demo",
-                symbol=SYMBOL,
-                side="BUY",
+                symbol=OTHER_SYMBOL,
+                side="SELL",
                 price=D("60000"),
                 qty=D("0.001"),
                 fee=D("0"),
@@ -560,6 +660,7 @@ async def test_partially_filled_orphan_gets_its_older_fills_and_goes_to_protecti
     assert (row.state, row.filled_qty) == ("PARTIALLY_FILLED", D("0.004"))
     assert (partial.exec_id, FillOutcome.RECORDED) in world.protection.fills
     assert report.ok
+    assert (SYMBOL, "startup_entry_adopted") in world.protection.checks
 
 
 @pytest.mark.parametrize("malformed", [False, True], ids=["foreign-host", "malformed-prefix"])
@@ -581,7 +682,8 @@ async def test_order_of_another_host_pauses_every_account_bot_and_is_left_alone(
         await _place(world, limit(Side.BUY, "0.010", "50000", client_order_id=cid))
     report = await world.run()
     assert report.foreign_orders == (cid,)
-    assert await _bot(world) == ("STARTING", ["FOREIGN_HOST_ORDERS"])
+    # Звірка пройшла: бот виходить зі `STARTING` у `PAUSED` — причину знімає лише людина (ТЗ §6.1).
+    assert await _bot(world) == ("PAUSED", ["FOREIGN_HOST_ORDERS"])
     assert await _bot(world, other) == ("PAUSED", ["FOREIGN_HOST_ORDERS"])
     assert await _bot(world, stopped_account_bot) == ("STOPPED", [])
     assert await _order_by_cid(world, cid) is None
@@ -616,7 +718,7 @@ async def test_manual_order_and_exchange_tp_sl_are_not_touched(
     assert await _orders(world) == []
     warned = _events(logs, "startup_manual_order", "warning")
     assert [item["bot_symbol"] for item in warned] == [True, True]
-    assert await _bot(world) == ("STARTING", [])
+    assert await _bot(world) == ("RUNNING", [])  # звірку пройдено, причин паузи немає
 
 
 async def test_bot_order_with_unknown_exchange_status_is_an_anomaly(
@@ -645,11 +747,15 @@ async def test_exchange_has_an_order_the_db_rejected(world: World, logs: list[Mu
     assert _events(logs, "startup_order_contradicts_state", "critical")
 
 
-async def test_open_orders_failure_is_raised_for_the_caller(world: World) -> None:
-    """Передбачений збій біржі — виняток далі: частина 3/3 лишає ботів `STARTING` і повторює."""
+async def test_open_orders_failure_leaves_the_bots_starting(world: World) -> None:
+    """Передбачений збій біржі (Б1 §6.3): боти лишаються `STARTING`, покоління не підтверджене, повтор — викликача."""
     world.fake.fail_next("fetch_open_orders", Fault.unavailable())
-    with pytest.raises(ExchangeUnavailable):
-        await world.run()
+    report = await world.run()
+    assert report.failure is StartupFailure.EXPECTED
+    assert report.error_type == ExchangeUnavailable.__name__
+    assert not report.ok
+    assert not report.confirmed
+    assert world.stream.confirmed == []
     assert await _bot(world) == ("STARTING", [])
 
 
@@ -662,7 +768,15 @@ async def test_created_entry_becomes_not_sent_and_created_exit_is_left(
     """Рішення 0036: допуск попереднього процесу не пережив рестарт — `CREATED`-вхід `NOT_SENT`, без відправки."""
     entry = await _db_entry(world)
     async with world.engine.begin() as conn:
-        exit_id = await make_order(conn, world.account, "demo", world.bot, side="SELL", reduce_only=True)
+        exit_id = await make_order(
+            conn,
+            world.account,
+            "demo",
+            world.bot,
+            side="SELL",
+            reduce_only=True,
+            created_at_ms=world.process_started_at_ms - 1,
+        )
     report = await world.run()
     rows = {row.id: row for row in await _orders(world)}
     assert (rows[entry.id].state, rows[entry.id].reject_code) == ("REJECTED", NOT_SENT_CODE)
@@ -717,6 +831,35 @@ async def test_missing_exit_with_an_open_position_is_retried_by_the_reconcile(wo
     assert positions == []
 
 
+async def test_orders_of_this_process_are_left_to_their_owner(world: World) -> None:
+    """Рев'ю T4.4: `process_restarted=True` — лише для ордерів попереднього процесу. `SUBMITTING`/`CREATED`, записані
+    вже цим процесом (PPM стартує до звірки), розв'язує й відправляє їхній власник — інакше другий вихід."""
+    entry_cid = new_client_order_id(HOST)
+    await _place(world, market(Side.BUY, "0.010", client_order_id=entry_cid, stop_loss="55000"))
+    exit_ref = await _submitting(world, reduce_only=True, side="SELL")
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(Order).where(Order.id == exit_ref.id).values(created_at_ms=world.process_started_at_ms)
+        )
+        created_exit = await make_order(
+            conn,
+            world.account,
+            "demo",
+            world.bot,
+            side="SELL",
+            reduce_only=True,
+            created_at_ms=world.process_started_at_ms,
+        )
+    report = await world.run()
+    assert report.resolutions == ()
+    assert report.not_sent == ()
+    rows = {row.id: row.state for row in await _orders(world)}
+    assert (rows[exit_ref.id], rows[created_exit]) == ("SUBMITTING", "CREATED")
+    assert len(world.fake.calls_to("place_order")) == 1  # лише вхід, поставлений тестом
+    assert report.resumed == ()  # бот з `SUBMITTING` не виходить зі `STARTING` (Б1 §4)
+    assert await _bot(world) == ("STARTING", [])
+
+
 async def test_escalated_resolution_is_an_anomaly(world: World) -> None:
     """Біржа недоступна довше `unknown_escalation_s` — ескалація (бот `ERROR` робить `submission`), звірка невдала."""
     await _submitting(world)
@@ -734,7 +877,7 @@ async def test_orphan_found_only_by_its_fill_is_imported_and_its_fills_recorded(
 ) -> None:
     """T3.4: fill з нашим `clientOrderId` без ордера (`UNKNOWN_ORDER`) — `fetch_order_by_client_id` → імпорт `ORPHAN`
     → повторне дозавантаження: fills записані й пішли в PPM."""
-    request = market(Side.BUY, "0.010")
+    request = market(Side.BUY, "0.010", stop_loss="55000")
     await _place(world, request)
     report = await world.run()
     row = await _order_by_cid(world, request.client_order_id)
@@ -756,7 +899,9 @@ async def test_fill_of_another_host_pauses_the_bots(world: World) -> None:
     await _place(world, market(Side.BUY, "0.010", client_order_id=cid))
     report = await world.run()
     assert report.foreign_orders == (cid,)
-    assert await _bot(world) == ("STARTING", ["FOREIGN_HOST_ORDERS"])
+    # Позиція іншого комп'ютера на символі бота — ще й невідома позиція (ТЗ §11.4, рядок 4).
+    assert report.unknown_positions == (SYMBOL,)
+    assert await _bot(world) == ("PAUSED", ["FOREIGN_HOST_ORDERS", "UNKNOWN_POSITION"])
     assert await _order_by_cid(world, cid) is None
     assert await _fills(world) == []
 
@@ -832,10 +977,13 @@ async def test_first_backfill_without_fills_looks_back_a_day(world: World) -> No
     assert first.args["start_ms"] == FAKE_NOW_MS - FIRST_BACKFILL_LOOKBACK_MS - FILL_BACKFILL_OVERLAP_MS
 
 
-async def test_backfill_failure_is_raised_for_the_caller(world: World) -> None:
+async def test_backfill_failure_leaves_the_bots_starting(world: World) -> None:
     world.fake.fail_next("fetch_executions", Fault.timeout())
-    with pytest.raises(ExchangeTimeout):
-        await world.run()
+    report = await world.run()
+    assert report.failure is StartupFailure.EXPECTED
+    assert report.error_type == ExchangeTimeout.__name__
+    assert world.stream.confirmed == []
+    assert await _bot(world) == ("STARTING", [])
 
 
 # --- ідемпотентність ---
@@ -844,7 +992,7 @@ async def test_backfill_failure_is_raised_for_the_caller(world: World) -> None:
 async def test_second_reconcile_duplicates_nothing(world: World) -> None:
     """Повторна звірка (наступна спроба після збою) не дублює сирот і fills: `client_order_id UNIQUE`, `exec_id`."""
     resting = limit(Side.BUY, "0.010", "50000")
-    filled = market(Side.BUY, "0.010")
+    filled = market(Side.BUY, "0.010", stop_loss="55000")
     await _place(world, resting)
     await _place(world, filled)
     first = await world.run()
@@ -869,3 +1017,708 @@ async def test_db_order_known_to_the_exchange_is_not_an_orphan(world: World) -> 
     assert report.ok
     assert report.orphans == ()
     assert len(await _orders(world)) == 1
+
+
+# --- кроки 6–10: позиції (ТЗ §11.4), плече, сигнали, підтвердження, вихід зі `STARTING` ---
+
+
+def _permit(order: NewOrder, leverage: Decimal) -> EntryPermit:
+    """Допуск `permit_for` з іншим плечем угоди (`decision_log` `RISK`/`APPROVE` `details.leverage`)."""
+    return issue_entry_permit(
+        account_id=order.account_id,
+        bot_id=order.bot_id,
+        signal_id=order.signal_id,
+        symbol=order.symbol,
+        side=PositionSide.LONG if order.side == "BUY" else PositionSide.SHORT,
+        qty=order.qty,
+        entry_price=D("60000"),
+        stop_price=order.sl_price,
+        take_profit_price=order.tp_price,
+        leverage=leverage,
+        liq_price=D(1),
+        risk_usd=D(1),
+        risk_config_version=1,
+        decided_at_ms=FAKE_NOW_MS,
+        release=lambda: None,
+    )
+
+
+async def _bot_position(
+    world: World,
+    *,
+    qty: str = "0.010",
+    stop_loss: str | None = "55000",
+    trade_leverage: str = "1",
+    protected: bool = True,
+    bot: uuid.UUID | None = None,
+    stop_bot: bool = False,
+) -> uuid.UUID:
+    """Позиція бота від попереднього процесу: вхід через машину станів, виконаний на Fake, fills у БД, позиція з fills
+    (як після PPM) і, якщо `protected`, підтверджений SL. `stop_bot` — бота зупинено до позиції, а fill входу дійшов
+    пізніше (T0.4: тригер БД не дає зупинити бота з відкритою позицією, а пізній fill — дозволяє). Повертає id."""
+    bot_id = world.bot if bot is None else bot
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Bot).where(Bot.id == bot_id).values(status="RUNNING", pause_reasons=[]))
+    order = NewOrder(
+        account_id=world.account,
+        mode="demo",
+        bot_id=bot_id,
+        origin="MANUAL_TEST",
+        symbol=SYMBOL,
+        side="BUY",
+        order_type="MARKET",
+        reduce_only=False,
+        qty=D(qty),
+        sl_price=None if stop_loss is None else D(stop_loss),
+    )
+    permit = _permit(order, D(trade_leverage))
+    async with world.sessions() as session:
+        ref = await create_order(session, order, host_id=HOST, permit=permit)
+        await session.commit()
+    ref = await begin_submission(world.sessions, ref, permit=permit)
+    ack = await world.fake.place_order(
+        market(Side.BUY, qty, stop_loss=stop_loss, client_order_id=ref.client_order_id),
+        priority=RequestPriority.RECONCILE,
+    )
+    async with world.sessions() as session:
+        await transition_order(session, ref, "OPEN", source="REST", exchange_order_id=ack.exchange_order_id)
+        await session.commit()
+    for fill in await world.fake.fetch_executions(priority=RequestPriority.RECONCILE, start_ms=0):
+        await ingest_fill(world.sessions, account_id=world.account, fill=fill, source="REST")
+    if stop_bot:
+        async with world.engine.begin() as conn:
+            await conn.execute(update(Bot).where(Bot.id == bot_id).values(status="STOPPED", pause_reasons=[]))
+    async with world.sessions() as session, session.begin():
+        change = await apply_fill(session, account_id=world.account, order_id=ref.id)
+        assert change is not None
+        if protected and stop_loss is not None:
+            await mark_protected(session, position_id=change.position_id, stop_loss=D(stop_loss), take_profit=None)
+    async with world.sessions() as session, session.begin():
+        await mark_process_start(session, world.account)
+    return change.position_id
+
+
+async def _position(world: World, position_id: uuid.UUID) -> Position:
+    async with world.sessions() as session:
+        return (await session.execute(select(Position).where(Position.id == position_id))).scalar_one()
+
+
+async def _positions(world: World) -> list[Position]:
+    async with world.sessions() as session:
+        return list(await session.scalars(select(Position).where(Position.account_id == world.account)))
+
+
+async def _last_reconcile(world: World) -> int | None:
+    async with world.sessions() as session:
+        return (
+            await session.execute(
+                select(SystemState.last_reconcile_at_ms).where(SystemState.account_id == world.account)
+            )
+        ).scalar_one()
+
+
+async def test_matching_protected_position_passes_and_the_bot_runs(world: World) -> None:
+    """Позиція БД = позиція біржі (сторона, розмір з fills, SL): звірка підтверджена, бот `RUNNING`."""
+    position_id = await _bot_position(world)
+    report = await world.run()
+    assert report.ok
+    assert report.confirmed
+    assert report.resumed == (world.bot,)
+    assert await _bot(world) == ("RUNNING", [])
+    assert (await _position(world, position_id)).status == "OPEN"
+    assert world.protection.checks == []
+    assert world.fake.calls_to("set_leverage") == []
+
+
+# ТЗ §11.4, рядок 4: позиція на біржі, якої немає в БД.
+
+
+async def test_unknown_position_on_the_bot_symbol_pauses_the_bot_and_is_not_adopted(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.010"))
+    report = await world.run()
+    assert report.unknown_positions == (SYMBOL,)
+    assert await _positions(world) == []  # не усиновлюється (ТЗ §11.3)
+    assert report.ok  # пауза — рішення людини, звірку вона не зупиняє
+    assert await _bot(world) == ("PAUSED", ["UNKNOWN_POSITION"])
+    assert _events(logs, "unknown_position", "critical")[0]["bot_id"] == str(world.bot)
+
+
+@pytest.mark.parametrize("stopped_bot", [True, False], ids=["stopped-bot-symbol", "no-bot-symbol"])
+async def test_unknown_position_without_an_active_bot_is_reported_only(
+    world: World, stopped_bot: bool, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Без активного бота символу паузити нікого: символ (колишнього) бота — CRITICAL, символ без ботів — ручна
+    торгівля, `warning`. Активний бот іншого символу не зачеплений."""
+    if stopped_bot:
+        async with world.engine.begin() as conn:
+            await make_bot(conn, world.account, symbol=OTHER_SYMBOL, status="STOPPED", model_version=world.model)
+    world.fake.open_external_position(symbol=OTHER_SYMBOL, side=PositionSide.SHORT, qty=D("0.10"))
+    report = await world.run()
+    assert report.unknown_positions == (OTHER_SYMBOL,)
+    assert await _bot(world) == ("RUNNING", [])
+    if stopped_bot:
+        assert _events(logs, "unknown_position", "critical")
+    else:
+        assert not _events(logs, "unknown_position", "critical")
+        assert _events(logs, "startup_manual_position", "warning")
+
+
+async def test_filled_orphan_without_a_symbol_bot_is_an_unknown_position(world: World) -> None:
+    """Рішення 0039: сирота без активного бота символу позиції не отримує — експозиція невідома, рішення людини."""
+    request = market(Side.BUY, "0.10", symbol=OTHER_SYMBOL, stop_loss="2500")
+    await _place(world, request)
+    report = await world.run()
+    row = await _order_by_cid(world, request.client_order_id)
+    assert row is not None
+    assert (row.origin, row.bot_id, row.position_id) == ("ORPHAN", None, None)
+    assert report.unknown_positions == (OTHER_SYMBOL,)
+    assert await _positions(world) == []
+
+
+async def test_orphan_of_the_symbol_bot_gets_a_position_and_goes_to_protection(world: World) -> None:
+    """Рішення 0039: сирота з активним ботом символу — позиція з її fills; SL на біржі є, PPM його підтверджує."""
+    request = market(Side.BUY, "0.010", stop_loss="55000")
+    await _place(world, request)
+    report = await world.run()
+    [position] = await _positions(world)
+    assert (position.bot_id, position.qty, position.status) == (world.bot, D("0.010"), "OPEN")
+    assert report.unknown_positions == ()
+    assert (SYMBOL, "startup_entry_adopted") in world.protection.checks
+    assert report.ok
+    assert await _bot(world) == ("RUNNING", [])
+
+
+# ТЗ §11.4, рядок 5: позиція в БД, на біржі немає.
+
+
+async def test_position_closed_by_an_exchange_stop_is_closed_from_fills(world: World) -> None:
+    """SL спрацював, поки процесу не було: fill ордера біржі дозавантажується — `CLOSED`, PnL з fills, без паузи
+    на лаг журналу виконань."""
+    position_id = await _bot_position(world)
+    world.fake.set_price(SYMBOL, last=D("59000"), mark=D("59000"))
+    world.fake.close_position_externally(SYMBOL)
+    report = await world.run()
+    closed = await _position(world, position_id)
+    assert (closed.status, closed.close_reason) == ("CLOSED", "EXCHANGE")
+    # (59000 − 60000) × 0.010 − комісії двох fills (taker 0,055%: 0,33 + 0,3245).
+    assert closed.realized_pnl == D("-10") - D("0.33") - D("0.3245")
+    assert report.closed_positions == (position_id,)
+    # T4.3: перевірка порожнього символу знімає «захист погіршений» PPM.
+    assert world.protection.checks == [(SYMBOL, "startup_position_closed")]
+    assert EXECUTIONS_LAG_MS not in world.sleeps
+    assert report.ok
+    assert await _bot(world) == ("RUNNING", [])
+
+
+async def test_position_missing_on_the_exchange_without_closing_fills_is_closed_externally(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Fills не закривають позицію навіть після паузи на лаг журналу виконань: `CLOSED_EXTERNALLY`, PnL — із
+    завантажених fills (тут лише комісія входу), CRITICAL."""
+    position_id = await _bot_position(world)
+    world.fake.position_overrides[SYMBOL] = None
+    report = await world.run()
+    closed = await _position(world, position_id)
+    assert (closed.status, closed.close_reason, closed.qty) == ("CLOSED_EXTERNALLY", "EXTERNAL", D("0.010"))
+    assert closed.realized_pnl == D("-0.33")
+    assert closed.closed_at_ms is not None
+    assert world.sleeps.count(EXECUTIONS_LAG_MS) == 1
+    assert report.closed_externally == (position_id,)
+    assert world.protection.checks == [(SYMBOL, "startup_position_closed")]
+    assert _events(logs, "position_closed_externally", "critical")
+    assert report.ok
+
+
+async def test_closing_fill_that_arrives_within_the_lag_closes_the_position(world: World) -> None:
+    """Журнал виконань біржі відстає (T3.7): fill виходу з'являється за час паузи — позиція `CLOSED`, не зовнішня."""
+    position_id = await _bot_position(world)
+    world.fake.position_overrides[SYMBOL] = None
+    late_exit = _fill(side=Side.SELL, qty=D("0.010"), price=D("61000"), ts_ms=FAKE_NOW_MS + 1)
+    original = world.sleep
+
+    async def sleep(ms: int) -> None:
+        await original(ms)
+        if ms == EXECUTIONS_LAG_MS:
+            world.fake.extra_fills.append(late_exit)
+
+    world.sleep = sleep  # type: ignore[method-assign]
+    report = await world.run()
+    closed = await _position(world, position_id)
+    assert (closed.status, closed.close_reason) == ("CLOSED", "EXCHANGE")
+    assert report.closed_positions == (position_id,)
+    assert report.closed_externally == ()
+
+
+# ТЗ §11.4, рядок 6: розмір позиції відрізняється.
+
+
+async def test_size_difference_fixed_by_backfill_passes(world: World) -> None:
+    """Fill, якого БД ще не мала, дозавантажується — розмір з fills = розміру біржі, звірка проходить."""
+    position_id = await _bot_position(world, qty="0.004")
+    # Ще один вхід на біржі (вручну ним не вважається — fills нашого ордера), але БД fills ще не бачила.
+    extra = market(Side.BUY, "0.003", stop_loss="55000")
+    await world.fake.place_order(extra, priority=RequestPriority.RECONCILE)
+    report = await world.run()
+    position = await _position(world, position_id)
+    assert position.qty == D("0.007")
+    assert report.ok, report.anomalies
+
+
+async def test_size_difference_that_stays_fails_the_reconcile(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Рішення 0039: розмір у БД — лише з fills; біржу не «приймаємо»: CRITICAL, PPM, звірка невдала (`STARTING`)."""
+    position_id = await _bot_position(world)
+    world.fake.position_overrides[SYMBOL] = {"qty": D("0.020")}
+    report = await world.run()
+    assert report.anomalies == (Anomaly.POSITION_SIZE_MISMATCH,)
+    assert (await _position(world, position_id)).qty == D("0.010")
+    assert (SYMBOL, "startup_size_mismatch") in world.protection.checks
+    assert _events(logs, "startup_position_size_mismatch", "critical")
+    assert not report.confirmed
+    assert world.stream.confirmed == []
+    assert await _bot(world) == ("STARTING", [])
+
+
+async def test_side_difference_fails_the_reconcile(world: World) -> None:
+    await _bot_position(world)
+    world.fake.position_overrides[SYMBOL] = {"side": PositionSide.SHORT}
+    report = await world.run()
+    assert report.anomalies == (Anomaly.POSITION_SIDE_MISMATCH,)
+    assert (SYMBOL, "startup_side_mismatch") in world.protection.checks
+    assert await _bot(world) == ("STARTING", [])
+
+
+# ТЗ §11.4, рядок 7: на позиції немає SL.
+
+
+async def test_position_without_a_stop_loss_goes_to_protection_and_fails_the_reconcile(world: World) -> None:
+    """«Негайно виставити» — PPM (`check_symbol`); до підтвердженого SL бот не виходить зі `STARTING`
+    (ТЗ §11.1 п. 4)."""
+    await _bot_position(world)
+    world.fake.clear_position_protection(SYMBOL)
+    report = await world.run()
+    assert report.anomalies == (Anomaly.POSITION_WITHOUT_SL,)
+    assert world.protection.checks == [(SYMBOL, "startup_no_stop_loss")]
+    assert await _bot(world) == ("STARTING", [])
+
+
+async def test_stop_loss_on_the_exchange_unconfirmed_in_db_goes_to_protection(world: World) -> None:
+    await _bot_position(world, protected=False)
+    report = await world.run()
+    assert report.ok
+    assert world.protection.checks == [(SYMBOL, "startup_protection_unconfirmed")]
+
+
+# ТЗ §11.4, рядок 8: плече.
+
+
+async def test_exchange_leverage_above_the_trade_is_lowered(world: World) -> None:
+    await world.fake.set_leverage(priority=RequestPriority.RECONCILE, symbol=SYMBOL, leverage=D("5"))
+    await _bot_position(world, trade_leverage="2")
+    report = await world.run()
+    [call] = world.fake.calls_to("set_leverage")[-1:]
+    assert call.args["leverage"] == D("2")
+    assert report.leverage_lowered == (SYMBOL,)
+    assert report.ok
+    assert await _bot(world) == ("RUNNING", [])
+
+
+async def test_exchange_leverage_below_the_trade_is_left(world: World) -> None:
+    """Підняти плече = збільшити ризик (рішення 0039): лише лог."""
+    await world.fake.set_leverage(priority=RequestPriority.RECONCILE, symbol=SYMBOL, leverage=D("1"))
+    calls = len(world.fake.calls_to("set_leverage"))
+    await _bot_position(world, trade_leverage="3")
+    report = await world.run()
+    assert len(world.fake.calls_to("set_leverage")) == calls
+    assert report.leverage_lowered == ()
+    assert report.ok
+
+
+async def test_leverage_that_cannot_be_lowered_pauses_the_bot(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    await world.fake.set_leverage(priority=RequestPriority.RECONCILE, symbol=SYMBOL, leverage=D("5"))
+    await _bot_position(world, trade_leverage="2")
+    world.fake.fail_next("set_leverage", Fault.rejected(code="110013"))
+    report = await world.run()
+    assert report.leverage_mismatch == (SYMBOL,)
+    assert _events(logs, "leverage_mismatch", "critical")
+    assert report.ok
+    assert await _bot(world) == ("PAUSED", ["LEVERAGE_MISMATCH"])
+
+
+async def test_fixed_leverage_clears_the_previous_mismatch_pause(world: World) -> None:
+    """`LEVERAGE_MISMATCH` знімається автоматично після успішного виправлення (ТЗ §6.1)."""
+    await world.fake.set_leverage(priority=RequestPriority.RECONCILE, symbol=SYMBOL, leverage=D("5"))
+    await _bot_position(world, trade_leverage="2")
+    async with world.sessions() as session, session.begin():
+        await add_pause_reason(session, world.bot, "LEVERAGE_MISMATCH")
+    report = await world.run()
+    assert report.leverage_lowered == (SYMBOL,)
+    assert await _bot(world) == ("RUNNING", [])
+
+
+async def test_orphan_position_without_a_trade_leverage_is_not_touched(world: World) -> None:
+    await world.fake.set_leverage(priority=RequestPriority.RECONCILE, symbol=SYMBOL, leverage=D("5"))
+    calls = len(world.fake.calls_to("set_leverage"))
+    await _place(world, market(Side.BUY, "0.010", stop_loss="55000"))
+    report = await world.run()
+    assert len(world.fake.calls_to("set_leverage")) == calls
+    assert report.ok
+
+
+# `OPEN`-позиція `STOPPED`-бота (T0.4).
+
+
+async def test_open_position_of_a_stopped_bot_without_an_active_bot_puts_it_in_error(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    await world.fake.set_leverage(priority=RequestPriority.RECONCILE, symbol=SYMBOL, leverage=D("5"))
+    position_id = await _bot_position(world, stop_bot=True, trade_leverage="2")
+    report = await world.run()
+    assert report.stopped_bot_positions == (position_id,)
+    assert await _bot(world) == ("ERROR", [])
+    assert _events(logs, "stopped_bot_position", "critical")
+    assert (SYMBOL, "startup_stopped_bot_position") in world.protection.checks
+    # Знизити плече — лише менший ризик: і для бота в `ERROR` (рев'ю T4.4).
+    assert report.leverage_lowered == (SYMBOL,)
+
+
+async def test_open_position_of_a_stopped_bot_pauses_the_active_bot_of_the_symbol(world: World) -> None:
+    position_id = await _bot_position(world, stop_bot=True)
+    async with world.engine.begin() as conn:
+        active = await make_bot(conn, world.account, status="STARTING", model_version=world.model)
+    report = await world.run()
+    assert report.stopped_bot_positions == (position_id,)
+    assert await _bot(world) == ("STOPPED", [])
+    assert await _bot(world, active) == ("PAUSED", ["UNKNOWN_POSITION"])
+
+
+# Крок 8: незавершені сигнали (ТЗ §6.3).
+
+
+async def _signal(world: World, *, entry_ms: int, order_state: str | None, filled: str = "0") -> uuid.UUID:
+    async with world.engine.begin() as conn:
+        signal = await make_signal(conn, world.bot, world.model, entry_ms=entry_ms)
+        position = None
+        if D(filled) > 0:
+            # Виконаний вхід уже має закриту позицію (fills ведуть позицію — тут лише її рядок).
+            position = await ok(
+                conn,
+                insert(Position)
+                .values(
+                    position_values(
+                        world.bot,
+                        world.account,
+                        status="CLOSED",
+                        closed_at_ms=entry_ms + 1,
+                        opened_at_ms=entry_ms,
+                        realized_pnl=D("1"),
+                    )
+                )
+                .returning(Position.id),
+            )
+        if order_state is not None:
+            await make_order(
+                conn,
+                world.account,
+                "demo",
+                world.bot,
+                signal_id=signal,
+                state=order_state,
+                filled_qty=D(filled),
+                exchange_order_id=f"ex-{uuid.uuid4().hex}",
+                position_id=position,
+            )
+    return signal
+
+
+async def _signal_row(world: World, signal_id: uuid.UUID) -> tuple[str, list[tuple[str, str | None]]]:
+    async with world.sessions() as session:
+        status = (await session.execute(select(Signal.status).where(Signal.id == signal_id))).scalar_one()
+        log = (
+            await session.execute(
+                select(DecisionLog.decision, DecisionLog.reason_code).where(DecisionLog.signal_id == signal_id)
+            )
+        ).all()
+    return status, [tuple(row) for row in log]
+
+
+async def test_unfinished_signals_after_restart(world: World) -> None:
+    """ТЗ §6.3: ордер у `REJECTED`/`EXPIRED`/`CANCELED` без виконання — `EXPIRED_UNEXECUTED` + `decision_log`;
+    виконаний — `DONE`; живий ордер — за його станом; без ордера: stale — `EXPIRED_UNEXECUTED`, свіжий — циклу бота."""
+    hour = 3_600_000
+    rejected = await _signal(world, entry_ms=FAKE_NOW_MS - 5 * hour, order_state="REJECTED")
+    canceled = await _signal(world, entry_ms=FAKE_NOW_MS - 4 * hour, order_state="CANCELED")
+    filled = await _signal(world, entry_ms=FAKE_NOW_MS - 3 * hour, order_state="FILLED", filled="0.010")
+    stale = await _signal(world, entry_ms=FAKE_NOW_MS - 2 * hour, order_state=None)
+    fresh = await _signal(world, entry_ms=FAKE_NOW_MS - 1_000, order_state=None)
+    report = await world.run()
+    assert await _signal_row(world, rejected) == (
+        "EXPIRED_UNEXECUTED",
+        [("EXPIRED_UNEXECUTED", "STARTUP_ORDER_REJECTED")],
+    )
+    assert await _signal_row(world, canceled) == (
+        "EXPIRED_UNEXECUTED",
+        [("EXPIRED_UNEXECUTED", "STARTUP_ORDER_CANCELED")],
+    )
+    assert await _signal_row(world, filled) == ("DONE", [])
+    assert await _signal_row(world, stale) == ("EXPIRED_UNEXECUTED", [("EXPIRED_UNEXECUTED", "STARTUP_SIGNAL_STALE")])
+    assert await _signal_row(world, fresh) == ("NEW", [])
+    assert sorted(report.expired_signals) == sorted([rejected, canceled, stale])
+    assert report.done_signals == (filled,)
+
+
+async def test_signal_of_a_live_order_follows_the_order(world: World) -> None:
+    """Сигнал живого ордера не чіпається: обробка продовжується за станом ордера (ТЗ §6.3 п. 1)."""
+    request = limit(Side.BUY, "0.010", "50000")
+    await _place(world, request)
+    async with world.engine.begin() as conn:
+        signal = await make_signal(conn, world.bot, world.model, entry_ms=FAKE_NOW_MS - 3_600_000)
+        await make_order(
+            conn,
+            world.account,
+            "demo",
+            world.bot,
+            signal_id=signal,
+            state="OPEN",
+            client_order_id=request.client_order_id,
+            exchange_order_id=world.fake.all_orders()[-1].exchange_order_id,
+            order_type="LIMIT",
+            price=D("50000"),
+        )
+    await world.run()
+    assert await _signal_row(world, signal) == ("NEW", [])
+
+
+# Кроки 9–10: підтвердження й вихід зі `STARTING` (Б1 §4).
+
+
+async def test_successful_reconcile_confirms_and_resumes_the_bots(world: World) -> None:
+    """Крок 9 пише в `system_state` лише `last_reconcile_at_ms` (не `risk_status`, власник — монітор лімітів)."""
+    async with world.sessions() as session:
+        state_before = (
+            await session.execute(select(SystemState).where(SystemState.account_id == world.account))
+        ).scalar_one()
+    async with world.engine.begin() as conn:
+        paused = await make_bot(
+            conn,
+            world.account,
+            symbol=OTHER_SYMBOL,
+            status="PAUSED",
+            pause_reasons=["MANUAL"],
+            model_version=world.model,
+        )
+        errored = await make_bot(conn, world.account, symbol="SOL/USDT:USDT", status="ERROR", model_version=world.model)
+    async with world.sessions() as session, session.begin():
+        await mark_process_start(session, world.account)
+    report = await world.run()
+    assert report.ok
+    assert report.confirmed
+    assert world.events[-3:] == ["clock.check_drift", "clock.confirm_reconciled", "stream.confirm_reconciled"]
+    assert world.guard.confirmed == [report.clock_ticket]
+    assert world.stream.confirmed == [report.stream_token]
+    assert await _last_reconcile(world) == world.clock.now_ms()
+    async with world.sessions() as session:
+        state_after = (
+            await session.execute(select(SystemState).where(SystemState.account_id == world.account))
+        ).scalar_one()
+    assert (state_after.risk_status, state_after.version, state_after.emergency_run_id) == (
+        state_before.risk_status,
+        state_before.version,
+        state_before.emergency_run_id,
+    )
+    assert sorted(report.resumed) == sorted([world.bot, paused])
+    assert await _bot(world) == ("RUNNING", [])
+    assert await _bot(world, paused) == ("PAUSED", ["MANUAL"])
+    assert await _bot(world, errored) == ("ERROR", [])
+
+
+async def test_last_reconcile_time_only_moves_forward(world: World) -> None:
+    later = world.clock.now_ms() + 60_000
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(SystemState).where(SystemState.account_id == world.account).values(last_reconcile_at_ms=later)
+        )
+    await world.run()
+    assert await _last_reconcile(world) == later
+
+
+async def test_generation_changed_during_the_reconcile_keeps_the_bots_starting(world: World) -> None:
+    world.stream.accept = False
+    report = await world.run()
+    assert report.ok
+    assert not report.confirmed
+    assert report.resumed == ()
+    assert await _last_reconcile(world) is None
+    assert await _bot(world) == ("STARTING", [])
+
+
+async def test_clock_blocking_entries_keeps_the_bots_starting(world: World) -> None:
+    world.guard.blocked = (ClockBlockReason.DRIFT,)
+    report = await world.run()
+    assert report.confirmed
+    assert report.resumed == ()
+    assert await _bot(world) == ("STARTING", [])
+
+
+async def test_anomaly_confirms_nothing(world: World) -> None:
+    world.fake.extra_open.append(_order(client_order_id=new_client_order_id(HOST), status=ExchangeOrderStatus.UNKNOWN))
+    report = await world.run()
+    assert report.anomalies == (Anomaly.ORDER_UNKNOWN_STATUS,)
+    assert "clock.check_drift" not in world.events
+    assert world.guard.confirmed == []
+    assert world.stream.confirmed == []
+    assert await _last_reconcile(world) is None
+
+
+async def test_unexpected_failure_puts_the_account_bots_in_error(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Непередбачений виняток (Б1 §6.3): CRITICAL і активні боти акаунта `ERROR`; `STOPPED` не змінюється."""
+    async with world.engine.begin() as conn:
+        stopped = await make_bot(conn, world.account, symbol=OTHER_SYMBOL, status="STOPPED", model_version=world.model)
+    world.fake.positions_error = RuntimeError("дефект")
+    report = await world.run()
+    assert (report.failure, report.error_type) == (StartupFailure.UNEXPECTED, "RuntimeError")
+    assert report.errored_bots == (world.bot,)
+    assert await _bot(world) == ("ERROR", [])
+    assert await _bot(world, stopped) == ("STOPPED", [])
+    assert _events(logs, "startup_reconcile_crashed", "critical")
+    assert world.stream.confirmed == []
+
+
+async def test_positions_read_failure_is_expected(world: World) -> None:
+    world.fake.fail_next("fetch_positions", Fault.unavailable())
+    report = await world.run()
+    assert report.failure is StartupFailure.EXPECTED
+    assert await _bot(world) == ("STARTING", [])
+
+
+# Виправлення за рев'ю T4.4.
+
+
+async def test_position_missing_only_in_the_snapshot_is_compared_not_closed(world: World) -> None:
+    """Рішення «закрити запис» не спирається на знімок до дозавантаження й паузи: свіже читання символу бачить
+    позицію — її звіряють, а не закривають як `CLOSED_EXTERNALLY`."""
+    position_id = await _bot_position(world)
+    world.fake.snapshot_hidden.add(SYMBOL)
+    report = await world.run()
+    assert (await _position(world, position_id)).status == "OPEN"
+    assert report.closed_externally == ()
+    assert report.ok
+    assert await _bot(world) == ("RUNNING", [])
+
+
+async def test_unknown_position_gone_on_reread_pauses_nobody(world: World) -> None:
+    """Позицію закрили (SL біржі) після знімка: паузи `UNKNOWN_POSITION` (знімає лише людина) не потрібно."""
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.010"))
+    world.fake.reread_hidden.add(SYMBOL)
+    report = await world.run()
+    assert report.unknown_positions == ()
+    assert await _bot(world) == ("RUNNING", [])
+
+
+async def test_exit_fill_recorded_just_before_the_external_close_closes_from_fills(world: World) -> None:
+    """Потік записав fill виходу між останнім перерахунком і закриттям: під тим самим блокуванням позицію закривають
+    fills (`CLOSED`), а не `CLOSED_EXTERNALLY` і не непередбачений збій (рев'ю T4.4)."""
+    position_id = await _bot_position(world)
+    world.fake.position_overrides[SYMBOL] = None
+    exit_fill = _fill(side=Side.SELL, qty=D("0.010"), price=D("60500"), ts_ms=FAKE_NOW_MS + 1)
+
+    async def stream_records_exit() -> None:
+        await ingest_fill(world.sessions, account_id=world.account, fill=exit_fill, source="WS")
+
+    world.fake.on_reread.append(stream_records_exit)
+    report = await world.run()
+    closed = await _position(world, position_id)
+    assert (closed.status, closed.close_reason) == ("CLOSED", "EXCHANGE")
+    assert report.closed_positions == (position_id,)
+    assert report.closed_externally == ()
+    assert report.failure is None
+
+
+async def test_position_is_left_open_when_fills_failed_to_record(world: World) -> None:
+    """Fill міг не записатись саме на виході: `CLOSED_EXTERNALLY` зафіксував би неповний PnL назавжди — позиція
+    лишається `OPEN`, звірка невдала."""
+    position_id = await _bot_position(world)
+    world.fake.position_overrides[SYMBOL] = None
+    [entry] = [order for order in await _orders(world) if not order.reduce_only]
+    # Fill нашого входу з іншою стороною — `FillMismatch` → `FillIngestError`.
+    world.fake.extra_fills.append(
+        _fill(
+            client_order_id=entry.client_order_id,
+            exchange_order_id=entry.exchange_order_id,
+            side=Side.SELL,
+            ts_ms=FAKE_NOW_MS + 1,
+        )
+    )
+    report = await world.run()
+    assert (await _position(world, position_id)).status == "OPEN"
+    assert Anomaly.FILL_INGEST_FAILED in report.anomalies
+    assert Anomaly.POSITION_LEFT_OPEN in report.anomalies
+    assert report.closed_externally == ()
+
+
+async def test_terminal_db_order_open_on_the_exchange_is_an_anomaly(world: World) -> None:
+    """Рев'ю T4.4: ордер, термінальний у БД (`FILLED`/`CANCELED`/`EXPIRED`), а на біржі відкритий — суперечність:
+    gate не рахує його «в дорозі»."""
+    cid = new_client_order_id(HOST)
+    async with world.engine.begin() as conn:
+        await make_order(conn, world.account, "demo", world.bot, client_order_id=cid, state="CANCELED")
+    await _place(world, limit(Side.BUY, "0.010", "50000", client_order_id=cid))
+    report = await world.run()
+    assert report.anomalies == (Anomaly.ORDER_CONTRADICTS_STATE,)
+    assert await _bot(world) == ("STARTING", [])
+
+
+async def test_missing_protection_manager_is_reported(world: World, logs: list[MutableMapping[str, Any]]) -> None:
+    """Без PPM «негайно виставити SL» нікому: CRITICAL раз на прохід, звірка не підтверджується."""
+    await _bot_position(world)
+    world.fake.clear_position_protection(SYMBOL)
+    reconcile = StartupReconcile(
+        world.sessions,
+        world.fake,
+        account_id=world.account,
+        settings=world.settings,
+        account_check=world.check,
+        clock=world.guard,
+        stream=world.stream,
+        process_started_at_ms=world.process_started_at_ms,
+        protection=None,
+        sleeper=world.sleep,
+    )
+    report = await reconcile.run()
+    assert report.anomalies == (Anomaly.POSITION_WITHOUT_SL,)
+    assert len(_events(logs, "startup_protection_not_connected", "critical")) == 1
+
+
+async def test_reconcile_touches_only_its_own_account(world: World) -> None:
+    """Ризик окремо для кожного акаунта: звірка акаунта A не змінює ботів, сигналів, позицій і `system_state` B."""
+    async with world.engine.begin() as conn:
+        other = await make_account(conn)
+        other_bot = await make_bot(conn, other, status="STARTING", model_version=world.model)
+        other_signal = await make_signal(conn, other_bot, world.model, entry_ms=FAKE_NOW_MS - 3_600_000)
+        await conn.execute(
+            insert(Position).values(
+                position_values(
+                    other_bot, other, protection_status="ENTRY_FILLED_UNPROTECTED", unprotected_since_ms=FAKE_NOW_MS
+                )
+            )
+        )
+    report = await world.run()
+    assert report.ok
+    assert await _bot(world, other_bot) == ("STARTING", [])
+    assert await _signal_row(world, other_signal) == ("NEW", [])
+    async with world.sessions() as session:
+        other_positions = list(await session.scalars(select(Position).where(Position.account_id == other)))
+        other_reconciled = (
+            await session.execute(select(SystemState.last_reconcile_at_ms).where(SystemState.account_id == other))
+        ).scalar_one_or_none()
+    assert [(row.status, row.version) for row in other_positions] == [("OPEN", 1)]
+    assert other_reconciled is None
+    assert report.unknown_positions == ()
+    assert report.closed_externally == ()

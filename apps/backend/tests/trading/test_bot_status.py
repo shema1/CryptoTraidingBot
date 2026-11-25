@@ -23,6 +23,7 @@ from app.trading.bot_status import (
     process_start,
     reconcile_trigger,
     resume_after_reconcile,
+    stopped_bot_has_position,
     with_pause_reason,
     without_pause_reason,
 )
@@ -200,6 +201,26 @@ def test_escalate_error(before: BotState, after: BotState) -> None:
     assert escalate_error(before) == after
 
 
+# --- `OPEN`-позиція `STOPPED`-бота (T4.4) ---
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (_state("STOPPED"), _state("ERROR")),
+        (_state("RUNNING"), _state("RUNNING")),
+        (_state("STARTING"), _state("STARTING")),
+        (_state("PAUSED", "MANUAL"), _state("PAUSED", "MANUAL")),
+        (_state("ERROR"), _state("ERROR")),
+        (_state("EMERGENCY_STOP"), _state("EMERGENCY_STOP")),
+    ],
+)
+def test_stopped_bot_has_position(before: BotState, after: BotState) -> None:
+    """Лише `STOPPED` → `ERROR` (ребро графа §6.1 для стартової звірки); активні статуси не змінюються."""
+    assert stopped_bot_has_position(before) == after
+    check_status_transition(before.status, after.status)
+
+
 # --- Причини паузи ---
 
 
@@ -272,6 +293,7 @@ _TRIGGERS = (
 _ALL_OPS = (
     *_TRIGGERS,
     ("resume", resume_after_reconcile),
+    ("stopped_position", stopped_bot_has_position),
     *((f"unpause:{r}", lambda s, r=r: without_pause_reason(s, r)) for r in sorted(AUTO_EXIT_REASONS)),
 )
 

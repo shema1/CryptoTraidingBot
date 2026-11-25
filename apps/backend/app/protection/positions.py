@@ -41,8 +41,9 @@ _LOG = get_logger("app.protection.positions")
 UNPROTECTED: Final = "ENTRY_FILLED_UNPROTECTED"
 PROTECTED: Final = "PROTECTED"
 # `positions.close_reason`: чим закрито — ордером бота (`reduceOnly`, зокрема примусове закриття PPM), ордером біржі
-# (спрацювання SL/TP позиції, ліквідація, ADL, ручна угода без id) чи розворотом одним fill (CRITICAL).
-CLOSE_REASONS: Final = ("EXIT", "EXCHANGE", "FLIPPED")
+# (спрацювання SL/TP позиції, ліквідація, ADL, ручна угода без id), розворотом одним fill (CRITICAL) чи звіркою:
+# біржа позиції не бачить, а fills її не закривають (`CLOSED_EXTERNALLY`, `close_externally`, T4.4).
+CLOSE_REASONS: Final = ("EXIT", "EXCHANGE", "FLIPPED", "EXTERNAL")
 _SIDE_OF_ENTRY: Final = {"BUY": "LONG", "SELL": "SHORT"}
 
 
@@ -306,6 +307,46 @@ async def refresh_position(session: AsyncSession, position: Position, *, finaliz
             closed_at_ms=updated.closed_at_ms,
         )
     return dataclasses.replace(_change(updated, created=False, flipped=track.flipped), newly_closed=track.closed)
+
+
+async def close_externally(session: AsyncSession, position: Position, *, closed_at_ms: int) -> PositionChange:
+    """Біржа позиції не бачить, а fills (після дозавантаження й очікування лагу журналу виконань) її не закривають
+    (ТЗ §11.4 «позиція в БД, на біржі немає»; звірка T4.4/T4.5): `CLOSED_EXTERNALLY`, `close_reason = EXTERNAL`.
+
+    Рядок має бути взятий `FOR UPDATE` у цій транзакції. PnL — лише з завантажених fills: реалізований по виходах, що
+    є, − комісії + funding з `ledger` до `closed_at_ms`; частина без виходу в PnL не потрапляє (виходу немає в fills —
+    ціни закриття ми не знаємо). `qty` — найбільший розмір за fills (розмір угоди). Викликач — CRITICAL."""
+    if position.status != "OPEN":
+        raise ValueError(f"позиція {position.id} уже {position.status}")
+    if type(closed_at_ms) is not int or closed_at_ms < 0:
+        raise ValueError("closed_at_ms має бути int мс ≥ 0")
+    entry_start = await _first_entry_fill_ms(session, position.id)
+    opened_at = min(position.opened_at_ms, entry_start) if entry_start is not None else position.opened_at_ms
+    legs = await load_position_legs(session, position=position, start_ms=opened_at)
+    track = track_position(position.side, legs)
+    if track.closed:
+        raise ValueError(f"позицію {position.id} закривають fills: це не зовнішнє закриття")
+    funding = await _funding(session, position=position, opened_at_ms=opened_at, closed_at_ms=closed_at_ms)
+    updated = (
+        await session.execute(
+            update(Position)
+            .where(Position.id == position.id, Position.version == position.version)
+            .values(
+                status="CLOSED_EXTERNALLY",
+                qty=track.opened_qty,
+                realized_pnl=track.realized_pnl - track.fees + funding,
+                closed_at_ms=closed_at_ms,
+                close_reason="EXTERNAL",
+                opened_at_ms=opened_at,
+                version=Position.version + 1,
+                updated_at_ms=now_ms(),
+            )
+            .returning(Position)
+            .execution_options(synchronize_session=False)
+        )
+    ).scalar_one()
+    await session.refresh(updated)
+    return dataclasses.replace(_change(updated, created=False, flipped=False), newly_closed=True)
 
 
 async def mark_protected(

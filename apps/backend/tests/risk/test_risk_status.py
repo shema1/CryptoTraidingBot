@@ -234,8 +234,10 @@ def test_only_the_limit_monitor_writes_the_account_risk_status() -> None:
     Шукає всі записи в таблицю `system_state`: ORM/Core (`update(SystemState)`, `insert(SystemState)`) і сирий SQL
     (`UPDATE system_state`, `INSERT INTO system_state`). Пишуть монітор і крок 1 Emergency Stop
     (`protection/emergency.py`, T4.3: лише `emergency_run_id`, `risk_status` не змінює —
-    `tests/protection/test_emergency_db.py`). Задача, що додає писача (T4.4/T4.5 — `last_reconcile_at_ms`), додає його
-    сюди окремим рядком і доводить тестом, що він не змінює `risk_status`.
+    `tests/protection/test_emergency_db.py`) і стартова звірка (`reconcile/startup.py`, T4.4: лише
+    `last_reconcile_at_ms` — `test_successful_reconcile_confirms_and_resumes_the_bots` у
+    `tests/reconcile/test_startup.py`). Задача, що додає писача (T4.5), додає його сюди окремим рядком і доводить
+    тестом, що він не змінює `risk_status`.
     """
     import re
     from pathlib import Path
@@ -248,7 +250,12 @@ def test_only_the_limit_monitor_writes_the_account_risk_status() -> None:
     writers = sorted(
         str(path.relative_to(root)) for path in root.rglob("*.py") if pattern.search(path.read_text(encoding="utf-8"))
     )
-    assert writers == ["protection/emergency.py", "risk/monitor.py"]
+    assert writers == ["protection/emergency.py", "reconcile/startup.py", "risk/monitor.py"]
+    # Стартова звірка пише лише `last_reconcile_at_ms` (T4.4): кожен її `update(SystemState)` — з одним полем.
+    startup = (root / "reconcile" / "startup.py").read_text(encoding="utf-8")
+    updates = re.findall(r"update\(SystemState\)[\s\S]*?\.values\(([\s\S]*?)\)\s*\.returning", startup)
+    assert updates
+    assert [re.findall(r"(\w+)\s*=(?!=)", values) for values in updates] == [["last_reconcile_at_ms"]] * len(updates)
     for sample in (
         "update(SystemState).values(risk_status='NORMAL')",
         "pg_insert(SystemState).values(account_id=a)",

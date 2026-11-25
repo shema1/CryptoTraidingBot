@@ -5,8 +5,8 @@
 Гарантує біржовий SL для кожної позиції: нативні TP/SL, fallback `set_position_protection`, стан `ENTRY_FILLED_UNPROTECTED` з примусовим закриттям після `protection_timeout_s`. Протокол Emergency Stop (ТЗ §10).
 
 > Реалізовано: T4.3 (PPM — `manager.py`, позиція з fills — `positions.py`, крок 1 Emergency Stop — `emergency.py`).
-> Заплановано: T4.6 (протокол Emergency Stop, кроки 2–6), T5.1 (підключення PPM у торговому процесі), T4.4/T4.5
-> (`check_symbol` зі звірки).
+> Заплановано: T4.6 (протокол Emergency Stop, кроки 2–6), T5.1 (підключення PPM у торговому процесі), T4.5
+> (`check_symbol` з періодичної звірки). Стартова звірка кличе `check_symbol` і `close_externally` (T4.4).
 
 Архітектура блоку Б1 (T4.3, T4.6): `docs/architecture/b1-trading-loop.md`.
 
@@ -42,10 +42,15 @@
 - `refresh_position` — перерахунок з fills (`load_position_legs`: fills символу від початку позиції, крім ордерів
   іншої позиції). Сума виходів = сумі входів → `CLOSED`, `realized_pnl` = реалізований − комісії + funding з
   `ledger` (`(opened_at_ms, closed_at_ms]`), `closed_at_ms` — час fill, що закрив, `qty` — розмір угоди,
-  `close_reason` — `EXIT` (ордер бота), `EXCHANGE` (ордер біржі), `FLIPPED`. Виходи **більші** за входи —
+  `close_reason` — `EXIT` (ордер бота), `EXCHANGE` (ордер біржі), `FLIPPED` (`EXTERNAL` — лише `close_externally`). Виходи **більші** за входи —
   позиція не закривається (`needs_backfill=True`: найімовірніше, fill входу ще не дійшов); після дозавантаження
   `finalize_flip=True` → `FLIPPED` і CRITICAL. Запізнілий ранній fill входу зсуває `opened_at_ms` і відлік дедлайну
   лише назад.
+- `close_externally` — біржа позиції не бачить, а fills (після дозавантаження й паузи на лаг журналу виконань) її не
+  закривають (ТЗ §11.4 «позиція в БД, на біржі немає»; кличе звірка, T4.4/T4.5): `CLOSED_EXTERNALLY`,
+  `close_reason = EXTERNAL`, `closed_at_ms` — час звірки, `qty` — розмір угоди, `realized_pnl` — реалізований за
+  виходами, що є у fills, − комісії + funding з `ledger` до закриття (частина без виходу в PnL не потрапляє). Fills, що
+  закривають позицію, — `ValueError` (це `refresh_position`). Викликач — CRITICAL.
 - `mark_protected` — біржа підтвердила SL (ненульовий `stop_loss`): `PROTECTED`, `sl_price` — підтверджене значення
   (з нього відновлюється зниклий SL).
 - Порядок блокувань: рядок позиції `FOR UPDATE` → рядок ордера; `positions.version + 1` на кожному записі (OCC зі
@@ -104,5 +109,5 @@
 | Задача | Статус | Що зроблено |
 | --- | --- | --- |
 | T4.3 | `[x]` | PPM (`manager.py`), позиція з fills (`positions.py`), крок 1 Emergency Stop (`emergency.py`), `order_state.link_position`, параметри `protection_timeout_s` / `protection_retry_s` |
-| T4.4 | `[~]` | частина 1/3: предикат «вхід без позиції» винесено в `positions.unlinked_entries` (PPM і звірка) |
+| T4.4 | `[x]` | предикат «вхід без позиції» — `positions.unlinked_entries` (PPM і звірка); `close_externally` (`CLOSED_EXTERNALLY`, `EXTERNAL`) для стартової звірки |
 | T4.6 | `[ ]` | Протокол Emergency Stop |

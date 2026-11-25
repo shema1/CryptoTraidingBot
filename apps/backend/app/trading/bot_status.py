@@ -15,6 +15,8 @@ version` (OCC). Програна гонка — перечитати рядок 
   `RECONCILING` → `STARTING`, причини лишаються; `ERROR`, `EMERGENCY_STOP`, `STOPPED` і `STARTING` не змінюються
   (ТЗ §6.1, рішення 0031 п. 8). Вихід — та сама `resume_from_reconcile` після стартової звірки;
 - ескалація (`escalate_error` / `mark_error`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` → `ERROR`, причини лишаються;
+- `OPEN`-позиція `STOPPED`-бота без активного бота на символі (`stopped_bot_has_position` /
+  `mark_stopped_position_error`, стартова звірка T4.4): `STOPPED` → `ERROR`, інші статуси не змінюються;
 - причина паузи (`with_pause_reason` / `add_pause_reason`): дописується за будь-якого статусу, `RUNNING` → `PAUSED`;
 - зняття причини (`without_pause_reason` / `remove_pause_reason`): лише причини з автоматичним виходом
   (`AUTO_EXIT_REASONS`, ТЗ §6.1); `PAUSED` без причин, що лишились, → `RUNNING`. Решту знімає людина (T6.2).
@@ -59,11 +61,13 @@ __all__ = [
     "mark_error",
     "mark_process_start",
     "mark_reconciling",
+    "mark_stopped_position_error",
     "process_start",
     "reconcile_trigger",
     "remove_pause_reason",
     "resume_after_reconcile",
     "resume_from_reconcile",
+    "stopped_bot_has_position",
     "with_pause_reason",
     "without_pause_reason",
 ]
@@ -187,6 +191,14 @@ def resume_after_reconcile(state: BotState) -> BotState:
 def escalate_error(state: BotState) -> BotState:
     """`STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` → `ERROR`; причини лишаються (вихід — вручну, T6.2)."""
     if state.status in _ERROR_FROM:
+        return BotState(status="ERROR", pause_reasons=state.pause_reasons)
+    return state
+
+
+def stopped_bot_has_position(state: BotState) -> BotState:
+    """`OPEN`-позиція `STOPPED`-бота (стартова звірка, T4.4): `STOPPED` → `ERROR` — позицію хтось має вести, а
+    рішення — за людиною. Інші статуси не змінюються (активний бот іншого статусу — не цей випадок)."""
+    if state.status == "STOPPED":
         return BotState(status="ERROR", pause_reasons=state.pause_reasons)
     return state
 
@@ -363,6 +375,16 @@ async def mark_error(
 ) -> BotStatusChange | None:
     """Ескалація в `ERROR` (`escalate_error`)."""
     return await _change(session, bot_id, escalate_error, attempts=attempts, now_ms_value=now_ms_value)
+
+
+async def mark_stopped_position_error(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """`OPEN`-позиція `STOPPED`-бота без активного бота на символі (`stopped_bot_has_position`, T4.4).
+
+    Викликач перевіряє, що на символі немає активного бота: `ERROR` — активний статус для
+    `uq_bots_account_id_symbol_active`, тож інакше запис порушив би обмеження (`IntegrityError`)."""
+    return await _change(session, bot_id, stopped_bot_has_position, attempts=attempts, now_ms_value=now_ms_value)
 
 
 async def add_pause_reason(

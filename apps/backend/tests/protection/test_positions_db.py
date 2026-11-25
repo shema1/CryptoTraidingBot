@@ -22,6 +22,8 @@ from app.protection.positions import (
     PositionAnomaly,
     PositionChange,
     apply_fill,
+    close_externally,
+    lock_position,
     mark_protected,
 )
 from app.risk.models import LedgerEntry
@@ -291,3 +293,82 @@ async def test_link_position_is_idempotent_and_refuses_a_second_position(world: 
     async with world.sessions() as session, session.begin():
         with pytest.raises(InvariantViolation):
             await link_position(session, order_id=entry.id, position_id=uuid.uuid4())
+
+
+# --- `CLOSED_EXTERNALLY` (звірка, ТЗ §11.4 «позиція в БД, на біржі немає», T4.4) ---
+
+
+async def _close_externally(world: World, position_id: uuid.UUID, *, at: int) -> PositionChange:
+    async with world.sessions() as session, session.begin():
+        position = await lock_position(session, position_id)
+        return await close_externally(session, position, closed_at_ms=at)
+
+
+async def test_close_externally_takes_pnl_from_the_loaded_fills_only(world: World) -> None:
+    """Частковий вихід є у fills, решти немає: PnL — реалізований за наявним виходом − комісії + funding до закриття;
+    `qty` — розмір угоди; `close_reason = EXTERNAL`; `version + 1`."""
+    entry = await open_order(world, side="BUY", qty="0.010")
+    opened = await record(world, exchange_fill(entry, side="BUY", qty="0.010", price="60000", fee="0.33"))
+    created = await _apply(world, opened.order_id)
+    assert created is not None
+    exit_order = await open_order(world, side="SELL", qty="0.010", reduce_only=True)
+    half = await record(
+        world, exchange_fill(exit_order, side="SELL", qty="0.004", price="61000", fee="0.1", ts=FAKE_NOW_MS + 200)
+    )
+    await _apply(world, half.order_id)
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            insert(LedgerEntry).values(
+                account_id=world.account,
+                event_id="f-ext",
+                kind="FUNDING",
+                symbol="BTC/USDT:USDT",
+                amount=D("-0.20"),
+                currency="USDT",
+                ts_ms=FAKE_NOW_MS + 500,
+            )
+        )
+    [before] = await positions(world)
+    change = await _close_externally(world, created.position_id, at=FAKE_NOW_MS + 1_000)
+    assert change.closed
+    assert change.newly_closed
+    [row] = await positions(world)
+    assert (row.status, row.close_reason, row.closed_at_ms) == ("CLOSED_EXTERNALLY", "EXTERNAL", FAKE_NOW_MS + 1_000)
+    assert row.qty == D("0.010")
+    # (61000 − 60000) × 0.004 = 4; − комісії 0.43; + funding −0.20
+    assert row.realized_pnl == D("3.37")
+    assert row.version == before.version + 1
+
+
+async def test_close_externally_refuses_a_closed_position_or_one_closed_by_fills(world: World) -> None:
+    entry = await open_order(world, side="BUY", qty="0.010")
+    opened = await record(world, exchange_fill(entry, side="BUY", qty="0.010", price="60000"))
+    created = await _apply(world, opened.order_id)
+    assert created is not None
+    exit_order = await open_order(world, side="SELL", qty="0.010", reduce_only=True)
+    # Fill виходу записано, а позицію ще не перераховано: fills її закривають — це не зовнішнє закриття.
+    await record(world, exchange_fill(exit_order, side="SELL", qty="0.010", price="60000", ts=FAKE_NOW_MS + 1))
+    with pytest.raises(ValueError, match="закривають fills"):
+        await _close_externally(world, created.position_id, at=FAKE_NOW_MS + 2)
+    await _apply(world, exit_order.id)
+    with pytest.raises(ValueError, match="уже CLOSED"):
+        await _close_externally(world, created.position_id, at=FAKE_NOW_MS + 2)
+
+
+async def test_close_externally_of_a_short_position(world: World) -> None:
+    """SHORT: реалізований PnL за виходом (купівля нижче продажу) додатний."""
+    entry = await open_order(world, side="SELL", qty="0.010")
+    opened = await record(world, exchange_fill(entry, side="SELL", qty="0.010", price="60000", fee="0.33"))
+    created = await _apply(world, opened.order_id)
+    assert created is not None
+    assert created.side == "SHORT"
+    exit_order = await open_order(world, side="BUY", qty="0.010", reduce_only=True)
+    part = await record(
+        world, exchange_fill(exit_order, side="BUY", qty="0.005", price="59000", fee="0.1", ts=FAKE_NOW_MS + 100)
+    )
+    await _apply(world, part.order_id)
+    await _close_externally(world, created.position_id, at=FAKE_NOW_MS + 1_000)
+    [row] = await positions(world)
+    assert (row.status, row.side, row.qty) == ("CLOSED_EXTERNALLY", "SHORT", D("0.010"))
+    # (60000 − 59000) × 0.005 = 5; − комісії 0.43
+    assert row.realized_pnl == D("4.57")
