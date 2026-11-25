@@ -171,8 +171,15 @@ def test_status_matches_the_entry_checks(
 # --- loss_streak: серія збитків і бари від бару останнього збитку (як у RiskGate і бектесті) ---
 
 
-def _streak(rows: list[tuple[str, int]], at: int, bar_ms: int = HOUR) -> LossStreak:
-    return loss_streak([(_D(pnl), closed) for pnl, closed in rows], bar_ms=bar_ms, at_bar_open_ms=at)
+def _streak(
+    rows: list[tuple[str, int]], at: int, bar_ms: int = HOUR, external: frozenset[int] = frozenset()
+) -> LossStreak:
+    """`external` — індекси рядків, закритих як `CLOSED_EXTERNALLY`."""
+    return loss_streak(
+        [(_D(pnl), closed, index in external) for index, (pnl, closed) in enumerate(rows)],
+        bar_ms=bar_ms,
+        at_bar_open_ms=at,
+    )
 
 
 def test_no_closed_positions_is_no_streak() -> None:
@@ -212,16 +219,35 @@ def test_streak_with_cooldown_boundary() -> None:
 
 
 @pytest.mark.parametrize(
+    "pnl",
+    ["5", "0", "-1"],
+    ids=["profit", "zero", "loss"],
+)
+def test_closed_externally_is_always_a_loss(pnl: str) -> None:
+    """Рішення власника 2026-11-25 (T4.5): `CLOSED_EXTERNALLY` — збиток за будь-якого PnL (PnL лише з наявних fills:
+    додатний funding без fill виходу не скидає серію)."""
+    rows = [("-1", HOUR), (pnl, 3 * HOUR + 1_000)]
+    result = _streak(rows, 5 * HOUR, external=frozenset({1}))
+    assert result == LossStreak(consecutive_losses=2, bars_since_last_loss=2)
+
+
+def test_profit_after_closed_externally_still_resets_the_streak() -> None:
+    rows = [("-1", HOUR), ("3", 2 * HOUR), ("2", 3 * HOUR)]
+    assert _streak(rows, 4 * HOUR, external=frozenset({1})).consecutive_losses == 0
+
+
+@pytest.mark.parametrize(
     ("rows", "bar_ms", "at"),
     [
-        ([(1.0, HOUR)], HOUR, HOUR),
-        ([(_D(-1), -1)], HOUR, HOUR),
-        ([(_D(-1), True)], HOUR, HOUR),
-        ([(_D(-1), 2 * HOUR), (_D(-1), HOUR)], HOUR, 3 * HOUR),
+        ([(1.0, HOUR, False)], HOUR, HOUR),
+        ([(_D(-1), -1, False)], HOUR, HOUR),
+        ([(_D(-1), True, False)], HOUR, HOUR),
+        ([(_D(-1), HOUR, 1)], HOUR, HOUR),
+        ([(_D(-1), 2 * HOUR, False), (_D(-1), HOUR, False)], HOUR, 3 * HOUR),
         ([], 0, HOUR),
         ([], HOUR, -1),
     ],
-    ids=["float-pnl", "negative-time", "bool-time", "unordered", "bar-zero", "at-negative"],
+    ids=["float-pnl", "negative-time", "bool-time", "int-external", "unordered", "bar-zero", "at-negative"],
 )
 def test_loss_streak_rejects_corrupt_rows(rows: list[tuple[object, object]], bar_ms: int, at: int) -> None:
     with pytest.raises(ValueError, match="має бути"):

@@ -719,15 +719,16 @@ class RiskGate:
     async def _loss_streak(self, session: AsyncSession, bot: Bot, signal: Signal) -> tuple[int, int]:
         """Серія збитків і бари від бару виходу останнього збитку — `loss_streak`, як монітор лімітів (T4.2)."""
         rows = await session.execute(
-            select(PositionRow.realized_pnl, PositionRow.closed_at_ms)
+            select(PositionRow.realized_pnl, PositionRow.closed_at_ms, PositionRow.status)
             .where(PositionRow.bot_id == bot.id, PositionRow.status.in_(_CLOSED_POSITION))
             .order_by(PositionRow.closed_at_ms, PositionRow.id)
         )
-        closed: list[tuple[Decimal, int]] = []
-        for pnl, closed_at in rows:
+        closed: list[tuple[Decimal, int, bool]] = []
+        for pnl, closed_at, status in rows:
             if pnl is None or closed_at is None:
                 raise ValueError("закрита позиція бота без PnL або часу закриття")
-            closed.append((pnl, closed_at))
+            # `CLOSED_EXTERNALLY` — завжди збиток (рішення власника 2026-11-25, `loss_streak`).
+            closed.append((pnl, closed_at, status == "CLOSED_EXTERNALLY"))
         streak = loss_streak(
             closed, bar_ms=Timeframe(bot.timeframe).duration_ms, at_bar_open_ms=signal.entry_candle_open_time_ms
         )

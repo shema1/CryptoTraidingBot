@@ -5,8 +5,8 @@
 Гарантує біржовий SL для кожної позиції: нативні TP/SL, fallback `set_position_protection`, стан `ENTRY_FILLED_UNPROTECTED` з примусовим закриттям після `protection_timeout_s`. Протокол Emergency Stop (ТЗ §10).
 
 > Реалізовано: T4.3 (PPM — `manager.py`, позиція з fills — `positions.py`, крок 1 Emergency Stop — `emergency.py`).
-> Заплановано: T4.6 (протокол Emergency Stop, кроки 2–6), T5.1 (підключення PPM у торговому процесі), T4.5
-> (`check_symbol` з періодичної звірки). Стартова звірка кличе `check_symbol` і `close_externally` (T4.4).
+> Заплановано: T4.6 (протокол Emergency Stop, кроки 2–6), T5.1 (підключення PPM у торговому процесі). Стартова й
+> періодична звірка (T4.4, T4.5) кличуть `check_symbol` і `close_externally`.
 
 Архітектура блоку Б1 (T4.3, T4.6): `docs/architecture/b1-trading-loop.md`.
 

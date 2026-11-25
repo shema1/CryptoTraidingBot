@@ -311,6 +311,31 @@ async def test_loss_streak_pauses_the_bot_until_cooldown_bars_pass(h: Harness, f
     assert await h.status() == "NORMAL"  # серія — область бота, статус акаунта не змінює
 
 
+async def test_closed_externally_counts_as_a_loss_even_with_positive_pnl(h: Harness, fake_clock: FakeClock) -> None:
+    """Рішення власника 2026-11-25 (T4.5): `CLOSED_EXTERNALLY` у серії — завжди збиток; додатний funding (PnL лише з
+    наявних fills) серію не скидає."""
+    await h.world.limits(risk_limits(max_consecutive_losses=2))
+    now = fake_clock.now_ms()
+    bar = now - now % HOUR
+    await _close_losses(h, 1, last_close_ms=bar - HOUR)
+    async with h.world.engine.begin() as conn:
+        await conn.execute(
+            insert(PositionRow).values(
+                position_values(
+                    h.world.bot,
+                    h.world.account,
+                    status="CLOSED_EXTERNALLY",
+                    close_reason="EXTERNAL",
+                    realized_pnl=D("0.42"),
+                    opened_at_ms=bar - HOUR + 1,
+                    closed_at_ms=bar,
+                )
+            )
+        )
+    await h.snap(fake_clock)
+    assert await h.bot() == ("PAUSED", ["COOLDOWN"])
+
+
 async def test_short_streak_does_not_pause(h: Harness, fake_clock: FakeClock) -> None:
     now = fake_clock.now_ms()
     await _close_losses(h, 3, last_close_ms=now)  # ліміт за замовчуванням — 4

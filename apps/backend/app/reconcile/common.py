@@ -191,7 +191,9 @@ class ReconcileProtection(ProtectionHooks, Protocol):
 
 class Anomaly(StrEnum):
     """Знахідка, з якою звірку не можна підтвердити (боти лишаються `STARTING` / `RECONCILING`, кожна — CRITICAL у
-    лозі)."""
+    лозі). Виняток — `POSITION_ENTRY_IN_FLIGHT` (`warning`: звичайна гонка знімка з fill живого входу); якщо вона
+    тримається, CRITICAL дає ескалація серії невдалих проходів (`reconcile_escalated`) або `periodic_submitting_stuck` /
+    `submission_unknown_escalated` самого входу."""
 
     ORDER_UNKNOWN_STATUS = "ORDER_UNKNOWN_STATUS"  # ордер бота зі статусом біржі `UNKNOWN`
     ORDER_CONTRADICTS_STATE = "ORDER_CONTRADICTS_STATE"  # біржа має ордер, що в БД `CREATED`/`REJECTED`
@@ -253,6 +255,7 @@ class PassState:
     resolving: list[uuid.UUID] = field(default_factory=list)  # `SUBMISSION_UNKNOWN`, розв'язання яких почато (T4.5)
     stuck_submitting: list[uuid.UUID] = field(default_factory=list)  # `SUBMITTING`, що завис (T4.5)
     entries_in_flight: list[str] = field(default_factory=list)  # символи `POSITION_ENTRY_IN_FLIGHT`
+    time_stops: list[uuid.UUID] = field(default_factory=list)  # позиції, закриття за time-stop яких запущено
 
     def anomaly(self, anomaly: Anomaly) -> None:
         if anomaly not in self.anomalies:

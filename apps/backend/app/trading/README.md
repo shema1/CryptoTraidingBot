@@ -106,5 +106,6 @@
 | T4.4 | `[x]` | `import_orphan_order` (сирота з нашим `HOST_ID`, рішення 0039), `mark_process_start` (старт процесу → `STARTING`), `mark_stopped_position_error` (`OPEN`-позиція `STOPPED`-бота → `ERROR`); стартова звірка — `app/reconcile/startup.py` |
 | T5.1 | `[ ]` | Статуси бота, OCC, блокування |
 | T5.2 | `[ ]` | Цикл бота на закритті свічки |
+| T4.5 | `[x]` | `submit_order(..., reconcile=)` — тригер звірки при `SUBMISSION_UNKNOWN`; страховка time-stop — крок 7а періодичної звірки (`app/reconcile/periodic.py`: `reduceOnly` market через `create_order` + `submit_order(PROTECTION)`) |
 | T5.3 | `[ ]` | Входи, виходи, time-stop |
 | T5.4 | `[ ]` | Перемикання моделі |

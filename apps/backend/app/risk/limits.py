@@ -423,10 +423,14 @@ class LossStreak(FrozenModel):
     bars_since_last_loss: int
 
 
-def loss_streak(closed: Sequence[tuple[Decimal, int]], *, bar_ms: int, at_bar_open_ms: int) -> LossStreak:
-    """Серія збитків бота з закритих позицій `(realized_pnl, closed_at_ms)` у порядку закриття (ТЗ §8.5).
+def loss_streak(closed: Sequence[tuple[Decimal, int, bool]], *, bar_ms: int, at_bar_open_ms: int) -> LossStreak:
+    """Серія збитків бота з закритих позицій `(realized_pnl, closed_at_ms, closed_externally)` у порядку закриття
+    (ТЗ §8.5).
 
-    Серія — `next_consecutive_losses` (нульовий PnL її не змінює). Бар збитку — бар, у якому позицію закрито
+    Серія — `next_consecutive_losses` (нульовий PnL її не змінює). Позиція `CLOSED_EXTERNALLY`
+    (`closed_externally=True`) — **завжди збиток**, хоч би який PnL (рішення власника 2026-11-25, T4.5): її PnL
+    зібрано лише з наявних fills (без fill виходу — −комісії + funding), тож додатний funding не має скидати серію, а
+    пізній fill виходу PnL уже не виправить. У бектесті таких позицій немає. Бар збитку — бар, у якому позицію закрито
     (`closed_at_ms` вниз до `bar_ms`), як `exit_index` у бектесті; бари рахуються до відкриття бару `at_bar_open_ms`.
     Бар раніше за бар збитку — 0 барів (cooldown ще триває, fail-closed). `RiskGate` і монітор лімітів передають
     результат у `check_cooldown`. Порядок не за часом закриття, не `Decimal` чи не мс — `ValueError`.
@@ -436,14 +440,17 @@ def loss_streak(closed: Sequence[tuple[Decimal, int]], *, bar_ms: int, at_bar_op
     streak = 0
     last_loss_bar: int | None = None
     previous_close = 0
-    for pnl, closed_at_ms in closed:
+    for pnl, closed_at_ms, closed_externally in closed:
         require_decimal("realized_pnl", pnl)
         _require_ms("closed_at_ms", closed_at_ms)
+        if type(closed_externally) is not bool:
+            raise ValueError("closed_externally має бути bool")
         if closed_at_ms < previous_close:
             raise ValueError("closed_at_ms має бути неспадним: закриті позиції — у порядку закриття")
         previous_close = closed_at_ms
-        streak = next_consecutive_losses(streak, pnl)
-        if pnl < 0:
+        loss = closed_externally or pnl < 0
+        streak = streak + 1 if closed_externally else next_consecutive_losses(streak, pnl)
+        if loss:
             last_loss_bar = closed_at_ms - closed_at_ms % bar_ms
     if last_loss_bar is None:
         return LossStreak(consecutive_losses=streak, bars_since_last_loss=0)

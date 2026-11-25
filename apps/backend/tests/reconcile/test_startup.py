@@ -1231,6 +1231,7 @@ async def _bot_position(
     protected: bool = True,
     bot: uuid.UUID | None = None,
     stop_bot: bool = False,
+    side: str = "BUY",
 ) -> uuid.UUID:
     """Позиція бота від попереднього процесу: вхід через машину станів, виконаний на Fake, fills у БД, позиція з fills
     (як після PPM) і, якщо `protected`, підтверджений SL. `stop_bot` — бота зупинено до позиції, а fill входу дійшов
@@ -1244,7 +1245,7 @@ async def _bot_position(
         bot_id=bot_id,
         origin="MANUAL_TEST",
         symbol=SYMBOL,
-        side="BUY",
+        side=side,
         order_type="MARKET",
         reduce_only=False,
         qty=D(qty),
@@ -1256,7 +1257,7 @@ async def _bot_position(
         await session.commit()
     ref = await begin_submission(world.sessions, ref, permit=permit)
     ack = await world.fake.place_order(
-        market(Side.BUY, qty, stop_loss=stop_loss, client_order_id=ref.client_order_id),
+        market(Side(side), qty, stop_loss=stop_loss, client_order_id=ref.client_order_id),
         priority=RequestPriority.RECONCILE,
     )
     async with world.sessions() as session:

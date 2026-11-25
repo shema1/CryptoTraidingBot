@@ -332,15 +332,16 @@ class RiskMonitor:
         bar_ms = Timeframe(timeframe).duration_ms
         async with self._sessions() as session:
             rows = await session.execute(
-                select(PositionRow.realized_pnl, PositionRow.closed_at_ms)
+                select(PositionRow.realized_pnl, PositionRow.closed_at_ms, PositionRow.status)
                 .where(PositionRow.bot_id == bot_id, PositionRow.status.in_(_CLOSED_POSITION))
                 .order_by(PositionRow.closed_at_ms, PositionRow.id)
             )
-            closed: list[tuple[Decimal, int]] = []
-            for pnl, closed_at in rows:
+            closed: list[tuple[Decimal, int, bool]] = []
+            for pnl, closed_at, status in rows:
                 if pnl is None or closed_at is None:
                     raise ValueError("закрита позиція бота без PnL або часу закриття")
-                closed.append((pnl, closed_at))
+                # `CLOSED_EXTERNALLY` — завжди збиток (рішення власника 2026-11-25, `loss_streak`).
+                closed.append((pnl, closed_at, status == "CLOSED_EXTERNALLY"))
         streak = loss_streak(closed, bar_ms=bar_ms, at_bar_open_ms=ts - ts % bar_ms)
         decision = check_cooldown(
             consecutive_losses=streak.consecutive_losses,

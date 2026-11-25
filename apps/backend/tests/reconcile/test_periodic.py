@@ -27,15 +27,16 @@ from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Fill as ExchangeFill
 from app.exchange.types import Order as ExchangeOrder
-from app.exchange.types import PlaceOrderRequest, PositionSide, Side, new_client_order_id
+from app.exchange.types import OrderType, PlaceOrderRequest, PositionSide, Side, new_client_order_id
+from app.protection.emergency import request_emergency_stop
 from app.reconcile.common import Anomaly, ReconcileFailure
 from app.reconcile.periodic import CREATED_ENTRY_MAX_AGE_MS, FAILED_TRIGGER_REASON, PeriodicReconcile, PeriodicReport
 from app.reconcile.stream import FILL_BACKFILL_OVERLAP_MS, FIRST_BACKFILL_LOOKBACK_MS, AccountStream, ReconcileToken
 from app.trading.bot_status import mark_process_start
-from app.trading.models import Bot, Order
+from app.trading.models import Bot, Order, Position
 from app.trading.order_state import NewOrder, OrderRef, begin_submission, create_order, transition_order
 from app.trading.submission import NOT_SENT_CODE
-from tests.db.factories import make_bot, make_model
+from tests.db.factories import HOUR_MS, make_bot, make_model, make_signal
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL, limit, make_fake, market
 from tests.permits import permit_for
 from tests.reconcile import test_startup as _startup
@@ -704,6 +705,255 @@ async def test_mismatch_of_a_paused_bot_is_cleared_only_by_a_confirmed_pass(worl
     report = await reconcile.run_pass()
     assert report.ok
     assert await _bot(world) == ("RUNNING", [])
+
+
+# --- time-stop: повторне закриття позиції, старшої за `max_hold_bars` (ТЗ §6.6, §11.4; T4.5 частина 3/3) ---
+
+
+async def _aged_position(
+    world: World,
+    *,
+    age_bars: int,
+    max_hold_bars: int = 2,
+    signal: bool = True,
+    opened_offset_ms: int = 0,
+    side: str = "BUY",
+) -> uuid.UUID:
+    """Позиція бота (1h), чия свічка входу відкрилась `age_bars` барів тому. Без сигналу відлік — від
+    `opened_at_ms` (зсунутого на `opened_offset_ms` від відкриття свічки), округленого вниз до бару."""
+    position_id = await _bot_position(world, side=side, stop_loss="55000" if side == "BUY" else "65000")
+    entry_ms = world.clock.now_ms() - world.clock.now_ms() % HOUR_MS - age_bars * HOUR_MS
+    values: dict[str, Any] = {"max_hold_bars": max_hold_bars, "opened_at_ms": entry_ms + opened_offset_ms}
+    async with world.engine.begin() as conn:
+        if signal:
+            values["signal_id"] = await make_signal(conn, world.bot, world.model, entry_ms=entry_ms)
+        await conn.execute(update(Position).where(Position.id == position_id).values(**values))
+    await _set_bot(world, "RECONCILING")
+    return position_id
+
+
+def _closes(world: World, since: int = 0) -> list[tuple[PlaceOrderRequest, RequestPriority | None]]:
+    """Відправлені `reduceOnly`-ордери (запит і пріоритет), починаючи з виклику `since`."""
+    out: list[tuple[PlaceOrderRequest, RequestPriority | None]] = []
+    for call in world.fake.calls_to("place_order")[since:]:
+        request = call.args["request"]
+        assert isinstance(request, PlaceOrderRequest)
+        if request.reduce_only:
+            out.append((request, call.priority))
+    return out
+
+
+async def _exchange_qty(world: World) -> D:
+    positions = await world.fake.fetch_positions(priority=RequestPriority.RECONCILE)
+    return sum((position.qty for position in positions if position.symbol == SYMBOL), D("0"))
+
+
+async def test_position_past_its_time_stop_is_closed_by_a_reduce_only_market_order(world: World) -> None:
+    """Вік позиції ≥ `max_hold_bars` (від свічки входу сигналу), позиція на біржі є, виходу в дорозі немає →
+    `reduceOnly` market на розмір позиції біржі, новий `clientOrderId`, пріоритет `PROTECTION`."""
+    position_id = await _aged_position(world, age_bars=2)
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    assert report.ok  # закриття — захисна дія, а не умова звірки
+    assert report.resumed == (world.bot,)
+    closes = _closes(world)
+    assert len(closes) == 1
+    request, priority = closes[0]
+    assert (request.side, request.order_type, request.qty) == (Side.SELL, OrderType.MARKET, D("0.010"))
+    assert priority is RequestPriority.PROTECTION
+    assert report.time_stops == (position_id,)
+    assert await _exchange_qty(world) == D("0")
+    async with world.sessions() as session:
+        order = (
+            await session.execute(select(Order).where(Order.client_order_id == request.client_order_id))
+        ).scalar_one()
+    assert (order.origin, order.reduce_only, order.position_id, order.bot_id) == ("BOT", True, position_id, world.bot)
+
+
+async def test_position_younger_than_its_time_stop_is_left_alone(world: World) -> None:
+    await _aged_position(world, age_bars=1)
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    assert _closes(world) == []
+    assert report.time_stops == ()
+    assert await _exchange_qty(world) == D("0.010")
+
+
+@pytest.mark.parametrize(("age_bars", "closed"), [(2, True), (1, False)], ids=["due", "not-due"])
+async def test_time_stop_without_a_signal_counts_from_the_bar_of_opening(
+    world: World, age_bars: int, closed: bool
+) -> None:
+    """Без сигналу — `opened_at_ms`, округлений вниз до таймфрейму бота: fill через 10 хв після відкриття свічки не
+    зсуває межу на 10 хв (інакше time-stop запізнився б на бар, ТЗ §5.2.1)."""
+    await _aged_position(world, age_bars=age_bars, signal=False, opened_offset_ms=10 * 60_000)
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    assert bool(_closes(world)) is closed
+    assert bool(report.time_stops) is closed
+
+
+async def test_time_stop_waits_for_an_exit_already_in_flight(world: World) -> None:
+    """Вихід бота в дорозі (`SUBMITTING`: відправка може бути в польоті) — нового не відправляємо: його долю вирішить
+    відправка або розв'язання; повтор — коли вихід стане термінальним без закриття позиції."""
+    await _aged_position(world, age_bars=3)
+    exit_ref = await _submitting(world, reduce_only=True, side="SELL")
+    before = len(world.fake.calls_to("place_order"))
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    assert _closes(world, before) == []
+    assert report.time_stops == ()
+    assert (await _state(world, exit_ref.id))[0] == "SUBMITTING"
+
+
+async def test_rejected_time_stop_close_is_repeated_with_a_new_client_order_id(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """ТЗ §6.6: закриття за time-stop, що стало `REJECTED`, повторюється наступним проходом новим ордером."""
+    await _aged_position(world, age_bars=2)
+    world.fake.fail_next("place_order", Fault.rejected(code="110017", reason="injected"))
+    reconcile = world.reconcile()
+    await reconcile.run_pass()
+    await reconcile.settle()
+    first = _closes(world)
+    assert len(first) == 1
+    assert await _exchange_qty(world) == D("0.010")
+    assert len(_events(logs, "periodic_time_stop_rejected", "critical")) == 1
+    await reconcile.run_pass()
+    await reconcile.settle()
+    second = _closes(world)
+    assert len(second) == 2
+    assert second[1][0].client_order_id != first[0][0].client_order_id
+    assert await _exchange_qty(world) == D("0")
+
+
+async def test_time_stop_is_left_to_an_active_emergency_stop(world: World) -> None:
+    """Активний Emergency Stop закриває позиції сам (протокол T4.6): звірка не шле паралельного закриття."""
+    await _aged_position(world, age_bars=5)
+    await request_emergency_stop(world.sessions, account_id=world.account, trigger="UI", reason="test")
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    assert _closes(world) == []
+    assert report.time_stops == ()
+    assert await _exchange_qty(world) == D("0.010")
+
+
+async def test_position_without_max_hold_bars_has_no_time_stop(world: World) -> None:
+    position_id = await _bot_position(world)
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Position).where(Position.id == position_id).values(opened_at_ms=0))
+    await _set_bot(world, "RECONCILING")
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    assert _closes(world) == []
+    assert report.time_stops == ()
+
+
+async def test_short_position_past_its_time_stop_is_closed_by_a_buy(world: World) -> None:
+    position_id = await _aged_position(world, age_bars=2, side="SELL")
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    closes = _closes(world)
+    assert [(request.side, request.qty) for request, _ in closes] == [(Side.BUY, D("0.010"))]
+    assert report.time_stops == (position_id,)
+
+
+@pytest.mark.parametrize(
+    ("age_ms", "closed"), [(CREATED_ENTRY_MAX_AGE_MS + 1, True), (1_000, False)], ids=["stale", "fresh"]
+)
+async def test_created_exit_waits_only_while_it_is_fresh(
+    world: World, logs: list[MutableMapping[str, Any]], age_ms: int, closed: bool
+) -> None:
+    """`CREATED`-вихід, старший за `CREATED_ENTRY_MAX_AGE_MS`, не відправлений і нічий (відправку обірвано до
+    write-ahead): time-stop його не чекає (інакше вимкнувся б назавжди), про нього — CRITICAL раз на ордер."""
+    await _aged_position(world, age_bars=2)
+    await _created(world, reduce_only=True, age_ms=age_ms)
+    reconcile = world.reconcile()
+    await reconcile.run_pass()
+    await reconcile.settle()
+    await reconcile.run_pass()
+    await reconcile.settle()
+    assert len(_closes(world)) == (1 if closed else 0)
+    assert len(_events(logs, "periodic_created_exit_stale", "critical")) == (1 if closed else 0)
+
+
+async def test_time_stop_does_not_close_a_position_closed_after_the_snapshot(world: World) -> None:
+    """Позицію закрили (і відкрили нову) між знімком проходу й відправкою: стару перечитуємо після читання біржі —
+    закриття не відправляється, нову позицію не зачеплено."""
+    position_id = await _aged_position(world, age_bars=2)
+
+    async def close_in_db() -> None:
+        async with world.engine.begin() as conn:
+            await conn.execute(
+                update(Position)
+                .where(Position.id == position_id)
+                .values(status="CLOSED", closed_at_ms=world.clock.now_ms(), realized_pnl=D("0"))
+            )
+
+    world.fake.on_reread.append(close_in_db)
+    reconcile = world.reconcile()
+    await reconcile.run_pass()
+    await reconcile.settle()
+    assert _closes(world) == []
+    assert await _exchange_qty(world) == D("0.010")
+
+
+async def test_time_stop_skips_a_size_mismatch(world: World, logs: list[MutableMapping[str, Any]]) -> None:
+    """Розмір біржі ≠ розміру з fills (крок 6, `POSITION_SIZE_MISMATCH`): чужу частину позиції не закриваємо."""
+    await _aged_position(world, age_bars=2)
+    world.fake.position_overrides[SYMBOL] = {"qty": D("0.015")}  # на біржі більше, ніж у fills (ручна доливка)
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    assert Anomaly.POSITION_SIZE_MISMATCH in report.anomalies
+    assert _closes(world) == []
+    assert _events(logs, "periodic_time_stop_size_mismatch", "warning")
+    assert await _exchange_qty(world) == D("0.015")
+
+
+async def test_failed_time_stop_close_does_not_fail_the_pass(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Збій закриття (біржа недоступна на свіжому читанні) — у фоновій задачі: прохід підтверджено, боти виходять,
+    закриття повторить наступний прохід."""
+    await _aged_position(world, age_bars=2)
+
+    async def unavailable() -> None:
+        raise ExchangeUnavailable("injected")
+
+    world.fake.on_reread.append(unavailable)
+    reconcile = world.reconcile()
+    report = await reconcile.run_pass()
+    await reconcile.settle()
+    assert report.ok
+    assert _events(logs, "periodic_time_stop_failed", "warning")
+    assert _closes(world) == []
+    world.fake.on_reread.clear()
+    await reconcile.run_pass()
+    await reconcile.settle()
+    assert len(_closes(world)) == 1
+    assert await _exchange_qty(world) == D("0")
+
+
+async def test_future_entry_candle_is_critical_once(world: World, logs: list[MutableMapping[str, Any]]) -> None:
+    """`check_time_stop` → `ValueError` (свічка входу в майбутньому): не «не закривати назавжди», а CRITICAL раз на
+    позицію й повтор."""
+    position_id = await _aged_position(world, age_bars=2, signal=False)
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(Position).where(Position.id == position_id).values(opened_at_ms=world.clock.now_ms() + 2 * HOUR_MS)
+        )
+    reconcile = world.reconcile()
+    await reconcile.run_pass()
+    await reconcile.run_pass()
+    assert len(_events(logs, "periodic_time_stop_check_failed", "critical")) == 1
+    assert len(_events(logs, "periodic_time_stop_check_failed", "warning")) == 1
 
 
 # --- run(): інтервал, прапорець, зупинка ---

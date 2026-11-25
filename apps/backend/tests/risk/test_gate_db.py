@@ -849,6 +849,34 @@ async def test_4_cooldown_after_a_loss_streak_counts_bars_like_the_backtest(
 
 
 @pytest.mark.asyncio
+async def test_4_closed_externally_counts_as_a_loss_in_the_streak(world: World, fake_clock: FakeClock) -> None:
+    """Рішення власника 2026-11-25 (T4.5): `CLOSED_EXTERNALLY` — завжди збиток, як у моніторі лімітів."""
+    fake_clock.advance(12 * HOUR)
+    now = FAKE_NOW_MS + 12 * HOUR
+    await world.set_state(last_reconcile_at_ms=now)
+    await world.snapshot(ts=now)
+    async with world.engine.begin() as conn:
+        for index, (status, pnl) in enumerate((("CLOSED", "-10"), ("CLOSED_EXTERNALLY", "0.42"))):
+            await conn.execute(
+                insert(PositionRow).values(
+                    position_values(
+                        world.bot,
+                        world.account,
+                        status=status,
+                        close_reason="EXTERNAL" if status == "CLOSED_EXTERNALLY" else None,
+                        realized_pnl=D(pnl),
+                        opened_at_ms=now - (4 - index) * HOUR - index,
+                        closed_at_ms=now - (3 - index) * HOUR,
+                    )
+                )
+            )
+    await world.limits(risk_limits(max_consecutive_losses=2, cooldown_bars=8))
+    outcome = await admit(world, await world.signal(entry_ms=now))
+    assert isinstance(outcome, EntryRejection)
+    assert outcome.reason is RiskReason.RISK_COOLDOWN
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("side", "reason"), [("LONG", RiskReason.RISK_FUNDING), ("SHORT", None)])
 async def test_4_funding_against_the_entry_blocks_only_when_enabled(
     world: World, side: str, reason: RiskReason | None
