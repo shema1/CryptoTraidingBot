@@ -110,7 +110,7 @@
 | `STARTING` | `bots.status` | старт процесу (T4.4) / старт бота (T5.1) | стартова звірка (умови нижче) | нові входи | SL, закриття |
 | `PAUSED` + `pause_reasons` | `bots` | монітор (`DAILY_LOSS`, `COOLDOWN`), звірка (`UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS`, `LEVERAGE_MISMATCH`), `instrument_status` | за таблицею §6.1 | нові входи | SL, закриття |
 | `ERROR` | `bots.status` | `submission` (ескалація), PPM (захист не вдався), непередбачений збій звірки | лише вручну (T6.2) | нові входи | SL, закриття |
-| `EMERGENCY_STOP` | `bots.status` + `system_state.emergency_run_id` | Emergency Stop, крок 1 | лише вручну, після чистої звірки + `audit_log` | усе, крім закриття **і постановки/відновлення SL** (рішення 0031 п. 5) | закриття, SL, верифікацію |
+| `EMERGENCY_STOP` | `bots.status` + `system_state.emergency_run_id` | Emergency Stop, крок 1 | лише вручну (`release_emergency_stop`), після `COMPLETED` і чистої звірки + `audit_log` `emergency.release`; боти → `STOPPED` | усе, крім закриття **і постановки/відновлення SL** (рішення 0031 п. 5) | закриття, SL, верифікацію |
 | `risk_status` | `system_state` | монітор лімітів (єдиний писач, статичний тест) | `RESTRICTED` → `NORMAL` на першому знімку нової доби UTC; `HALTED` — лише вручну (`release_halted`) після `RELEASED` Emergency Stop, зі скиданням якорів | `RESTRICTED`, `HALTED`: нові входи; перехід у `HALTED` запускає Emergency Stop | виходи `reduceOnly` |
 | `ENTRY_FILLED_UNPROTECTED` | `positions.protection_status` | PPM, перший fill входу | PPM: біржа підтвердила SL | нові входи акаунта | захист, примусове закриття |
 | Захист погіршений (SL зник, рух SL не вдався, закриття не вдалося, §9.4) | пам'ять PPM символу; після рестарту — `start()` PPM і звірка | PPM | PPM: SL підтверджено (і цільовий SL підтягування) | нові входи акаунта | повтори SL |
@@ -144,7 +144,8 @@
 > через `guard_clock`; завершення `ClockGuard.run` — блок входів), T4.4 (старт процесу, вихід зі `STARTING` після стартової
 > звірки, `OPEN`-позиція `STOPPED`-бота → `ERROR`), T4.5 (тригер `SUBMISSION_UNKNOWN`; вихід із `RECONCILING` і зі
 > `STARTING` періодичною звіркою — `_resume` з перевіркою покоління до й після запису кожного бота: тригер між
-> перевіркою й комітом повертає бота в `RECONCILING`). Заплановано: T4.6 (власні рядки таблиці). Реалізовано: T4.2 (`risk_status`, `DAILY_LOSS`, `COOLDOWN`), T4.3 (`ENTRY_FILLED_UNPROTECTED`,
+> перевіркою й комітом повертає бота в `RECONCILING`), T4.6 (`EMERGENCY_STOP`: крок 1 — `mark_account_emergency_stop`,
+> вихід у `STOPPED` — `mark_emergency_released` після `RELEASED`). Реалізовано: T4.2 (`risk_status`, `DAILY_LOSS`, `COOLDOWN`), T4.3 (`ENTRY_FILLED_UNPROTECTED`,
 > «захист погіршений»).
 
 ## 5. `RiskGate`
@@ -486,8 +487,14 @@
   свічці й запис `positions.max_hold_bars` — T5.3 (до нього крок нічого не закриває). > Заплановано: T5.3.
 - Вхідні `CREATED`-ордери, старші за 15 с (`CREATED_ENTRY_MAX_AGE_MS`), → `NOT_SENT` (той самий шлях, що в
   `submit_order`, спільний зі стартовою кроком 4), бо інакше Emergency Stop чекав би їх вічно.
-- Запуск у `COMPLETED`, а на символах акаунта знову є позиції чи ордери (у межах цілі розділу 6.4) → той самий запуск
-  продовжується з кроку 2. Активний запуск звірка не дублює: на акаунт одна задача Emergency Stop. > Заплановано: T4.6.
+- Крок 2а (T4.6, є) — після решти проходу, за будь-якого його результату (крок 0 пройшов). Запуск `RUNNING` — лише
+  `wake` задачі протоколу на кожному проході (загублене пробудження). Запуск у `COMPLETED`, а свіже точкове читання біржі (`RECONCILE`) на символах цілі розділу 6.4
+  бачить позицію чи ордер (крім чужого `HOST_ID`) → той самий запуск повертається на крок 2
+  (`emergency.reopen_completed_run`: `RUNNING`, `current_step = 2`, `completed_at_ms` порожній, у журнал — спроба
+  кроку 6 `FAILED` `reopened` з попереднім звітом; лічильник закриттів до limit IOC — заново) і звірка будить задачу
+  протоколу (`wake`). Активний запуск звірка не дублює: на акаунт
+  одна задача Emergency Stop. Збій перевірки прохід не обриває — повтор наступним проходом. Так закривається і пізня
+  позиція, і `COMPLETED` на застарілому REST позицій (рев'ю T4.6, Д4).
 - Успіх → вихід із `RECONCILING`.
 - Невдача лишає `RECONCILING` (рішення 0031 п. 7): входи заблоковані, захист працює. Серія невдалих проходів довше
   `reconcile_escalation_s` — CRITICAL `reconcile_escalated` раз на серію (успіх серію скидає); Telegram — T5.6.
@@ -500,15 +507,19 @@
 > (`emergency.begin_step` / `finish_step`, `load_active_run`), скасування з write-ahead (`submission.cancel_order`,
 > `emergency.cancel_recorded_order`), перевірка перед `place_order` входу, параметри розділу 9. Частина 2/3: протокол
 > `emergency.EmergencyStop` (задача на акаунт, кроки 1–6, продовження з `current_step`, limit IOC, нагадування) і
-> «Зупинити все» (`request_emergency_stop_all`). Заплановано: T4.6 3/3 — повернення `COMPLETED` → крок 2 у
-> періодичній звірці, ручний вихід; T5.1 — запуск задачі в процесі й передача її монітору лімітів і PPM.
+> «Зупинити все» (`request_emergency_stop_all`). Частина 3/3: повернення `COMPLETED` → крок 2 у періодичній звірці
+> (`reopen_completed_run`, розділ 6.3), ручний вихід (`release_emergency_stop`, `stop_released_bots`), runbook
+> `docs/runbooks/emergency-stop.md`. Заплановано: T5.1 — запуск задачі в процесі й передача її монітору лімітів, PPM і
+> періодичній звірці; T6.2 — API виходу з підтвердженням; T5.6 — Telegram.
 
 - **Запуск і тригери.** Запуск `emergency_runs` — на акаунт; «Зупинити все» — по запуску на кожен, зі спільним
   `group_id`.
   - Тригери: `UI` (T6.2), `RISK_HALTED` (T4.2, є), `CRITICAL_ERROR` (PPM, T4.3, є), `TELEGRAM` (T5.6). Крок 1 для
     тригерів поза транзакцією знімка — `app/protection/emergency.request_emergency_stop`; «Зупинити все» —
     `request_emergency_stop_all` (окрема транзакція на акаунт, збій одного не зупиняє решту).
-  - Новий тригер при активному (не `RELEASED`) запуску продовжує його.
+  - Новий тригер при активному (не `RELEASED`) запуску продовжує його; `COMPLETED`-запуск новий тригер повертає на
+    крок 2 у своїй транзакції (`active_or_new_run`, T4.6 3/3) — позиція, яку PPM не зміг закрити після `COMPLETED`,
+    не чекає звірки.
 - **Ціль** (рішення 0031 п. 6): на символах ботів акаунта 0 позицій і 0 відкритих ордерів, **включно з ручними**.
   - Символи ботів — це символи ботів акаунта в будь-якому статусі плюс символи `OPEN`-позицій у БД.
   - Ордери з префіксом `tb` і чужим `HOST_ID` **не входять у ціль**: їх не чіпають, а один CRITICAL на запуск фіксує їх
@@ -555,8 +566,17 @@
 - **Що Emergency Stop не блокує.** Його не блокують ні `RiskGate`, ні `RECONCILING`, ні годинник, ні невизначені
   ордери. Біржа недоступна → backoff і нагадування кожні `emergency_alert_interval_s`. Не оновлює `bots` в одній
   транзакції з ордером чи позицією; повтор при `40P01`. Точкові запити за символом; «SL є» — лише з позиції.
-- **Вихід.** Лише вручну: чиста звірка + `audit_log` `emergency.release` → `RELEASED`, `emergency_run_id` порожній.
-  Боти переходять у `STOPPED` (розділ 11 п. 1).
+- **Вихід.** Лише вручну (`emergency.release_emergency_stop`; API — T6.2). Умови: запуск `COMPLETED`; підтверджений
+  `audit_log` `emergency.release` цього акаунта, зроблений не раніше `completed_at_ms` і не використаний; жоден бот
+  не в `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING`; прохід звірки, що завершився після `completed_at_ms`
+  (`last_reconcile_at_ms` пишеться наприкінці проходу, тож вихід сам ще раз читає БД і біржу); у БД немає
+  нетермінальних ордерів і `OPEN`-позицій
+  акаунта (невідправлені `CREATED`, старші за 15 с, — спершу `NOT_SENT` через `submission.abandon_created`: так
+  закривається й вихід, який «kill -9» залишив між `create_order` і `begin_submission` у кроці 3, рев'ю 2/3, Д8);
+  свіже читання біржі на символах цілі — 0/0 (крім чужого `HOST_ID`). Одна транзакція: `system_state` `FOR UPDATE` → запуск (досі `COMPLETED` з тим самим `completed_at_ms`)
+  → `RELEASED` → `emergency_run_id` порожній. Після коміту боти `EMERGENCY_STOP` → `STOPPED` окремими транзакціями
+  (розділ 11 п. 1); бот, якого не вдалося зупинити, лишається `EMERGENCY_STOP` з CRITICAL (повтор —
+  `stop_released_bots`). `HALTED` не знімається: потім — `release_halted`.
 - **Одна задача на акаунт.** Новий тригер, рестарт або звірка лише будять наявну задачу Emergency Stop акаунта, а не
   запускають другу. Так кроки не конфліктують на `UNIQUE (run_id, step_no, attempt)`.
 

@@ -35,6 +35,10 @@ Stop. Виходи (`reduceOnly`) перевірки не мають — Emergen
 (мережа, ліміт) лишає `PENDING_CANCEL`: звірка такий ордер, живий на біржі, лише бачить серед відкритих, тож повтор
 скасування — за викликачем (Emergency Stop — кроки 2 і 5).
 
+`abandon_created` — невідправлений ордер (і вихід), що лишився `CREATED` довше межі викликача, → `REJECTED`
+(`NOT_SENT`) без запиту до біржі: напр. вихід, який «kill -9» залишив між `create_order` і `begin_submission`, інакше
+висів би вічно й не давав зупинити бота (`ctb_bots_guard`; вихід з Emergency Stop, T4.6).
+
 `resolve_unknown` — алгоритм ТЗ §7.2 з уточненнями рішення 0028:
 - перевірка — `fetch_order_by_client_id` раз на `check_interval_ms` (2–3 с); перед кожною стан перечитується з БД
   (WS-обробник T3.5 міг розв'язати ордер раніше — тоді без запису); кожен виклик біржі — не довше `CHECK_TIMEOUT_S`;
@@ -547,6 +551,54 @@ async def cancel_order(
         return CancelResult(CancelOutcome.FAILED, ref, error_type=type(exc).__name__)
     _LOG.info("cancel_requested", **log)
     return CancelResult(CancelOutcome.REQUESTED, ref)
+
+
+async def abandon_created(
+    sessions: async_sessionmaker[AsyncSession],
+    order_id: uuid.UUID,
+    *,
+    created_before_ms: int,
+    reason: str,
+) -> SubmitResult:
+    """Закрити невідправлений ордер (вхід **або вихід**), що лишився `CREATED`: `CREATED → REJECTED` (`NOT_SENT`,
+    `LOCAL`; для входу — сигнал `EXPIRED_UNEXECUTED`). Без запиту до біржі: `CREATED` ще не пройшов write-ahead, тож
+    на біржі його немає (ТЗ §7.1).
+
+    Для `CREATED`-виходу, який «kill -9» залишив між `create_order` і `begin_submission` (Emergency Stop, крок 3;
+    рев'ю T4.6, Д8): такий ордер ніхто не відправить, а `ctb_bots_guard` не дає зупинити бота з нетермінальним
+    ордером. Ордер, створений не раніше `created_before_ms`, — `ValueError` без запису: його відправка цього процесу
+    може бути ще попереду (викликач бере межу з запасом, `CREATED_ENTRY_MAX_AGE_MS`). Ордер уже не `CREATED` (гонка з
+    відправкою) — `ALREADY_RESOLVED` без запису."""
+    row = await _load(sessions, order_id)
+    if row.state != "CREATED":
+        return SubmitResult(SubmitOutcome.ALREADY_RESOLVED, _ref(row))
+    if row.created_at_ms >= created_before_ms:
+        raise ValueError(f"ордер {order_id} створено надто нещодавно: відправка може бути ще попереду")
+    if row.reduce_only:
+        ref, applied = await _apply(
+            sessions,
+            _ref(row),
+            "REJECTED",
+            reason=reason,
+            reject_code=NOT_SENT_CODE,
+            reject_reason=f"вихід не відправлено: {reason}",
+            payload={"blocking": []},
+        )
+        result = SubmitResult(SubmitOutcome.NOT_SENT if applied else SubmitOutcome.ALREADY_RESOLVED, ref)
+    else:
+        result = await _not_sent(sessions, row, reason=reason)
+    _LOG.warning(
+        "created_order_abandoned",
+        order_id=str(row.id),
+        client_order_id=row.client_order_id,
+        account_id=str(row.account_id),
+        bot_id=None if row.bot_id is None else str(row.bot_id),
+        symbol=row.symbol,
+        reduce_only=row.reduce_only,
+        outcome=result.outcome.value,
+        reason=reason,
+    )
+    return result
 
 
 async def _read_cancel_fact(

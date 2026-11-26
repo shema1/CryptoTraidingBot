@@ -19,6 +19,7 @@ from app.trading.bot_status import (
     BotState,
     BotStatusViolation,
     check_status_transition,
+    emergency_released,
     emergency_stop,
     escalate_error,
     process_start,
@@ -224,6 +225,24 @@ def test_emergency_stop(before: BotState, after: BotState) -> None:
     check_status_transition(before.status, after.status)
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (_state("EMERGENCY_STOP"), _state("STOPPED")),
+        (_state("EMERGENCY_STOP", "DAILY_LOSS"), _state("STOPPED", "DAILY_LOSS")),
+        (_state("STOPPED"), _state("STOPPED")),
+        (_state("RUNNING"), _state("RUNNING")),
+        (_state("PAUSED", "MANUAL"), _state("PAUSED", "MANUAL")),
+        (_state("ERROR"), _state("ERROR")),
+        (_state("RECONCILING"), _state("RECONCILING")),
+    ],
+)
+def test_emergency_released(before: BotState, after: BotState) -> None:
+    """Вихід з Emergency Stop (рішення 0031 п. 9, T4.6 3/3): лише `EMERGENCY_STOP` → `STOPPED`, причини лишаються."""
+    assert emergency_released(before) == after
+    check_status_transition(before.status, after.status)
+
+
 # --- `OPEN`-позиція `STOPPED`-бота (T4.4) ---
 
 
@@ -318,6 +337,7 @@ _ALL_OPS = (
     *_TRIGGERS,
     ("resume", resume_after_reconcile),
     ("stopped_position", stopped_bot_has_position),
+    ("emergency_released", emergency_released),
     *((f"unpause:{r}", lambda s, r=r: without_pause_reason(s, r)) for r in sorted(AUTO_EXIT_REASONS)),
 )
 

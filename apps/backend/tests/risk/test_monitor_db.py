@@ -23,6 +23,7 @@ from app.api.models import (
     AUDIT_ACTION_RISK_HALTED_RELEASE,
 )
 from app.core.clock import FakeClock
+from app.protection.emergency import RunClaim
 from app.reconcile.stream import AccountStream
 from app.risk.equity import DAY_MS, EQUITY_STALL_ESCALATION_MS, EquityRecorder, SnapshotOutcome, SnapshotResult
 from app.risk.limits import AccountRiskStatus, EquityAnchors, next_risk_status, risk_status_at_new_day
@@ -590,7 +591,7 @@ async def test_reanchor_needs_a_confirmed_audit(h: Harness, fake_clock: FakeCloc
 class _FailingAfterRun(RiskMonitor):
     """Збій після вставки запуску Emergency Stop, але до коміту (напр. обрив БД)."""
 
-    async def _emergency_run(self, session: Any, ts: int) -> uuid.UUID:
+    async def _emergency_run(self, session: Any, ts: int) -> RunClaim:
         await super()._emergency_run(session, ts)
         raise RuntimeError("обрив посеред транзакції знімка")
 

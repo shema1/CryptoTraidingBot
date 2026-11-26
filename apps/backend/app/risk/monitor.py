@@ -55,7 +55,7 @@ from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Balance, Timeframe
-from app.protection.emergency import EmergencyWaker, LogOnlyEmergency, active_or_new_run
+from app.protection.emergency import EmergencyWaker, LogOnlyEmergency, RunClaim, claim_run
 from app.risk.config import load_risk_limits
 from app.risk.equity import (
     EQUITY_STALL_ESCALATION_MS,
@@ -134,6 +134,8 @@ class RiskEvaluation:
     halted_run_id: uuid.UUID | None
     limits: RiskLimits | None
     error: str | None
+    # `HALTED` повернув `COMPLETED`-запуск на крок 2 (T4.6): CRITICAL `emergency_stop_reopened` — після коміту.
+    halted_run_reopened: bool = False
 
 
 class RiskMonitor:
@@ -211,6 +213,7 @@ class RiskMonitor:
                 error=type(exc).__name__,
             )
         halted_run: uuid.UUID | None = None
+        halted_reopened = False
         # Північ скинула RESTRICTED, а знімок знову за денним лімітом: статус той самий, але це вже нова доба —
         # час зміни треба оновити, інакше наступні знімки знову «скидали б» RESTRICTED і зняли б його в межах доби.
         if status is not current or rolled is not current:
@@ -222,7 +225,8 @@ class RiskMonitor:
             }
             if status is AccountRiskStatus.HALTED and current is not AccountRiskStatus.HALTED:
                 # Лише активний запуск: прив'язаний id може вказувати на вже `RELEASED` (між зняттям і відв'язуванням).
-                halted_run = await self._emergency_run(session, ts)
+                claim = await self._emergency_run(session, ts)
+                halted_run, halted_reopened = claim.id, claim.reopened
                 values["emergency_run_id"] = halted_run
             written = (
                 await session.execute(
@@ -258,11 +262,13 @@ class RiskMonitor:
             halted_run_id=halted_run,
             limits=limits,
             error=None,
+            halted_run_reopened=halted_reopened,
         )
 
-    async def _emergency_run(self, session: AsyncSession, ts: int) -> uuid.UUID:
-        """Активний (не `RELEASED`) запуск акаунта продовжується; інакше — новий `RISK_HALTED` (Б1 §6.4)."""
-        return await active_or_new_run(session, account_id=self._account_id, trigger="RISK_HALTED", ts_ms=ts)
+    async def _emergency_run(self, session: AsyncSession, ts: int) -> RunClaim:
+        """Активний (не `RELEASED`) запуск акаунта продовжується (`COMPLETED` — на крок 2); інакше — новий
+        `RISK_HALTED` (Б1 §6.4)."""
+        return await claim_run(session, account_id=self._account_id, trigger="RISK_HALTED", ts_ms=ts)
 
     # --- дії після коміту ---
 
@@ -289,6 +295,14 @@ class RiskMonitor:
                 **context,
             )
         if evaluation.halted_run_id is not None:
+            if evaluation.halted_run_reopened:
+                _LOG.critical(
+                    "emergency_stop_reopened",
+                    run_id=str(evaluation.halted_run_id),
+                    trigger="RISK_HALTED",
+                    reason="trigger_risk_halted",
+                    **context,
+                )
             try:
                 self._emergency.wake(account_id=self._account_id, run_id=evaluation.halted_run_id)
             except Exception as exc:  # noqa: BLE001 — запуск записано, входи заблоковано; задача підніметься при рестарті

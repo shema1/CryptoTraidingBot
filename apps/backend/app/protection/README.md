@@ -5,9 +5,9 @@
 Гарантує біржовий SL для кожної позиції: нативні TP/SL, fallback `set_position_protection`, стан `ENTRY_FILLED_UNPROTECTED` з примусовим закриттям після `protection_timeout_s`. Протокол Emergency Stop (ТЗ §10).
 
 > Реалізовано: T4.3 (PPM — `manager.py`, позиція з fills — `positions.py`, крок 1 Emergency Stop — `emergency.py`),
-> T4.6 2/3 (протокол Emergency Stop, кроки 1–6, — `EmergencyStop` у `emergency.py`).
-> Заплановано: T4.6 3/3 (повернення `COMPLETED` → крок 2 у періодичній звірці, `release_emergency_stop`), T5.1
-> (підключення PPM і `EmergencyStop` у торговому процесі). Стартова й періодична звірка (T4.4, T4.5) кличуть
+> T4.6 (протокол Emergency Stop, кроки 1–6, — `EmergencyStop` у `emergency.py`; повернення `COMPLETED` → крок 2 —
+> `reopen_completed_run`, його кличе періодична звірка; ручний вихід — `release_emergency_stop`).
+> Заплановано: T5.1 (підключення PPM і `EmergencyStop` у торговому процесі), T6.2 (API виходу з підтвердженням). Стартова й періодична звірка (T4.4, T4.5) кличуть
 > `check_symbol` і `close_externally`.
 
 Архітектура блоку Б1 (T4.3, T4.6): `docs/architecture/b1-trading-loop.md`.
@@ -99,8 +99,12 @@
 ### `emergency.py` — Emergency Stop: крок 1, журнал, скасування, протокол (T4.3, T4.6)
 
 - `active_or_new_run(session, account_id=, trigger=, ts_ms=, group_id=None)` — у транзакції, що вже тримає
-  `system_state` `FOR UPDATE`: активний запуск продовжується (його `group_id` не переписується), інакше новий. Ним
-  користуються монітор лімітів (`RISK_HALTED`) і PPM.
+  `system_state` `FOR UPDATE`: активний запуск продовжується (його `group_id` не переписується), інакше новий;
+  `COMPLETED`-запуск новий тригер повертає на крок 2 у тій самій транзакції (як `reopen_completed_run`, причина
+  `trigger_<тригер>`) — інакше `wake` знайшов би запуск не `RUNNING`. `claim_run(...)` → `RunClaim(id, reopened)` —
+  те саме з ознакою повернення: CRITICAL `emergency_stop_reopened` викликач пише після коміту (`request_emergency_stop`,
+  монітор лімітів у `apply`), тож відкат транзакції не дає хибного сповіщення. Ними користуються монітор лімітів
+  (`RISK_HALTED`) і PPM.
 - `request_emergency_stop(sessions, account_id=, trigger=, reason=, waker=, group_id=None)` — власна транзакція:
   `system_state` `FOR UPDATE` → запуск → `emergency_run_id` (`version + 1`; `risk_status` не змінюється). Після коміту —
   `waker.wake`; без нього — `LogOnlyEmergency` (CRITICAL `emergency_stop_requested`); збій `wake` — CRITICAL
@@ -165,14 +169,58 @@
   CRITICAL `emergency_stop_reminder` не частіше ніж раз на `alert_interval_ms`. Протокол пише журнал (`emergency_*`),
   статуси ботів (крок 1, окремі транзакції модуля статусів), ордери й fills (через `order_state` / `submission` /
   `fills` / `apply_exchange_order`); `system_state` не бере (порядок блокувань Б1 §8). Паралельні гілки (`gather`)
-  при збої однієї скасовуються.
+  при збої однієї скасовуються. Сам `EmergencyStop` `allowed_host_id` не перевіряє: `start()` — лише для акаунтів
+  цього `HOST_ID` (T5.1).
+- Ціль і факти біржі (спільні для протоколу, звірки й виходу): `target_symbols(session, account_id)` — символи ботів
+  акаунта в будь-якому статусі + символи `OPEN`-позицій; `is_foreign_order(order, host_id)` — `tb` чужого `HOST_ID` або
+  зіпсований префікс; `target_activity(adapter, symbols, host_id=, priority=)` → `{"positions": [...], "orders": [...]}`
+  — свіже точкове читання біржі (крім чужих ордерів), порожні списки — ціль досягнута.
+- **Повернення `COMPLETED` → крок 2** (Б1 §6.3): `reopen_completed_run(sessions, account_id=, run_id=, reason=,
+  details=)` → `bool` — одна транзакція лише по `emergency_*`: запуск `FOR UPDATE`; `COMPLETED` → `RUNNING`,
+  `current_step = 2`, `completed_at_ms = NULL`; у журнал — спроба кроку 6 `FAILED` з помилкою `REOPENED`
+  (`"reopened"`), причиною, знайденим, `previous_completed_at_ms` і `previous_report` (новий `COMPLETED` перепише
+  `emergency_runs.report`); CRITICAL `emergency_stop_reopened`. Від цієї спроби лічильник закриттів до limit IOC
+  починається заново. Запуск не `COMPLETED` чи іншого акаунта — `False` без запису. Кличе періодична звірка (крок
+  2а), вона ж будить задачу `wake()`; протокол продовжує з кроку 2 (боти вже `EMERGENCY_STOP`; крок 6 за потреби
+  поверне на крок 1).
+- **Ручний вихід** (ТЗ §10.4, рішення 0031 п. 9): `release_emergency_stop(sessions, adapter, account_id=, audit_id=,
+  host_id=)` → `ReleaseResult(run_id, stopped, left, abandoned)`. Відмова — `EmergencyReleaseRefused(problem,
+  details)`; `RELEASED` не записано (раніше може змінитися лише закриття застарілих `CREATED`, див. нижче):
+  `no_active_run`, `not_completed` (запуск `RUNNING`), `confirmation_rejected` (запис `audit_log` не
+  `emergency.release`, не `confirmed`, іншого акаунта, зроблений раніше за `completed_at_ms` чи вже використаний —
+  перевіряє код до будь-яких записів, а остаточно — тригер БД `ctb_require_confirmed_audit` і
+  `uq_emergency_runs_confirmed_audit_id`), `bots_active` (бот акаунта в `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING`:
+  після зняття `emergency_run_id` він отримав би входи; перевіряється ще раз у транзакції запису), `reconcile_not_clean` (немає проходу звірки, що завершився
+  після `completed_at_ms`: `system_state.last_reconcile_at_ms` ≤ `completed_at_ms`; час пишеться наприкінці проходу,
+  тож вихід ще раз сам читає БД і біржу),
+  `entries_in_flight` / `orders_in_flight` (нетермінальні ордери акаунта в БД), `positions_open` (`OPEN`-позиції
+  акаунта в БД — їх фіналізують PPM / звірка), `exchange_not_flat` (свіже читання біржі `RECONCILE` на символах
+  цілі), `exchange_unavailable` (те читання не вдалося), `run_changed` (звірка чи новий тригер повернули запуск на
+  крок 2 між перевіркою й записом), `system_state_missing`, `integrity_error`. `host_id` — `Settings.host_id` цього
+  процесу, `adapter` — адаптер цього акаунта (інакше перевірка «біржа порожня» хибна; T6.2).
+  Невідправлені `CREATED`-ордери акаунта (і виходи, які «kill -9» залишив у кроці 3 між `create_order` і
+  `begin_submission`) старші за `RELEASE_CREATED_MAX_AGE_MS` (15 с, = `CREATED_ENTRY_MAX_AGE_MS` звірки) —
+  `submission.abandon_created` → `REJECTED` (`NOT_SENT`) без запиту до біржі; молодші — `orders_in_flight`. Запис —
+  одна транзакція в порядку монітора (Б1 §8): `system_state` `FOR UPDATE` → запуск `FOR UPDATE` (досі `COMPLETED` з
+  тим самим `completed_at_ms`) → `RELEASED`, `released_at_ms`, `confirmed_audit_id` → `emergency_run_id = NULL`
+  (`version + 1`). `risk_status` не змінюється: вихід із `HALTED` — потім `risk.monitor.release_halted`. Після коміту —
+  `stop_released_bots`; лог `emergency_stop_released`. Новий запуск між комітом і зупинкою ботів — CRITICAL
+  `emergency_release_new_run_started`, боти — у `ReleaseResult.left` (вихід уже записано).
+- `stop_released_bots(sessions, account_id)` → (зупинені, ті, що лишились): лише без не-`RELEASED` запуску
+  (`emergency_stop_active`); боти `EMERGENCY_STOP` → `STOPPED` (`bot_status.mark_emergency_released`, причини
+  лишаються), кожен окремою транзакцією. Бот, якого не вдалося зупинити (`ctb_bots_guard`: відкрита позиція чи
+  нетермінальний ордер; гонка OCC), лишається `EMERGENCY_STOP` (входів не має) — CRITICAL
+  `emergency_release_bot_not_stopped`, повтор цією ж функцією.
 
 Тести Emergency Stop: `tests/protection/test_emergency_db.py` (крок 1), `test_emergency_steps_db.py` (журнал,
 скасування), `test_emergency_stop_db.py` (протокол на `FakeExchangeAdapter`: ціль, IOC, недоступна біржа, пізній вхід,
 ізоляція акаунтів, задача й пробудження, «Зупинити все», регресії рев'ю: SL позиції, що з'явилась на кроці 5; ручний
 умовний вхід; наш ордер, живий на біржі при `CREATED` у БД; збій скасування не тримає закриття; бот, стартований під час
 запуску; паралельний `run_active`; `slow` — «kill -9» перед кожним викликом біржі й одразу після нього, продовження
-новою інстанцією без подвійних закриттів і скасувань).
+новою інстанцією без подвійних закриттів і скасувань), `test_emergency_release_db.py` (повернення `COMPLETED` → крок 2
+і нове закриття; вихід: усі причини відмови, підтвердження `audit_log`, гонка «вихід ↔ повернення», застарілий
+`CREATED`-вихід, бот, якого не вдалося зупинити, і повтор; `abandon_created`); крок 2а звірки —
+`tests/reconcile/test_periodic.py`.
 
 
 ## Стан реалізації
@@ -181,4 +229,4 @@
 | --- | --- | --- |
 | T4.3 | `[x]` | PPM (`manager.py`), позиція з fills (`positions.py`), крок 1 Emergency Stop (`emergency.py`), `order_state.link_position`, параметри `protection_timeout_s` / `protection_retry_s` |
 | T4.4 | `[x]` | предикат «вхід без позиції» — `positions.unlinked_entries` (PPM і звірка); `close_externally` (`CLOSED_EXTERNALLY`, `EXTERNAL`) для стартової звірки |
-| T4.6 | `[~]` | 1/3: журнал кроків, `cancel_recorded_order`, параметри `emergency_*`; 2/3: `EmergencyStop` (кроки 1–6, рестарт, limit IOC, нагадування), «Зупинити все»; 3/3 — повернення `COMPLETED` → крок 2, вихід |
+| T4.6 | `[x]` | 1/3: журнал кроків, `cancel_recorded_order`, параметри `emergency_*`; 2/3: `EmergencyStop` (кроки 1–6, рестарт, limit IOC, нагадування), «Зупинити все»; 3/3: `reopen_completed_run` (крок 2а періодичної звірки), `release_emergency_stop`, `stop_released_bots`, runbook `docs/runbooks/emergency-stop.md` |

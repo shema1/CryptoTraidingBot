@@ -28,10 +28,11 @@ from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Fill as ExchangeFill
 from app.exchange.types import Order as ExchangeOrder
 from app.exchange.types import OrderType, PlaceOrderRequest, PositionSide, Side, new_client_order_id
-from app.protection.emergency import request_emergency_stop
+from app.protection.emergency import REOPENED, load_active_run, request_emergency_stop
 from app.reconcile.common import Anomaly, ReconcileFailure
 from app.reconcile.periodic import CREATED_ENTRY_MAX_AGE_MS, FAILED_TRIGGER_REASON, PeriodicReconcile, PeriodicReport
 from app.reconcile.stream import FILL_BACKFILL_OVERLAP_MS, FIRST_BACKFILL_LOOKBACK_MS, AccountStream, ReconcileToken
+from app.risk.models import EmergencyRun, EmergencyStep
 from app.trading.bot_status import mark_process_start
 from app.trading.models import Bot, Order, Position
 from app.trading.order_state import NewOrder, OrderRef, begin_submission, create_order, transition_order
@@ -184,7 +185,7 @@ class World:
             await self.hold.wait()
         self.clock.advance(ms)
 
-    def reconcile(self, *, stream: Any = None, waiter: Any = None) -> PeriodicReconcile:
+    def reconcile(self, *, stream: Any = None, waiter: Any = None, emergency: Any = None) -> PeriodicReconcile:
         return PeriodicReconcile(
             self.sessions,
             self.fake,
@@ -197,6 +198,7 @@ class World:
             protection=self.protection,
             sleeper=self.sleep,
             waiter=waiter,
+            emergency=emergency,
         )
 
 
@@ -1154,3 +1156,155 @@ async def test_trigger_while_starting_keeps_the_bot_starting(live: Live) -> None
     assert report.ok
     assert report.resumed == (world.bot,)
     assert await _bot(world) == ("RUNNING", [])
+
+
+# --- крок 2а: Emergency Stop `COMPLETED` → крок 2 (T4.6, 3/3; Б1 §6.3) ---
+
+
+class _Waker:
+    def __init__(self) -> None:
+        self.calls: list[tuple[uuid.UUID, uuid.UUID]] = []
+
+    def wake(self, *, account_id: uuid.UUID, run_id: uuid.UUID) -> None:
+        self.calls.append((account_id, run_id))
+
+
+async def _completed_run(world: World) -> uuid.UUID:
+    run_id = await request_emergency_stop(world.sessions, account_id=world.account, trigger="UI", reason="test")
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(EmergencyRun)
+            .where(EmergencyRun.id == run_id)
+            .values(status="COMPLETED", completed_at_ms=world.clock.now_ms(), current_step=6)
+        )
+    return run_id
+
+
+async def test_completed_run_with_a_position_again_returns_to_step_2_and_wakes_the_protocol(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    run_id = await _completed_run(world)
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.01"))
+    waker = _Waker()
+
+    report = await world.reconcile(emergency=waker).run_pass()
+
+    assert report.emergency_reopened == run_id
+    assert waker.calls == [(world.account, run_id)]
+    run = await load_active_run(world.sessions, world.account)
+    assert run is not None
+    assert (run.id, run.status, run.current_step, run.completed_at_ms) == (run_id, "RUNNING", 2, None)
+    async with world.sessions() as session:
+        step = (
+            await session.execute(
+                select(EmergencyStep).where(EmergencyStep.run_id == run_id, EmergencyStep.error == REOPENED)
+            )
+        ).scalar_one()
+    assert step.details is not None
+    assert step.details["positions"] == [f"{SYMBOL}:LONG:0.01"]
+    assert [e["log_level"] for e in logs if e["event"] == "emergency_stop_reopened"] == ["critical"]
+    # Звірка сама нічого не закриває: закриття — протокол (крок 7а теж чекає, Б1 §6.3).
+    assert world.fake.calls_to("place_order") == []
+
+
+async def test_completed_run_with_a_manual_order_again_returns_to_step_2(world: World) -> None:
+    run_id = await _completed_run(world)
+    world.fake.place_external_order(symbol=SYMBOL, side=Side.BUY, qty=D("0.01"), price=D("40000"))
+
+    report = await world.reconcile(emergency=_Waker()).run_pass()
+
+    assert report.emergency_reopened == run_id
+
+
+async def test_completed_run_stays_completed_when_only_foreign_orders_remain(world: World) -> None:
+    run_id = await _completed_run(world)
+    world.fake.place_external_order(
+        symbol=SYMBOL, side=Side.BUY, qty=D("0.01"), price=D("40000"), client_order_id="tbzz" + "0" * 32
+    )
+    waker = _Waker()
+
+    report = await world.reconcile(emergency=waker).run_pass()
+
+    assert report.emergency_reopened is None
+    assert waker.calls == []
+    run = await load_active_run(world.sessions, world.account)
+    assert run is not None
+    assert (run.id, run.status) == (run_id, "COMPLETED")
+
+
+async def test_running_run_is_not_touched_by_the_reconcile(world: World) -> None:
+    run_id = await request_emergency_stop(world.sessions, account_id=world.account, trigger="UI", reason="test")
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.01"))
+    waker = _Waker()
+
+    report = await world.reconcile(emergency=waker).run_pass()
+
+    assert report.emergency_reopened is None
+    # Активний запуск — лише пробудження задачі (рев'ю 3/3, п. 5: загублений `wake` не лишає запуск без протоколу).
+    assert waker.calls == [(world.account, run_id)]
+    run = await load_active_run(world.sessions, world.account)
+    assert run is not None
+    assert (run.id, run.status, run.current_step) == (run_id, "RUNNING", 1)
+
+
+async def test_failed_emergency_check_does_not_break_the_pass_and_is_retried(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    run_id = await _completed_run(world)
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.01"))
+    fetch_open_orders = world.fake.fetch_open_orders
+    failed: list[str] = []
+
+    async def fail_symbol_read(*, priority: RequestPriority, symbol: str | None = None) -> list[ExchangeOrder]:
+        # Читання за символом — лише крок 2а (крок 3 читає весь акаунт): перше — збій біржі.
+        if symbol is not None and not failed:
+            failed.append(symbol)
+            raise ExchangeUnavailable("injected")
+        return await fetch_open_orders(priority=priority, symbol=symbol)
+
+    world.fake.fetch_open_orders = fail_symbol_read  # type: ignore[method-assign]
+    waker = _Waker()
+    reconcile = world.reconcile(emergency=waker)
+
+    report = await reconcile.run_pass()
+
+    assert report.emergency_reopened is None
+    assert report.failure is None
+    assert [e["log_level"] for e in logs if e["event"] == "periodic_emergency_check_failed"] == ["warning"]
+    assert (await reconcile.run_pass()).emergency_reopened == run_id
+    assert waker.calls == [(world.account, run_id)]
+
+
+async def test_without_a_waker_the_reopen_is_reported_critical(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    run_id = await _completed_run(world)
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.01"))
+    logs.clear()
+
+    report = await world.reconcile().run_pass()
+
+    assert report.emergency_reopened == run_id
+    requested = [e for e in logs if e["event"] == "emergency_stop_requested"]
+    assert [(e["log_level"], e["run_id"], e["trigger"]) for e in requested] == [("critical", str(run_id), "UI")]
+
+
+async def test_emergency_check_runs_after_a_failed_pass_and_wake_failure_is_critical(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Крок 2а — за будь-якого результату проходу (після допуску); збій `wake` — CRITICAL, запуск уже `RUNNING`."""
+    run_id = await _completed_run(world)
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=D("0.01"))
+    world.fake.fail_next("fetch_executions", Fault.unavailable())
+
+    class _Broken:
+        def wake(self, *, account_id: uuid.UUID, run_id: uuid.UUID) -> None:
+            raise RuntimeError("boom")
+
+    report = await world.reconcile(emergency=_Broken()).run_pass()
+
+    assert report.emergency_reopened == run_id
+    assert [e["log_level"] for e in logs if e["event"] == "emergency_wake_failed"] == ["critical"]
+    run = await load_active_run(world.sessions, world.account)
+    assert run is not None
+    assert run.status == "RUNNING"

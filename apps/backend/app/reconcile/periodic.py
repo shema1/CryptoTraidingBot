@@ -61,8 +61,17 @@
 `ERROR`. Серія невдалих проходів довше `reconcile_escalation_s` — CRITICAL `reconcile_escalated` раз на серію (ТЗ
 §11.2 п. 5); підтверджений прохід серію скидає.
 
-Чого тут немає: повернення Emergency Stop із `COMPLETED` (T4.6), запуску в процесі (T5.1), основного закриття за
-time-stop на свічці в циклі бота (T5.3: звірка — страховка того самого правила).
+2а. **Emergency Stop** (Б1 §6.3, §6.4; T4.6) — після решти проходу (не затримує перевірок SL) і за будь-якого його
+   результату, якщо прохід пройшов допуск (крок 0): запуск акаунта `COMPLETED`, а свіже читання біржі на символах
+   цілі (`emergency.target_activity`, `RECONCILE`) бачить позицію чи ордер (крім чужого `HOST_ID`), — той самий запуск
+   повертається на крок 2 (`emergency.reopen_completed_run`) і задача протоколу акаунта прокидається
+   (`emergency.wake`; не передано — CRITICAL `emergency_stop_requested`). Запуск `RUNNING` — лише `wake` на кожному
+   проході (загублене пробудження не лишає запуск без протоколу; прохід протоколу йде під локом, повтор нічого не
+   дублює). Другої задачі звірка не запускає. Збій перевірки прохід не обриває (повтор наступним проходом):
+   передбачений — `warning`, інший — CRITICAL.
+
+Чого тут немає: запуску в процесі (T5.1), основного закриття за time-stop на свічці в циклі бота (T5.3: звірка —
+страховка того самого правила).
 """
 
 from __future__ import annotations
@@ -88,6 +97,14 @@ from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Position as ExchangePosition
 from app.exchange.types import Timeframe
+from app.protection.emergency import (
+    EmergencyWaker,
+    LogOnlyEmergency,
+    load_active_run,
+    reopen_completed_run,
+    target_activity,
+    target_symbols,
+)
 from app.reconcile.common import (
     AccountConfigCheck,
     AccountReconcile,
@@ -181,6 +198,8 @@ class PeriodicReport:
     resumed: tuple[uuid.UUID, ...] = ()
     triggered: bool = False
     escalated: bool = False
+    # Запуск Emergency Stop, який прохід повернув із `COMPLETED` на крок 2 (крок 2а).
+    emergency_reopened: uuid.UUID | None = None
 
     @property
     def ok(self) -> bool:
@@ -211,6 +230,7 @@ class PeriodicReconcile(AccountReconcile):
         protection: ReconcileProtection | None = None,
         sleeper: Sleep | None = None,
         waiter: ReconcileWaiter | None = None,
+        emergency: EmergencyWaker | None = None,
     ) -> None:
         super().__init__(
             sessions,
@@ -228,6 +248,9 @@ class PeriodicReconcile(AccountReconcile):
         self._account_check = account_check
         self._process_started_at_ms = process_started_at_ms
         self._waiter: ReconcileWaiter = waiter if waiter is not None else _wait_event
+        # Задача Emergency Stop акаунта (T4.6): будиться після повернення `COMPLETED`-запуску на крок 2 (крок 2а).
+        # Не передано (до T5.1) — CRITICAL `emergency_stop_requested` з тригером запуску (`LogOnlyEmergency`).
+        self._emergency = emergency
         self._interval_ms = settings.reconcile_interval_s * 1_000
         self._escalation_ms = settings.reconcile_escalation_s * 1_000
         # REST-горизонт fills: до нього REST бачив усі виконання акаунта (крок 5).
@@ -243,6 +266,8 @@ class PeriodicReconcile(AccountReconcile):
         self._failing_since_mono: int | None = None
         self._escalated = False
         self._blocked_reported = False
+        # `HOST_ID` проходу, що пройшов допуск (крок 0): лише тоді крок 2а читає біржу.
+        self._admitted_host: str | None = None
 
     @property
     def resolving(self) -> frozenset[uuid.UUID]:
@@ -281,6 +306,7 @@ class PeriodicReconcile(AccountReconcile):
         log = {"account_id": str(self._account_id)}
         self._periodic_stream.reconcile_requested.clear()
         started_mono = monotonic_ms()
+        self._admitted_host = None
         try:
             report = await self._pass()
         except asyncio.CancelledError:
@@ -312,6 +338,11 @@ class PeriodicReconcile(AccountReconcile):
                     error_type=type(exc).__name__,
                     errored_bots=errored,
                 )
+        if self._admitted_host is not None:
+            # Крок 2а — після решти проходу (не затримує перевірок SL) і за будь-якого його результату.
+            reopened = await self._emergency_reopen(self._admitted_host)
+            if reopened is not None:
+                report = replace(report, emergency_reopened=reopened)
         return await self._after_pass(report, started_mono=started_mono)
 
     async def _after_pass(self, report: PeriodicReport, *, started_mono: int) -> PeriodicReport:
@@ -373,6 +404,7 @@ class PeriodicReconcile(AccountReconcile):
         stream_token = self._stream.begin_reconcile()
         connected = self._stream.connected_at_ms is not None
         _LOG.info("periodic_reconcile_started", generation=stream_token.generation, stream_connected=connected, **log)
+        self._admitted_host = run.host_id
 
         # --- крок 1: конфігурація акаунта — лише для ботів у `STARTING` ---
         symbols = await self._account_symbols()
@@ -459,6 +491,58 @@ class PeriodicReconcile(AccountReconcile):
         if resumed:
             _LOG.info("periodic_reconcile_resumed", resumed=[str(bot_id) for bot_id in resumed], **log)
         return report(confirmed=True, resumed=resumed)
+
+    # --- крок 2а ---
+
+    async def _emergency_reopen(self, host_id: str) -> uuid.UUID | None:
+        """`COMPLETED`-запуск Emergency Stop акаунта і свіже читання біржі на символах цілі не порожнє → той самий
+        запуск на крок 2 і `wake` задачі протоколу. Запуск `RUNNING` — лише `wake` (ідемпотентно: загублене
+        пробудження після рестарту чи збою не лишає запуск без протоколу). Збій не обриває прохід: повтор наступним
+        проходом. Повертає id запуску, повернутого на крок 2."""
+        log = {"account_id": str(self._account_id)}
+        try:
+            active = await load_active_run(self._sessions, self._account_id)
+            if active is None or active.status not in ("RUNNING", "COMPLETED"):
+                return None
+            if active.status == "RUNNING":
+                self._wake(active.id, active.trigger)
+                return None
+            async with self._sessions() as session:
+                symbols = await target_symbols(session, self._account_id)
+            activity = await target_activity(
+                self._adapter, symbols, host_id=host_id, priority=RequestPriority.RECONCILE
+            )
+            if not activity["positions"] and not activity["orders"]:
+                return None
+            if not await reopen_completed_run(
+                self._sessions,
+                account_id=self._account_id,
+                run_id=active.id,
+                reason="periodic_reconcile_target_activity",
+                details=activity,
+            ):
+                return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — перевірка повториться наступним проходом; прохід іде далі
+            (_LOG.warning if expected_failure(exc) else _LOG.critical)(
+                "periodic_emergency_check_failed", error_type=type(exc).__name__, error=str(exc)[:200], **log
+            )
+            return None
+        self._wake(active.id, active.trigger)
+        return active.id
+
+    def _wake(self, run_id: uuid.UUID, trigger: str) -> None:
+        try:
+            waker = self._emergency if self._emergency is not None else LogOnlyEmergency(trigger)
+            waker.wake(account_id=self._account_id, run_id=run_id)
+        except Exception as exc:  # noqa: BLE001 — запуск уже RUNNING: наступний прохід розбудить задачу ще раз
+            _LOG.critical(
+                "emergency_wake_failed",
+                account_id=str(self._account_id),
+                run_id=str(run_id),
+                error_type=type(exc).__name__,
+            )
 
     # --- крок 1 ---
 

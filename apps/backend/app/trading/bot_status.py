@@ -16,7 +16,8 @@ version` (OCC). Програна гонка — перечитати рядок 
   (ТЗ §6.1, рішення 0031 п. 8). Вихід — та сама `resume_from_reconcile` після стартової звірки;
 - ескалація (`escalate_error` / `mark_error`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` → `ERROR`, причини лишаються;
 - Emergency Stop акаунта (`emergency_stop` / `mark_account_emergency_stop`, крок 1, T4.6): усі боти акаунта, крім
-  `STOPPED`, → `EMERGENCY_STOP`, причини лишаються. Вихід — лише вручну, у `STOPPED` (рішення 0031 п. 9; T4.6, T6.2);
+  `STOPPED`, → `EMERGENCY_STOP`, причини лишаються. Вихід — лише вручну, у `STOPPED` (рішення 0031 п. 9; T4.6, T6.2):
+  `emergency_released` / `mark_emergency_released` після `RELEASED` запуску (`emergency.release_emergency_stop`);
 - `OPEN`-позиція `STOPPED`-бота без активного бота на символі (`stopped_bot_has_position` /
   `mark_stopped_position_error`, стартова звірка T4.4): `STOPPED` → `ERROR`, інші статуси не змінюються;
 - причина паузи (`with_pause_reason` / `add_pause_reason`): дописується за будь-якого статусу, `RUNNING` → `PAUSED`;
@@ -58,10 +59,12 @@ __all__ = [
     "BotStatusViolation",
     "add_pause_reason",
     "check_status_transition",
+    "emergency_released",
     "emergency_stop",
     "escalate_error",
     "mark_account_emergency_stop",
     "mark_account_reconciling",
+    "mark_emergency_released",
     "mark_error",
     "mark_process_start",
     "mark_reconciling",
@@ -206,6 +209,14 @@ def emergency_stop(state: BotState) -> BotState:
     п. 3): позиції на його символі однаково закриває протокол — ціль включає символи всіх ботів акаунта."""
     if state.status in _EMERGENCY_FROM:
         return BotState(status="EMERGENCY_STOP", pause_reasons=state.pause_reasons)
+    return state
+
+
+def emergency_released(state: BotState) -> BotState:
+    """Вихід з Emergency Stop після `RELEASED` запуску (рішення 0031 п. 9, Б1 §11 п. 1; T4.6): `EMERGENCY_STOP` →
+    `STOPPED`, причини лишаються (наступний старт іде через `STARTING` і звірку, T5.1). Інші статуси не змінюються."""
+    if state.status == "EMERGENCY_STOP":
+        return BotState(status="STOPPED", pause_reasons=state.pause_reasons)
     return state
 
 
@@ -361,6 +372,15 @@ async def mark_account_emergency_stop(
         await session.scalars(select(Bot.id).where(Bot.account_id == account_id, Bot.status.in_(_EMERGENCY_FROM)))
     ).all()
     return await _each(session, bot_ids, emergency_stop, attempts=attempts, now_ms_value=current)
+
+
+async def mark_emergency_released(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """Вихід бота з `EMERGENCY_STOP` у `STOPPED` (`emergency_released`). Що запуск акаунта вже `RELEASED`, перевіряє
+    викликач (`emergency.stop_released_bots`); відкрита позиція чи нетермінальний ордер бота — `IntegrityError` від
+    `ctb_bots_guard` (транзакцію викликача відкотити)."""
+    return await _change(session, bot_id, emergency_released, attempts=attempts, now_ms_value=now_ms_value)
 
 
 async def mark_process_start(
