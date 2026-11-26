@@ -94,7 +94,8 @@
   капіталу, залишкові умовні ордери біржі, створені не пізніше закриття (лише коли символ порожній і на біржі, і в БД).
 
 Тести: `tests/protection/test_manager_db.py` (усі гілки на `FakeExchangeAdapter`, віртуальний час
-`tests/protection/harness.py`), property-тест інваріанту `tests/protection/test_invariant_db.py` (`slow`).
+`tests/protection/harness.py`), property-тест інваріанту `tests/protection/test_invariant_db.py` (`slow`),
+chaos-сценарії ТЗ §18.2 — `tests/chaos` (звіт `docs/chaos/2026-11-26-fake-scenarios.md`).
 
 ### `emergency.py` — Emergency Stop: крок 1, журнал, скасування, протокол (T4.3, T4.6)
 
