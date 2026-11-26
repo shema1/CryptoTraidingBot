@@ -14,6 +14,7 @@ from app.trading.bot_status import (
     BotStatusChange,
     BotStatusConflict,
     add_pause_reason,
+    mark_account_emergency_stop,
     mark_account_reconciling,
     mark_error,
     mark_process_start,
@@ -199,3 +200,39 @@ async def test_process_start_retries_a_lost_race_on_the_fresh_row(conn: AsyncCon
         changes = await mark_process_start(session, account, now_ms_value=NOW)
     assert [c.bot_id for c in changes] == [bot]
     assert (await _state(conn, bot))[:2] == ("STARTING", ["MANUAL"])
+
+
+async def test_emergency_stop_moves_every_bot_of_that_account_except_stopped(conn: AsyncConnection) -> None:
+    """Emergency Stop, крок 1 (Б1 §6.4, T4.6): усі не-`STOPPED` боти акаунта → `EMERGENCY_STOP` з тими самими
+    причинами, кожен із новою версією; `STOPPED`, уже `EMERGENCY_STOP` і боти іншого акаунта не змінюються."""
+    account = await make_account(conn)
+    other = await make_account(conn)
+    running = await make_bot(conn, account, symbol="BTC/USDT:USDT")
+    paused = await make_bot(conn, account, symbol="ETH/USDT:USDT", status="PAUSED", pause_reasons=["DAILY_LOSS"])
+    reconciling = await make_bot(conn, account, symbol="SOL/USDT:USDT", status="RECONCILING")
+    starting = await make_bot(conn, account, symbol="XRP/USDT:USDT", status="STARTING")
+    error = await make_bot(conn, account, symbol="ADA/USDT:USDT", status="ERROR")
+    emergency = await make_bot(conn, account, symbol="DOT/USDT:USDT", status="EMERGENCY_STOP")
+    stopped = await make_bot(conn, account, symbol="LTC/USDT:USDT", status="STOPPED")
+    foreign = await make_bot(conn, other, symbol="BTC/USDT:USDT")
+    moved = (running, paused, reconciling, starting, error)
+    versions = {bot: (await _state(conn, bot))[2] for bot in moved}
+    untouched = {bot: await _state(conn, bot) for bot in (emergency, stopped, foreign)}
+    async with _sessions(conn)() as session, session.begin():
+        changes = await mark_account_emergency_stop(session, account, now_ms_value=NOW)
+    assert {c.bot_id for c in changes} == set(moved)
+    assert all(c.status_after == "EMERGENCY_STOP" for c in changes)
+    assert (await _state(conn, paused))[:2] == ("EMERGENCY_STOP", ["DAILY_LOSS"])
+    for bot, version in versions.items():
+        assert (await _state(conn, bot))[2:] == (version + 1, NOW)
+    assert {bot: await _state(conn, bot) for bot in untouched} == untouched
+
+
+async def test_emergency_stop_retries_a_lost_race_on_the_fresh_row(conn: AsyncConnection) -> None:
+    """Програна гонка OCC: інший писач поставив `PAUSED` (`MANUAL`) — Emergency Stop застосовується до свіжого рядка."""
+    account = await make_account(conn)
+    bot = await make_bot(conn, account)
+    async with _sessions(conn, races=1, bot_id=bot)() as session, session.begin():
+        changes = await mark_account_emergency_stop(session, account, now_ms_value=NOW)
+    assert [c.bot_id for c in changes] == [bot]
+    assert (await _state(conn, bot))[:2] == ("EMERGENCY_STOP", ["MANUAL"])

@@ -15,6 +15,8 @@ version` (OCC). Програна гонка — перечитати рядок 
   `RECONCILING` → `STARTING`, причини лишаються; `ERROR`, `EMERGENCY_STOP`, `STOPPED` і `STARTING` не змінюються
   (ТЗ §6.1, рішення 0031 п. 8). Вихід — та сама `resume_from_reconcile` після стартової звірки;
 - ескалація (`escalate_error` / `mark_error`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` → `ERROR`, причини лишаються;
+- Emergency Stop акаунта (`emergency_stop` / `mark_account_emergency_stop`, крок 1, T4.6): усі боти акаунта, крім
+  `STOPPED`, → `EMERGENCY_STOP`, причини лишаються. Вихід — лише вручну, у `STOPPED` (рішення 0031 п. 9; T4.6, T6.2);
 - `OPEN`-позиція `STOPPED`-бота без активного бота на символі (`stopped_bot_has_position` /
   `mark_stopped_position_error`, стартова звірка T4.4): `STOPPED` → `ERROR`, інші статуси не змінюються;
 - причина паузи (`with_pause_reason` / `add_pause_reason`): дописується за будь-якого статусу, `RUNNING` → `PAUSED`;
@@ -25,8 +27,8 @@ version` (OCC). Програна гонка — перечитати рядок 
 `ERROR`, пауза) ніколи не послаблює статус. `STOPPED` тригери не змінюють (інакше порушився б
 `uq_bots_account_id_symbol_active`); виняток — `OPEN`-позиція `STOPPED`-бота (T4.4), ребро `STOPPED → ERROR` у графі.
 
-Життєвий цикл (`STOPPED → STARTING`, ручні `PAUSED ⇄ RUNNING`, `→ STOPPED`) — T5.1; `EMERGENCY_STOP` — T4.6. Їхні
-ребра вже в графі, операції додають ці задачі.
+Життєвий цикл (`STOPPED → STARTING`, ручні `PAUSED ⇄ RUNNING`, `→ STOPPED`) — T5.1. Його ребра вже в графі,
+операції додає ця задача.
 
 Модуль не комітить і не логує: транзакція й лог — за викликачем (лог — після коміту, щоб відкат не лишав запису
 про статус, якого в БД немає).
@@ -56,7 +58,9 @@ __all__ = [
     "BotStatusViolation",
     "add_pause_reason",
     "check_status_transition",
+    "emergency_stop",
     "escalate_error",
+    "mark_account_emergency_stop",
     "mark_account_reconciling",
     "mark_error",
     "mark_process_start",
@@ -120,6 +124,7 @@ _RECONCILE_FROM: Final = frozenset({"RUNNING", "PAUSED"})
 _PROCESS_START_FROM: Final = frozenset({"RUNNING", "PAUSED", "RECONCILING"})
 _RESUME_FROM: Final = frozenset({"RECONCILING", "STARTING"})
 _ERROR_FROM: Final = frozenset(_ACTIVE)
+_EMERGENCY_FROM: Final = frozenset((*_ACTIVE, "ERROR"))
 
 
 class BotStatusViolation(Exception):
@@ -192,6 +197,15 @@ def escalate_error(state: BotState) -> BotState:
     """`STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` → `ERROR`; причини лишаються (вихід — вручну, T6.2)."""
     if state.status in _ERROR_FROM:
         return BotState(status="ERROR", pause_reasons=state.pause_reasons)
+    return state
+
+
+def emergency_stop(state: BotState) -> BotState:
+    """Emergency Stop акаунта (Б1 §6.4, крок 1): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING`/`ERROR` →
+    `EMERGENCY_STOP`, причини лишаються. `STOPPED` не змінюється (`uq_bots_account_id_symbol_active`, рішення 0031
+    п. 3): позиції на його символі однаково закриває протокол — ціль включає символи всіх ботів акаунта."""
+    if state.status in _EMERGENCY_FROM:
+        return BotState(status="EMERGENCY_STOP", pause_reasons=state.pause_reasons)
     return state
 
 
@@ -326,6 +340,27 @@ async def mark_account_reconciling(
         await session.scalars(select(Bot.id).where(Bot.account_id == account_id, Bot.status.in_(_RECONCILE_FROM)))
     ).all()
     return await _each(session, bot_ids, reconcile_trigger, attempts=attempts, now_ms_value=current)
+
+
+async def mark_account_emergency_stop(
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    *,
+    attempts: int = STATUS_WRITE_ATTEMPTS,
+    now_ms_value: int | None = None,
+) -> tuple[BotStatusChange, ...]:
+    """Emergency Stop для всіх ботів акаунта (`emergency_stop`, крок 1; T4.6).
+
+    Кожен бот — окремий OCC-запис у транзакції викликача; транзакція не бере `system_state` і не пише ордер чи позицію
+    (порядок блокувань Б1 §8). Програна гонка застосовує операцію до свіжого рядка. Бот, створений після вибірки,
+    стартує через `STARTING`, а вхід йому не дасть `emergency_run_id` (gate і write-ahead); протокол повторює цей
+    крок на кожному проході.
+    """
+    current = _now(now_ms_value)
+    bot_ids = (
+        await session.scalars(select(Bot.id).where(Bot.account_id == account_id, Bot.status.in_(_EMERGENCY_FROM)))
+    ).all()
+    return await _each(session, bot_ids, emergency_stop, attempts=attempts, now_ms_value=current)
 
 
 async def mark_process_start(

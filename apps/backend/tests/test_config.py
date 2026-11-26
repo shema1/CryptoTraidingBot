@@ -517,6 +517,82 @@ def test_protection_boundaries_are_accepted(field: str, value: int) -> None:
     assert getattr(_settings(**{field: value}), field) == value
 
 
+# --- Emergency Stop (ТЗ §10.3–§10.4, T4.6; документ блоку Б1, розділ 9) ---
+
+
+def test_emergency_defaults_follow_the_block_document_and_the_owner() -> None:
+    from decimal import Decimal
+
+    from app.core.config import (
+        DEFAULT_EMERGENCY_ALERT_INTERVAL_S,
+        DEFAULT_EMERGENCY_IOC_SLIPPAGE_PCT,
+        DEFAULT_EMERGENCY_MAX_ATTEMPTS,
+        EMERGENCY_ALERT_INTERVAL_MAX_S,
+        EMERGENCY_ALERT_INTERVAL_MIN_S,
+        EMERGENCY_IOC_SLIPPAGE_MAX_PCT,
+        EMERGENCY_IOC_SLIPPAGE_MIN_PCT,
+        EMERGENCY_MAX_ATTEMPTS_MAX,
+        EMERGENCY_MAX_ATTEMPTS_MIN,
+    )
+
+    settings = _settings()
+    # Б1 §9: 5 спроб і 300 с — власник, 2026-11-18; ціна IOC — власник, 2026-11-26 (план T4.6).
+    assert settings.emergency_max_attempts == DEFAULT_EMERGENCY_MAX_ATTEMPTS == 5
+    assert settings.emergency_alert_interval_s == DEFAULT_EMERGENCY_ALERT_INTERVAL_S == 300
+    assert settings.emergency_ioc_slippage_pct == DEFAULT_EMERGENCY_IOC_SLIPPAGE_PCT == Decimal("1")
+    assert type(settings.emergency_ioc_slippage_pct) is Decimal
+    assert (EMERGENCY_MAX_ATTEMPTS_MIN, EMERGENCY_MAX_ATTEMPTS_MAX) == (1, 20)
+    assert (EMERGENCY_ALERT_INTERVAL_MIN_S, EMERGENCY_ALERT_INTERVAL_MAX_S) == (60, 3600)
+    assert (Decimal("0.5"), Decimal("5")) == (EMERGENCY_IOC_SLIPPAGE_MIN_PCT, EMERGENCY_IOC_SLIPPAGE_MAX_PCT)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("emergency_max_attempts", 0),
+        ("emergency_max_attempts", 21),
+        ("emergency_max_attempts", -1),
+        ("emergency_alert_interval_s", 59),
+        ("emergency_alert_interval_s", 3601),
+        ("emergency_alert_interval_s", 0),
+        ("emergency_ioc_slippage_pct", "0.49"),
+        ("emergency_ioc_slippage_pct", "5.01"),
+        ("emergency_ioc_slippage_pct", "0"),
+        ("emergency_ioc_slippage_pct", "-1"),
+        ("emergency_ioc_slippage_pct", "NaN"),
+        ("emergency_ioc_slippage_pct", "Infinity"),
+    ],
+)
+def test_emergency_bounds(field: str, value: object) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**{field: value})
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "expected"),
+    [
+        ("emergency_max_attempts", 1, 1),
+        ("emergency_max_attempts", 20, 20),
+        ("emergency_alert_interval_s", 60, 60),
+        ("emergency_alert_interval_s", 3600, 3600),
+        ("emergency_ioc_slippage_pct", "0.5", "0.5"),
+        ("emergency_ioc_slippage_pct", "5", "5"),
+    ],
+)
+def test_emergency_boundaries_are_accepted(field: str, value: object, expected: object) -> None:
+    from decimal import Decimal
+
+    got = getattr(_settings(**{field: value}), field)
+    assert got == (Decimal(expected) if isinstance(expected, str) else expected)
+
+
+def test_emergency_slippage_is_read_from_the_environment_as_decimal(monkeypatch: pytest.MonkeyPatch) -> None:
+    from decimal import Decimal
+
+    monkeypatch.setenv("EMERGENCY_IOC_SLIPPAGE_PCT", "2.5")
+    assert _settings().emergency_ioc_slippage_pct == Decimal("2.5")
+
+
 # --- RiskGate (ТЗ §8.4 п. 6, T4.1; документ блоку Б1, розділ 9) ---
 
 

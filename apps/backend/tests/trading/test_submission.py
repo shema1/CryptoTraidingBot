@@ -54,10 +54,12 @@ from app.trading.submission import (
     MAX_EXIT_RETRIES,
     NOT_FOUND_CODE,
     NOT_SENT_CODE,
+    CancelOutcome,
     ResolutionOutcome,
     SubmissionPolicy,
     SubmitOutcome,
     SubmitResult,
+    cancel_order,
     order_request,
     resolve_unknown,
     submit_order,
@@ -1954,3 +1956,420 @@ async def test_a_later_pass_after_the_deadline_gives_a_slow_exchange_the_full_ch
     resolution = await resolve_unknown(world.sessions, world.fake, ref.id, policy=POLICY, sleeper=world.sleep)
     assert resolution.outcome is ResolutionOutcome.NOT_FOUND
     assert resolution.retry is not None
+
+
+# --- Повторна перевірка перед відправкою входу (Б1 §2, §6.4 «Пізній вхід»; T4.6) ---
+
+
+async def _activate_emergency(world: World) -> uuid.UUID:
+    async with world.engine.begin() as conn:
+        run = (
+            await conn.execute(
+                insert(EmergencyRun).values(account_id=world.account, trigger="UI").returning(EmergencyRun.id)
+            )
+        ).scalar_one()
+        await conn.execute(
+            update(SystemState).where(SystemState.account_id == world.account).values(emergency_run_id=run)
+        )
+    return run
+
+
+async def _submit_via(world: World, sessions: object, ref: OrderRef, *, reconcile: object = None) -> SubmitResult:
+    return await submit_order(
+        sessions,  # type: ignore[arg-type]
+        world.fake,
+        ref,
+        priority=RequestPriority.RECONCILE,
+        policy=POLICY,
+        sleeper=world.sleep,
+        host_id=HOST,
+        permit=world.permits.get(ref.id),
+        reconcile=reconcile,  # type: ignore[arg-type]
+    )
+
+
+def _after_write_ahead(flaky: FlakySessions, action: Callable[[], Awaitable[None]]) -> None:
+    """Інший писач (монітор лімітів, UI, модуль статусів) комітить зміну одразу після коміту write-ahead — до
+    наступної сесії `submission` (вікно між write-ahead і `place_order`)."""
+    flaky.after_commit = lambda: setattr(flaky, "before_next", action)
+
+
+async def _set_bot_status(world: World, status: str) -> None:
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Bot).where(Bot.id == world.bot).values(status=status))
+
+
+async def _set_restricted(world: World) -> None:
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(SystemState).where(SystemState.account_id == world.account).values(risk_status="RESTRICTED")
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("emergency", "emergency_stop"),
+        ("bot_emergency_stop", "bot_not_running"),
+        ("bot_error", "bot_not_running"),
+        ("restricted", "risk_restricted"),
+    ],
+    ids=["emergency-run", "bot-emergency-stop", "bot-error", "restricted"],
+)
+async def test_entry_is_not_sent_when_the_account_stops_between_the_write_ahead_and_the_send(
+    world: World, change: str, reason: str
+) -> None:
+    """Вхід пройшов write-ahead, а до `place_order` акаунт отримав Emergency Stop (чи бот вийшов із `RUNNING`, чи акаунт
+    — з `NORMAL`): запит не йде на біржу. Ордер уже `SUBMITTING` — розв'язується як невизначений («не знайдено» →
+    `REJECTED`), вхід не повторюється, сигнал `EXPIRED_UNEXECUTED`, тригер звірки — як завжди."""
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    flaky = FlakySessions(world.sessions)
+
+    async def act() -> None:
+        if change == "emergency":
+            await _activate_emergency(world)
+        elif change == "bot_emergency_stop":
+            await _set_bot_status(world, "EMERGENCY_STOP")
+        elif change == "bot_error":
+            await _set_bot_status(world, "ERROR")
+        else:
+            await _set_restricted(world)
+
+    _after_write_ahead(flaky, act)
+    trigger = _Trigger(world, ref.id)
+    with capture_logs() as logs:
+        result = await _submit_via(world, flaky, ref, reconcile=trigger)
+    assert _places(world) == 0
+    assert result.outcome is SubmitOutcome.NOT_FOUND
+    events = await _events(world, ref.id)
+    assert events[:3] == [
+        (None, "CREATED", "LOCAL", None),
+        ("CREATED", "SUBMITTING", "LOCAL", events[1][3]),
+        ("SUBMITTING", "SUBMISSION_UNKNOWN", "LOCAL", reason),
+    ]
+    assert events[-1][1] == "REJECTED"
+    assert await _signal_status(world, signal) == "EXPIRED_UNEXECUTED"
+    assert trigger.calls == [("submission_unknown", "SUBMISSION_UNKNOWN")]
+    blocked = [e for e in logs if e["event"] == "entry_not_sent_after_write_ahead"]
+    assert [(e["log_level"], e["reason"]) for e in blocked] == [("warning", reason)]
+    # Вхід ніколи не повторюється.
+    assert len(await _bot_orders(world)) == 1
+    async with world.sessions() as session:
+        payload = (
+            await session.execute(
+                select(OrderEvent.payload).where(
+                    OrderEvent.order_id == ref.id, OrderEvent.to_state == "SUBMISSION_UNKNOWN"
+                )
+            )
+        ).scalar_one()
+    assert payload == {"sent": False}
+
+
+async def test_emergency_stop_of_another_account_does_not_hold_back_an_entry(world: World) -> None:
+    """Ізоляція акаунтів (rules/risk-and-protection.md): Emergency Stop і `RESTRICTED` акаунта B не зупиняють вхід A."""
+    async with world.engine.begin() as conn:
+        other = await make_account(conn)
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    flaky = FlakySessions(world.sessions)
+
+    async def act() -> None:
+        async with world.engine.begin() as conn:
+            run = (
+                await conn.execute(
+                    insert(EmergencyRun).values(account_id=other, trigger="UI").returning(EmergencyRun.id)
+                )
+            ).scalar_one()
+            await conn.execute(
+                update(SystemState)
+                .where(SystemState.account_id == other)
+                .values(emergency_run_id=run, risk_status="RESTRICTED")
+            )
+
+    _after_write_ahead(flaky, act)
+    result = await _submit_via(world, flaky, ref, reconcile=_Trigger(world))
+    assert result.outcome is SubmitOutcome.ACCEPTED
+    assert _places(world) == 1
+
+
+async def test_cancelled_task_during_the_check_before_the_send_leaves_an_unknown_not_a_send(world: World) -> None:
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    flaky = FlakySessions(world.sessions)
+
+    async def cancelled() -> None:
+        raise asyncio.CancelledError
+
+    _after_write_ahead(flaky, cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await _submit_via(world, flaky, ref, reconcile=_Trigger(world))
+    assert _places(world) == 0
+    assert (await _events(world, ref.id))[-1] == ("SUBMITTING", "SUBMISSION_UNKNOWN", "LOCAL", "cancelled")
+
+
+async def test_entry_is_not_sent_when_the_check_before_the_send_fails(world: World) -> None:
+    """Fail-closed: перевірку перед відправкою не вдалося виконати (збій БД) — вхід не відправляється."""
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    flaky = FlakySessions(world.sessions)
+    # Наступна сесія після коміту write-ahead — перевірка перед відправкою: вона й падає.
+    flaky.after_commit = lambda: setattr(flaky, "fail", 1)
+    with capture_logs() as logs:
+        result = await _submit_via(world, flaky, ref, reconcile=_Trigger(world))
+    assert _places(world) == 0
+    assert result.outcome is SubmitOutcome.NOT_FOUND
+    assert (await _events(world, ref.id))[2] == ("SUBMITTING", "SUBMISSION_UNKNOWN", "LOCAL", "send_check_failed")
+    failed = [e for e in logs if e["event"] == "entry_send_check_failed"]
+    assert [(e["log_level"], e["error_type"]) for e in failed] == [("error", "OSError")]
+
+
+async def test_entry_is_sent_when_nothing_changed_after_the_write_ahead(world: World) -> None:
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    result = await _submit_via(world, FlakySessions(world.sessions), ref, reconcile=_Trigger(world))
+    assert result.outcome is SubmitOutcome.ACCEPTED
+    assert _places(world) == 1
+
+
+async def test_an_exit_is_sent_even_when_emergency_stop_starts_after_its_write_ahead(world: World) -> None:
+    """Emergency Stop ніколи не блокує закриття (інваріант 6): перевірка — лише для входів."""
+    await world.fake.place_order(
+        PlaceOrderRequest(
+            symbol=SYMBOL,
+            client_order_id=f"tb{HOST}{uuid.uuid4().hex}",
+            side=Side.BUY,
+            order_type=OrderType.MARKET,
+            qty=QTY,
+            reduce_only=False,
+        ),
+        priority=RequestPriority.PROTECTION,
+    )
+    ref = await _create(world, _exit(world))
+    flaky = FlakySessions(world.sessions)
+
+    async def act() -> None:
+        await _activate_emergency(world)
+        await _set_bot_status(world, "EMERGENCY_STOP")
+
+    _after_write_ahead(flaky, act)
+    result = await submit_order(
+        flaky,  # type: ignore[arg-type]
+        world.fake,
+        ref,
+        priority=RequestPriority.PROTECTION,
+        policy=POLICY,
+        sleeper=world.sleep,
+        host_id=HOST,
+        reconcile=_Trigger(world),
+    )
+    assert result.outcome is SubmitOutcome.ACCEPTED
+    assert _places(world) == 2
+
+
+# --- Скасування з write-ahead (`cancel_order`, ТЗ §7.1 `→ PENDING_CANCEL`; T4.6) ---
+
+RESTING = Decimal("50000")  # LIMIT BUY нижче last (60000) — стоїть на Fake, доки не скасують
+RESTING_SL = Decimal("48000")
+RESTING_TP = Decimal("56000")
+
+
+async def _resting_entry(world: World) -> OrderRef:
+    signal = await _signal(world)
+    ref = await _create(
+        world, _entry(world, signal, order_type="LIMIT", price=RESTING, sl_price=RESTING_SL, tp_price=RESTING_TP)
+    )
+    result = await _submit(world, ref)
+    assert result.outcome is SubmitOutcome.ACCEPTED
+    return result.order
+
+
+async def _cancel(world: World, order_id: uuid.UUID) -> object:
+    return await cancel_order(
+        world.sessions, world.fake, order_id, priority=RequestPriority.PROTECTION, reason="emergency_stop"
+    )
+
+
+def _fake_order(world: World, client_order_id: str | None) -> ExchangeOrder:
+    return next(o for o in world.fake.all_orders() if o.client_order_id == client_order_id)
+
+
+async def test_cancel_commits_pending_cancel_before_the_request(world: World) -> None:
+    ref = await _resting_entry(world)
+    seen: list[str] = []
+    original = world.fake.cancel_order
+
+    async def observing(**kwargs: object) -> None:
+        seen.append((await _order(world, ref.id)).state)
+        await original(**kwargs)  # type: ignore[arg-type]
+
+    world.fake.cancel_order = observing  # type: ignore[assignment,method-assign]
+    result = await _cancel(world, ref.id)
+    assert seen == ["PENDING_CANCEL"]
+    assert result.outcome is CancelOutcome.REQUESTED  # type: ignore[attr-defined]
+    assert result.exchange_order is None  # type: ignore[attr-defined]
+    # Підтвердження скасування — факт біржі (WS/REST), а не відповідь на запит.
+    assert (await _order(world, ref.id)).state == "PENDING_CANCEL"
+    assert (await _events(world, ref.id))[-1] == ("OPEN", "PENDING_CANCEL", "LOCAL", "emergency_stop")
+    assert _fake_order(world, ref.client_order_id).status is ExchangeOrderStatus.CANCELED
+
+
+async def test_cancel_goes_through_the_protection_queue_by_client_order_id(world: World) -> None:
+    ref = await _resting_entry(world)
+    await _cancel(world, ref.id)
+    calls = world.fake.calls_to("cancel_order")
+    assert len(calls) == 1
+    assert calls[0].priority is RequestPriority.PROTECTION
+    assert calls[0].args == {"symbol": SYMBOL, "client_order_id": ref.client_order_id, "exchange_order_id": None}
+
+
+async def test_cancel_of_a_partially_filled_order_keeps_the_fill(world: World) -> None:
+    ref = await _resting_entry(world)
+    async with world.sessions() as session:
+        ref = await transition_order(session, ref, "PARTIALLY_FILLED", source="WS")
+        await session.commit()
+    result = await _cancel(world, ref.id)
+    assert result.outcome is CancelOutcome.REQUESTED  # type: ignore[attr-defined]
+    assert (await _events(world, ref.id))[-1] == ("PARTIALLY_FILLED", "PENDING_CANCEL", "LOCAL", "emergency_stop")
+
+
+async def test_repeated_cancel_resends_without_a_new_transition_and_reads_the_fact(world: World) -> None:
+    """Повтор (попередній запит не підтвердився, рестарт): `PENDING_CANCEL` не переходить удруге, запит іде ще раз;
+    біржа відповідає «не серед активних» — факт читається за `clientOrderId`, стан застосовує викликач."""
+    ref = await _resting_entry(world)
+    await _cancel(world, ref.id)
+    events = await _events(world, ref.id)
+    result = await _cancel(world, ref.id)
+    assert await _events(world, ref.id) == events
+    assert len(world.fake.calls_to("cancel_order")) == 2
+    assert result.outcome is CancelOutcome.NOT_ACTIVE  # type: ignore[attr-defined]
+    assert result.exchange_order is not None  # type: ignore[attr-defined]
+    assert result.exchange_order.status is ExchangeOrderStatus.CANCELED  # type: ignore[attr-defined]
+    assert (await _order(world, ref.id)).state == "PENDING_CANCEL"
+
+
+async def test_cancel_of_an_order_that_filled_meanwhile_returns_the_fill(world: World) -> None:
+    """ТЗ §7.1: `PENDING_CANCEL → FILLED` легальний — ордер встиг виконатися."""
+    ref = await _resting_entry(world)
+    world.fake.fill_order(client_order_id=ref.client_order_id)
+    result = await _cancel(world, ref.id)
+    assert result.outcome is CancelOutcome.NOT_ACTIVE  # type: ignore[attr-defined]
+    assert result.exchange_order.status is ExchangeOrderStatus.FILLED  # type: ignore[attr-defined]
+    assert (await _order(world, ref.id)).state == "PENDING_CANCEL"
+
+
+async def test_cancel_not_active_and_the_fact_unreadable_returns_no_fact(world: World) -> None:
+    ref = await _resting_entry(world)
+    world.fake.fill_order(client_order_id=ref.client_order_id)
+    world.fake.fail_next("fetch_order_by_client_id", Fault.unavailable())
+    result = await _cancel(world, ref.id)
+    assert result.outcome is CancelOutcome.NOT_ACTIVE  # type: ignore[attr-defined]
+    assert result.exchange_order is None  # type: ignore[attr-defined]
+    assert result.error_type == "ExchangeUnavailable"  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("fault", [Fault.timeout(), Fault.unavailable(), Fault.rate_limited()], ids=["t", "u", "429"])
+async def test_failed_cancel_leaves_pending_cancel_for_a_retry(world: World, fault: Fault) -> None:
+    ref = await _resting_entry(world)
+    world.fake.fail_next("cancel_order", fault)
+    with capture_logs() as logs:
+        result = await _cancel(world, ref.id)
+    assert result.outcome is CancelOutcome.FAILED  # type: ignore[attr-defined]
+    assert result.error_type is not None  # type: ignore[attr-defined]
+    assert (await _order(world, ref.id)).state == "PENDING_CANCEL"
+    assert [e["log_level"] for e in logs if e["event"] == "cancel_failed"] == ["warning"]
+    # Ордер на біржі ще живий — повтор його скасує.
+    assert (await _cancel(world, ref.id)).outcome is CancelOutcome.REQUESTED  # type: ignore[attr-defined]
+    assert _fake_order(world, ref.client_order_id).status is ExchangeOrderStatus.CANCELED
+
+
+async def test_cancel_of_a_terminal_order_does_not_call_the_exchange(world: World) -> None:
+    ref = await _resting_entry(world)
+    async with world.sessions() as session:
+        await transition_order(session, ref, "CANCELED", source="WS")
+        await session.commit()
+    result = await _cancel(world, ref.id)
+    assert result.outcome is CancelOutcome.ALREADY_TERMINAL  # type: ignore[attr-defined]
+    assert world.fake.calls_to("cancel_order") == []
+
+
+async def test_cancel_of_an_unknown_order_is_requested_without_a_local_transition(world: World) -> None:
+    """`SUBMISSION_UNKNOWN`: графа `→ PENDING_CANCEL` немає, а ордер може бути на біржі — запит іде за `clientOrderId`
+    без запису; стан розв'яже звірка чи `resolve_unknown`."""
+    signal = await _signal(world)
+    ref = await _create(
+        world, _entry(world, signal, order_type="LIMIT", price=RESTING, sl_price=RESTING_SL, tp_price=RESTING_TP)
+    )
+    ref = await begin_submission(world.sessions, ref, permit=world.permits[ref.id])
+    await world.fake.place_order(order_request(await _order(world, ref.id)), priority=RequestPriority.RECONCILE)
+    async with world.sessions() as session:
+        ref = await transition_order(session, ref, "SUBMISSION_UNKNOWN", source="LOCAL", reason="timeout")
+        await session.commit()
+    events = await _events(world, ref.id)
+    result = await _cancel(world, ref.id)
+    assert result.outcome is CancelOutcome.REQUESTED  # type: ignore[attr-defined]
+    assert await _events(world, ref.id) == events
+    assert _fake_order(world, ref.client_order_id).status is ExchangeOrderStatus.CANCELED
+
+
+async def test_cancel_refuses_an_order_that_was_not_sent(world: World) -> None:
+    signal = await _signal(world)
+    ref = await _create(
+        world, _entry(world, signal, order_type="LIMIT", price=RESTING, sl_price=RESTING_SL, tp_price=RESTING_TP)
+    )
+    with pytest.raises(ValueError, match="CREATED"):
+        await _cancel(world, ref.id)
+    assert world.fake.calls_to("cancel_order") == []
+
+
+async def test_cancel_of_a_submitting_order_is_requested_without_a_local_transition(world: World) -> None:
+    """Рев'ю T4.6: процес упав після write-ahead, запит пішов, ордер стоїть на біржі; Emergency Stop після рестарту не
+    чекає звірки — скасування за `clientOrderId` без переходу (експозицію не збільшує)."""
+    signal = await _signal(world)
+    ref = await _create(
+        world, _entry(world, signal, order_type="LIMIT", price=RESTING, sl_price=RESTING_SL, tp_price=RESTING_TP)
+    )
+    ref = await begin_submission(world.sessions, ref, permit=world.permits[ref.id])
+    await world.fake.place_order(order_request(await _order(world, ref.id)), priority=RequestPriority.RECONCILE)
+    events = await _events(world, ref.id)
+    result = await _cancel(world, ref.id)
+    assert result.outcome is CancelOutcome.REQUESTED  # type: ignore[attr-defined]
+    assert await _events(world, ref.id) == events
+    assert (await _order(world, ref.id)).state == "SUBMITTING"
+    assert _fake_order(world, ref.client_order_id).status is ExchangeOrderStatus.CANCELED
+
+
+async def test_cancel_of_a_submitting_order_not_yet_on_the_exchange_is_not_active_without_a_fact(world: World) -> None:
+    signal = await _signal(world)
+    ref = await _create(
+        world, _entry(world, signal, order_type="LIMIT", price=RESTING, sl_price=RESTING_SL, tp_price=RESTING_TP)
+    )
+    await begin_submission(world.sessions, ref, permit=world.permits[ref.id])
+    result = await _cancel(world, ref.id)
+    assert result.outcome is CancelOutcome.NOT_ACTIVE  # type: ignore[attr-defined]
+    assert result.exchange_order is None  # type: ignore[attr-defined]
+    assert result.error_type is None  # type: ignore[attr-defined]
+    assert (await _order(world, ref.id)).state == "SUBMITTING"
+
+
+async def test_cancel_is_only_a_protection_or_reconcile_request(world: World) -> None:
+    ref = await _resting_entry(world)
+    with pytest.raises(ValueError, match="PROTECTION"):
+        await cancel_order(world.sessions, world.fake, ref.id, priority=RequestPriority.DATA, reason="x")
+    assert world.fake.calls_to("cancel_order") == []
+    assert (await _order(world, ref.id)).state == "OPEN"
+
+
+async def test_unexpected_adapter_error_propagates_after_the_write_ahead(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Не мережева відмова (помилка коду) не маскується під `FAILED`: виняток далі, `PENDING_CANCEL` лишається."""
+    ref = await _resting_entry(world)
+
+    async def broken(**kwargs: object) -> None:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(world.fake, "cancel_order", broken)
+    with pytest.raises(RuntimeError, match="bug"):
+        await _cancel(world, ref.id)
+    assert (await _order(world, ref.id)).state == "PENDING_CANCEL"

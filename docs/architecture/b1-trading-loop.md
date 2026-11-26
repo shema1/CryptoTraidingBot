@@ -53,7 +53,8 @@
 - `_bot_error` переходить на модуль статусів (T3.5);
 - тригер `RECONCILING` при `SUBMISSION_UNKNOWN` (T4.5, є: `submit_order(..., reconcile=AccountStream.trigger)`, причина
   `submission_unknown`; збій тригера — CRITICAL, розв'язання йде далі; PPM і стартова звірка передають свій тригер);
-- повторна перевірка «Emergency Stop / статус бота» між write-ahead і `place_order` входу (T4.6).
+- повторна перевірка «Emergency Stop / статус бота / статус акаунта» між write-ahead і `place_order` входу (T4.6, є:
+  `_entry_send_block`; збій перевірки — не відправляти) і скасування з write-ahead `PENDING_CANCEL` (`cancel_order`, T4.6).
 
 Решта наявного коду лише споживається:
 - `order_state.py`, `fills.py`, `pnl.py`;
@@ -495,7 +496,9 @@
   боти акаунта `ERROR` (як `submission`, рішення 0031 п. 7).
 
 ### 6.4. Emergency Stop
-> Заплановано: T4.6.
+> Заплановано: T4.6. Реалізовано (частина 1/3): крок 1 для ботів (`bot_status.mark_account_emergency_stop`), журнал
+> кроків (`emergency.begin_step` / `finish_step`, `load_active_run`), скасування з write-ahead (`submission.cancel_order`,
+> `emergency.cancel_recorded_order`), перевірка перед `place_order` входу, параметри розділу 9.
 
 - **Запуск і тригери.** Запуск `emergency_runs` — на акаунт; «Зупинити все» — по запуску на кожен, зі спільним
   `group_id`.
@@ -516,7 +519,8 @@
      0035) — це не ручні ордери, крок 2 їх не скасовує;
   3. закрити позиції `reduceOnly` market (`submit_order(PROTECTION)`). SL/TP лишаються, PPM може їх відновити;
   4. REST-верифікація розміру 0. Інакше — повтор кроку 3 до `emergency_max_attempts`, далі агресивний limit IOC і
-     CRITICAL. Цикл не завершується, поки не досягнуто цілі або не зроблено ручний release;
+     CRITICAL. Ціна IOC — bid × (1 − `emergency_ioc_slippage_pct`/100) для лонга, ask × (1 + …/100) для шорта, до
+     `tickSize` (рішення власника 2026-11-26; межа ціни Bybit — `TODO(verify-bybit)`). Цикл не завершується, поки не досягнуто цілі або не зроблено ручний release;
   5. скасувати решту захисних і умовних ордерів;
   6. **лише коли** на акаунті немає вхідних ордерів у `CREATED` / `SUBMITTING` / `SUBMISSION_UNKNOWN` / `OPEN` /
      `PARTIALLY_FILLED` / `PENDING_CANCEL` і повторна верифікація дає 0/0 — звіт і сповіщення, `COMPLETED`. Інакше —
@@ -608,8 +612,9 @@
 | `reconcile_escalation_s` | 60 (30…600) | ТЗ §11.2; межі — власник, 2026-11-25 | T4.5 (є) |
 | `max_reconcile_age_s` | 60 (40…600; валідатор ≥ 2 × `reconcile_interval_s` — T4.5, є) | власник, 2026-11-18 | T4.1 (є) |
 | `equity_snapshot_max_age_s` | 180 (3 інтервали знімка; 120…900) | власник, 2026-11-18 | T4.1 (є) |
-| `emergency_max_attempts` | 5 | власник, 2026-11-18 | T4.6 |
-| `emergency_alert_interval_s` | 300 | власник, 2026-11-18 | T4.6 |
+| `emergency_max_attempts` | 5 (1…20) | власник, 2026-11-18; межі — план T4.6, 2026-11-26 | T4.6 (є) |
+| `emergency_alert_interval_s` | 300 (60…3600) | власник, 2026-11-18; межі — план T4.6, 2026-11-26 | T4.6 (є) |
+| `emergency_ioc_slippage_pct` | 1 % (0,5…5) | власник, 2026-11-26 | T4.6 (є) |
 
 `unknown_escalation_s` і `recv_window_ms` уже є.
 

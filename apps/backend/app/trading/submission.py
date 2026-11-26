@@ -18,6 +18,23 @@
 4. вихід, що виявився `REJECTED` при розв'язанні («не знайдено» чи відхилено біржею), при відкритій позиції
    повторюється **новим** ордером з новим `clientOrderId` (не більше `MAX_EXIT_RETRIES`). Вхід не повторюється ніколи.
 
+**Пізній вхід** (Б1 §2, §6.4; T4.6): між комітом write-ahead і `place_order` входу стан акаунта й бота читається ще
+раз — свіжою сесією, якомога ближче до відправки. Активний Emergency Stop (`emergency_run_id`), бот не `RUNNING`, акаунт
+не `NORMAL` або збій самої перевірки (fail-closed) — запит **не йде** на біржу. Ордер уже `SUBMITTING`, а графа
+`SUBMITTING → REJECTED` з `LOCAL` немає, тож він стає `SUBMISSION_UNKNOWN` з причиною перевірки й розв'язується як
+завжди («не знайдено» → `REJECTED`, сигнал `EXPIRED_UNEXECUTED`, вхід не повторюється) — як і вхід, що не встиг до
+`ENTRY_SEND_TIMEOUT_MS`. Запит, що вже стоїть у черзі лімітера, ця перевірка не ловить: його чекає крок 6 Emergency
+Stop. Виходи (`reduceOnly`) перевірки не мають — Emergency Stop закриття не блокує.
+
+`cancel_order` — скасування з write-ahead (ТЗ §7.1; T4.6): `OPEN`/`PARTIALLY_FILLED` → `PENDING_CANCEL` комітиться
+**до** запиту `cancel_order`; `PENDING_CANCEL` (повтор, рестарт) — запит ще раз без переходу; `SUBMITTING` і
+`SUBMISSION_UNKNOWN` — запит за `clientOrderId` без переходу (ребра `→ PENDING_CANCEL` у графі немає, а ордер може
+бути на біржі; скасування експозиції не збільшує). Підтвердження (`CANCELED` або «встиг виконатися») — лише факт
+біржі (WS/REST). Біржа відповіла «не серед активних» — факт читається за `clientOrderId` і повертається викликачу
+(`CancelResult.exchange_order`), застосовує його правило `app/reconcile/orders.apply_exchange_order`. Збій запиту
+(мережа, ліміт) лишає `PENDING_CANCEL`: звірка такий ордер, живий на біржі, лише бачить серед відкритих, тож повтор
+скасування — за викликачем (Emergency Stop — кроки 2 і 5).
+
 `resolve_unknown` — алгоритм ТЗ §7.2 з уточненнями рішення 0028:
 - перевірка — `fetch_order_by_client_id` раз на `check_interval_ms` (2–3 с); перед кожною стан перечитується з БД
   (WS-обробник T3.5 міг розв'язати ордер раніше — тоді без запису); кожен виклик біржі — не довше `CHECK_TIMEOUT_S`;
@@ -58,13 +75,14 @@ from app.core.clock import CLOCK_DRIFT_LIMIT_MS, monotonic_ms, now_ms
 from app.core.config import RECV_WINDOW_MAX_MS, RECV_WINDOW_MIN_MS, Settings
 from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
-from app.exchange.errors import ExchangeError, RequestRejected, is_definite_rejection
+from app.exchange.errors import ExchangeError, OrderNotActive, RequestRejected, is_definite_rejection
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Order as ExchangeOrder
 from app.exchange.types import OrderType, PlaceOrderRequest, Position, PositionSide, Side, TimeInForce
+from app.risk.models import SystemState
 from app.risk.permit import EntryPermit
 from app.trading.bot_status import mark_error
-from app.trading.models import DecisionLog, Order, OrderEvent, Signal
+from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, OrderEvent, Signal
 from app.trading.order_state import (
     NewOrder,
     OrderConflict,
@@ -113,6 +131,13 @@ ENTRY_SEND_TIMEOUT_MS: Final = 15_000
 # доходила до 0,9 с (Testnet 2026-11-19, T3.7), тож 1 с → 2 с (рішення власника T3.10, рішення 0035).
 FINAL_CHECK_MARGIN_MS: Final = 2_000
 _SIGNAL_OPEN: Final = ("NEW", "EXECUTING")
+# Причина `SUBMISSION_UNKNOWN`, коли перевірку перед відправкою входу не вдалося виконати (fail-closed).
+SEND_CHECK_FAILED: Final = "send_check_failed"
+# Скасування: з цих станів — write-ahead `→ PENDING_CANCEL`; з цих — запит без переходу (див. docstring модуля).
+_CANCEL_WRITE_AHEAD_FROM: Final = frozenset({"OPEN", "PARTIALLY_FILLED"})
+_CANCEL_WITHOUT_TRANSITION: Final = frozenset({"PENDING_CANCEL", "SUBMISSION_UNKNOWN", "SUBMITTING"})
+# Скільки разів перечитати ордер, якщо write-ahead скасування програв гонку (WS чи звірка змінили стан).
+CANCEL_ATTEMPTS: Final = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +194,31 @@ class Resolution:
     order: OrderRef
     # Вихід, який треба повторити новим ордером (позиція ще відкрита); `None` — повтору немає.
     retry: NewOrder | None = None
+
+
+class CancelOutcome(StrEnum):
+    REQUESTED = "REQUESTED"  # біржа прийняла скасування; підтвердження — факт біржі (WS/REST)
+    NOT_ACTIVE = "NOT_ACTIVE"  # біржа: ордера немає серед активних; факт — `CancelResult.exchange_order`
+    ALREADY_TERMINAL = "ALREADY_TERMINAL"  # у БД ордер уже термінальний — запиту не було
+    FAILED = "FAILED"  # запит не вдався (мережа, ліміт): `PENDING_CANCEL` лишається, повтор — за викликачем
+
+
+@dataclass(frozen=True, slots=True)
+class CancelResult:
+    outcome: CancelOutcome
+    order: OrderRef
+    # `NOT_ACTIVE`: ордер біржі за `clientOrderId` (`None` — біржа його не знає або факт не прочитано).
+    exchange_order: ExchangeOrder | None = None
+    # `FAILED` — тип помилки запиту; `NOT_ACTIVE` — тип помилки читання факту.
+    error_type: str | None = None
+
+
+class _EntryNotSent(Exception):
+    """Вхід не відправлено після write-ahead (перевірка перед `place_order`): розв'язується як невизначений."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -312,6 +362,18 @@ async def _submit_once(
         raise
     try:
         if entry:
+            send_block = await _entry_send_block(sessions, row)
+            if send_block is not None:
+                _LOG.warning(
+                    "entry_not_sent_after_write_ahead",
+                    order_id=str(row.id),
+                    client_order_id=row.client_order_id,
+                    account_id=str(row.account_id),
+                    bot_id=None if row.bot_id is None else str(row.bot_id),
+                    symbol=row.symbol,
+                    reason=send_block,
+                )
+                raise _EntryNotSent(send_block)  # не відправлено; розв'язання — як невідомого
             remaining_ms = entry_deadline - now_ms()
             if remaining_ms <= 0:
                 raise TimeoutError("вхід не встиг до межі відправки")  # не відправлено; розв'язання — як невідомого
@@ -350,7 +412,20 @@ async def _submit_once(
             reduce_only=row.reduce_only,
             error_type=type(exc).__name__,
         )
-        await _record(sessions, row, _apply(sessions, submitting, "SUBMISSION_UNKNOWN", reason=type(exc).__name__))
+        not_sent = isinstance(exc, _EntryNotSent)
+        unknown_reason = exc.reason if isinstance(exc, _EntryNotSent) else type(exc).__name__
+        await _record(
+            sessions,
+            row,
+            _apply(
+                sessions,
+                submitting,
+                "SUBMISSION_UNKNOWN",
+                reason=unknown_reason,
+                # Діагностика й runbook: запит гарантовано не пішов, розв'язання — лише формальність графа (§7.2 п. 1).
+                payload={"sent": False} if not_sent else None,
+            ),
+        )
         await _trigger_reconcile(reconcile, row)
         resolution = await resolve_unknown(
             sessions, adapter, ref.id, policy=policy, sleeper=sleeper, priority=_check_priority(priority)
@@ -362,6 +437,132 @@ async def _submit_once(
         _apply(sessions, submitting, "OPEN", source="REST", reason="accepted", exchange_order_id=ack.exchange_order_id),
     )
     return SubmitResult(SubmitOutcome.ACCEPTED if applied else SubmitOutcome.ALREADY_RESOLVED, accepted), None
+
+
+async def _entry_send_block(sessions: async_sessionmaker[AsyncSession], row: Order) -> str | None:
+    """Повторна перевірка перед `place_order` входу (див. docstring модуля): причина «не відправляти» або `None`.
+
+    Свіжа сесія без блокувань: write-ahead уже закомічений, а рядки `system_state` / `bots` можуть змінитися будь-якої
+    миті — ця перевірка лише звужує вікно, а решту ловить крок 6 Emergency Stop. Збій читання — `SEND_CHECK_FAILED`.
+    """
+    try:
+        async with sessions() as session:
+            state = (
+                await session.execute(
+                    select(SystemState.risk_status, SystemState.emergency_run_id).where(
+                        SystemState.account_id == row.account_id
+                    )
+                )
+            ).one_or_none()
+            bot_status = (
+                None
+                if row.bot_id is None
+                else (await session.execute(select(Bot.status).where(Bot.id == row.bot_id))).scalar_one_or_none()
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — fail-closed: не змогли перевірити — не відправляємо
+        _LOG.error(
+            "entry_send_check_failed",
+            order_id=str(row.id),
+            client_order_id=row.client_order_id,
+            account_id=str(row.account_id),
+            symbol=row.symbol,
+            error_type=type(exc).__name__,
+        )
+        return SEND_CHECK_FAILED
+    if state is None:
+        return "risk_state_missing"
+    if state.emergency_run_id is not None:
+        return "emergency_stop"
+    if row.bot_id is not None and bot_status != "RUNNING":
+        return "bot_not_running"
+    if state.risk_status != "NORMAL":
+        return "risk_halted" if state.risk_status == "HALTED" else "risk_restricted"
+    return None
+
+
+async def cancel_order(
+    sessions: async_sessionmaker[AsyncSession],
+    adapter: ExchangeAdapter,
+    order_id: uuid.UUID,
+    *,
+    priority: RequestPriority,
+    reason: str,
+) -> CancelResult:
+    """Скасувати записаний ордер з write-ahead `PENDING_CANCEL` (див. docstring модуля).
+
+    `priority`: аварійне скасування — `PROTECTION`, інше — `RECONCILE`. `CREATED` (не відправлено) — `ValueError` без
+    запиту. `SUBMITTING` / `SUBMISSION_UNKNOWN` — запит за `clientOrderId` без переходу: скасування не збільшує
+    експозицію, а Emergency Stop після рестарту не чекає звірки, що розв'язує `SUBMITTING` (рев'ю T4.6). Мережеві
+    відмови не кидаються (`FAILED`); будь-який інший виняток (збій БД, помилка коду) — далі. `PENDING_CANCEL` після
+    `FAILED` сам не дорозв'язується: живий на біржі ордер звірка лише бачить серед відкритих — повтор скасування за
+    викликачем (Emergency Stop — кроки 2 і 5). Програна гонка write-ahead `CANCEL_ATTEMPTS` разів — `OrderConflict`.
+    """
+    if priority not in (RequestPriority.PROTECTION, RequestPriority.RECONCILE):
+        raise ValueError("скасування — лише з пріоритетом PROTECTION або RECONCILE")
+    for _attempt in range(CANCEL_ATTEMPTS):
+        row = await _load(sessions, order_id)
+        if row.state in ORDER_TERMINAL_STATES:
+            return CancelResult(CancelOutcome.ALREADY_TERMINAL, _ref(row))
+        if row.state in _CANCEL_WITHOUT_TRANSITION:
+            ref = _ref(row)
+            break
+        if row.state not in _CANCEL_WRITE_AHEAD_FROM:
+            raise ValueError(f"ордер у {row.state} не скасовується: його не відправляли")
+        ref, applied = await _apply(sessions, _ref(row), "PENDING_CANCEL", reason=reason)
+        if applied:
+            break
+    else:
+        raise OrderConflict(order_id, state=ref.state, version=ref.version)
+    log = {
+        "order_id": str(row.id),
+        "client_order_id": row.client_order_id,
+        "exchange_order_id": row.exchange_order_id,
+        "account_id": str(row.account_id),
+        "bot_id": None if row.bot_id is None else str(row.bot_id),
+        "symbol": row.symbol,
+        "state": ref.state,
+        "reason": reason,
+    }
+    if row.client_order_id is not None:
+        call = adapter.cancel_order(priority=priority, symbol=row.symbol, client_order_id=row.client_order_id)
+    elif row.exchange_order_id is not None:
+        call = adapter.cancel_order(priority=priority, symbol=row.symbol, exchange_order_id=row.exchange_order_id)
+    else:  # pragma: no cover — відправлений ордер без жодного id не проходить write-ahead і `import_exchange_order`
+        raise ValueError("ордер без clientOrderId і без id біржі")
+    try:
+        await asyncio.wait_for(call, CHECK_TIMEOUT_S)
+    except OrderNotActive:
+        found, error_type = await _read_cancel_fact(adapter, row, priority=priority)
+        _LOG.info(
+            "cancel_not_active",
+            exchange_status=None if found is None else found.status.value,
+            fact_error_type=error_type,
+            **log,
+        )
+        return CancelResult(CancelOutcome.NOT_ACTIVE, ref, exchange_order=found, error_type=error_type)
+    except (ExchangeError, TimeoutError) as exc:
+        _LOG.warning("cancel_failed", error_type=type(exc).__name__, **log)
+        return CancelResult(CancelOutcome.FAILED, ref, error_type=type(exc).__name__)
+    _LOG.info("cancel_requested", **log)
+    return CancelResult(CancelOutcome.REQUESTED, ref)
+
+
+async def _read_cancel_fact(
+    adapter: ExchangeAdapter, row: Order, *, priority: RequestPriority
+) -> tuple[ExchangeOrder | None, str | None]:
+    """Факт біржі про ордер, якого «немає серед активних»: (ордер або `None`, тип помилки читання або `None`)."""
+    if row.client_order_id is None:
+        return None, None
+    try:
+        found = await asyncio.wait_for(
+            adapter.fetch_order_by_client_id(priority=priority, symbol=row.symbol, client_order_id=row.client_order_id),
+            CHECK_TIMEOUT_S,
+        )
+    except (ExchangeError, TimeoutError) as exc:
+        return None, type(exc).__name__
+    return found, None
 
 
 async def resolve_unknown(

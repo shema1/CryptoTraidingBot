@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Final, Literal
 
@@ -122,6 +123,24 @@ PROTECTION_TIMEOUT_MAX_S: Final = 30
 DEFAULT_PROTECTION_RETRY_S: Final = 5
 PROTECTION_RETRY_MIN_S: Final = 1
 PROTECTION_RETRY_MAX_S: Final = 60
+# Emergency Stop акаунта, ТЗ §10.3–§10.4 (документ блоку Б1, розділ 9; T4.6). `emergency_max_attempts` — скільки разів
+# поспіль крок 3 закриває позицію ордером market, поки верифікація (крок 4) бачить ненульовий розмір; далі — limit IOC
+# і CRITICAL, цикл не зупиняється (за замовчуванням 5 — власник, 2026-11-18). `emergency_alert_interval_s` — як часто
+# нагадувати CRITICAL (Telegram — T5.6), поки запуск не досяг цілі (300 с — власник, 2026-11-18). Межі (агент,
+# затверджено з планом T4.6 2026-11-26): спроб 1 … 20 — менше за одну не буває, більше 20 market-спроб поспіль лише
+# відкладає IOC; нагадування 60 … 3600 с — частіше заглушує інші сповіщення, рідше година без нагадування.
+DEFAULT_EMERGENCY_MAX_ATTEMPTS: Final = 5
+EMERGENCY_MAX_ATTEMPTS_MIN: Final = 1
+EMERGENCY_MAX_ATTEMPTS_MAX: Final = 20
+DEFAULT_EMERGENCY_ALERT_INTERVAL_S: Final = 300
+EMERGENCY_ALERT_INTERVAL_MIN_S: Final = 60
+EMERGENCY_ALERT_INTERVAL_MAX_S: Final = 3600
+# Ціна агресивного limit IOC кроку 4, коли market-закриття не вдається (ТЗ §10.3 п. 4; рішення власника 2026-11-26):
+# закриття лонга — bid × (1 − X / 100), шорта — ask × (1 + X / 100), до `tickSize`. 0,5 … 5 %: менше — IOC може не
+# дістати жодної заявки в швидкому ринку, більше — зайве прослизання (межа ціни біржі — TODO(verify-bybit), T4.6 2/3).
+DEFAULT_EMERGENCY_IOC_SLIPPAGE_PCT: Final = Decimal("1")
+EMERGENCY_IOC_SLIPPAGE_MIN_PCT: Final = Decimal("0.5")
+EMERGENCY_IOC_SLIPPAGE_MAX_PCT: Final = Decimal("5")
 _SYMBOL: Final = re.compile(SYMBOL_RE)
 # HOST_ID комп'ютера (ТЗ §6.4): той самий формат, що CHECK `allowed_host_id_format` у `exchange_accounts`.
 HOST_ID_RE: Final = re.compile(r"[a-z0-9]{2}")
@@ -247,6 +266,21 @@ class Settings(BaseSettings):
     protection_retry_s: Annotated[int, Field(ge=PROTECTION_RETRY_MIN_S, le=PROTECTION_RETRY_MAX_S)] = (
         DEFAULT_PROTECTION_RETRY_S
     )
+
+    # --- Emergency Stop (ТЗ §10.3–§10.4, T4.6) ---
+    # Скільки market-закриттів поспіль (крок 3) до переходу на агресивний limit IOC і CRITICAL (1 … 20).
+    emergency_max_attempts: Annotated[int, Field(ge=EMERGENCY_MAX_ATTEMPTS_MIN, le=EMERGENCY_MAX_ATTEMPTS_MAX)] = (
+        DEFAULT_EMERGENCY_MAX_ATTEMPTS
+    )
+    # Як часто, секунди, нагадувати CRITICAL, поки Emergency Stop не досяг цілі (60 … 3600).
+    emergency_alert_interval_s: Annotated[
+        int, Field(ge=EMERGENCY_ALERT_INTERVAL_MIN_S, le=EMERGENCY_ALERT_INTERVAL_MAX_S)
+    ] = DEFAULT_EMERGENCY_ALERT_INTERVAL_S
+    # Наскільки, %, ціна limit IOC гірша за найкращу протилежну ціну стакану (0,5 … 5).
+    emergency_ioc_slippage_pct: Annotated[
+        Decimal,
+        Field(ge=EMERGENCY_IOC_SLIPPAGE_MIN_PCT, le=EMERGENCY_IOC_SLIPPAGE_MAX_PCT, allow_inf_nan=False),
+    ] = DEFAULT_EMERGENCY_IOC_SLIPPAGE_PCT
 
     # --- Комп'ютер (ТЗ §6.4, T3.6) ---
     # HOST_ID: 2 символи [a-z0-9], унікальний для кожного комп'ютера; входить у кожен clientOrderId. Без нього

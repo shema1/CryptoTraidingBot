@@ -94,7 +94,7 @@
 Тести: `tests/protection/test_manager_db.py` (усі гілки на `FakeExchangeAdapter`, віртуальний час
 `tests/protection/harness.py`), property-тест інваріанту `tests/protection/test_invariant_db.py` (`slow`).
 
-### `emergency.py` — крок 1 Emergency Stop (T4.3; протокол — T4.6)
+### `emergency.py` — крок 1, журнал кроків, скасування (T4.3, T4.6 1/3; протокол — T4.6 2/3)
 
 - `active_or_new_run(session, account_id=, trigger=, ts_ms=)` — у транзакції, що вже тримає `system_state` `FOR UPDATE`:
   активний запуск продовжується, інакше новий. Ним користуються монітор лімітів (`RISK_HALTED`) і PPM.
@@ -102,6 +102,18 @@
   `FOR UPDATE` → запуск → `emergency_run_id` (`version + 1`; `risk_status` не змінюється). Після коміту —
   `waker.wake`; без нього — `LogOnlyEmergency` (CRITICAL `emergency_stop_requested`). Повтор при `40P01`/`40001`/`23505`.
 - `EmergencyWaker` (Protocol), `LogOnlyEmergency(trigger)`.
+- Журнал (ТЗ §10.4, T4.6): `load_active_run(sessions, account_id)` → `ActiveRun | None` (не `RELEASED`; `COMPLETED` —
+  теж активний); `begin_step(sessions, run_id, step_no, details=)` → `StepRef` — власна транзакція (лише `emergency_runs`
+  `FOR UPDATE` і `emergency_steps`): спроба `STARTED` з `attempt` = попередня + 1, `current_step = step_no`; спроба,
+  яку перервав рестарт (лишилась `STARTED`), — `FAILED` (`interrupted`); запуск не `RUNNING` — `EmergencyRunNotRunning`;
+  `finish_step(sessions, step, ok=, details=, error=)` — `SUCCEEDED`/`FAILED` (уже закриту спробу не перезаписує, лог
+  `emergency_step_already_closed`). `details` нормалізуються до запису (`Decimal`, `UUID` → рядок; NaN/нескінченність чи
+  інший тип — `ValueError` без запису). Повтор при `40P01`/`40001`/`23505`.
+- `cancel_recorded_order(sessions, adapter, order_id, account_id=, reason=, priority=PROTECTION)` → `RecordedCancel` —
+  `submission.cancel_order` (write-ahead `PENDING_CANCEL`); `NOT_ACTIVE` з фактом біржі — `apply_exchange_order` (`REST`;
+  `FILLED` лишає `fills` — `UNCHANGED`); ордер іншого акаунта — `ValueError` без запиту. `NOT_ACTIVE` / `APPLIED` не
+  означають «ордера на біржі немає» (для `SUBMITTING`/`SUBMISSION_UNKNOWN` біржа може створити його пізніше) — викликач
+  перевіряє факт; `ANOMALY` — тригер звірки за викликачем.
 
 
 ## Стан реалізації
@@ -110,4 +122,4 @@
 | --- | --- | --- |
 | T4.3 | `[x]` | PPM (`manager.py`), позиція з fills (`positions.py`), крок 1 Emergency Stop (`emergency.py`), `order_state.link_position`, параметри `protection_timeout_s` / `protection_retry_s` |
 | T4.4 | `[x]` | предикат «вхід без позиції» — `positions.unlinked_entries` (PPM і звірка); `close_externally` (`CLOSED_EXTERNALLY`, `EXTERNAL`) для стартової звірки |
-| T4.6 | `[ ]` | Протокол Emergency Stop |
+| T4.6 | `[~]` | 1/3: журнал кроків, `cancel_recorded_order`, параметри `emergency_*`; протокол (кроки 2–6) — 2/3 |

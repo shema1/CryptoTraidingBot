@@ -19,6 +19,7 @@ from app.trading.bot_status import (
     BotState,
     BotStatusViolation,
     check_status_transition,
+    emergency_stop,
     escalate_error,
     process_start,
     reconcile_trigger,
@@ -201,6 +202,28 @@ def test_escalate_error(before: BotState, after: BotState) -> None:
     assert escalate_error(before) == after
 
 
+# --- Emergency Stop (крок 1, T4.6) ---
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (_state("RUNNING"), _state("EMERGENCY_STOP")),
+        (_state("PAUSED", "DAILY_LOSS"), _state("EMERGENCY_STOP", "DAILY_LOSS")),
+        (_state("STARTING"), _state("EMERGENCY_STOP")),
+        (_state("RECONCILING", "UNKNOWN_POSITION"), _state("EMERGENCY_STOP", "UNKNOWN_POSITION")),
+        (_state("ERROR", "DRIFT"), _state("EMERGENCY_STOP", "DRIFT")),
+        (_state("EMERGENCY_STOP"), _state("EMERGENCY_STOP")),
+        (_state("STOPPED"), _state("STOPPED")),
+    ],
+)
+def test_emergency_stop(before: BotState, after: BotState) -> None:
+    """Б1 §6.4 крок 1: усі боти акаунта, крім `STOPPED`, — `EMERGENCY_STOP` з тими самими причинами (`STOPPED` не
+    змінюється: інакше порушився б `uq_bots_account_id_symbol_active`)."""
+    assert emergency_stop(before) == after
+    check_status_transition(before.status, after.status)
+
+
 # --- `OPEN`-позиція `STOPPED`-бота (T4.4) ---
 
 
@@ -286,6 +309,7 @@ def test_unknown_reason_is_rejected(reason: str) -> None:
 
 _TRIGGERS = (
     ("reconcile", reconcile_trigger),
+    ("emergency_stop", emergency_stop),
     ("error", escalate_error),
     ("process_start", process_start),
     *((f"pause:{r}", lambda s, r=r: with_pause_reason(s, r)) for r in PAUSE_REASONS),
