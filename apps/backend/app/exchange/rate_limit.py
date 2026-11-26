@@ -29,8 +29,10 @@
   зменшують місткість групи свого акаунта або доступний залишок. Підняти стелю вище задокументованого ліміту
   вони не можуть.
   Очікування reset при нульовому залишку не довше за вікно групи (reset — час біржі; зсув годинника не заморожує SL).
-- **429 і retCode 10006** ставлять на паузу всю чергу свого акаунта (включно з його захистом) або, для публічного
-  запиту, публічну чергу свого хоста.
+- **429 і retCode 10006** ставлять на паузу чергу свого акаунта (звірка і дані) або, для публічного запиту,
+  публічну чергу свого хоста. `PROTECTION` того самого акаунта цю паузу не чекає (T4.8, рішення 0042, ТЗ §9.2):
+  інакше SL і примусове закриття стоять `retry_after` довше за `protection_timeout_s`. Воно й далі чекає вікно
+  UID-групи, IP-вікно частки процесу і паузу хоста (бан, `10018`).
 - **Область IP за хостом Bybit (T3.11).** Кожна черга знає свій хост (`BybitHost`: `api.bybit.com` — приватний Live
   і публічні дані Demo/Live; `api-testnet.bybit.com` — приватний і публічний Testnet; `api-demo.bybit.com` —
   приватний Demo). **IP-бан** (HTTP 403 «access too frequent») і **retCode 10018** («Exceeded the IP Rate Limit») —
@@ -41,7 +43,8 @@
   `api-demo` / `api-testnet` лічильник з mainnet, без навмисного бану не перевірити. Якщо ділять, кожен хост після
   бану отримає свій 403 на першому ж запиті й стане на паузу сам.
 - Пауза — експоненційний backoff із jitter. Сходинка (акаунта / публічної черги, а для IP-подій — хоста) росте раз
-  на епізод паузи, а `retry_after_ms` не довший за `BACKOFF_CAP_MS`. Повтор — лише якщо викликач
+  на епізод паузи і скидається успіхом лише поза паузою (успіх `PROTECTION` у паузі акаунта її не скидає, T4.8),
+  а `retry_after_ms` не довший за `BACKOFF_CAP_MS`. Повтор — лише якщо викликач
   передав `retry=True`. `place_order` і `cancel_order` не повторюються (`NON_RETRYABLE_METHODS`):
   `RateLimited` для них — не відмова, а `SUBMISSION_UNKNOWN` (`errors.py`).
 
@@ -746,16 +749,20 @@ class RateLimiter:
         self._wake.set()
 
     def _note_success(self, lane: _Lane, *, granted_ms: int | None) -> None:
-        """Успішна відповідь скидає сходинку черги; сходинку IP-подій хоста — лише поза паузою хоста і лише успіх
-        запиту, виданого (`granted_ms`, монотонний час слоту) після початку останнього епізоду. Без `granted_ms`
-        (ручний `note_success`) — лише поза паузою. Поточну паузу не скорочує.
+        """Успішна відповідь скидає сходинку черги — лише поза паузою цієї черги; сходинку IP-подій хоста — лише поза
+        паузою хоста і лише успіх запиту, виданого (`granted_ms`, монотонний час слоту) після початку останнього
+        епізоду. Без `granted_ms` (ручний `note_success`) — лише поза паузою. Поточну паузу не скорочує.
 
         Інакше відповідь, що була в польоті ще до 10018, скидала б сходинку, і backoff хоста ніколи б не ріс: хост
-        і далі слав би запити в перевантажений IP, ризикуючи бану (≥ 10 хв без SL усіх акаунтів хоста).
+        і далі слав би запити в перевантажений IP, ризикуючи бану (≥ 10 хв без SL усіх акаунтів хоста). Так само
+        для черги: `PROTECTION` проходить повз паузу 429 / `10006` свого акаунта (T4.8), і його успіх у паузі
+        скидав би сходинку звірки й даних — на наступному `10006` вони знову отримували б першу, найкоротшу паузу.
         """
-        lane.strikes = 0
+        now = monotonic_ms()
+        if now >= lane.paused_until:
+            lane.strikes = 0
         host = self._hosts[lane.host]
-        if monotonic_ms() < host.paused_until:
+        if now < host.paused_until:
             return
         if granted_ms is not None and granted_ms <= host.episode_started:
             return
@@ -846,13 +853,28 @@ class RateLimiter:
                     if not waiter.future.done():
                         waiter.future.set_exception(error)
 
+    def _lane_pause_ms(self, waiter: _Waiter, now: int) -> int:
+        """Скільки мс запит ще чекає паузу 429 / `10006` своєї черги.
+
+        `PROTECTION` черги акаунта її не чекає (T4.8): пауза на `retry_after` довша за вікно захисту, а позиція
+        без підтвердженого SL довше за `protection_timeout_s` існувати не може (ТЗ §9.2). Публічна черга — для
+        всіх пріоритетів. Пауза хоста (бан, `10018`) сюди не входить і захист не обходить.
+        """
+        if waiter.priority is RequestPriority.PROTECTION and waiter.lane.account_id is not None:
+            return 0
+        return waiter.lane.paused_until - now
+
     def _select(self, now: int) -> _Waiter | None:
-        """Наступний запит серед усіх черг. Пауза черги виключає лише її запити; пауза хоста — запити його черг."""
+        """Наступний запит серед усіх черг.
+
+        Пауза 429 / `10006` черги акаунта не виключає її `PROTECTION` (T4.8). Пауза публічної черги і пауза
+        хоста виключають усі пріоритети.
+        """
         affordable = [
             waiter
             for waiter in self._waiters
             if not waiter.future.done()
-            and now >= waiter.lane.paused_until
+            and self._lane_pause_ms(waiter, now) <= 0
             and now >= self._hosts[waiter.lane.host].paused_until
             and self._fits(waiter, now)
         ]
@@ -899,7 +921,7 @@ class RateLimiter:
         return min(
             max(
                 self._hosts[waiter.lane.host].paused_until - now,
-                waiter.lane.paused_until - now,
+                self._lane_pause_ms(waiter, now),
                 self._waiter_delay(waiter, now),
                 0,
             )

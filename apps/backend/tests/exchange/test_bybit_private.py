@@ -1038,8 +1038,11 @@ async def test_private_requests_go_to_the_queue_of_the_adapter_account(fake_cloc
         await other.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
         assert monotonic_ms() == before
         assert limiter.account_id != other.account_id
-        # Сам акаунт після 10006 стоїть на паузі (сон лімітера зрушує `FakeClock`).
+        # Захист свого акаунта паузу 10006 не чекає (T4.8): годинник не зрушується.
         await limiter.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert monotonic_ms() == before
+        # Звірка цього акаунта паузу чекає (сон лімітера зрушує `FakeClock`).
+        await limiter.acquire(priority=RequestPriority.RECONCILE, group=EndpointGroup.ORDER_REALTIME)
         assert monotonic_ms() > before
 
 

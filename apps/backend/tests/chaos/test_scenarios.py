@@ -1109,8 +1109,17 @@ async def test_rate_limit_on_entry_does_not_leave_a_position(engine: AsyncEngine
     )
 
 
+async def _settles(task: asyncio.Task[object]) -> None:
+    """Виклик завершується за кілька тіків циклу: він не стоїть у паузі лімітера."""
+    for _ in range(30):
+        await asyncio.sleep(0)
+        if task.done():
+            return
+    assert task.done() is True
+
+
 async def test_one_account_rate_limit_does_not_delay_another_accounts_protection(fake_clock: FakeClock) -> None:
-    """429 одного акаунта не затримує SL іншого."""
+    """429 одного акаунта не затримує SL іншого і не затримує SL свого. Звірка свого паузу чекає."""
     account = uuid.UUID("00000000-0000-4000-8000-00000000000a")
     sleeper = ParkedSleeper(fake_clock)
     async with opened_limiter(sleeper) as limiter:
@@ -1118,18 +1127,34 @@ async def test_one_account_rate_limit_does_not_delay_another_accounts_protection
         other = account_lane(limiter, ACCOUNT_B)
         paused.penalize(retry_after_ms=30_000)
         waiting = asyncio.create_task(
-            paused.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+            paused.acquire(priority=RequestPriority.RECONCILE, group=EndpointGroup.ORDER_REALTIME)
         )
         await wait_until_parked(sleeper)
-        await other.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        assert sleeper.pending_ms is not None
+        assert sleeper.pending_ms > TIMEOUT_MS
+        same = asyncio.create_task(
+            paused.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await _settles(same)
+        await same
+        another = asyncio.create_task(
+            other.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.TRADING_STOP)
+        )
+        await _settles(another)
+        await another
         assert waiting.done() is False
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
 
 
-async def test_same_account_rate_limit_delays_protection_past_the_stop_timeout(fake_clock: FakeClock) -> None:
-    """429 того самого акаунта тримає SL (`retry`) і наступне примусове закриття (`retry=False`, як `place_order`)."""
+async def test_same_account_rate_limit_does_not_hold_protection_past_the_stop_timeout(
+    fake_clock: FakeClock,
+) -> None:
+    """429 того самого акаунта не тримає SL (`retry=True`) і наступне закриття (`retry=False`, як `place_order`).
+
+    Звірка цього акаунта паузу чекає довше за `protection_timeout_s` (T4.8, рішення 0042).
+    """
     account = uuid.UUID("00000000-0000-4000-8000-00000000000a")
     breach = limit_breach_from_response(http_status=429, retry_after_ms=30_000)
     assert isinstance(breach, RateLimited)
@@ -1152,30 +1177,40 @@ async def test_same_account_rate_limit_delays_protection_past_the_stop_timeout(f
                 retry=True,
             )
         )
-        await wait_until_parked(sleeper)
-        assert attempts == 1
-        assert sl.done() is False
-        assert sleeper.pending_ms is not None
-        assert sleeper.pending_ms > TIMEOUT_MS
-        await sleeper.release()
+        await _settles(sl)
+        assert sleeper.pending_ms is None or sleeper.pending_ms <= TIMEOUT_MS
         await sl
         assert attempts == 2
+
+        reconcile = asyncio.create_task(
+            lane.acquire(priority=RequestPriority.RECONCILE, group=EndpointGroup.ORDER_REALTIME)
+        )
+        await wait_until_parked(sleeper)
+        assert reconcile.done() is False
+        assert sleeper.pending_ms is not None
+        assert sleeper.pending_ms > TIMEOUT_MS
 
         async def close_once() -> None:
             raise breach
 
-        with pytest.raises(RateLimited):
-            await lane.call(
+        close = asyncio.create_task(
+            lane.call(
                 priority=RequestPriority.PROTECTION,
                 group=EndpointGroup.ORDER_CREATE,
                 operation=close_once,
                 retry=False,
             )
+        )
+        await _settles(close)
+        with pytest.raises(RateLimited):
+            await close
         nxt = asyncio.create_task(lane.acquire(priority=RequestPriority.PROTECTION, group=EndpointGroup.ORDER_CREATE))
+        await _settles(nxt)
+        await nxt
+        assert reconcile.done() is False
         await wait_until_parked(sleeper)
-        assert nxt.done() is False
         assert sleeper.pending_ms is not None
         assert sleeper.pending_ms > TIMEOUT_MS
-        nxt.cancel()
+        reconcile.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await nxt
+            await reconcile
