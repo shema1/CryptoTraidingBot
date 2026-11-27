@@ -4,7 +4,7 @@
 
 Статуси бота, цикл на закритті свічки, машина станів ордера (граф ТЗ §7.1, write-ahead `SUBMITTING`), розв'язання `SUBMISSION_UNKNOWN`, fills і PnL з fills (облік капіталу акаунта — `ledger` і `equity_snapshots` — у `app/risk`), входи/виходи, перемикання моделі. Пауза, коли інструмент не торгується, — `instrument_status.py` (T1.7).
 
-> Заплановано: T5.1, T5.2, T5.3, T5.4. Зараз є моделі БД (T0.4), пауза `INSTRUMENT_NOT_TRADING` (T1.7), машина станів ордера (T3.1), відправка ордера з розв'язанням `SUBMISSION_UNKNOWN` (T3.3), запис fills і PnL з fills (T3.4), модуль статусів бота `bot_status.py` (T3.5). Споживач `ingest_fill` з приватного WS — `app/reconcile/stream.py` (T3.5); кеш позиції з fills (`positions.qty`/`entry_price`/`realized_pnl`) — PPM (T4.3) і стартова звірка (T4.4, `app/reconcile/startup.py`).
+> Заплановано: T5.1, T5.2, T5.3, T5.4. Контракт блоку — `docs/architecture/b2-bot.md` (T5.0). Зараз є моделі БД (T0.4), пауза `INSTRUMENT_NOT_TRADING` (T1.7), машина станів ордера (T3.1), відправка ордера з розв'язанням `SUBMISSION_UNKNOWN` (T3.3), запис fills і PnL з fills (T3.4), модуль статусів бота `bot_status.py` (T3.5). Споживач `ingest_fill` з приватного WS — `app/reconcile/stream.py` (T3.5); кеш позиції з fills (`positions.qty`/`entry_price`/`realized_pnl`) — PPM (T4.3) і стартова звірка (T4.4, `app/reconcile/startup.py`).
 
 ## Розділи ТЗ
 

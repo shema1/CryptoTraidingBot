@@ -28,7 +28,7 @@
     не зупиняє SL Live). Адаптер акаунта будується на `limiter.for_account(account_id, host=PRIVATE_HOSTS[mode])`
     єдиного лімітера торгового процесу;
   - T5.1–T5.4 — життєвий цикл бота, цикл свічки й публічний потік закритих свічок (споживач — T5.2),
-    `entry_timeout_s`, `MODEL_SWAP`;
+    `entry_timeout_s`, `MODEL_SWAP`. Контракт — `docs/architecture/b2-bot.md` (T5.0);
   - T5.6 — Telegram;
   - T6.2 — API небезпечних дій і `MANUAL_TEST`-входи.
 
