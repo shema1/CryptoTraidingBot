@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 import zlib
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
@@ -174,7 +175,10 @@ class InstrumentCache:
         exchange: str,
         mode: str,
         symbols: Sequence[str],
+        account_ids: Collection[uuid.UUID] | None = None,
     ) -> None:
+        """`account_ids` — паузу ставити й знімати лише ботам цих акаунтів (торговий процес: акаунти свого
+        `HOST_ID`, T5.1); `None` — усім ботам режиму."""
         if exchange not in EXCHANGES:
             raise ValueError(f"exchange має бути одним із {EXCHANGES}")
         if mode not in MODES:
@@ -190,6 +194,9 @@ class InstrumentCache:
         self._exchange = exchange
         self._mode = mode
         self._symbols = tracked
+        if account_ids is not None and any(not isinstance(account, uuid.UUID) for account in account_ids):
+            raise TypeError("account_ids: значення мають бути UUID")
+        self._account_ids = None if account_ids is None else frozenset(account_ids)
 
     async def refresh(
         self,
@@ -286,7 +293,11 @@ class InstrumentCache:
             pauses: tuple[PauseChange, ...] = ()
             if apply_pauses:
                 pauses = await apply_instrument_pauses(
-                    session, mode=self._mode, tradable_by_symbol=tradable, now_ms_value=current
+                    session,
+                    mode=self._mode,
+                    tradable_by_symbol=tradable,
+                    now_ms_value=current,
+                    account_ids=self._account_ids,
                 )
         if apply_pauses:
             log_instrument_pauses(pauses, mode=self._mode, tradable_by_symbol=tradable)

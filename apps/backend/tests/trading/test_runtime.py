@@ -1,0 +1,691 @@
+"""Збирання торгового процесу (T5.1, частина 2/3; `docs/architecture/b2-bot.md`, розділ 4).
+
+Справжня тестова БД, `FakeExchangeAdapter` на межі біржі, справжній `RateLimiter` процесу. Перевіряється проводка:
+той самий `EmergencyStop` у монітора, PPM і звірок; черга акаунта того самого лімітера; непорожній допуск
+(`KEY_CHECK`) не скасовує захист і не випускає ботів у `RUNNING` (рішення 0043); повтор `CHECK_FAILED`; чужий
+`HOST_ID`, акаунт без ключа і чужий набір ключів не чіпаються; пауза інструмента не обходить звірку; смерть задачі
+акаунта блокує входи лише цього акаунта.
+
+Тест чекає станів у БД реальним часом (з межею); годинник процесу — підмінний (`fake_clock`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+import pytest
+import pytest_asyncio
+from pydantic import SecretStr
+from sqlalchemy import select, text, update
+from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
+
+from app.core.clock import FakeClock
+from app.core.config import Settings
+from app.exchange.bybit import PRIVATE_HOSTS, ExchangeMode
+from app.exchange.bybit_private import BybitCredentials
+from app.exchange.errors import ExchangeUnavailable
+from app.exchange.fake import FakeExchangeAdapter, Fault
+from app.exchange.key_check import ApiKeyInfo
+from app.exchange.models import ExchangeAccount
+from app.exchange.rate_limit import AccountRateLimiter, ProcessRole, PublicRateLimiter, RateLimiter, RequestPriority
+from app.exchange.types import Order
+from app.reconcile.startup import StartupBlock
+from app.risk.config import save_risk_limits
+from app.trading.bot_control import BotControlRefused, start_bot
+from app.trading.instrument_status import INSTRUMENT_NOT_TRADING
+from app.trading.models import Bot
+from app.trading.runtime import (
+    KEY_CHECK_RETRY_BASE_MS,
+    RECONCILE_RETRY_BASE_MS,
+    AccountAdapter,
+    BotLocks,
+    PublicAdapter,
+    TradingRuntime,
+)
+from tests.db.dbutil import make_engine
+from tests.db.factories import make_account, make_bot, make_model
+from tests.exchange.factories import make_fake
+from tests.risk.gate_world import risk_limits
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+HOST = "aa"
+FOREIGN_HOST = "zz"
+KEY = "AAkeyForRuntimeTest001"
+SECRET = "AAsecretForRuntimeTest0123456789"  # noqa: S105 — вигаданий рядок
+WAIT_S = 15.0
+
+
+def _settings(*modes: str) -> Settings:
+    values: dict[str, Any] = {"host_id": HOST}
+    for mode in modes:
+        values[f"bybit_{mode}_api_key"] = SecretStr(KEY)
+        values[f"bybit_{mode}_api_secret"] = SecretStr(SECRET)
+    return Settings(_env_file=None, **values)  # type: ignore[arg-type]
+
+
+def _key_info(*, read_only: bool = False) -> ApiKeyInfo:
+    return ApiKeyInfo(
+        read_only=read_only,
+        permissions={"ContractTrade": ("Order", "Position"), "Derivatives": ("DerivativesTrade",)},
+        ip_bound=True,
+        is_master=False,
+        deadline_day=None,
+        expired_at=None,
+        uta=1,
+    )
+
+
+class _Exchange(FakeExchangeAdapter):
+    """Fake з `verify_account_config` і `aclose` (`BybitAdapter` має обидва)."""
+
+    closed: bool
+    config_checks: int
+    # Виняток наступної перевірки конфігурації акаунта (крок 1 звірки); `None` — конфігурація в порядку.
+    config_error: BaseException | None
+    # Виняток наступного читання відкритих ордерів (кроку 3 звірки); `None` — звичайна відповідь Fake.
+    open_orders_error: BaseException | None
+
+    async def verify_account_config(self, symbols: Collection[str]) -> None:
+        self.config_checks += 1
+        error, self.config_error = self.config_error, None
+        if error is not None:
+            raise error
+
+    async def fetch_open_orders(self, *, priority: RequestPriority, symbol: str | None = None) -> list[Order]:
+        error, self.open_orders_error = self.open_orders_error, None
+        if error is not None:
+            raise error
+        return await super().fetch_open_orders(priority=priority, symbol=symbol)
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _exchange() -> _Exchange:
+    fake = make_fake()
+    fake.__class__ = _Exchange
+    exchange: _Exchange = fake  # type: ignore[assignment]
+    exchange.closed = False
+    exchange.config_checks = 0
+    exchange.open_orders_error = None
+    exchange.config_error = None
+    return exchange
+
+
+# Поведінка джерела дозволів на кожен виклик: `ApiKeyInfo`, виняток або `"hang"` (перевірка не закінчується).
+KeyPlan = list[ApiKeyInfo | BaseException | str]
+
+
+@dataclass
+class World:
+    engine: AsyncEngine
+    sessions: async_sessionmaker[AsyncSession]
+    clock: FakeClock
+    limiter: RateLimiter
+    exchanges: dict[uuid.UUID, _Exchange] = field(default_factory=dict)
+    lanes: dict[uuid.UUID, AccountRateLimiter] = field(default_factory=dict)
+    publics: dict[ExchangeMode, _Exchange] = field(default_factory=dict)
+    key_plans: dict[uuid.UUID, KeyPlan] = field(default_factory=dict)
+    key_calls: list[uuid.UUID] = field(default_factory=list)
+    sleeps: list[int] = field(default_factory=list)
+    # Акаунти, для яких фабрика адаптера падає (збій збирання одного акаунта).
+    broken: set[uuid.UUID] = field(default_factory=set)
+    # Підготовка біржі акаунта одразу після створення адаптера (збої звірки).
+    prepare: dict[uuid.UUID, Callable[[_Exchange], None]] = field(default_factory=dict)
+
+    def adapter_factory(
+        self, account_id: uuid.UUID, mode: ExchangeMode, credentials: BybitCredentials, lane: AccountRateLimiter
+    ) -> AccountAdapter:
+        if account_id in self.broken:
+            raise ValueError("adapter config")
+        assert account_id not in self.exchanges, "другий адаптер того самого акаунта"
+        exchange = _exchange()
+        if account_id in self.prepare:
+            self.prepare[account_id](exchange)
+        self.exchanges[account_id] = exchange
+        self.lanes[account_id] = lane
+        return exchange
+
+    def public_factory(self, mode: ExchangeMode, lane: PublicRateLimiter) -> PublicAdapter:
+        exchange = _exchange()
+        self.publics[mode] = exchange
+        return exchange
+
+    @asynccontextmanager
+    async def key_sources(
+        self, account_id: uuid.UUID, mode: ExchangeMode, credentials: BybitCredentials
+    ) -> AsyncIterator[Any]:
+        self.key_calls.append(account_id)
+        plan = self.key_plans.get(account_id, [])
+        step: ApiKeyInfo | BaseException | str = plan.pop(0) if plan else _key_info()
+
+        class _Source:
+            async def fetch_api_key_info(self) -> ApiKeyInfo:
+                if step == "hang":
+                    await asyncio.Event().wait()
+                if isinstance(step, BaseException):
+                    raise step
+                assert isinstance(step, ApiKeyInfo)
+                return step
+
+        yield _Source()
+
+    # Сон рухає підмінний годинник (тести ескалації за `reconcile_escalation_s`).
+    advance_clock: bool = False
+
+    async def sleep(self, ms: int) -> None:
+        self.sleeps.append(ms)
+        if self.advance_clock:
+            self.clock.advance(ms)
+        await asyncio.sleep(0.005)
+
+    def runtime(self, settings: Settings) -> TradingRuntime:
+        return TradingRuntime(
+            settings,
+            sessions=self.sessions,
+            limiter=self.limiter,
+            instance_lock=_Lock(),
+            process_started_at_ms=self.clock.now_ms(),
+            key_sources=self.key_sources,
+            adapter_factory=self.adapter_factory,
+            public_factory=self.public_factory,
+            sleep=self.sleep,
+            jitter=lambda: 1.0,
+        )
+
+    async def status(self, bot_id: uuid.UUID) -> tuple[str, list[str]]:
+        async with self.sessions() as session:
+            row = (await session.execute(select(Bot.status, Bot.pause_reasons).where(Bot.id == bot_id))).one()
+        return row.status, list(row.pause_reasons)
+
+
+class _Lock:
+    def ensure_held(self) -> None:
+        return None
+
+
+@pytest_asyncio.fixture
+async def engine(migrated_db: URL) -> AsyncIterator[AsyncEngine]:
+    engine = make_engine(migrated_db)
+    try:
+        yield engine
+    finally:
+        await engine.dispose()
+
+
+@pytest_asyncio.fixture
+async def world(engine: AsyncEngine, fake_clock: FakeClock) -> AsyncIterator[World]:
+    async with engine.begin() as conn:
+        # Акаунти попередніх тестів цього воркера стають чужими (інший `HOST_ID`, інший набір ключів): процес
+        # збирає лише акаунти свого комп'ютера, а набір `BYBIT_<MODE>` унікальний.
+        await conn.execute(
+            text(
+                "UPDATE exchange_accounts SET allowed_host_id = :foreign, "
+                "env_key_set = 'BYBIT_X' || upper(replace(id::text, '-', ''))"
+            ),
+            {"foreign": FOREIGN_HOST},
+        )
+    limiter = RateLimiter.from_settings(_settings(), role=ProcessRole.TRADING)
+    try:
+        yield World(
+            engine=engine,
+            sessions=async_sessionmaker(engine, expire_on_commit=False),
+            clock=fake_clock,
+            limiter=limiter,
+        )
+    finally:
+        await limiter.aclose()
+
+
+async def _own_account(
+    world: World, mode: str, *, bot_status: str = "RUNNING", risk_config: bool = True, **bot: Any
+) -> tuple[uuid.UUID, uuid.UUID]:
+    async with world.engine.begin() as conn:
+        account = await make_account(conn, mode, host_id=HOST)
+        await conn.execute(
+            update(ExchangeAccount).where(ExchangeAccount.id == account).values(env_key_set=f"BYBIT_{mode.upper()}")
+        )
+        model = await make_model(conn)
+        bot_id = await make_bot(conn, account, mode, status=bot_status, model_version=model, **bot)
+    # Без `risk_config` монітор лімітів блокує входи акаунта (fail-closed) і звірка не підтверджується.
+    if risk_config:
+        async with world.sessions() as session, session.begin():
+            await save_risk_limits(session, account, risk_limits())
+    return account, bot_id
+
+
+@asynccontextmanager
+async def _running(runtime: TradingRuntime) -> AsyncIterator[asyncio.Task[None]]:
+    task = asyncio.create_task(runtime.run())
+    try:
+        await asyncio.wait_for(runtime.wait_assembled(), WAIT_S)
+        yield task
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+def _events(logs: Sequence[Mapping[str, Any]], event: str) -> int:
+    return sum(1 for entry in logs if entry["event"] == event)
+
+
+def _confirmed(runtime: TradingRuntime, account_id: uuid.UUID) -> Callable[[], bool]:
+    return lambda: runtime.accounts[account_id].stream.entries_confirmed
+
+
+async def _until(cond: Callable[[], Awaitable[bool] | bool], what: str) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + WAIT_S
+    while True:
+        value = cond()
+        if not isinstance(value, bool):
+            value = await value
+        if value:
+            return
+        if loop.time() > deadline:
+            pytest.fail(f"не дочекались: {what}")
+        await asyncio.sleep(0.01)
+
+
+# --- проводка ---
+
+
+async def test_each_account_gets_one_wired_set_and_its_bots_run_after_the_reconcile(world: World) -> None:
+    demo, demo_bot = await _own_account(world, "demo")
+    testnet, testnet_bot = await _own_account(world, "testnet")
+    runtime = world.runtime(_settings("demo", "testnet"))
+    async with _running(runtime):
+        assert runtime.assembled == frozenset({demo, testnet})
+        for account_id, mode in ((demo, ExchangeMode.DEMO), (testnet, ExchangeMode.TESTNET)):
+            wired = runtime.accounts[account_id]
+            assert wired.mode is mode
+            # Реєстр «акаунт → адаптер» — єдине джерело; адаптер — на черзі акаунта того самого лімітера.
+            assert runtime.adapter(account_id) is wired.adapter is world.exchanges[account_id]
+            lane = world.lanes[account_id]
+            assert lane.account_id == account_id
+            assert lane.host is PRIVATE_HOSTS[mode]
+            assert lane._core is world.limiter
+            # Той самий Emergency Stop у монітора, PPM і періодичної звірки (не `LogOnlyEmergency`).
+            assert wired.monitor._emergency is wired.emergency
+            assert wired.protection._emergency is wired.emergency
+            assert wired.periodic._emergency is wired.emergency
+            task = wired.emergency._task
+            assert task is not None
+            assert not task.done()
+            # Потік: цей монітор (знімки капіталу з оцінкою лімітів) і цей PPM; PPM будить той самий `EquityRecorder`.
+            assert wired.stream._protection is wired.protection
+            assert wired.stream.equity._monitor is wired.monitor  # type: ignore[attr-defined]
+            assert wired.protection._equity._bound().equity is wired.stream.equity  # type: ignore[union-attr]
+            # Тригер звірки ES і PPM — цей потік.
+            assert wired.emergency._reconcile.__self__.stream is wired.stream  # type: ignore[union-attr]
+            # Gate: той самий адаптер, потік (лок входів акаунта) і PPM; один контроль годинника на процес.
+            assert wired.gate._adapter is wired.adapter
+            assert wired.gate._stream is wired.stream
+            assert wired.gate._protection is wired.protection
+            assert wired.stream._clock is runtime.clock_guard
+            # Другий читач того самого потоку не з'являється.
+            with pytest.raises(RuntimeError, match="уже працює"):
+                await wired.stream.run()
+        with pytest.raises(KeyError):
+            runtime.adapter(uuid.uuid4())
+
+        async def running() -> bool:
+            return (await world.status(demo_bot))[0] == "RUNNING" and (await world.status(testnet_bot))[0] == "RUNNING"
+
+        await _until(running, "боти обох акаунтів вийшли зі STARTING після стартової звірки")
+        for account_id in (demo, testnet):
+            await _until(_confirmed(runtime, account_id), "покоління підтверджено")
+            assert world.exchanges[account_id].config_checks >= 1
+    for account_id in (demo, testnet):
+        assert world.exchanges[account_id].closed is True
+    assert all(public.closed for public in world.publics.values())
+
+
+async def test_bots_go_to_starting_before_the_stream_and_the_reconcile(world: World) -> None:
+    """Крок 1: `mark_process_start` — раніше за перевірку ключів і звірку. Звірка, що не може піти (ключ ще
+    перевіряється), лишає ботів `STARTING`."""
+    account, bot = await _own_account(world, "demo", bot_status="PAUSED", pause_reasons=["MANUAL"])
+    world.key_plans[account] = ["hang"]
+    runtime = world.runtime(_settings("demo"))
+    async with _running(runtime):
+        assert await world.status(bot) == ("STARTING", ["MANUAL"])
+        await _until(lambda: world.key_calls == [account], "перевірка ключа почалась")
+        assert runtime.accounts[account].startup_report is None
+        assert await world.status(bot) == ("STARTING", ["MANUAL"])
+
+
+# --- допуск і захист (рішення 0043) ---
+
+
+async def test_key_check_block_keeps_protection_assembled_and_bots_starting(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    async with world.engine.begin() as conn:
+        stopped = await make_bot(
+            conn, account, "demo", status="STOPPED", symbol="ETH/USDT:USDT", model_version=await make_model(conn)
+        )
+    world.key_plans[account] = [_key_info(read_only=True)]
+    settings = _settings("demo")
+    runtime = world.runtime(settings)
+    with capture_logs() as logs:
+        await _key_check_blocked_case(world, runtime, settings, account, bot, stopped, logs)
+
+
+async def _key_check_blocked_case(
+    world: World,
+    runtime: TradingRuntime,
+    settings: Settings,
+    account: uuid.UUID,
+    bot: uuid.UUID,
+    stopped: uuid.UUID,
+    logs: Sequence[Mapping[str, Any]],
+) -> None:
+    async with _running(runtime):
+        wired = runtime.accounts[account]
+        assert runtime.assembled == frozenset({account})
+
+        def blocked() -> bool:
+            report = wired.startup_report
+            return report is not None and report.blocked is StartupBlock.TRADING_BLOCKED
+
+        await _until(blocked, "стартова звірка відмовила через допуск")
+        # Захист зібраний і живий: Emergency Stop, потік, PPM; звірка біржу не опитала.
+        emergency_task = wired.emergency._task
+        assert emergency_task is not None
+        assert not emergency_task.done()
+        assert not wired.tasks["stream"].done()
+        assert world.exchanges[account].config_checks == 0
+        assert await world.status(bot) == ("STARTING", [])
+        assert wired.stream.entries_confirmed is False
+        # Новий старт бота відмовляє: допуск непорожній.
+        with pytest.raises(BotControlRefused) as refused:
+            await start_bot(
+                world.sessions,
+                stopped,
+                settings=settings,
+                checked_since_ms=runtime.process_started_at_ms,
+                assembled=runtime.assembled,
+            )
+        assert refused.value.reason == "trading_blocked"
+        # Повтор звірки з backoff, а не одна спроба (перевірка ключа не повторюється: результат відомий).
+        await _until(lambda: _events(logs, "startup_reconcile_retry_scheduled") >= 2, "стартову звірку повторено")
+        retry = next(entry for entry in logs if entry["event"] == "startup_reconcile_retry_scheduled")
+        assert retry["blocked"] == StartupBlock.TRADING_BLOCKED.value
+        assert retry["delay_ms"] == RECONCILE_RETRY_BASE_MS
+        assert world.key_calls == [account]
+        assert await world.status(bot) == ("STARTING", [])
+        # Періодична не стартує, поки стартова не дійшла до кінця.
+        assert _events(logs, "periodic_reconcile_started") == 0
+
+
+async def test_check_failed_key_is_retried_with_backoff_and_then_bots_run(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    world.key_plans[account] = [ExchangeUnavailable("5xx"), ExchangeUnavailable("5xx")]
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: len(world.key_calls) == 3, "перевірку ключа повторено двічі")
+
+            async def running() -> bool:
+                return (await world.status(bot))[0] == "RUNNING"
+
+            await _until(running, "бот вийшов зі STARTING після успішної перевірки")
+    retries = [entry for entry in logs if entry["event"] == "key_check_retry_scheduled"]
+    assert [entry["delay_ms"] for entry in retries] == [KEY_CHECK_RETRY_BASE_MS, 2 * KEY_CHECK_RETRY_BASE_MS]
+    assert all(entry["account_id"] == str(account) for entry in retries)
+    # Поки ключ перевірявся повторно, стартова звірка чекала раунду перевірки, а не backoff.
+    assert not [entry for entry in logs if entry["event"] == "startup_reconcile_retry_scheduled"]
+
+
+async def test_check_failed_retry_rechecks_only_the_failed_account(world: World) -> None:
+    demo, _ = await _own_account(world, "demo")
+    testnet, _ = await _own_account(world, "testnet")
+    world.key_plans[testnet] = [ExchangeUnavailable("5xx")]
+    runtime = world.runtime(_settings("demo", "testnet"))
+    async with _running(runtime):
+        await _until(lambda: len(world.key_calls) == 3, "повтор перевірки")
+        await asyncio.sleep(0.05)
+    assert sorted(world.key_calls[:2]) == sorted([demo, testnet])
+    assert world.key_calls[2:] == [testnet]
+
+
+# --- акаунти, яких процес не збирає ---
+
+
+async def test_foreign_keyless_and_mismatched_accounts_are_not_assembled(world: World) -> None:
+    own, own_bot = await _own_account(world, "demo")
+    keyless, keyless_bot = await _own_account(world, "testnet")
+    async with world.engine.begin() as conn:
+        foreign = await make_account(conn, "demo", host_id=FOREIGN_HOST)
+        foreign_bot = await make_bot(conn, foreign, "demo", status="RUNNING")
+        mismatched = await make_account(conn, "demo", host_id=HOST)
+        mismatched_bot = await make_bot(conn, mismatched, "demo", status="RUNNING", symbol="ETH/USDT:USDT")
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+
+            async def own_running() -> bool:
+                return (await world.status(own_bot))[0] == "RUNNING"
+
+            await _until(own_running, "свій бот вийшов зі STARTING")
+            assert runtime.assembled == frozenset({own})
+            assert set(world.exchanges) == {own}
+            # Без ключа: статус переведено (крок 1), адаптера немає, бот лишається STARTING.
+            assert await world.status(keyless_bot) == ("STARTING", [])
+            # Чужий `HOST_ID` і чужий набір ключів — не чіпаються зовсім.
+            assert await world.status(foreign_bot) == ("RUNNING", [])
+            assert await world.status(mismatched_bot) == ("RUNNING", [])
+            assert foreign not in world.key_calls
+            assert mismatched not in world.key_calls
+    critical = [entry for entry in logs if entry["event"] == "account_key_not_configured"]
+    assert [entry["account_id"] for entry in critical] == [str(keyless)]
+    assert critical[0]["log_level"] == "critical"
+
+
+# --- інструменти (крок 11) ---
+
+
+async def test_instrument_snapshot_cannot_release_a_bot_past_the_reconcile(world: World) -> None:
+    """Пауза інструмента знімається, але бот лишається `STARTING`, доки звірка не пройшла; бот чужого акаунта
+    знімок не чіпає."""
+    account, bot = await _own_account(world, "demo", bot_status="PAUSED", pause_reasons=[INSTRUMENT_NOT_TRADING])
+    async with world.engine.begin() as conn:
+        foreign = await make_account(conn, "demo", host_id=FOREIGN_HOST)
+        foreign_bot = await make_bot(conn, foreign, "demo", status="PAUSED", pause_reasons=[INSTRUMENT_NOT_TRADING])
+    world.key_plans[account] = ["hang"]
+    runtime = world.runtime(_settings("demo"))
+    async with _running(runtime):
+
+        async def lifted() -> bool:
+            return await world.status(bot) == ("STARTING", [])
+
+        await _until(lifted, "знімок зняв паузу інструмента")
+        assert await world.status(foreign_bot) == ("PAUSED", [INSTRUMENT_NOT_TRADING])
+        assert ExchangeMode.DEMO in world.publics
+        assert world.publics[ExchangeMode.DEMO].calls_to("fetch_instruments") != []
+        await asyncio.sleep(0.05)
+        assert await world.status(bot) == ("STARTING", [])
+
+
+# --- задачі акаунта ---
+
+
+async def test_dead_account_task_blocks_entries_of_that_account_only(world: World) -> None:
+    demo, demo_bot = await _own_account(world, "demo")
+    testnet, testnet_bot = await _own_account(world, "testnet")
+    runtime = world.runtime(_settings("demo", "testnet"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            for account_id, bot_id in ((demo, demo_bot), (testnet, testnet_bot)):
+                await _until(_confirmed(runtime, account_id), "звірку підтверджено")
+
+                async def running(b: uuid.UUID = bot_id) -> bool:
+                    return (await world.status(b))[0] == "RUNNING"
+
+                await _until(running, "бот вийшов зі STARTING")
+            dead = runtime.accounts[demo]
+            dead.tasks["reconcile"].cancel()
+            await _until(lambda: not dead.stream.entries_confirmed, "входи акаунта заблоковано")
+
+            async def reconciling() -> bool:
+                return (await world.status(demo_bot))[0] == "RECONCILING"
+
+            # Статус ботів у БД відповідає блоку входів (тригер звірки).
+            await _until(reconciling, "боти акаунта з мертвою задачею — RECONCILING")
+            assert (await world.status(testnet_bot))[0] == "RUNNING"
+            alive = runtime.accounts[testnet]
+            assert alive.stream.entries_confirmed is True
+            assert not alive.tasks["reconcile"].done()
+            # Захист акаунта з мертвою задачею працює далі.
+            task = dead.emergency._task
+            assert task is not None
+            assert not task.done()
+            assert not dead.tasks["stream"].done()
+    died = [entry for entry in logs if entry["event"] == "runtime_task_died"]
+    assert [(entry["task"], entry["account_id"]) for entry in died] == [("reconcile", str(demo))]
+    assert died[0]["log_level"] == "critical"
+
+
+async def test_runtime_runs_once(world: World) -> None:
+    runtime = world.runtime(_settings("demo"))
+    async with _running(runtime):
+        with pytest.raises(RuntimeError, match="уже викликали"):
+            await runtime.run()
+
+
+async def test_assembly_failure_of_one_account_does_not_stop_the_others(world: World) -> None:
+    broken, broken_bot = await _own_account(world, "demo")
+    healthy, healthy_bot = await _own_account(world, "testnet")
+    world.broken.add(broken)
+    runtime = world.runtime(_settings("demo", "testnet"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+
+            async def healthy_running() -> bool:
+                return (await world.status(healthy_bot))[0] == "RUNNING"
+
+            await _until(healthy_running, "бот здорового акаунта вийшов зі STARTING")
+            assert runtime.assembled == frozenset({healthy})
+            assert await world.status(broken_bot) == ("STARTING", [])
+    failed = [entry for entry in logs if entry["event"] == "account_assembly_failed"]
+    assert [(entry["account_id"], entry["log_level"]) for entry in failed] == [(str(broken), "critical")]
+
+
+async def test_hanging_key_check_of_one_account_does_not_hold_another(world: World) -> None:
+    """Перевірка ключа — окремо на акаунт: зависла черга Testnet не тримає Demo у `STARTING`."""
+    _demo, demo_bot = await _own_account(world, "demo")
+    testnet, testnet_bot = await _own_account(world, "testnet")
+    world.key_plans[testnet] = ["hang"]
+    runtime = world.runtime(_settings("demo", "testnet"))
+    async with _running(runtime):
+
+        async def demo_running() -> bool:
+            return (await world.status(demo_bot))[0] == "RUNNING"
+
+        await _until(demo_running, "Demo вийшов зі STARTING, поки ключ Testnet перевіряється")
+        assert await world.status(testnet_bot) == ("STARTING", [])
+        assert testnet in world.key_calls
+
+
+async def test_blocked_entries_hand_the_account_to_the_periodic_reconcile(world: World) -> None:
+    """Без `risk_config` монітор блокує входи: стартова звірка доходить до кінця без підтвердження. Повторювати її
+    безглуздо — далі веде періодична (крок 2а, time-stop, розв'язання), боти лишаються `STARTING`."""
+    account, bot = await _own_account(world, "demo", risk_config=False)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: _events(logs, "periodic_reconcile_started") >= 1, "періодична звірка стартувала")
+            report = runtime.accounts[account].startup_report
+            assert report is not None
+            assert report.ok is True
+            assert report.confirmed is False
+            assert await world.status(bot) == ("STARTING", [])
+    assert _events(logs, "startup_reconcile_started") == 1
+    assert _events(logs, "startup_reconcile_retry_scheduled") == 0
+
+
+async def test_expected_reconcile_failure_is_retried(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    world.prepare[account] = lambda exchange: setattr(exchange, "open_orders_error", ExchangeUnavailable("5xx"))
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+
+            async def running() -> bool:
+                return (await world.status(bot))[0] == "RUNNING"
+
+            await _until(running, "бот вийшов зі STARTING після повтору стартової звірки")
+    retries = [entry for entry in logs if entry["event"] == "startup_reconcile_retry_scheduled"]
+    assert [(entry["failure"], entry["delay_ms"]) for entry in retries] == [("EXPECTED", RECONCILE_RETRY_BASE_MS)]
+
+
+async def test_unexpected_reconcile_failure_is_not_retried_and_the_periodic_runs(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    world.prepare[account] = lambda exchange: setattr(exchange, "open_orders_error", RuntimeError("bug"))
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: _events(logs, "periodic_reconcile_started") >= 1, "періодична звірка стартувала")
+            assert (await world.status(bot))[0] == "ERROR"
+    assert _events(logs, "startup_reconcile_started") == 1
+    assert _events(logs, "startup_reconcile_retry_scheduled") == 0
+
+
+async def test_bot_locks_give_one_lock_per_bot() -> None:
+    locks = BotLocks()
+    first, second = uuid.uuid4(), uuid.uuid4()
+    assert locks.lock(first) is locks.lock(first)
+    assert locks.lock(first) is not locks.lock(second)
+    with pytest.raises(TypeError):
+        locks.lock(str(first))  # type: ignore[arg-type]
+
+
+async def test_account_config_failure_retries_the_startup_reconcile(world: World) -> None:
+    """Крок 1 (конфігурація) — до кроків 3–8: акаунт не йде в періодичну, стартова повторюється."""
+    account, bot = await _own_account(world, "demo")
+    world.prepare[account] = lambda exchange: setattr(exchange, "config_error", ExchangeUnavailable("probe 5xx"))
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+
+            async def running() -> bool:
+                return (await world.status(bot))[0] == "RUNNING"
+
+            await _until(running, "бот вийшов зі STARTING після повтору стартової звірки")
+    retries = [entry for entry in logs if entry["event"] == "startup_reconcile_retry_scheduled"]
+    assert [entry["blocked"] for entry in retries] == [StartupBlock.ACCOUNT_CONFIG.value]
+    assert _events(logs, "startup_reconcile_started") == 2
+    started = [entry["event"] for entry in logs if entry["event"].endswith("reconcile_started")]
+    # Періодична — лише після стартової, що дійшла до кінця.
+    assert started[:2] == ["startup_reconcile_started", "startup_reconcile_started"]
+
+
+async def test_long_failing_startup_reconcile_escalates_once(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+
+    def always_failing(exchange: _Exchange) -> None:
+        exchange.fail_next("fetch_open_orders", Fault.unavailable(), times=100)
+
+    world.prepare[account] = always_failing
+    world.advance_clock = True
+    settings = _settings("demo")
+    runtime = world.runtime(settings)
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(
+                lambda: _events(logs, "startup_reconcile_retry_scheduled") >= 8, "серія невдалих стартових звірок"
+            )
+            assert (await world.status(bot))[0] == "STARTING"
+    escalated = [entry for entry in logs if entry["event"] == "startup_reconcile_escalated"]
+    assert len(escalated) == 1
+    assert escalated[0]["log_level"] == "critical"
+    assert escalated[0]["failing_ms"] >= settings.reconcile_escalation_s * 1_000
+    assert _events(logs, "periodic_reconcile_started") == 0

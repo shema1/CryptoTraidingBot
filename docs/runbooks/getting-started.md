@@ -107,7 +107,8 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 біржа його не прийняла, перевірка не вдалася або відповідь біржі не дозволяє вирішити (`UNVERIFIABLE`). Останнє
 знімає лише людина — розділ 7. Статус перевірки (без ключів) — `GET /system/keys`.
 
-> Заплановано: створення акаунтів біржі (`exchange_accounts`) з UI/API — T5.1/T6.1; токен Telegram — T5.6;
+> Заплановано: створення акаунтів біржі (`exchange_accounts`) і лімітів ризику (`risk_config`) з UI/API — T6.1/T6.2;
+> токен Telegram — T5.6;
 > URL heartbeat — T5.7. Додавати їх у `.env` зараз не потрібно — конфіг їх ще не читає.
 
 ## 3. Залежності
@@ -155,6 +156,14 @@ cd apps/backend && uv run python -m app
 Процес бере single-instance lock у БД і відкриває API на `127.0.0.1:8000` (лише цей комп'ютер). Зупинка — Ctrl+C
 або SIGTERM (код 0). Логи — `logs/backend/` (`app.log`, `errors.log`, …).
 
+Паралельно з API процес збирає акаунти біржі **цього** комп'ютера (`exchange_accounts.allowed_host_id = HOST_ID`, набір
+ключів `BYBIT_<РЕЖИМ>`): переводить їхніх ботів у `STARTING`, перевіряє ключі, підключає приватний потік, захист
+позицій, Emergency Stop і звірки (`trading_runtime_assembled` у лозі). Боти виходять зі `STARTING` лише після
+стартової звірки й лише з допущеним ключем. Циклу свічок ще немає (T5.2): нових входів процес не робить.
+Акаунт іншого `HOST_ID` або з іншим набором ключів процес не чіпає. Для кожного свого акаунта потрібен рядок
+`risk_config` (ліміти ризику): без нього монітор лімітів блокує входи акаунта до перезапуску (`risk_monitor_failed`,
+`RiskConfigMissing`).
+
 Перевірка в іншому терміналі (з кореня; токен через stdin, щоб його не було видно в `ps` та історії):
 
 ```bash
@@ -175,7 +184,9 @@ printf 'Authorization: Bearer %s\n' "$API_TOKEN" | curl -H @- http://127.0.0.1:8
 
 Для кожного акаунта `exchange_accounts`: `key_check_result` (`OK`, `WITHDRAW_ENABLED`, `UNVERIFIABLE`, …), час
 перевірки, попередження і `trading_block` — чому боти акаунта на цьому комп'ютері не стартують (`null` — допущені).
-Перевірка йде одразу після старту процесу, тож перші секунди може бути `KEY_NOT_CHECKED`.
+Перевірка йде одразу після старту процесу, тож перші секунди може бути `KEY_NOT_CHECKED`. Якщо біржа не відповіла
+(`CHECK_FAILED`: мережа, 5xx, ліміт), процес сам повторює перевірку цього ключа з паузою від 5 с до 5 хв
+(`key_check_retry_scheduled` у лозі).
 
 Якщо `key_check_result` = `UNVERIFIABLE` (біржа не дала однозначно перевірити право виводу), відкрийте в кабінеті
 Bybit (API Management) цей ключ, переконайтеся, що Withdraw вимкнено, і підтвердьте це з терміналу (команда покаже
@@ -381,6 +392,13 @@ cd apps/web && npm run dev    # http://127.0.0.1:5173
 | код 16, `api_bind_failed` | порт `API_PORT` зайнятий | закрити програму на порту або змінити `API_PORT` |
 | код 10, `instance_lock_held_by_other` | уже працює інший екземпляр на тій самій БД | зупинити його; лог показує pid процесу |
 | код 11, `instance_lock_db_unavailable` | БД не запущена | крок 4 |
+| `python -m app` → код 1, `uncaught_exception` одразу після старту | збирання торгового процесу не вдалося (найчастіше БД недоступна) | крок 4, перезапустити; новий старт іде через звірку |
+| `account_key_not_configured` (critical) | акаунт цього `HOST_ID` є в БД, а ключа його режиму в `.env` немає | додати ключ (крок 2) і перезапустити; до того боти акаунта стоять у `STARTING` |
+| `account_skipped_key_set_mismatch` (critical) | `env_key_set` акаунта не `BYBIT_<РЕЖИМ>` його режиму | виправити `env_key_set` у `exchange_accounts`; акаунт не збирається |
+| `startup_reconcile_blocked` (critical) до хвилини між повторами, `trading_block` ≠ `null` у `/system/keys` | ключ не допущено (право виводу, лише читання, `UNVERIFIABLE` без підтвердження) | розділ 2 про ключі; `UNVERIFIABLE` — підтвердити командою з кроку 5 |
+| `startup_reconcile_escalated` (critical) | стартова звірка акаунта не проходить довше `RECONCILE_ESCALATION_S` (біржа відповідає помилками, приватний WS не підключається, налаштування акаунта Bybit не ті — `account_config_invalid`) | дивитися попередні `startup_reconcile_failed` / `account_config_invalid` у лозі; боти стоять у `STARTING`, захист працює, звірка повторюється сама |
+| `risk_monitor_failed` (`RiskConfigMissing`), боти стоять у `STARTING` | немає `risk_config` акаунта | створити ліміти ризику акаунта (UI/API — T6.2) й перезапустити процес |
+| `runtime_task_died` (critical) | задача акаунта (потік, звірка) завершилась аварійно; входи акаунта заблоковані до перезапуску | перезапустити процес; захист інших задач працює |
 | `python -m app.jobs.worker` → код 15, `worker_db_not_configured` | немає `POSTGRES_PASSWORD` | крок 2 |
 | воркер → код 10, `instance_lock_held_by_other` | уже працює інший воркер на тій самій БД | зупинити його; лог показує pid процесу |
 | воркер → код 11, `instance_lock_db_unavailable` або `worker_db_unavailable` | БД не запущена | крок 4 |

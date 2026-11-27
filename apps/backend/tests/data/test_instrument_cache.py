@@ -145,6 +145,39 @@ async def test_not_trading_pauses_a_running_bot_and_trading_again_resumes_only_t
 
 
 @pytest.mark.asyncio
+async def test_account_filter_leaves_bots_of_other_accounts_untouched(conn: AsyncConnection) -> None:
+    """Торговий процес зводить паузи лише ботам акаунтів свого `HOST_ID` (T5.1, b2 §4): бот чужого акаунта з
+    єдиною причиною інструмента не повертається в `RUNNING` і не отримує нову паузу."""
+    own = await make_account(conn)
+    foreign = await make_account(conn, host_id="zz")
+    mine = await make_bot(conn, own, status="RUNNING")
+    other = await make_bot(conn, foreign, status="PAUSED", pause_reasons=[INSTRUMENT_NOT_TRADING])
+    source = _Source([[_rules(status="PreLaunch")], [_rules()]])
+    cache = InstrumentCache(
+        _sessions(conn), source, exchange="bybit", mode="demo", symbols=(SYMBOL,), account_ids=(own,)
+    )
+
+    await cache.refresh(reason="startup")
+    assert await _bot_state(conn, mine) == ("PAUSED", [INSTRUMENT_NOT_TRADING], 2)
+    assert await _bot_state(conn, other) == ("PAUSED", [INSTRUMENT_NOT_TRADING], 1)
+
+    await cache.refresh(reason="startup")
+    assert await _bot_state(conn, mine) == ("RUNNING", [], 3)
+    assert await _bot_state(conn, other) == ("PAUSED", [INSTRUMENT_NOT_TRADING], 1)
+
+    nobody = InstrumentCache(
+        _sessions(conn),
+        _Source([[_rules(status="PreLaunch")]]),
+        exchange="bybit",
+        mode="demo",
+        symbols=(SYMBOL,),
+        account_ids=(),
+    )
+    await nobody.refresh(reason="startup")
+    assert await _bot_state(conn, mine) == ("RUNNING", [], 3)
+
+
+@pytest.mark.asyncio
 async def test_a_symbol_missing_from_a_full_snapshot_becomes_absent_and_pauses(conn: AsyncConnection) -> None:
     account = await make_account(conn)
     bot = await make_bot(conn, account)

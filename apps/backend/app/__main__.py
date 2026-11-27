@@ -3,9 +3,10 @@
 Порядок старту: `Settings` → `configure_logging(process="backend")` → перевірка `API_TOKEN` і `HOST_ID` →
 single-instance lock (`app/core/instance_lock.py`) → робота під lock (`run_exclusive`) до SIGTERM/SIGINT →
 звільнення lock.
-«Робота» — локальний API (`app/api/server.py`, T0.7) на `127.0.0.1:API_PORT` і, паралельно з ним, перевірка дозволів
-ключів біржі акаунтів цього комп'ютера (`app/exchange/accounts.py`, ТЗ §14, T3.6); цикли ботів — етап 5.
-Лімітер REST торгового процесу (`RateLimiter`, роль `trading`) — один на всю роботу; черга UID — на акаунт (T3.8).
+«Робота» — локальний API (`app/api/server.py`, T0.7) на `127.0.0.1:API_PORT` і, паралельно з ним, торговий процес
+(`app/trading/runtime.py`, T5.1): перевірка дозволів ключів (ТЗ §14, T3.6), акаунти цього комп'ютера з потоком,
+захистом, Emergency Stop і звірками; цикли ботів — T5.2. Лімітер REST торгового процесу (`RateLimiter`, роль `trading`)
+— один на всю роботу; черга UID — на акаунт (T3.8).
 
 `--force-takeover` — лише людиною з інтерактивного терміналу після перевірки, що старий процес не працює:
 без TTY процес відмовляє ще до підключення до БД (прапорець у конфігу служби launchd/systemd вбивав би робочий
@@ -18,7 +19,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import os
 import signal
 import sys
@@ -29,6 +29,7 @@ from typing import Any, Final, TextIO
 from app.api.server import ApiBindError, serve_api
 from app.core.clock import now_ms
 from app.core.config import Settings
+from app.core.db import create_engine, session_factory
 from app.core.instance_lock import (
     InstanceLock,
     InstanceLockHeld,
@@ -41,8 +42,8 @@ from app.core.instance_lock import (
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.core.tty import interactive_terminal as _interactive_terminal
 from app.core.tty import read_stdin_line as _read_stdin_line
-from app.exchange.accounts import startup_key_checks
 from app.exchange.rate_limit import ProcessRole, RateLimiter
+from app.trading.runtime import TradingRuntime
 
 EXIT_OK: Final = 0  # завершення за сигналом
 EXIT_LOCK_HELD: Final = 10  # lock тримає інший процес весь `LOCK_WAIT_S` — другий екземпляр не стартує
@@ -171,24 +172,72 @@ async def _run(settings: Settings, *, force_takeover: bool) -> int:
 
 
 async def _work(settings: Settings, lock: InstanceLock) -> None:
-    """Робота під lock: API і, паралельно, стартова перевірка ключів (ботів, що на неї чекають, ще немає — етап 5).
+    """Робота під lock: API і, паралельно, торговий процес (`TradingRuntime`, T5.1): перевірка ключів, акаунти цього
+    `HOST_ID`, супервізори Б1 і звірки (`docs/architecture/b2-bot.md`, розділ 4).
 
-    Перевірка сама ловить свої збої (лог CRITICAL, боти лишаються заблокованими) і не зупиняє API. Коли API
-    завершується (сигнал, втрата lock, помилка), перевірку скасовують і дочікуються — вона не переживає роботу.
+    Смерть API зупиняє процес цілком (рішення 0007). Збій збирання торгового процесу — теж: виняток летить назовні
+    (`uncaught_exception`, код 1), новий старт іде через звірку (рішення власника 2026-11-27). Коли API завершується,
+    торговий процес скасовують і дочікуються його зупинки — він не переживає роботу.
     """
-    # Межа «перевірено цим процесом»: і для `GET /system/keys`, і (етап 5) для допуску ботів.
+    # Межа «перевірено цим процесом»: і для `GET /system/keys`, і для допуску ботів (`account_trading_block`), і час
+    # старту процесу для звірок (`process_started_at_ms`).
     work_started_ms = now_ms()
     # Один лімітер на процес (частка IP `trading`, ТЗ §6.5): кожен акаунт — у своїй черзі `for_account` (T3.8).
     # Другий лімітер у тому самому процесі подвоїв би частку IP.
     limiter = RateLimiter.from_settings(settings, role=ProcessRole.TRADING)
-    checks = asyncio.create_task(startup_key_checks(settings, limiter=limiter), name="startup_key_checks")
+    tasks: list[asyncio.Task[None]] = []
+    engine = None
     try:
-        await serve_api(settings, lock, keys_checked_since_ms=work_started_ms)
+        engine = create_engine(settings.database_url())
+        runtime = TradingRuntime(
+            settings,
+            sessions=session_factory(engine),
+            limiter=limiter,
+            instance_lock=lock,
+            process_started_at_ms=work_started_ms,
+        )
+        trading = asyncio.create_task(runtime.run(), name="trading_runtime")
+        api = asyncio.create_task(serve_api(settings, lock, keys_checked_since_ms=work_started_ms), name="api")
+        tasks += (api, trading)
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if api.done():
+            api.result()
+            return
+        trading.result()
+        raise RuntimeError("торговий процес завершився без скасування")
     finally:
-        checks.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await checks
-        await limiter.aclose()
+        # Обидві задачі зупиняються й дочікуються **до** виходу з роботи (тобто до звільнення lock), навіть коли API
+        # упав винятком або скасування прийшло вже тут: інакше ES, PPM і звірки жили б після звільнення lock
+        # (`run_exclusive`: body володіє своїми задачами; завислу зупинку обриває його `on_stuck`). Скасування
+        # самої роботи перекидається після зупинки.
+        cancelled = await _stop_tasks(tasks)
+        try:
+            await limiter.aclose()
+        finally:
+            if engine is not None:
+                await engine.dispose()
+        if cancelled:
+            raise asyncio.CancelledError
+
+
+async def _stop_tasks(tasks: Sequence[asyncio.Task[None]]) -> bool:
+    """Скасувати й дочекатися задач роботи. `True` — під час очікування скасували саму роботу (перекинути після).
+
+    Виняток торгового процесу, якого ніхто не прочитав (API впав першим, збій зупинки), — у лог CRITICAL.
+    """
+    for task in tasks:
+        task.cancel()
+    cancelled = False
+    while not all(task.done() for task in tasks):
+        try:
+            await asyncio.wait(tasks)
+        except asyncio.CancelledError:
+            cancelled = True
+    for task in tasks:
+        if task.get_name() == "trading_runtime" and not task.cancelled() and task.exception() is not None:
+            error = task.exception()
+            _log.critical("trading_runtime_failed", error_type=type(error).__name__)
+    return cancelled
 
 
 async def confirm_takeover_on_tty(

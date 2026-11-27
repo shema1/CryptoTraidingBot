@@ -193,39 +193,78 @@ def test_missing_host_id_refuses_start_before_lock(fake_lock: type[FakeLock], mo
     assert fake_lock.instances == []
 
 
-def test_work_under_lock_is_the_api_server_and_the_key_check(
-    fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch
+class FakeRuntime:
+    """`TradingRuntime` без БД і біржі: записує аргументи, `run()` чекає скасування або кидає `error`."""
+
+    instances: ClassVar[list[FakeRuntime]] = []
+    error: ClassVar[BaseException | None] = None
+    # Ставиться, коли зупинка runtime почалась (тест скасовує роботу саме в цей момент).
+    stopping: ClassVar[asyncio.Event]
+
+    def __init__(self, settings: Settings, **kwargs: Any) -> None:
+        self.settings = settings
+        self.kwargs = kwargs
+        self.cancelled = False
+        # Чи був lock ще не звільнений, коли зупинка runtime завершилась (зупинка — до звільнення lock).
+        self.stopped_before_release: bool | None = None
+        FakeRuntime.instances.append(self)
+
+    async def run(self) -> None:
+        await asyncio.sleep(0)
+        if FakeRuntime.error is not None:
+            raise FakeRuntime.error
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            FakeRuntime.stopping.set()
+            for _ in range(5):
+                await asyncio.sleep(0)  # зупинка задач акаунтів займає кілька тіків
+            self.stopped_before_release = not FakeLock.instances[0].released
+            raise
+
+
+@pytest.fixture
+def fake_runtime(monkeypatch: pytest.MonkeyPatch) -> type[FakeRuntime]:
+    FakeRuntime.instances = []
+    FakeRuntime.error = None
+    FakeRuntime.stopping = asyncio.Event()
+    monkeypatch.setattr(backend, "TradingRuntime", FakeRuntime)
+    return FakeRuntime
+
+
+async def _run_body(lock: object, body: Callable[[], Coroutine[Any, Any, None]], **kwargs: object) -> None:
+    await body()
+
+
+def test_work_under_lock_is_the_api_server_and_the_trading_runtime(
+    fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     served: list[tuple[Settings, object]] = []
-    checked: list[Settings] = []
     since: list[object] = []
-    limiters: list[RateLimiter] = []
-
-    async def fake_key_checks(settings: Settings, *, limiter: RateLimiter) -> None:
-        checked.append(settings)
-        limiters.append(limiter)
 
     async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
-        await asyncio.sleep(0)  # перевірка ключів іде паралельно з API, а не замість нього
+        await asyncio.sleep(0)  # торговий процес іде паралельно з API, а не замість нього
         served.append((settings, lock))
         since.append(kwargs.get("keys_checked_since_ms"))
 
-    monkeypatch.setattr(backend, "startup_key_checks", fake_key_checks)
-
-    async def run_exclusive(lock: object, body: Callable[[], Coroutine[Any, Any, None]], **kwargs: object) -> None:
-        await body()
-
     monkeypatch.setattr(backend, "serve_api", fake_serve_api)
-    monkeypatch.setattr(backend, "run_exclusive", run_exclusive)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
     assert backend.main([]) == backend.EXIT_OK
     ((settings, lock),) = served
     assert lock is fake_lock.instances[0]
     assert settings.api_token is not None
-    assert checked == [settings]
-    # Межа «перевірено цим процесом» для `/system/keys` — час старту роботи (фіксований годинник тестів).
+    (runtime,) = fake_runtime.instances
+    assert runtime.settings is settings
+    # Той самий lock (gate: `ensure_held`) і та сама межа «перевірено цим процесом», що для `/system/keys`.
+    assert runtime.kwargs["instance_lock"] is lock
+    assert runtime.kwargs["process_started_at_ms"] == FAKE_NOW_MS
     assert since == [FAKE_NOW_MS]
+    # API завершився — торговий процес скасовано й дочекано.
+    assert runtime.cancelled is True
     # Один лімітер торгового процесу (частка `trading`) на всю роботу; закривається разом із нею (T3.8).
-    ((limiter,),) = [limiters]
+    limiter = runtime.kwargs["limiter"]
+    assert isinstance(limiter, RateLimiter)
     assert limiter.role is ProcessRole.TRADING
     assert limiter.ip_capacity == share_capacity(IP_REQUESTS, settings.rate_limit_share_trading_pct)
 
@@ -236,29 +275,86 @@ def test_work_under_lock_is_the_api_server_and_the_key_check(
         asyncio.run(acquire_after_stop())
 
 
-def test_hanging_key_check_is_cancelled_when_the_api_stops(
-    fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch
+def test_api_failure_stops_the_trading_runtime_before_the_lock_is_released(
+    fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Смерть API зупиняє процес (рішення 0007), але runtime (ES, PPM, звірки) зупиняється й дочікується ще під lock."""
+
+    async def failing_api(settings: Settings, lock: object, **_: object) -> None:
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        raise ApiBindError(8000, "busy")
+
+    monkeypatch.setattr(backend, "serve_api", failing_api)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
+    assert backend.main([]) == backend.EXIT_API_BIND_FAILED
+    (runtime,) = fake_runtime.instances
+    assert runtime.cancelled is True
+    assert runtime.stopped_before_release is True
+    assert fake_lock.instances[0].released is True
+    limiter = runtime.kwargs["limiter"]
+
+    async def acquire_after_stop() -> None:
+        await limiter.for_public(BybitHost.MAINNET).acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET)
+
+    with pytest.raises(RateLimiterError, match="закрито"):
+        asyncio.run(acquire_after_stop())
+
+
+def test_cancel_during_runtime_stop_still_waits_for_the_runtime_before_the_lock_is_released(
+    fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """API упав, runtime зупиняється — і саме тоді приходить SIGTERM або втрата lock (скасування роботи). Робота все
+    одно дочікується runtime, закриває лімітер і лише потім віддає скасування (рецензія T5.1 2/3)."""
+    order: list[str] = []
+
+    async def failing_api(settings: Settings, lock: object, **_: object) -> None:
+        await asyncio.sleep(0)
+        raise ApiBindError(8000, "busy")
+
+    async def run_exclusive(lock: object, body: Callable[[], Coroutine[Any, Any, None]], **kwargs: object) -> None:
+        work = asyncio.ensure_future(body())
+        await FakeRuntime.stopping.wait()
+        work.cancel()
+        try:
+            await work
+        except asyncio.CancelledError:
+            order.append("work_cancelled")
+
+    monkeypatch.setattr(backend, "serve_api", failing_api)
+    monkeypatch.setattr(backend, "run_exclusive", run_exclusive)
+    assert backend.main([]) == backend.EXIT_OK
+    (runtime,) = fake_runtime.instances
+    assert runtime.stopped_before_release is True
+    assert order == ["work_cancelled"]
+    limiter = runtime.kwargs["limiter"]
+
+    async def acquire_after_stop() -> None:
+        await limiter.for_public(BybitHost.MAINNET).acquire(priority=RequestPriority.DATA, group=EndpointGroup.MARKET)
+
+    with pytest.raises(RateLimiterError, match="закрито"):
+        asyncio.run(acquire_after_stop())
+
+
+def test_trading_runtime_failure_stops_the_process_and_the_api(
+    fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Збій збирання торгового процесу завершує процес (код 1), API скасовується (рішення власника 2026-11-27)."""
     cancelled: list[bool] = []
 
-    async def hanging_key_checks(settings: Settings, *, limiter: RateLimiter) -> None:
+    async def hanging_api(settings: Settings, lock: object, **_: object) -> None:
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.append(True)
             raise
 
-    async def fake_serve_api(settings: Settings, lock: object, **_: object) -> None:
-        await asyncio.sleep(0)
-
-    async def run_exclusive(lock: object, body: Callable[[], Coroutine[Any, Any, None]], **kwargs: object) -> None:
-        await body()
-
-    monkeypatch.setattr(backend, "startup_key_checks", hanging_key_checks)
-    monkeypatch.setattr(backend, "serve_api", fake_serve_api)
-    monkeypatch.setattr(backend, "run_exclusive", run_exclusive)
-    assert backend.main([]) == backend.EXIT_OK
+    fake_runtime.error = OSError("db down")
+    monkeypatch.setattr(backend, "serve_api", hanging_api)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
+    assert backend.main([]) == backend.EXIT_UNCAUGHT
     assert cancelled == [True]
+    assert fake_lock.instances[0].released is True
 
 
 # --- підтвердження --force-takeover ---

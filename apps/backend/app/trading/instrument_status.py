@@ -16,7 +16,7 @@ Telegram для `instrument_not_trading` — T5.6. Зараз попередже
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import select
@@ -81,8 +81,12 @@ async def apply_instrument_pauses(
     mode: str,
     tradable_by_symbol: Mapping[str, bool],
     now_ms_value: int | None = None,
+    account_ids: Collection[uuid.UUID] | None = None,
 ) -> tuple[PauseChange, ...]:
     """Записати паузу інструмента ботам цього `mode` і символів зі мапи. Ідемпотентно.
+
+    `account_ids` — лише боти цих акаунтів (торговий процес передає акаунти свого `HOST_ID`: ботів чужого акаунта
+    процес не чіпає, b2 §4). `None` — усі боти режиму. Порожня множина — нікого.
 
     Бот, чий перехід нічого не міняє, не отримує новий `version`. Конфлікт версії повторюється один раз;
     другий — `InstrumentPauseConflict` (відкат транзакції знімка).
@@ -95,9 +99,15 @@ async def apply_instrument_pauses(
     if type(current) is not int or isinstance(current, bool) or current < 0:
         raise ValueError("now_ms має бути int мс ≥ 0")
     symbols = tuple(tradable_by_symbol)
-    bots = sorted(
-        (await session.execute(select(Bot.id, Bot.symbol).where(Bot.mode == mode, Bot.symbol.in_(symbols)))).all()
-    )
+    query = select(Bot.id, Bot.symbol).where(Bot.mode == mode, Bot.symbol.in_(symbols))
+    if account_ids is not None:
+        accounts = tuple(account_ids)
+        if any(not isinstance(account, uuid.UUID) for account in accounts):
+            raise TypeError("account_ids: значення мають бути UUID")
+        if not accounts:
+            return ()
+        query = query.where(Bot.account_id.in_(accounts))
+    bots = sorted((await session.execute(query)).all())
     changes: list[PauseChange] = []
     for bot_id, symbol in bots:
         write = remove_pause_reason if tradable_by_symbol[symbol] else add_pause_reason

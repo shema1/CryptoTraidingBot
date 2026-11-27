@@ -50,7 +50,7 @@
 | `liquidation_stream_url`, `liquidation_topic`, `parse_liquidation_message`, `read_liquidation_session`, `AiohttpLiquidationConnector` | `liquidations.py` | публічний WS ліквідацій (нижче); сирий aiohttp за модуль не виходить |
 | `BybitPrivateStream`, `private_stream_url`, `auth_signature`, `ping_interval_ms`, `PRIVATE_TOPICS`, `PRIVATE_WS_URLS`, `AiohttpPrivateConnector`, `PrivateConnector`, `PrivateSocket` | `bybit_private_ws.py` | приватний WS Bybit (T3.5, нижче): auth, підписка order/execution/position/wallet, розбір у `PrivateStreamEvent`, ping і «тиша» (`ws_stale_s`) |
 | `KeyCheckResult`, `classify_key_info`, `check_key`, `key_fingerprint`, `SAFE_PERMISSIONS`, `TRADE_PERMISSIONS`, `ApiKeyInfo` | `key_check.py` | класифікація дозволів ключа (`GET /v5/user/query-api`, нижче «Ключі й акаунти»); модуль чистий — без `Settings` і БД |
-| `run_startup_key_checks`, `startup_key_checks`, `account_trading_block`, `key_statuses`, `unverifiable_confirmed`, `confirmation_target`, `current_key_fingerprint`, `credentials_for`, `expected_key_set`, `TradingBlock`, `AccountKeyStatus`, `UNVERIFIABLE_CONFIRM_ACTION`, `UNVERIFIABLE_CONFIRM_ACTOR` | `accounts.py` | прив'язка «акаунт ↔ режим ↔ ключ ↔ комп'ютер», перевірка при старті, допуск ботів (нижче) |
+| `run_startup_key_checks`, `account_trading_block`, `key_statuses`, `unverifiable_confirmed`, `confirmation_target`, `current_key_fingerprint`, `credentials_for`, `expected_key_set`, `TradingBlock`, `AccountKeyStatus`, `UNVERIFIABLE_CONFIRM_ACTION`, `UNVERIFIABLE_CONFIRM_ACTOR` | `accounts.py` | прив'язка «акаунт ↔ режим ↔ ключ ↔ комп'ютер», перевірка при старті, допуск ботів (нижче) |
 | `ExchangeAccount`, `Instrument` (ORM) | `models.py` | таблиці `exchange_accounts`, `instruments` (ТЗ §6.4, §15); у кеші ще `launch_time_ms` (T1.7) |
 | `EXCHANGES`, `KEY_CHECK_RESULTS` | `models.py` | допустимі біржі (`bybit`); результати перевірки ключа |
 | `PriceRole`, `round_price`, `floor_to_step`, `ceil_to_step` | `rounding.py` | ціна кратна `tickSize`; напрям — той, що не збільшує ризик (нижче) |
@@ -537,7 +537,8 @@ lock раніше за запис. Знімок, що почав читання 
 Частковий знімок позначає `Absent` лише запитані символи, у яких уже є рядок.
 
 Торгується лише `Trading`. Неторговий статус додає ботам цього режиму й символу причину `INSTRUMENT_NOT_TRADING`
-(`app/trading/instrument_status.py`): `RUNNING` стає `PAUSED`, інші статуси не змінюються. Коли інструмент знову
+(`app/trading/instrument_status.py`; з `account_ids` — лише ботам цих акаунтів: торговий процес передає акаунти свого
+`HOST_ID`, ботів чужого акаунта не чіпає, T5.1): `RUNNING` стає `PAUSED`, інші статуси не змінюються. Коли інструмент знову
 торгується, знімається лише ця причина; `PAUSED` без причин, що лишились, повертається в `RUNNING`. SL не знімається.
 Запис — OCC за `bots.version` (дві спроби, далі `InstrumentPauseConflict` відкочує транзакцію знімка). Лог
 `instrument_not_trading` / `instrument_trading_resumed`. Telegram — T5.6.
@@ -574,8 +575,9 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   `KEY_MISSING` (`key_set_mismatch`) без мережі, тож ключ demo не потрапить до live-акаунта, а адаптер іншого режиму —
   до ботів акаунта.
 - **Комп'ютер:** акаунт з `allowed_host_id ≠ HOST_ID` цей процес не перевіряє й не торгує (`HOST_ID_MISMATCH`).
-- **Перевірка при старті** (`startup_key_checks`, паралельно з API у `python -m app`): для кожного акаунта цього
-  комп'ютера — `BybitAdapter.fetch_api_key_info()` (`GET /v5/user/query-api`, група лімітера `API_KEY_INFO`,
+- **Перевірка при старті** (`run_startup_key_checks`; у `python -m app` її кличе збирання торгового процесу
+  `app/trading/runtime.py` паралельно з API, T5.1; `CHECK_FAILED` воно повторює з backoff лише для цих акаунтів —
+  параметр `account_ids`): для кожного акаунта цього комп'ютера — `BybitAdapter.fetch_api_key_info()` (`GET /v5/user/query-api`, група лімітера `API_KEY_INFO`,
   пріоритет звірки), класифікація `classify_key_info`, запис `key_check_result`, `key_check_at_ms` і
   `key_check_details` (білий список полів + `key_fingerprint`, без ключа, UID та IP). Мережа — поза транзакціями.
   Збій одного акаунта не зупиняє інших; будь-який збій — не `OK`.
@@ -591,7 +593,8 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   ключів режиму, перевірку зроблено **цим** процесом (`key_check_at_ms ≥ checked_since_ms`), перевірено саме ключ із
   `.env` цього процесу (`current_key_fingerprint` = `key_check_details.key_fingerprint`) і результат `OK` або
   `UNVERIFIABLE` з підтвердженням людини для цього ключа й набору дозволів. `WITHDRAW_ENABLED`, `READ_ONLY`,
-  `KEY_INVALID`, `KEY_MISSING`, `CHECK_FAILED` знімає лише інший ключ (або повторна перевірка) і перезапуск.
+  `KEY_INVALID`, `KEY_MISSING` знімає лише інший ключ і перезапуск; `CHECK_FAILED` — повторна перевірка (торговий
+  процес повторює її сам, з backoff).
 - **Ручне підтвердження `UNVERIFIABLE`** — `python -m app.keys confirm --account <назва> --reason "…"` (`app/keys.py`):
   лише людиною з TTY і на комп'ютері акаунта (агентам заборонено hook-ом). Запит показує причину, непорожні дозволи,
   назву ключа з кабінету (`note`, ≤ `NOTE_MAX_LEN` = 64 символи; керівні символи прибрано) і відбиток. Відмова, якщо

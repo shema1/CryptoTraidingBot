@@ -317,6 +317,12 @@ class AccountStream:
         return self._connected_at_ms
 
     @property
+    def equity(self) -> EquityRequests:
+        """Знімки капіталу акаунта: той самий `EquityRecorder`, що запускає супервізор (з `risk_monitor` — створений
+        ним самим). Збирання торгового процесу (T5.1) передає його в PPM (`ProtectionManager(equity=)`)."""
+        return self._equity
+
+    @property
     def entry_lock(self) -> asyncio.Lock:
         """Лок входів акаунта для `RiskGate`: від читання біржі до коміту write-ahead. Захист його не бере."""
         return self._entry_lock

@@ -496,6 +496,58 @@
   - **3/3 — нагляд і закриття:** знімний блок входів у `AccountStream` (`hold_entries`/`release_entries`, зняття = новий тригер звірки), нагляд задач акаунта з перезапуском і backoff (хук смерті задачі `EmergencyStop`, PPM-воркера), ізоляція акаунтів; тести нагляду; документація (README модулів, b2-bot.md, ТЗ §15, рішення 0045, getting-started), фінальне рев'ю, закриття.
 - **Примітки (2026-11-27, частина 1/3):** коміт «T5.1 (1/3) …». Зроблено: `bot_status` — команди `bot_start` (`STOPPED → STARTING`, причини лишаються), `manual_pause`, `manual_resume` (лише `MANUAL`), `bot_stop` (не з `EMERGENCY_STOP`), `BotCommandRefused`; `app/trading/bot_control.py` — `start_bot` (умови b2 §4: допуск порожній, акаунт у `assembled`, немає активного запуску ES, не `HALTED`, модель для режиму + `load_registered_model`, символ вільний, у `STOPPED`-бота немає власної позиції/живого ордера, Live — підтвердження `bot.start.live` цього бота, акаунта й моделі не старше 10 хв за годинником процесу і невикористане; запис: `bot_starts` → OCC → повторні перевірки під блокуванням → `system_state FOR SHARE` → `RESTRICTED` дає `DAILY_LOSS`; `COMMAND_LOCK_TIMEOUT_MS` → `locked`), `pause_bot`, `resume_bot` (`RUNNING` лише при порожньому допуску), `stop_bot` (з `ERROR` — не при `SUBMITTING`/`SUBMISSION_UNKNOWN`; позицію не закриває); міграція `0012_bot_starts` (таблиця, ціль `bot_start` у `ctb_require_confirmed_audit` зі свіжістю за часом БД, гард `ctb_bot_start_guard`: вихід зі `STOPPED` в активний статус крім `ERROR` — лише з рядком `bot_starts` тієї самої транзакції й моделі бота); `AUDIT_ACTION_BOT_START_LIVE`; фабрика тестів `make_bot` для активного Live-бота йде через старт. Документи: README `trading/` і `api/`, `b2-bot.md` §3–4, ТЗ §14–15, рішення 0045. Рев'ю `trading-safety-reviewer`, два раунди: блокер (перехід статусу не прив'язаний до `bot_starts`) і важливе (свіжість за часом викликача) виправлено; у другому раунді блокерів немає, його важливе В2 (обхід сирим SQL: вставка активного Live-бота, `ERROR`/`EMERGENCY_STOP` → активний, `STOPPED` → не `STARTING`) і дрібні (модель `FOR SHARE` у транзакції старту, виконаний вхід без позиції) виправлено гардом БД і кодом. Тести `tests/protection/test_emergency_release_db.py` і `tests/db/test_constraints.py` переведено на активацію через старт (сирий перехід тепер відхиляє БД). Відкрите з рев'ю: вставка позиції PPM, що вже чекає на рядок бота під час старту, пройде після коміту (вікно — мс): бот вийде в `STARTING` з власною позицією, без `ERROR` для аналізу людиною; позицію захищає PPM. Перевірити, як це бачить звірка, у частині 2 (тест збирання).
   - **Для частини 2:** `start_bot(..., assembled=)` чекає множину акаунтів, зібраних процесом (реєстр частини 2), і `checked_since_ms = work_started_ms`. `load_registered_model` у `start_bot` синхронно читає файли моделі в event loop торгового процесу (API живе там же, рішення 0007) — винести в executor, коли T5.2 вантажитиме модель у пам'ять бота (рев'ю 1/3).
+- **Примітки (2026-11-27, частина 2/3):** коміт «T5.1 (2/3) …».
+  - **Рішення власника (2026-11-27):**
+    1. у частині 2 задачі акаунта окремі, без спільного `TaskGroup`; задача, що впала, дає CRITICAL `runtime_task_died`, незнімний `block_entries` і тригер звірки;
+    2. знімок інструментів зводить паузи лише ботам акаунтів свого `HOST_ID` (`account_ids` у `InstrumentCache` / `apply_instrument_pauses`);
+    3. `ClockGuard` бере час з публічного mainnet;
+    4. збій збирання процесу (БД на кроці 1) завершує процес (код 1), збій одного акаунта — CRITICAL `account_assembly_failed`.
+  - **Зроблено:** `app/trading/runtime.py`:
+    - `TradingRuntime`: реєстр `accounts`, `assembled`, `adapter()`;
+    - `AccountRuntime`, `BotLocks`;
+    - b2 §4 кроки 1–11: `mark_process_start` до всього, а потім:
+      - ES `start()` одразу;
+      - монітор, PPM і `PeriodicReconcile` з тим самим ES;
+      - потік, тоді `PPM.start()`;
+      - один `guard_clock`;
+      - `RiskGate`;
+    - перевірка ключа — окрема задача на акаунт, `CHECK_FAILED` повторюється з backoff 5 с … 5 хв;
+    - стартова звірка повторюється лише коли не дійшла до кінця (`EXPECTED`, `TRADING_BLOCKED`, `STREAM_NOT_CONNECTED`, `ACCOUNT_CONFIG`); серія довше `reconcile_escalation_s` дає CRITICAL `startup_reconcile_escalated`; успіх без підтвердження, аномалії й `UNEXPECTED` передають акаунт періодичній (обидві зміни проти накидки b2 крок 8 записані в документі з причиною, рев'ю);
+    - чужий `HOST_ID`, `KEY_SET_MISMATCH` і невідомий режим не чіпаються. Акаунт без ключа проходить `mark_process_start`, адаптера не має.
+  - **Інші файли:**
+    - `_work` (`app/__main__.py`) — API і runtime паралельно; обидві задачі дочікуються до звільнення lock;
+    - `startup_key_checks` видалено, `run_startup_key_checks(account_ids=)`;
+    - `AccountStream.equity`.
+  - **Тести:**
+    - `tests/trading/test_runtime.py` (15): проводка, `KEY_CHECK`, повтор `CHECK_FAILED`, ізоляція перевірки ключа, чужі акаунти, інструменти, смерть задачі, збій збирання акаунта, гілки повтору;
+    - `tests/test_main.py`: runtime, падіння API, падіння runtime;
+    - `tests/data/test_instrument_cache.py`: фільтр акаунтів.
+  - **Документи:** b2-bot.md §4, README `trading/` і `exchange/`, getting-started.
+  - **Рев'ю `trading-safety-reviewer`:** раунд 1 — блокерів немає. Важливі виправлено:
+    - нескінченний повтор стартової при постійному блоці входів;
+    - `_work` звільняв lock до зупинки runtime;
+    - спільний послідовний раунд перевірки ключів.
+
+    Дрібні 6–10 теж виправлено. Раунд 2 — блокерів немає. Важливі виправлено:
+    - `ACCOUNT_CONFIG` передавав акаунт періодичній до кроків 3–8 — тепер повтор;
+    - повтор `EXPECTED` без ескалації — тепер CRITICAL `startup_reconcile_escalated`.
+
+    Також: `_work` дочікується runtime і тоді, коли скасування прийшло посеред зупинки; тригер смерті задачі під час зупинки не ставиться; задача перевірки ключа, що впала, закриває раунд; лог `trading_runtime_failed`. Не виправлено (для T5.6): CRITICAL `startup_reconcile_blocked` на кожен повтор без дедуплікації.
+  - **Відкритий пункт рев'ю 1/3** (позиція PPM, вставлена паралельно зі стартом): стан БД такий самий, як при рестарті з `RUNNING`-ботом і позицією. `test_startup.py::test_matching_protected_position_passes_and_the_bot_runs`: бот виходить у `RUNNING`, позиція під PPM, другого входу gate не дасть. Окремого `ERROR` для аналізу людиною немає — прийнятий ризик, вікно — мс.
+  - **Питання власнику (рев'ю 2/3, не виправлено):**
+    - (а) поки стартова звірка повторюється (потік не підключився, `EXPECTED`, `ACCOUNT_CONFIG`), періодичної немає: ні REST-звірки паралельно з реконектом (ТЗ §11.2 п. 3), ні кроку 2а, ні фонового розв'язання `SUBMISSION_UNKNOWN` цього процесу. PPM бачить лише позиції з БД. Чи запускати періодичну паралельно, не випускаючи `STARTING`, доки стартова не дійшла до кроку 9?
+    - (б) аномалія стартової (зокрема `FILL_INGEST_FAILED`) передає акаунт періодичній, а її перший горизонт fills — останній fill у БД разом із записаними потоком цього процесу: може перескочити простій (дизайн T4.4/T4.5, не змінювався).
+  - **Для частини 3:**
+    - нагляд і перезапуск задач потоку та звірок з backoff;
+    - хук смерті задачі ES і PPM-воркера: зараз блоку не ставлять;
+    - знімний блок входів (`hold_entries` / `release_entries`, зняття — новий тригер звірки);
+    - зняти позначки «Заплановано: T5.1»: `app/reconcile/README.md`, `app/protection/README.md`, `app/risk/README.md`, runbook-и startup/periodic reconcile, docstring `periodic.py`;
+    - ТЗ §15 і рішення 0045 — перевірити;
+    - закриття задачі.
+  - **Для T5.2:**
+    - цикл ходить лише по `runtime.accounts` (боти акаунта з `KEY_SET_MISMATCH` лишаються в БД `RUNNING`);
+    - `refresh_if_due` — з `account_ids` своїх акаунтів;
+    - вхід — через `runtime.accounts[a].gate` і `runtime.bot_locks`.
 
 #### T5.2 · Цикл бота на закритті свічки `[ ]`
 - **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · skill `order-state-machine` · **ТЗ:** §5.5, §5.5.1, §6.3

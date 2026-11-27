@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable, Collection, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -32,7 +32,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.api.models import AuditLog
 from app.core.clock import now_ms
 from app.core.config import Settings
-from app.core.db import create_engine, session_factory
 from app.core.logging import get_logger
 from app.exchange.bybit import PRIVATE_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
@@ -140,16 +139,29 @@ def bybit_source_factory(limiter: RateLimiter, settings: Settings) -> SourceFact
 
 
 async def run_startup_key_checks(
-    sessions: async_sessionmaker[AsyncSession], settings: Settings, *, source_factory: SourceFactory
+    sessions: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    *,
+    source_factory: SourceFactory,
+    account_ids: Collection[uuid.UUID] | None = None,
 ) -> list[AccountKeyStatus]:
     """Перевірити ключі всіх акаунтів цього комп'ютера й записати результат. Повертає їхній стан (без чужих).
 
-    Збій одного акаунта не зупиняє інших: будь-який виняток дає `CHECK_FAILED`. Виняток БД — назовні (старт не
-    продовжується без запису результату).
+    `account_ids` — лише ці акаунти (повтор після `CHECK_FAILED`, торговий процес `app/trading/runtime.py`, T5.1);
+    `None` — усі. Збій одного акаунта не зупиняє інших: будь-який виняток дає `CHECK_FAILED`. Виняток БД — назовні
+    (старт не продовжується без запису результату).
     """
     host_id = _require_host(settings)
+    query = select(ExchangeAccount).order_by(ExchangeAccount.name)
+    if account_ids is not None:
+        wanted = tuple(account_ids)
+        if any(not isinstance(account, uuid.UUID) for account in wanted):
+            raise TypeError("account_ids: значення мають бути UUID")
+        if not wanted:
+            return []
+        query = query.where(ExchangeAccount.id.in_(wanted))
     async with sessions() as session:
-        accounts = list((await session.execute(select(ExchangeAccount).order_by(ExchangeAccount.name))).scalars())
+        accounts = list((await session.execute(query)).scalars())
     statuses: list[AccountKeyStatus] = []
     for account in accounts:
         if account.allowed_host_id != host_id:
@@ -197,29 +209,6 @@ async def run_startup_key_checks(
         _log_outcome(account, outcome, confirmed=confirmed)
         statuses.append(status)
     return statuses
-
-
-async def startup_key_checks(settings: Settings, *, limiter: RateLimiter) -> None:
-    """Точка входу торгового процесу (`app/__main__.py`): свій engine на час перевірки; `limiter` — лімітер торгового
-    процесу (один на процес, ним же користуватимуться боти; закриває його викликач).
-
-    Ніколи не кидає (крім скасування): будь-який збій — CRITICAL `startup_key_check_failed`, а боти лишаються
-    заблокованими (`account_trading_block` вимагає перевірки цим процесом). Текст винятку не логується (DSN, URL).
-    """
-    engine = create_engine(settings.database_url())
-    try:
-        statuses = await run_startup_key_checks(
-            session_factory(engine), settings, source_factory=bybit_source_factory(limiter, settings)
-        )
-        _log.info(
-            "startup_key_checks_done",
-            accounts=len(statuses),
-            blocked=[str(status.account_id) for status in statuses if status.block is not None],
-        )
-    except Exception as exc:  # noqa: BLE001 — fail-closed: без результату перевірки боти не стартують
-        _log.critical("startup_key_check_failed", error_type=type(exc).__name__)
-    finally:
-        await engine.dispose()
 
 
 async def account_trading_block(
@@ -473,6 +462,5 @@ __all__: Sequence[str] = (
     "expected_key_set",
     "key_statuses",
     "run_startup_key_checks",
-    "startup_key_checks",
     "unverifiable_confirmed",
 )

@@ -1,0 +1,807 @@
+"""Збирання торгового процесу: акаунти цього `HOST_ID`, супервізори Б1, реєстр «акаунт → адаптер» (T5.1, частина 2/3).
+
+Контракт — `docs/architecture/b2-bot.md`, розділ 4 «Збирання торгового процесу». `TradingRuntime.run()` запускає
+`_work` (`app/__main__.py`) паралельно з API; завершується лише скасуванням. Падіння збирання (БД недоступна на
+кроці 1, помилка в коді) летить назовні — процес завершується, новий старт іде через звірку (рішення власника
+2026-11-27). Збій збирання **одного** акаунта — CRITICAL, акаунт не зібраний, решта працює.
+
+**Які акаунти.** Лише `allowed_host_id = HOST_ID` і набір ключів свого режиму (`expected_key_set`). Чужий `HOST_ID`,
+`KEY_SET_MISMATCH`, невідомий режим — процес акаунт не чіпає: ні статусів, ні адаптера, ні паузи інструмента.
+
+**Порядок** (b2 §4, кроки 1–11):
+
+1. `bot_status.mark_process_start` для кожного свого акаунта — до потоку, звірок і до завершення перевірки ключів;
+   і для акаунта без ключа в `.env` (його боти лишаються `STARTING`, CRITICAL `account_key_not_configured`).
+2. Адаптер на `limiter.for_account(id, host=PRIVATE_HOSTS[mode])` **того самого** лімітера, що створив `_work`;
+   `ws_stale_ms = Settings.ws_stale_s × 1000`. Реєстр `accounts` / `adapter()` — єдине джерело адаптера акаунта.
+3–5. `EmergencyStop` (`host_id` процесу, політики з `Settings`, `reconcile = AccountStream.trigger`), `RiskMonitor`
+   (`emergency=` цей `EmergencyStop`), `ProtectionManager` (`emergency=`, `reconcile=`, `equity=` — `EquityRecorder`
+   потоку), `AccountStream` (`clock_guard`, монітор, PPM). Коло «ES/PPM → тригер потоку → потік → PPM» розриває
+   пізнє зв'язування (`_StreamLink`): до запуску задач тригер ніхто не кличе.
+   `EmergencyStop.start()` — одразу, не чекаючи підключення WS (продовження активного запуску з `current_step`).
+6. Задача потоку, потім `ProtectionManager.start()` — до стартової звірки.
+7. Один `guard_clock(clock_guard, streams)` на процес. `ClockGuard` бере час з публічного mainnet
+   (`PUBLIC_HOSTS[demo]`, без ключів, рішення власника 2026-11-27).
+8. Стартова звірка — після першого раунду перевірки ключа цього акаунта. Повтор із backoff
+   (`RECONCILE_RETRY_BASE_MS` … `RECONCILE_RETRY_CAP_MS`), лише коли звірка не дійшла до кінця: `failure = EXPECTED`,
+   `blocked = TRADING_BLOCKED` (поки ключ перевіряється повторно — чекає наступного раунду перевірки, а не backoff),
+   `STREAM_NOT_CONNECTED`, `ACCOUNT_CONFIG` (крок 1 — до кроків 3–8). Серія невдач довше `reconcile_escalation_s` —
+   CRITICAL `startup_reconcile_escalated` раз на серію. Далі — періодична: після `UNEXPECTED` (боти вже `ERROR`),
+   аномалій і успіху з підтвердженням або без нього (кроки 3–8 пройдено; підтвердження й вихід зі `STARTING` бере
+   періодична — повтор стартової не дав би нічого, якщо входи акаунта заблоковано, а без періодичної немає кроку 2а,
+   time-stop 7а і фонових розв'язань).
+9. Далі в тій самій задачі — `PeriodicReconcile(emergency=` той самий `EmergencyStop` `).run()` до зупинки.
+10. `RiskGate` того самого адаптера й потоку, з `protection=` цього PPM (цикл бота — T5.2).
+11. Стартовий `InstrumentCache.refresh(reason="startup")` — після кроку 1, по режиму, для символів ботів своїх
+   акаунтів, паузи — лише ботам своїх акаунтів (`account_ids`). Не вдалося за `INSTRUMENT_REFRESH_ATTEMPTS` — `error`,
+   далі кеш оновлює цикл (`refresh_if_due`, T5.2).
+
+**Перевірка ключів** (`run_startup_key_checks`, T3.6) — окрема задача на акаунт, паралельно з API (пауза черги
+одного акаунта не затримує інші). `CHECK_FAILED` і збій раунду — повтор з backoff (`KEY_CHECK_RETRY_BASE_MS` …
+`KEY_CHECK_RETRY_CAP_MS`), доки немає результату. Поки повтор іде, входів немає (допуск `KEY_CHECK`), захист
+зібраний (рішення 0043): звірки на кроці 0 біржу не опитують, боти лишаються `STARTING`.
+
+**Задача акаунта впала** (потік, звірки) — CRITICAL `runtime_task_died`, `AccountStream.block_entries` цього
+акаунта до рестарту процесу і тригер звірки (боти акаунта в БД → `RECONCILING`); інші задачі й акаунти працюють
+(спільного `TaskGroup` немає). Перезапуск задач і знімний блок — частина 3/3 (`> Заплановано: T5.1`).
+
+**Зупинка** (скасування `run()`): звірки → перевірка ключів і знімок інструментів → `guard_clock` → потоки → задачі
+тригерів звірки → PPM → Emergency Stop → адаптери. Статуси ботів не пишуться: наступний старт процесу почне з кроку 1.
+
+`BotLocks` — `asyncio.Lock` на бота (ТЗ §6.4): команди життєвого циклу й цикл свічки (T5.2) одного бота не йдуть
+паралельно. Лок створюється синхронно, без `await` між перевіркою й записом.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+import uuid
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Final, Protocol
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.clock import monotonic_ms
+from app.core.config import Settings
+from app.core.logging import get_logger
+from app.data.time_sync import ClockGuard
+from app.exchange.accounts import (
+    SourceFactory,
+    bybit_source_factory,
+    credentials_for,
+    expected_key_set,
+    run_startup_key_checks,
+)
+from app.exchange.adapter import ExchangeAdapter
+from app.exchange.bybit import PRIVATE_HOSTS, PUBLIC_HOSTS, BybitAdapter, ExchangeMode
+from app.exchange.bybit_private import BybitCredentials
+from app.exchange.instruments import InstrumentCache
+from app.exchange.key_check import KeyCheckResult
+from app.exchange.models import ExchangeAccount
+from app.exchange.rate_limit import AccountRateLimiter, PublicRateLimiter, RateLimiter
+from app.exchange.types import Instrument
+from app.protection.emergency import EmergencyPolicy, EmergencyStop
+from app.protection.manager import ProtectionManager, ProtectionPolicy
+from app.reconcile.common import AccountConfigCheck, ReconcileFailure
+from app.reconcile.periodic import PeriodicReconcile
+from app.reconcile.startup import StartupBlock, StartupReconcile, StartupReport
+from app.reconcile.stream import AccountStream, guard_clock
+from app.risk.gate import ProcessLock, RiskGate
+from app.risk.monitor import RiskMonitor
+from app.trading.bot_status import mark_process_start
+from app.trading.models import Bot
+from app.trading.submission import SubmissionPolicy
+
+__all__ = [
+    "INSTRUMENT_REFRESH_ATTEMPTS",
+    "KEY_CHECK_RETRY_BASE_MS",
+    "KEY_CHECK_RETRY_CAP_MS",
+    "RECONCILE_RETRY_BASE_MS",
+    "RECONCILE_RETRY_CAP_MS",
+    "AccountAdapter",
+    "AccountAdapterFactory",
+    "AccountRuntime",
+    "BotLocks",
+    "PublicAdapter",
+    "PublicAdapterFactory",
+    "TradingRuntime",
+    "bybit_account_adapter",
+    "bybit_public_adapter",
+]
+
+_LOG = get_logger(__name__)
+
+# Повтор перевірки ключа після `CHECK_FAILED` / збою раунду (b2 §4 «Два різні допуски»).
+KEY_CHECK_RETRY_BASE_MS: Final = 5_000
+KEY_CHECK_RETRY_CAP_MS: Final = 300_000
+# Повтор стартової звірки (b2 §4 крок 8). Межа — щоб CRITICAL `startup_reconcile_blocked` не йшов частіше хвилини.
+RECONCILE_RETRY_BASE_MS: Final = 1_000
+RECONCILE_RETRY_CAP_MS: Final = 60_000
+# Стартовий знімок правил інструментів (крок 11); далі — `refresh_if_due` циклу (T5.2).
+INSTRUMENT_REFRESH_ATTEMPTS: Final = 3
+_INSTRUMENT_RETRY_MS: Final = 5_000
+_EXCHANGE: Final = "bybit"
+# Хост часу біржі для `ClockGuard` процесу: публічний mainnet (рішення власника 2026-11-27).
+_CLOCK_MODE: Final = ExchangeMode.DEMO
+
+SleepMs = Callable[[int], Awaitable[None]]
+Jitter = Callable[[], float]
+
+
+class AccountAdapter(ExchangeAdapter, AccountConfigCheck, Protocol):
+    """Адаптер акаунта: торгівля, потік, `verify_account_config` для звірок (`BybitAdapter`)."""
+
+    async def aclose(self) -> None: ...
+
+
+class PublicAdapter(Protocol):
+    """Публічні дані режиму: час біржі (`ClockGuard`) і правила інструментів (`InstrumentCache`)."""
+
+    async def fetch_time(self) -> int: ...
+
+    async def fetch_instruments(self, *, symbols: Collection[str] | None = None) -> list[Instrument]: ...
+
+    async def aclose(self) -> None: ...
+
+
+# (акаунт, режим, ключ, черга акаунта лімітера процесу) → адаптер.
+AccountAdapterFactory = Callable[[uuid.UUID, ExchangeMode, BybitCredentials, AccountRateLimiter], AccountAdapter]
+# (режим, публічна черга хоста режиму) → публічний адаптер.
+PublicAdapterFactory = Callable[[ExchangeMode, PublicRateLimiter], PublicAdapter]
+
+
+def bybit_account_adapter(settings: Settings) -> AccountAdapterFactory:
+    """`BybitAdapter` акаунта: черга акаунта, ключ режиму, `recv_window_ms`, `ws_stale_ms` з `Settings`."""
+
+    def factory(
+        account_id: uuid.UUID, mode: ExchangeMode, credentials: BybitCredentials, lane: AccountRateLimiter
+    ) -> AccountAdapter:
+        return BybitAdapter(
+            mode=mode,
+            limiter=lane,
+            credentials=credentials,
+            recv_window_ms=settings.recv_window_ms,
+            ws_stale_ms=settings.ws_stale_s * 1_000,
+        )
+
+    return factory
+
+
+def bybit_public_adapter(mode: ExchangeMode, lane: PublicRateLimiter) -> PublicAdapter:
+    """Публічний `BybitAdapter` режиму без ключів."""
+    return BybitAdapter(mode=mode, limiter=lane)
+
+
+async def _sleep_ms(ms: int) -> None:
+    await asyncio.sleep(ms / 1_000)
+
+
+def _backoff_ms(failures: int, *, base_ms: int, cap_ms: int, jitter: float) -> int:
+    """Експоненційна пауза з «рівним» jitter: від половини до повної ступені, не більше `cap_ms`."""
+    step = min(cap_ms, base_ms * 2 ** max(0, min(failures - 1, 30)))
+    return int(step / 2 + step / 2 * jitter)
+
+
+class BotLocks:
+    """`asyncio.Lock` на бота (ТЗ §6.4). Один екземпляр на процес — у `TradingRuntime`."""
+
+    def __init__(self) -> None:
+        self._locks: dict[uuid.UUID, asyncio.Lock] = {}
+
+    def lock(self, bot_id: uuid.UUID) -> asyncio.Lock:
+        """Лок бота; той самий об'єкт на кожен виклик. Створюється синхронно (без гонки двох `await`)."""
+        if not isinstance(bot_id, uuid.UUID):
+            raise TypeError("bot_id має бути UUID")
+        found = self._locks.get(bot_id)
+        if found is None:
+            found = self._locks[bot_id] = asyncio.Lock()
+        return found
+
+
+class _StreamLink:
+    """Пізнє зв'язування потоку акаунта для ES і PPM (їх збирають раніше за потік, а потік бере PPM)."""
+
+    def __init__(self) -> None:
+        self.stream: AccountStream | None = None
+
+    def _bound(self) -> AccountStream:
+        if self.stream is None:
+            raise RuntimeError("потік акаунта ще не зібраний")
+        return self.stream
+
+    async def trigger(self, reason: str) -> None:
+        await self._bound().trigger(reason)
+
+    def request(self) -> None:
+        self._bound().equity.request()
+
+
+@dataclass(eq=False)
+class AccountRuntime:
+    """Зібраний акаунт: усе, що процес тримає на акаунт (b2 §4). Об'єкти Б1 — ті самі, що в задачах."""
+
+    account_id: uuid.UUID
+    mode: ExchangeMode
+    adapter: AccountAdapter
+    stream: AccountStream
+    monitor: RiskMonitor
+    emergency: EmergencyStop
+    protection: ProtectionManager
+    gate: RiskGate
+    startup: StartupReconcile
+    periodic: PeriodicReconcile
+    tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    startup_report: StartupReport | None = None
+
+
+class _KeyWatch:
+    """Раунди перевірки ключа акаунта: стартова звірка чекає першого, а під час повтору `CHECK_FAILED` — наступного."""
+
+    def __init__(self) -> None:
+        self.rounds = 0
+        self.retrying = True
+        self._event = asyncio.Event()
+
+    def finished(self, *, retrying: bool) -> None:
+        self.rounds += 1
+        self.retrying = retrying
+        event, self._event = self._event, asyncio.Event()
+        event.set()
+
+    async def wait_round(self, after: int) -> None:
+        while self.rounds <= after:
+            await self._event.wait()
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnAccount:
+    account_id: uuid.UUID
+    mode: ExchangeMode
+
+
+class TradingRuntime:
+    """Торговий процес поверх API: акаунти цього `HOST_ID`. Див. docstring модуля."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        sessions: async_sessionmaker[AsyncSession],
+        limiter: RateLimiter,
+        instance_lock: ProcessLock,
+        process_started_at_ms: int,
+        key_sources: SourceFactory | None = None,
+        adapter_factory: AccountAdapterFactory | None = None,
+        public_factory: PublicAdapterFactory | None = None,
+        sleep: SleepMs | None = None,
+        jitter: Jitter | None = None,
+    ) -> None:
+        if settings.host_id is None:
+            raise ValueError("HOST_ID не задано: торговий процес не збирається (ТЗ §6.4)")
+        if type(process_started_at_ms) is not int or process_started_at_ms < 0:
+            raise ValueError("process_started_at_ms має бути int мс ≥ 0")
+        self._settings = settings
+        self._host_id: str = settings.host_id
+        self._sessions = sessions
+        self._limiter = limiter
+        self._instance_lock = instance_lock
+        self._process_started_at_ms = process_started_at_ms
+        self._key_sources = key_sources if key_sources is not None else bybit_source_factory(limiter, settings)
+        self._adapter_factory = adapter_factory if adapter_factory is not None else bybit_account_adapter(settings)
+        self._public_factory = public_factory if public_factory is not None else bybit_public_adapter
+        self._sleep = sleep if sleep is not None else _sleep_ms
+        self._jitter = jitter if jitter is not None else random.random
+        self._accounts: dict[uuid.UUID, AccountRuntime] = {}
+        self._own: dict[uuid.UUID, _OwnAccount] = {}
+        self._keys: dict[uuid.UUID, _KeyWatch] = {}
+        self._public: dict[ExchangeMode, PublicAdapter] = {}
+        self._process_tasks: dict[str, asyncio.Task[None]] = {}
+        self._triggers: set[asyncio.Task[None]] = set()
+        self._clock: ClockGuard | None = None
+        self._bot_locks = BotLocks()
+        self._started = False
+        self._stopping = False
+        self._assembled = asyncio.Event()
+
+    # --- реєстр ---
+
+    @property
+    def accounts(self) -> Mapping[uuid.UUID, AccountRuntime]:
+        """Зібрані акаунти (реєстр «акаунт → адаптер» і супервізори Б1)."""
+        return MappingProxyType(self._accounts)
+
+    @property
+    def assembled(self) -> frozenset[uuid.UUID]:
+        """Акаунти, які процес зібрав (`bot_control.start_bot(assembled=)`)."""
+        return frozenset(self._accounts)
+
+    @property
+    def bot_locks(self) -> BotLocks:
+        return self._bot_locks
+
+    @property
+    def clock_guard(self) -> ClockGuard | None:
+        return self._clock
+
+    @property
+    def process_started_at_ms(self) -> int:
+        return self._process_started_at_ms
+
+    def adapter(self, account_id: uuid.UUID) -> AccountAdapter:
+        """Адаптер зібраного акаунта. Не зібраний — `KeyError` (адаптера іншого акаунта чи режиму не підставляємо)."""
+        return self._accounts[account_id].adapter
+
+    async def wait_assembled(self) -> None:
+        """Дочекатися кінця збирання (кроки 1–7 запущені; звірки й перевірка ключів ідуть далі задачами)."""
+        await self._assembled.wait()
+
+    # --- життєвий цикл ---
+
+    async def run(self) -> None:
+        """Зібрати акаунти й тримати їхні задачі до скасування. Збій збирання — виняток назовні (процес зупиняється)."""
+        if self._started:
+            raise RuntimeError("TradingRuntime.run() уже викликали: один runtime на процес")
+        self._started = True
+        try:
+            await self._assemble()
+            self._assembled.set()
+            await asyncio.Event().wait()
+        finally:
+            self._stopping = True
+            await self._shutdown()
+
+    async def _assemble(self) -> None:
+        own = await self._own_accounts()
+        # Крок 1: до потоку, звірок і до кінця перевірки ключів — і для акаунта без ключа.
+        for account in own:
+            await self._mark_process_start(account.account_id)
+        self._own = {account.account_id: account for account in own}
+        self._keys = {account.account_id: _KeyWatch() for account in own}
+        for account in own:
+            self._spawn_process_task(
+                f"key_check:{account.account_id}", self._key_check(account.account_id), finite=True
+            )
+        if own:
+            # Крок 11: після кроку 1 (інакше `PAUSED` з єдиною причиною інструмента став би `RUNNING` повз звірку).
+            self._spawn_process_task("instruments", self._refresh_instruments(), finite=True)
+        for account in own:
+            credentials, reason = credentials_for(self._settings, account.mode)
+            if credentials is None:
+                _LOG.critical(
+                    "account_key_not_configured",
+                    account_id=str(account.account_id),
+                    mode=account.mode.value,
+                    reason=reason,
+                    hint="ключа режиму немає в .env: боти акаунта лишаються STARTING, позицію звідси не закрити",
+                )
+                continue
+            await self._assemble_account(account, credentials)
+        streams = [runtime.stream for runtime in self._accounts.values()]
+        if streams:
+            # Крок 7: один контроль годинника на процес, з тригерами звірки всіх потоків.
+            self._spawn_process_task(
+                "guard_clock", guard_clock(self._clock_guard(), streams, sleep=self._sleep), finite=False
+            )
+        for runtime in self._accounts.values():
+            self._spawn_account_task(runtime, "reconcile", self._reconcile_account(runtime))
+        _LOG.info(
+            "trading_runtime_assembled",
+            host_id=self._host_id,
+            own_accounts=[str(account.account_id) for account in own],
+            assembled=[str(account_id) for account_id in self._accounts],
+        )
+
+    async def _own_accounts(self) -> list[_OwnAccount]:
+        async with self._sessions() as session:
+            rows = list((await session.execute(select(ExchangeAccount).order_by(ExchangeAccount.name))).scalars())
+        own: list[_OwnAccount] = []
+        for row in rows:
+            if row.allowed_host_id != self._host_id:
+                _LOG.info(
+                    "account_skipped_foreign_host",
+                    account_id=str(row.id),
+                    allowed_host_id=row.allowed_host_id,
+                    host_id=self._host_id,
+                )
+                continue
+            try:
+                mode = ExchangeMode(row.mode)
+            except ValueError:
+                _LOG.error("account_skipped_unknown_mode", account_id=str(row.id), mode=row.mode)
+                continue
+            if row.env_key_set != expected_key_set(mode):
+                _LOG.critical(
+                    "account_skipped_key_set_mismatch",
+                    account_id=str(row.id),
+                    mode=mode.value,
+                    env_key_set=row.env_key_set,
+                    expected=expected_key_set(mode),
+                    hint="акаунт не збирається: захисту з цього процесу немає, статуси ботів не змінюються",
+                )
+                continue
+            own.append(_OwnAccount(account_id=row.id, mode=mode))
+        return own
+
+    async def _mark_process_start(self, account_id: uuid.UUID) -> None:
+        async with self._sessions() as session, session.begin():
+            changes = await mark_process_start(session, account_id)
+        for change in changes:
+            _LOG.warning(
+                "bot_status_changed",
+                bot_id=str(change.bot_id),
+                account_id=str(change.account_id),
+                symbol=change.symbol,
+                status_before=change.status_before,
+                status=change.status_after,
+                pause_reasons=list(change.reasons_after),
+                reason="process_start",
+            )
+
+    async def _assemble_account(self, account: _OwnAccount, credentials: BybitCredentials) -> None:
+        """Кроки 2–6 одного акаунта. Збій побудови — CRITICAL, акаунт не зібраний (інші акаунти від цього не
+        залежать). Акаунт стає в реєстр до запуску задач: скасування посеред збирання зупинить і їх."""
+        account_id = account.account_id
+        adapter: AccountAdapter | None = None
+        try:
+            lane = self._limiter.for_account(account_id, host=PRIVATE_HOSTS[account.mode])
+            adapter = self._adapter_factory(account_id, account.mode, credentials, lane)
+            runtime = self._build(account, adapter)
+        except Exception as exc:  # noqa: BLE001 — ізоляція акаунтів: решта збирається далі
+            _LOG.critical(
+                "account_assembly_failed",
+                account_id=str(account_id),
+                mode=account.mode.value,
+                error_type=type(exc).__name__,
+                hint="акаунт не зібраний: боти лишаються STARTING, захисту з цього процесу немає",
+            )
+            if adapter is not None:
+                await self._close_adapter(account_id, adapter)
+            return
+        self._accounts[account_id] = runtime
+        # Крок 4: Emergency Stop — одразу, не чекаючи WS (протокол іде через REST).
+        runtime.emergency.start()
+        # Кроки 5–6: потік, потім PPM — до стартової звірки (вона кличе `check_symbol`).
+        self._spawn_account_task(runtime, "stream", runtime.stream.run())
+        try:
+            await runtime.protection.start()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — PPM-події йдуть далі; символи перевірить стартова звірка (крок 6)
+            _LOG.critical("protection_start_failed", account_id=str(account_id), error_type=type(exc).__name__)
+            runtime.stream.block_entries("protection_start_failed")
+
+    def _build(self, account: _OwnAccount, adapter: AccountAdapter) -> AccountRuntime:
+        settings = self._settings
+        account_id = account.account_id
+        link = _StreamLink()
+        submission = SubmissionPolicy.from_settings(settings)
+        emergency = EmergencyStop(
+            self._sessions,
+            adapter,
+            account_id=account_id,
+            host_id=self._host_id,
+            policy=EmergencyPolicy.from_settings(settings),
+            submission_policy=submission,
+            sleeper=self._sleep,
+            reconcile=link.trigger,
+        )
+        monitor = RiskMonitor(self._sessions, account_id=account_id, emergency=emergency)
+        protection = ProtectionManager(
+            sessions=self._sessions,
+            adapter=adapter,
+            account_id=account_id,
+            policy=ProtectionPolicy.from_settings(settings),
+            submission_policy=submission,
+            host_id=self._host_id,
+            sleeper=self._sleep,
+            equity=link,
+            reconcile=link.trigger,
+            emergency=emergency,
+        )
+        clock = self._clock_guard()
+        stream = AccountStream(
+            self._sessions,
+            adapter,
+            account_id=account_id,
+            clock=clock,
+            risk_monitor=monitor,
+            protection=protection,
+            sleep=self._sleep,
+            jitter=self._jitter,
+        )
+        link.stream = stream
+        gate = RiskGate(
+            sessions=self._sessions,
+            adapter=adapter,
+            account_id=account_id,
+            stream=stream,
+            clock=clock,
+            instance_lock=self._instance_lock,
+            protection=protection,
+            host_id=self._host_id,
+            max_reconcile_age_s=settings.max_reconcile_age_s,
+            equity_snapshot_max_age_s=settings.equity_snapshot_max_age_s,
+        )
+        startup = StartupReconcile(
+            self._sessions,
+            adapter,
+            account_id=account_id,
+            settings=settings,
+            account_check=adapter,
+            clock=clock,
+            stream=stream,
+            process_started_at_ms=self._process_started_at_ms,
+            protection=protection,
+            sleeper=self._sleep,
+        )
+        periodic = PeriodicReconcile(
+            self._sessions,
+            adapter,
+            account_id=account_id,
+            settings=settings,
+            account_check=adapter,
+            clock=clock,
+            stream=stream,
+            process_started_at_ms=self._process_started_at_ms,
+            protection=protection,
+            sleeper=self._sleep,
+            emergency=emergency,
+        )
+        return AccountRuntime(
+            account_id=account_id,
+            mode=account.mode,
+            adapter=adapter,
+            stream=stream,
+            monitor=monitor,
+            emergency=emergency,
+            protection=protection,
+            gate=gate,
+            startup=startup,
+            periodic=periodic,
+        )
+
+    def _clock_guard(self) -> ClockGuard:
+        if self._clock is None:
+            self._clock = ClockGuard(self._public_adapter(_CLOCK_MODE))
+        return self._clock
+
+    def _public_adapter(self, mode: ExchangeMode) -> PublicAdapter:
+        found = self._public.get(mode)
+        if found is None:
+            found = self._public[mode] = self._public_factory(mode, self._limiter.for_public(PUBLIC_HOSTS[mode]))
+        return found
+
+    # --- задачі ---
+
+    def _spawn_process_task(self, name: str, coro: Awaitable[None], *, finite: bool) -> None:
+        task = asyncio.ensure_future(coro)
+        task.set_name(f"runtime-{name}")
+        self._process_tasks[name] = task
+        task.add_done_callback(lambda done: self._task_done(done, name=name, runtime=None, finite=finite))
+
+    def _spawn_account_task(self, runtime: AccountRuntime, name: str, coro: Awaitable[None]) -> None:
+        task = asyncio.ensure_future(coro)
+        task.set_name(f"runtime-{name}-{runtime.account_id}")
+        runtime.tasks[name] = task
+        task.add_done_callback(lambda done: self._task_done(done, name=name, runtime=runtime, finite=False))
+
+    def _task_done(self, task: asyncio.Task[None], *, name: str, runtime: AccountRuntime | None, finite: bool) -> None:
+        if self._stopping and task.cancelled():
+            return
+        error = None if task.cancelled() else task.exception()
+        if finite and error is None and not task.cancelled():
+            return
+        _LOG.critical(
+            "runtime_task_died",
+            task=name,
+            account_id=None if runtime is None else str(runtime.account_id),
+            cancelled=task.cancelled(),
+            error_type=None if error is None else type(error).__name__,
+            hint="входи акаунта заблоковано до рестарту процесу; захист інших задач працює",
+        )
+        if runtime is not None:
+            reason = f"task_died:{name}"
+            runtime.stream.block_entries(reason)
+            if self._stopping:
+                return  # процес зупиняється: статуси не пишемо (наступний старт — з кроку 1)
+            # Боти акаунта в БД → `RECONCILING`: статус відповідає блоку входів (як у `guard_clock`).
+            trigger = asyncio.ensure_future(runtime.stream.trigger(reason))
+            self._triggers.add(trigger)
+            trigger.add_done_callback(self._triggers.discard)
+
+    async def _key_check(self, account_id: uuid.UUID) -> None:
+        """Перевірка ключа одного акаунта (своя задача: пауза черги одного акаунта не затримує інші, b2 §4
+        «Ізоляція»). `CHECK_FAILED` і збій раунду — повтор з backoff, доки немає результату. Задача, що впала, закриває
+        раунд без повтору: стартова звірка не висить, а бачить `KEY_NOT_CHECKED` (входів немає) і повторюється."""
+        done = False
+        try:
+            await self._key_check_rounds(account_id)
+            done = True
+        finally:
+            if not done:
+                self._keys[account_id].finished(retrying=False)
+
+    async def _key_check_rounds(self, account_id: uuid.UUID) -> None:
+        failures = 0
+        while True:
+            statuses = None
+            try:
+                statuses = await run_startup_key_checks(
+                    self._sessions, self._settings, source_factory=self._key_sources, account_ids=(account_id,)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — fail-closed: без результату допуску немає; повтор
+                _LOG.critical("startup_key_check_failed", account_id=str(account_id), error_type=type(exc).__name__)
+            retrying = statuses is None or any(
+                status.key_check_result == KeyCheckResult.CHECK_FAILED for status in statuses
+            )
+            self._keys[account_id].finished(retrying=retrying)
+            if statuses is not None:
+                _LOG.info(
+                    "startup_key_check_done",
+                    account_id=str(account_id),
+                    blocked=[status.block.value for status in statuses if status.block is not None],
+                    retrying=retrying,
+                )
+            if not retrying:
+                return
+            failures += 1
+            delay = _backoff_ms(
+                failures, base_ms=KEY_CHECK_RETRY_BASE_MS, cap_ms=KEY_CHECK_RETRY_CAP_MS, jitter=self._jitter()
+            )
+            _LOG.warning("key_check_retry_scheduled", account_id=str(account_id), delay_ms=delay)
+            await self._sleep(delay)
+
+    async def _reconcile_account(self, runtime: AccountRuntime) -> None:
+        """Крок 8 (стартова звірка з повтором), потім крок 9 (періодична до зупинки)."""
+        account_id = runtime.account_id
+        keys = self._keys[account_id]
+        await keys.wait_round(0)
+        failures = 0
+        failing_since: int | None = None
+        escalated = False
+        while True:
+            report = await runtime.startup.run()
+            runtime.startup_report = report
+            if _startup_settled(report):
+                break
+            # Серія невдач довше `reconcile_escalation_s` — CRITICAL раз на серію (ТЗ §11.2 п. 5): боти стоять у
+            # `STARTING`, періодична ще не стартувала.
+            failing_since = monotonic_ms() if failing_since is None else failing_since
+            if not escalated and monotonic_ms() - failing_since >= self._settings.reconcile_escalation_s * 1_000:
+                escalated = True
+                _LOG.critical(
+                    "startup_reconcile_escalated",
+                    account_id=str(account_id),
+                    blocked=None if report.blocked is None else report.blocked.value,
+                    failure=None if report.failure is None else report.failure.value,
+                    failing_ms=monotonic_ms() - failing_since,
+                    hint="стартова звірка не проходить: боти лишаються STARTING, входів немає, захист працює",
+                )
+            if report.blocked is StartupBlock.TRADING_BLOCKED and keys.retrying:
+                # Ключ ще перевіряється повторно: наступна спроба — після наступного раунду перевірки (без backoff).
+                await keys.wait_round(keys.rounds)
+                continue
+            failures += 1
+            delay = _backoff_ms(
+                failures, base_ms=RECONCILE_RETRY_BASE_MS, cap_ms=RECONCILE_RETRY_CAP_MS, jitter=self._jitter()
+            )
+            _LOG.warning(
+                "startup_reconcile_retry_scheduled",
+                account_id=str(account_id),
+                blocked=None if report.blocked is None else report.blocked.value,
+                failure=None if report.failure is None else report.failure.value,
+                delay_ms=delay,
+            )
+            await self._sleep(delay)
+        _LOG.info(
+            "startup_reconcile_settled",
+            account_id=str(account_id),
+            confirmed=report.confirmed,
+            blocked=None if report.blocked is None else report.blocked.value,
+            failure=None if report.failure is None else report.failure.value,
+            anomalies=[anomaly.value for anomaly in report.anomalies],
+        )
+        await runtime.periodic.run()
+
+    async def _refresh_instruments(self) -> None:
+        """Крок 11: стартовий знімок правил по режиму — лише символи й паузи ботів своїх акаунтів."""
+        by_mode: dict[ExchangeMode, list[uuid.UUID]] = {}
+        for account in self._own.values():
+            by_mode.setdefault(account.mode, []).append(account.account_id)
+        for mode, account_ids in sorted(by_mode.items()):
+            for attempt in range(1, INSTRUMENT_REFRESH_ATTEMPTS + 1):
+                try:
+                    await self._refresh_mode(mode, account_ids)
+                    break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — кеш оновить цикл (`refresh_if_due`, T5.2)
+                    _LOG.error(
+                        "startup_instruments_refresh_failed",
+                        mode=mode.value,
+                        attempt=attempt,
+                        error_type=type(exc).__name__,
+                    )
+                    if attempt < INSTRUMENT_REFRESH_ATTEMPTS:
+                        await self._sleep(_INSTRUMENT_RETRY_MS)
+
+    async def _refresh_mode(self, mode: ExchangeMode, account_ids: list[uuid.UUID]) -> None:
+        async with self._sessions() as session:
+            symbols = sorted(
+                set((await session.scalars(select(Bot.symbol).where(Bot.account_id.in_(account_ids)))).all())
+            )
+        if not symbols:
+            return
+        cache = InstrumentCache(
+            self._sessions,
+            self._public_adapter(mode),
+            exchange=_EXCHANGE,
+            mode=mode.value,
+            symbols=symbols,
+            account_ids=account_ids,
+        )
+        await cache.refresh(reason="startup")
+
+    # --- зупинка ---
+
+    async def _shutdown(self) -> None:
+        accounts = list(self._accounts.values())
+        await _cancel(task for runtime in accounts for name, task in runtime.tasks.items() if name == "reconcile")
+        await _cancel(task for name, task in self._process_tasks.items() if name != "guard_clock")
+        await _cancel(task for name, task in self._process_tasks.items() if name == "guard_clock")
+        await _cancel(task for runtime in accounts for name, task in runtime.tasks.items() if name == "stream")
+        await _cancel(list(self._triggers))
+        for runtime in accounts:
+            await _quietly("protection_stop_failed", runtime.account_id, runtime.protection.stop())
+            await _quietly("emergency_stop_task_stop_failed", runtime.account_id, runtime.emergency.stop())
+            await self._close_adapter(runtime.account_id, runtime.adapter)
+        for mode, adapter in self._public.items():
+            try:
+                await adapter.aclose()
+            except Exception as exc:  # noqa: BLE001 — зупинка процесу не переривається
+                _LOG.warning("public_adapter_close_failed", mode=mode.value, error_type=type(exc).__name__)
+        _LOG.info("trading_runtime_stopped", accounts=[str(runtime.account_id) for runtime in accounts])
+
+    async def _close_adapter(self, account_id: uuid.UUID, adapter: AccountAdapter) -> None:
+        await _quietly("account_adapter_close_failed", account_id, adapter.aclose())
+
+
+def _startup_settled(report: StartupReport) -> bool:
+    """Стартову звірку більше не повторювати (b2 §4 крок 8): далі — періодична. Повтор — лише коли звірка не дійшла
+    до кінця: передбачений збій, допуск, потік не підключений, конфігурація акаунта (крок 1 — до кроків 3–8:
+    періодична випустила б ботів зі `STARTING` без розв'язання ордерів попереднього процесу, fills простою і
+    сигналів, ТЗ §11.1)."""
+    if report.failure is ReconcileFailure.UNEXPECTED:
+        return True
+    if report.failure is ReconcileFailure.EXPECTED:
+        return False
+    # Аномалії — так само, як і успіх без підтвердження покоління: кроки 3–8 пройдено, підтвердження й вихід зі
+    # `STARTING` бере періодична (її крок 1 повторює конфігурацію, поки є боти `STARTING`). Повтор стартової тут не
+    # допоміг би: блок входів акаунта (немає `risk_config`, задача впала) не дає підтвердити жодну звірку, а
+    # періодична ще й веде крок 2а, time-stop 7а і фонові розв'язання.
+    return report.blocked is None
+
+
+async def _cancel(tasks: Iterable[asyncio.Task[None]]) -> None:
+    """Скасувати й дочекатися. `asyncio.wait` не кидає винятків задач, а повторне скасування самого runtime
+    летить далі (його не ковтаємо)."""
+    pending = [task for task in tasks if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.wait(pending)
+
+
+async def _quietly(event: str, account_id: uuid.UUID, action: Awaitable[None]) -> None:
+    try:
+        await action
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — зупинка процесу не переривається
+        _LOG.warning(event, account_id=str(account_id), error_type=type(exc).__name__)
