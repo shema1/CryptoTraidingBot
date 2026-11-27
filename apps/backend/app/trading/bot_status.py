@@ -28,8 +28,15 @@ version` (OCC). Програна гонка — перечитати рядок 
 `ERROR`, пауза) ніколи не послаблює статус. `STOPPED` тригери не змінюють (інакше порушився б
 `uq_bots_account_id_symbol_active`); виняток — `OPEN`-позиція `STOPPED`-бота (T4.4), ребро `STOPPED → ERROR` у графі.
 
-Життєвий цикл (`STOPPED → STARTING`, ручні `PAUSED ⇄ RUNNING`, `→ STOPPED`) — T5.1. Його ребра вже в графі,
-операції додає ця задача.
+Життєвий цикл (T5.1, `docs/architecture/b2-bot.md` §3) — команди людини; недоречна для статусу команда —
+`BotCommandRefused` (не помилка інваріанта):
+- старт (`bot_start` / `mark_bot_start`): `STOPPED → STARTING`, причини лишаються (рішення власника 2026-11-27). Далі
+  в `RUNNING`/`PAUSED` бота виводить лише звірка; умови старту перевіряє `app/trading/bot_control.start_bot`;
+- ручна пауза (`manual_pause` / `mark_manual_pause`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` + `MANUAL`;
+- зняття `MANUAL` (`manual_resume` / `mark_manual_resume`): лише ця причина; `PAUSED` без інших причин → `RUNNING`;
+- зупинка (`bot_stop` / `mark_bot_stop`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING`/`ERROR` → `STOPPED`, причини
+  лишаються; з `EMERGENCY_STOP` — відмова (лише `mark_emergency_released`). Відкрита позиція чи нетермінальний ордер
+  — `IntegrityError` від `ctb_bots_guard`.
 
 Модуль не комітить і не логує: транзакція й лог — за викликачем (лог — після коміту, щоб відкат не лишав запису
 про статус, якого в БД немає).
@@ -53,19 +60,28 @@ __all__ = [
     "AUTO_EXIT_REASONS",
     "BOT_STATUS_STRENGTH",
     "STATUS_WRITE_ATTEMPTS",
+    "BotCommandRefused",
     "BotState",
     "BotStatusChange",
     "BotStatusConflict",
     "BotStatusViolation",
     "add_pause_reason",
+    "bot_start",
+    "bot_stop",
     "check_status_transition",
     "emergency_released",
     "emergency_stop",
     "escalate_error",
+    "manual_pause",
+    "manual_resume",
     "mark_account_emergency_stop",
     "mark_account_reconciling",
+    "mark_bot_start",
+    "mark_bot_stop",
     "mark_emergency_released",
     "mark_error",
+    "mark_manual_pause",
+    "mark_manual_resume",
     "mark_process_start",
     "mark_reconciling",
     "mark_stopped_position_error",
@@ -128,10 +144,24 @@ _PROCESS_START_FROM: Final = frozenset({"RUNNING", "PAUSED", "RECONCILING"})
 _RESUME_FROM: Final = frozenset({"RECONCILING", "STARTING"})
 _ERROR_FROM: Final = frozenset(_ACTIVE)
 _EMERGENCY_FROM: Final = frozenset((*_ACTIVE, "ERROR"))
+_MANUAL_PAUSE_FROM: Final = frozenset(_ACTIVE)
+_STOP_FROM: Final = frozenset((*_ACTIVE, "ERROR"))
 
 
 class BotStatusViolation(Exception):
     """Перехід поза графом ТЗ §6.1 — помилка інваріанта, а не гонка."""
+
+
+class BotCommandRefused(Exception):
+    """Команда людини недоречна для поточного статусу бота (T5.1). Стан не змінено; транзакцію викликача відкотити.
+
+    `reason`: `not_stopped` (старт не зі `STOPPED`), `not_active` (пауза `STOPPED`/`ERROR`/`EMERGENCY_STOP`-бота),
+    `emergency_stop` (зупинка з `EMERGENCY_STOP` — лише після `RELEASED` запуску)."""
+
+    def __init__(self, reason: str, status: str) -> None:
+        super().__init__(f"{reason}: статус бота {status}")
+        self.reason = reason
+        self.status = status
 
 
 class BotStatusConflict(Exception):
@@ -249,6 +279,41 @@ def without_pause_reason(state: BotState, reason: str) -> BotState:
     reasons = tuple(r for r in state.pause_reasons if r != reason)
     status = "RUNNING" if state.status == "PAUSED" and not reasons else state.status
     return BotState(status=status, pause_reasons=reasons)
+
+
+def bot_start(state: BotState) -> BotState:
+    """Старт людиною: `STOPPED → STARTING`, причини лишаються. Інший статус — `BotCommandRefused("not_stopped")`."""
+    if state.status != "STOPPED":
+        raise BotCommandRefused("not_stopped", state.status)
+    return BotState(status="STARTING", pause_reasons=state.pause_reasons)
+
+
+def manual_pause(state: BotState) -> BotState:
+    """Ручна пауза: дописати `MANUAL` (`RUNNING → PAUSED`). `STOPPED`/`ERROR`/`EMERGENCY_STOP` —
+    `BotCommandRefused("not_active")`: пауза там нічого не блокує, а `MANUAL` пережив би старт."""
+    if state.status not in _MANUAL_PAUSE_FROM:
+        raise BotCommandRefused("not_active", state.status)
+    return with_pause_reason(state, "MANUAL")
+
+
+def manual_resume(state: BotState) -> BotState:
+    """Зняти лише `MANUAL` за будь-якого статусу; `PAUSED` без інших причин → `RUNNING`. Інші причини «лише вручну»
+    (ТЗ §6.1) ця операція не знімає (T6.2)."""
+    if "MANUAL" not in state.pause_reasons:
+        return state
+    reasons = tuple(r for r in state.pause_reasons if r != "MANUAL")
+    status = "RUNNING" if state.status == "PAUSED" and not reasons else state.status
+    return BotState(status=status, pause_reasons=reasons)
+
+
+def bot_stop(state: BotState) -> BotState:
+    """Зупинка людиною: `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING`/`ERROR` → `STOPPED`, причини лишаються.
+    `STOPPED` не змінюється. `EMERGENCY_STOP` — `BotCommandRefused("emergency_stop")` (вихід — `emergency_released`)."""
+    if state.status == "EMERGENCY_STOP":
+        raise BotCommandRefused("emergency_stop", state.status)
+    if state.status in _STOP_FROM:
+        return BotState(status="STOPPED", pause_reasons=state.pause_reasons)
+    return state
 
 
 # --- Запис у БД ---
@@ -471,3 +536,33 @@ async def remove_pause_reason(
     return await _change(
         session, bot_id, lambda state: without_pause_reason(state, reason), attempts=attempts, now_ms_value=now_ms_value
     )
+
+
+async def mark_bot_start(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """Старт людиною (`bot_start`). Умови старту — `bot_control.start_bot`; другий активний бот на символі —
+    `IntegrityError` від `uq_bots_account_id_symbol_active`."""
+    return await _change(session, bot_id, bot_start, attempts=attempts, now_ms_value=now_ms_value)
+
+
+async def mark_manual_pause(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """Ручна пауза (`manual_pause`)."""
+    return await _change(session, bot_id, manual_pause, attempts=attempts, now_ms_value=now_ms_value)
+
+
+async def mark_manual_resume(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """Зняти `MANUAL` (`manual_resume`). Що допуск акаунта порожній перед `RUNNING`, перевіряє викликач."""
+    return await _change(session, bot_id, manual_resume, attempts=attempts, now_ms_value=now_ms_value)
+
+
+async def mark_bot_stop(
+    session: AsyncSession, bot_id: uuid.UUID, *, attempts: int = STATUS_WRITE_ATTEMPTS, now_ms_value: int | None = None
+) -> BotStatusChange | None:
+    """Зупинка людиною (`bot_stop`). Відкрита позиція чи нетермінальний ордер бота — `IntegrityError` від
+    `ctb_bots_guard` (транзакцію викликача відкотити)."""
+    return await _change(session, bot_id, bot_stop, attempts=attempts, now_ms_value=now_ms_value)

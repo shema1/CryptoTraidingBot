@@ -65,13 +65,17 @@
 | Операція | Перехід | Хто кличе |
 | --- | --- | --- |
 | Старт бота | `STOPPED → STARTING` | людина (API — T6.2; операція — T5.1). Далі в `RUNNING`/`PAUSED` бота виводить **звірка**, не старт |
-| Ручна пауза | `RUNNING → PAUSED` + `MANUAL` | T5.1 |
-| Зняти лише `MANUAL` | `PAUSED → RUNNING`, якщо причин не лишилось | T5.1. `remove_pause_reason` лишається тільки для `AUTO_EXIT_REASONS` |
+| Ручна пауза | `RUNNING → PAUSED` + `MANUAL`; у `STARTING`/`PAUSED`/`RECONCILING` причина лише дописується | T5.1. `STOPPED`/`ERROR`/`EMERGENCY_STOP` — відмова (`not_active`) |
+| Зняти лише `MANUAL` | `PAUSED → RUNNING`, якщо причин не лишилось і допуск акаунта порожній; зі `STARTING`/`RECONCILING` статус не змінюється | T5.1. `remove_pause_reason` лишається тільки для `AUTO_EXIT_REASONS` |
 | Зупинка | `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING → STOPPED` | T5.1. Не з `EMERGENCY_STOP` (це лише `mark_emergency_released` після `RELEASED`) |
 | Зупинка з `ERROR` | `ERROR → STOPPED` | T5.1 відмовляє, поки в бота є `SUBMITTING` або `SUBMISSION_UNKNOWN` |
 
 Тригер БД не пускає в `STOPPED`, поки є `OPEN`-позиція або нетермінальний ордер. Операція цю відмову показує, а не
 закриває позицію сама.
+
+Операції — `app/trading/bot_control.py` (`start_bot`, `pause_bot`, `resume_bot`, `stop_bot`), переходи —
+`bot_status.py`. Недоречна для статусу команда — відмова з кодом (`BotControlRefused`), не помилка інваріанта.
+Причини паузи, що лишились після зупинки, старт не знімає (рішення власника 2026-11-27, рішення 0045).
 
 **Попередній статус після `RECONCILING` / `STARTING` не зберігається.** Його виводить `resume_after_reconcile`:
 немає причин → `RUNNING`, є → `PAUSED`. CHECK `running_has_no_reason` / `paused_has_reason` вже це тримають.
@@ -190,8 +194,12 @@ Demo не скасовує захист Live (інваріант 13). Реакц
 - Live — лише з підтвердженим людиною записом `audit_log` про запуск (інваріант 14, ТЗ §14). Перевіряє сама
   операція T5.1, як `release_emergency_stop` у Б1, а не лише HTTP (T6.2): тест, скрипт чи інший викликач без
   підтвердження Live-бота не запустить. Підтвердження прив'язане до бота й `model_version`, свіже і одноразове на
-  рівні БД: нова дія аудиту старту бота (зараз її немає в `app/api/models.py`) і окрема таблиця стартів із
-  `UNIQUE (confirmed_audit_id)` та тригером `ctb_require_confirmed_audit`, як у `risk_config` / `emergency_runs`.
+  рівні БД: дія аудиту `bot.start.live` (`bot_id`, `target` = `model_version`, не старша 10 хв) і таблиця
+  `bot_starts` із `UNIQUE (confirmed_audit_id)` та тригером `ctb_require_confirmed_audit('bot.start.live',
+  'bot_start')`, як у `risk_config` / `emergency_runs` (міграція 0012, рішення 0045). Свіжість тригер рахує за
+  часом БД. Сам перехід тримає гард `ctb_bot_start_guard`: зі `STOPPED` — лише в `STARTING` і лише з рядком
+  `bot_starts` цього бота й моделі в тій самій транзакції; з `ERROR` / `EMERGENCY_STOP` в активний статус — ніколи;
+  Live-бот створюється лише `STOPPED`. Інакше — відмова БД;
   Колонка в `bots` не годиться: значення перезаписується, і один запис дозволив би безліч перезапусків;
 - допуск акаунта порожній;
 - немає не-`RELEASED` запуску Emergency Stop (`load_active_run`) — бот у `STARTING` не дав би кроку 6 завершитись;
@@ -199,7 +207,12 @@ Demo не скасовує захист Live (інваріант 13). Реакц
 - `require_model_for_start(session, model_version, mode)` і `load_registered_model` (файли = БД). Live — лише
   `APPROVED`, Demo/Testnet — ще `CANDIDATE`. `TRAINED` і `RETIRED` не стартують. `ModelNotTradable` / `ArtifactError`
   — цей бот не стартує. Захист, звірка й закриття інших ботів акаунта від цього не зупиняються;
-- на символі немає іншого не-`STOPPED` бота.
+- на символі немає іншого не-`STOPPED` бота;
+- у самого бота немає власної `OPEN`-позиції чи живого ордера (пізній fill після зупинки розбирає людина після
+  `ERROR` стартової звірки).
+
+Ручні команди пауза й зупинка `HOST_ID` не перевіряють: вони лише зменшують ризик, а боти чужого акаунта в БД цього
+комп'ютера не ведуться (кожен комп'ютер має свою БД).
 
 `RESTRICTED` на момент старту — одразу дописати `DAILY_LOSS` (не чекати знімка). Gate до знімка і так відмовить
 (`RISK_RESTRICTED`). У `RUNNING` старт бота не стрибає ніколи.

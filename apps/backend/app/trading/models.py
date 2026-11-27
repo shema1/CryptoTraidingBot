@@ -13,7 +13,9 @@
 - режим і акаунт бота, ордера, fill і позиції збігаються (складені FK до `(id, account_id, mode)`);
 - тригери міграції: `order_events` — append-only; в `orders` ідентичність ордера незмінна, з термінального стану
   переходів немає, DELETE заборонений; у `bots` акаунт/режим/символ незмінні, а `STOPPED` неможливий, поки
-  в бота є відкрита позиція або нетермінальні ордери.
+  в бота є відкрита позиція або нетермінальні ордери;
+- `bot_starts` (T5.1) — append-only журнал стартів; старт Live — лише з одноразовим свіжим підтвердженням людини,
+  прив'язаним до бота й моделі.
 Граф переходів станів ордера — `trading/order_state.py` (T3.1), не тут.
 """
 
@@ -151,6 +153,35 @@ class Bot(Base):
     version: Mapped[int] = mapped_column(default=1, server_default=text("1"))
     created_at_ms: Mapped[CreatedMs]
     updated_at_ms: Mapped[CreatedMs]
+
+
+class BotStart(Base):
+    """Старт бота людиною (`STOPPED → STARTING`, T5.1, рішення 0045). Append-only, рядок на кожен старт.
+
+    Live — лише з `confirmed_audit_id`: підтверджений запис `audit_log` з дією `bot.start.live` саме для цього бота
+    (`bot_id`) і моделі (`target` = `model_version`), не старший за 10 хв за часом БД (тригер
+    `ctb_require_confirmed_audit('bot.start.live', 'bot_start')`, міграція 0012). Вихід бота зі `STOPPED` в активний
+    статус — лише з рядком цієї таблиці в тій самій транзакції (гард `ctb_bot_start_guard`).
+    `UNIQUE (confirmed_audit_id)`: один запис — один старт (колонка в `bots` не годилась би: перезаписується, і один
+    запис дозволив би безліч перезапусків). Режим і акаунт — бота (складений FK).
+    """
+
+    __tablename__ = "bot_starts"
+    __table_args__ = (
+        enum_check("mode", MODES),
+        CheckConstraint("mode <> 'live' OR confirmed_audit_id IS NOT NULL", name="live_requires_confirmation"),
+        ForeignKeyConstraint(["bot_id", "account_id", "mode"], ["bots.id", "bots.account_id", "bots.mode"]),
+        UniqueConstraint("confirmed_audit_id"),
+        Index("ix_bot_starts_bot_id_started_at_ms", "bot_id", "started_at_ms"),
+    )
+
+    id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
+    bot_id: Mapped[uuid.UUID]
+    account_id: Mapped[uuid.UUID]
+    mode: Mapped[str] = mapped_column(Text)
+    model_version: Mapped[str] = mapped_column(Text, ForeignKey("models.model_version"))
+    confirmed_audit_id: Mapped[int | None] = mapped_column(ForeignKey("audit_log.id"))
+    started_at_ms: Mapped[TimeMs]
 
 
 class Signal(Base):

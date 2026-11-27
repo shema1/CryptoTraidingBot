@@ -5,7 +5,8 @@
 
 Небезпечні дії (запуск Live, послаблення ризиків, вихід з `EMERGENCY_STOP`, затвердження моделі) мають запис тут.
 На нього посилається `confirmed_audit_id` у `risk_config`, `emergency_runs`, `models`, `trial_invalidations`,
-`equity_snapshots` і `system_state.halt_release_audit_id` (міграція 0010: тригери `ctb_equity_reanchor_guard()`,
+`bot_starts` (міграція 0012: `bot_id` і `target` = `model_version`, не старший 10 хв), `equity_snapshots` і
+`system_state.halt_release_audit_id` (міграція 0010: тригери `ctb_equity_reanchor_guard()`,
 `ctb_system_state_guard()`); тригер
 `ctb_require_confirmed_audit()` (міграції 0001, 0006) перевіряє, що запис має `confirmed = true` і саме потрібну дію
 (`AUDIT_ACTION_*` нижче) для того самого акаунта (`risk_config`, `emergency_runs`), моделі (`models`: `target` =
@@ -40,6 +41,9 @@ AUDIT_ACTION_FORCE_TAKEOVER = "instance.force_takeover"
 AUDIT_ACTION_RISK_HALTED_RELEASE = "risk.halted.release"
 # Ручне перезакріплення якорів при зависанні знімків (`equity_snapshots_stalled`, T4.2, рішення 0029).
 AUDIT_ACTION_RISK_ANCHORS_RESET = "risk.anchors.reset"
+# Старт Live-бота (T5.1, рішення 0045): `bot_id` — бот, `target` — `model_version`, з якою він стартує.
+# `bot_starts.confirmed_audit_id`; не старший за `bot_control.LIVE_START_CONFIRM_MAX_AGE_MS` і одноразовий.
+AUDIT_ACTION_BOT_START_LIVE = "bot.start.live"
 
 
 class AuditLog(Base):

@@ -35,10 +35,10 @@ from app.protection.emergency import (
 )
 from app.reconcile.periodic import CREATED_ENTRY_MAX_AGE_MS
 from app.risk.models import EmergencyRun, SystemState
-from app.trading.models import Bot, Order, Position
+from app.trading.models import Bot, BotStart, Order, Position
 from app.trading.order_state import NewOrder, create_order
 from app.trading.submission import NOT_SENT_CODE, SubmitOutcome, abandon_created
-from tests.db.factories import make_account, make_audit
+from tests.db.factories import make_account, make_audit, make_bot, make_model
 from tests.exchange.factories import OTHER_SYMBOL, SYMBOL
 from tests.protection.test_emergency_stop_db import (
     FOREIGN_ID,
@@ -264,6 +264,22 @@ async def test_release_needs_a_confirmed_audit_of_this_account(
     await _assert_nothing_released(env, run_id)
 
 
+async def _reactivate(env: Any, status: str) -> None:
+    """Бот після `RELEASED` знову активний. У роботі — лише через старт: гард `ctb_bot_start_guard` (міграція 0012)
+    пускає зі `STOPPED` лише в `STARTING` і з рядком `bot_starts` тієї самої транзакції й моделі бота."""
+    async with env.sessions() as session, session.begin():
+        bot = await session.get(Bot, env.bot)
+        assert bot is not None
+        model = bot.model_version or await make_model(await session.connection())
+        await session.execute(
+            insert(BotStart).values(
+                bot_id=bot.id, account_id=bot.account_id, mode=bot.mode, model_version=model, started_at_ms=0
+            )
+        )
+        await session.execute(update(Bot).where(Bot.id == env.bot).values(status="STARTING", model_version=model))
+        await session.execute(update(Bot).where(Bot.id == env.bot).values(status=status))
+
+
 async def test_one_audit_entry_releases_only_one_run(engine: AsyncEngine, fake_clock: FakeClock) -> None:
     env = await _env(engine, fake_clock)
     await _completed(env)
@@ -271,8 +287,7 @@ async def test_one_audit_entry_releases_only_one_run(engine: AsyncEngine, fake_c
     audit_id = await _audit(env, engine)
     await _release(env, audit_id)
     # Новий запуск того самого акаунта — той самий запис підтвердження вже використано.
-    async with env.sessions() as session, session.begin():
-        await session.execute(update(Bot).where(Bot.id == env.bot).values(status="RUNNING"))
+    await _reactivate(env, "RUNNING")
     run_id = await request_emergency_stop(env.sessions, account_id=env.account, trigger="UI", reason="again")
     final = await env.protocol().run_active()
     assert final is not None
@@ -393,8 +408,7 @@ async def test_bot_that_cannot_stop_is_left_and_retried(engine: AsyncEngine, fak
     await _completed(env)
     await _reconciled(env)
     await _release(env, await _audit(env, engine))
-    async with env.sessions() as session, session.begin():
-        await session.execute(update(Bot).where(Bot.id == env.bot).values(status="EMERGENCY_STOP"))
+    await _reactivate(env, "EMERGENCY_STOP")
     exit_id = await _created_exit(env)
 
     with capture_logs() as logs:
@@ -566,12 +580,13 @@ async def test_release_refused_while_a_bot_can_trade(engine: AsyncEngine, fake_c
     env = await _env(engine, fake_clock)
     run_id = await _completed(env)
     await _reconciled(env)
-    async with env.sessions() as session, session.begin():
-        await session.execute(update(Bot).where(Bot.id == env.bot).values(status="STARTING"))
+    # Інший бот акаунта став активним (з `EMERGENCY_STOP` в активний статус гард БД не пускає, міграція 0012).
+    async with engine.begin() as conn:
+        active = await make_bot(conn, env.account, "demo", status="STARTING", symbol=OTHER_SYMBOL)
 
     error = await _refused(env, await _audit(env, engine), "bots_active")
 
-    assert error.details["bots"] == [str(env.bot)]
+    assert error.details["bots"] == [str(active)]
     run = await _run_row(env, run_id)
     assert (run.status, run.confirmed_audit_id) == ("COMPLETED", None)
     assert (await _system_state(env)).emergency_run_id == run_id

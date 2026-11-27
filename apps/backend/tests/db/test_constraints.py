@@ -20,7 +20,7 @@ from app.data.models import Candle, DataGap, MarkIndexCandle, PremiumIndex
 from app.exchange.models import ExchangeAccount
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening, ModelArtifact, TrialInvalidation
 from app.risk.models import EmergencyRun, LedgerEntry, RiskConfig, SystemState
-from app.trading.models import Bot, Fill, Order, OrderEvent, Position, Signal
+from app.trading.models import Bot, BotStart, Fill, Order, OrderEvent, Position, Signal
 from tests.db.factories import (
     HOUR_MS,
     SYMBOL,
@@ -97,8 +97,9 @@ async def test_bot_cannot_be_activated_while_another_is_active(conn: AsyncConnec
     account = await make_account(conn)
     await make_bot(conn, account, status="RUNNING")
     stopped = await make_bot(conn, account, status="STOPPED")
+    # `STOPPED → ERROR` (стартова звірка, T4.4) гард старту пропускає — спрацьовує саме UNIQUE.
     await expect_violation(
-        conn, update(Bot).where(Bot.id == stopped).values(status="STARTING"), "uq_bots_account_id_symbol_active"
+        conn, update(Bot).where(Bot.id == stopped).values(status="ERROR"), "uq_bots_account_id_symbol_active"
     )
 
 
@@ -446,7 +447,15 @@ async def _append_only_rows(conn: AsyncConnection) -> dict[str, tuple[Any, Any]]
         .values(trial_id=trial, confirmed_audit_id=invalidation_audit, reason="витік")
         .returning(TrialInvalidation.id),
     )
+    model = await make_model(conn)
+    start = await ok(
+        conn,
+        insert(BotStart)
+        .values(bot_id=bot, account_id=account, mode="demo", model_version=model, started_at_ms=T0)
+        .returning(BotStart.id),
+    )
     return {
+        "bot_starts": (BotStart, start),
         "order_events": (OrderEvent, event),
         "audit_log": (AuditLog, audit),
         "ledger": (LedgerEntry, ledger),
@@ -463,6 +472,7 @@ APPEND_ONLY_UPDATE_COLUMN = {
     "experiment_trials": "metrics",
     "risk_config": "confirmed_audit_id",
     "trial_invalidations": "reason",
+    "bot_starts": "confirmed_audit_id",
 }
 
 

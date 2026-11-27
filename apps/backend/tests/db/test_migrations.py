@@ -24,7 +24,15 @@ HYPERTABLES = {
     "long_short_ratio",
     "liquidations_hourly",
 }
-APPEND_ONLY = {"order_events", "audit_log", "ledger", "experiment_trials", "risk_config", "trial_invalidations"}
+APPEND_ONLY = {
+    "order_events",
+    "audit_log",
+    "ledger",
+    "experiment_trials",
+    "risk_config",
+    "trial_invalidations",
+    "bot_starts",
+}
 FUNCTIONS = {
     "ctb_unix_now_ms",
     "ctb_forbid_mutation",
@@ -35,6 +43,7 @@ FUNCTIONS = {
     "ctb_system_state_guard",
     "ctb_account_system_state",
     "ctb_equity_reanchor_guard",
+    "ctb_bot_start_guard",
 }
 # CHECK `premium_index` про діапазон години. 0001: open теж у [low, high]; 0004 (T1.9): open — close попередньої
 # години (так рахує Bybit), обмежені лише high, low і close.
@@ -110,6 +119,10 @@ RISK_STATUS_0010_TRIGGERS = [
     "trg_system_state_guard",
     "trg_system_state_no_truncate",
 ]
+# 0012 (T5.1): ціль 'bot_start' у перевірці підтвердження (старт Live-бота).
+BOT_START_SCOPE_SQL = (
+    "SELECT position('bot_start' in prosrc) > 0 FROM pg_proc WHERE proname = 'ctb_require_confirmed_audit'"
+)
 GUARD_0011_SQL = (
     "SELECT position('frozen while HALTED' in prosrc) > 0 FROM pg_proc WHERE proname = 'ctb_system_state_guard'"
 )
@@ -152,6 +165,15 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0012 (T5.1): старти ботів. Відкат прибирає таблицю і ціль 'bot_start' у перевірці підтвердження.
+    assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [True]
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0011"]
+    assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [False]
+    assert "ctb_bot_start_guard" not in await _functions(migrated_db)
+    expected -= {"bot_starts"}
+    assert await _public_tables(migrated_db) == expected
 
     # 0011 (T4.2, рев'ю): посилені тригери статусу Risk Engine. Відкат повертає функції 0010.
     assert await _scalars(migrated_db, GUARD_0011_SQL) == [True]
@@ -269,8 +291,9 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert FUNCTIONS.isdisjoint(await _functions(migrated_db))
 
     await run_alembic(migrated_db, "upgrade", "head")
-    assert await _public_tables(migrated_db) == expected
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0011"]
+    assert await _public_tables(migrated_db) == expected | {"bot_starts"}
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0012"]
+    assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [True]
     assert await _scalars(migrated_db, GUARD_0011_SQL) == [True]
     assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
     assert await _scalars(migrated_db, RISK_STATUS_0010_COLUMNS_SQL) == [
@@ -354,6 +377,8 @@ async def test_guard_triggers_installed(migrated_db: URL) -> None:
         "bots:trg_bots_guard",
         "risk_config:trg_risk_config_confirmed_audit",
         "emergency_runs:trg_emergency_runs_confirmed_audit",
+        "bot_starts:trg_bot_starts_confirmed_audit",
+        "bots:trg_bots_start_guard",
         "models:trg_models_confirmed_audit",
         "system_state:trg_system_state_guard",
         "exchange_accounts:trg_exchange_accounts_system_state",

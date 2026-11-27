@@ -7,14 +7,14 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import Executable, insert
+from sqlalchemy import Executable, func, insert, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.api.models import AuditLog
 from app.exchange.models import ExchangeAccount
 from app.ml.models import ModelArtifact
-from app.trading.models import Bot, Order, Signal
+from app.trading.models import Bot, BotStart, Order, Signal
 
 HOUR_MS = 3_600_000
 T0 = 1_767_225_600_000  # 2026-01-01T00:00:00Z
@@ -88,12 +88,63 @@ async def make_model(conn: AsyncConnection, **overrides: Any) -> str:
 async def make_bot(
     conn: AsyncConnection, account_id: uuid.UUID, mode: str = "demo", status: str = "RUNNING", **kw: Any
 ) -> uuid.UUID:
-    return await ok(  # type: ignore[no-any-return]
+    """Бот у статусі `status`. Live-бот поза `STOPPED` стає активним лише через старт (тригер
+    `ctb_bot_start_guard`, міграція 0012): вставка `STOPPED`, підтверджений `bot.start.live` (час БД), рядок
+    `bot_starts`, `STOPPED → STARTING` і далі потрібний статус — у транзакції `conn` (не в savepoint)."""
+    if mode != "live" or status == "STOPPED":
+        return await ok(  # type: ignore[no-any-return]
+            conn,
+            insert(Bot)
+            .values(
+                account_id=account_id, mode=mode, symbol=kw.pop("symbol", SYMBOL), timeframe="1h", status=status, **kw
+            )
+            .returning(Bot.id),
+        )
+    reasons = kw.pop("pause_reasons", [])
+    model = kw.pop("model_version", None) or await make_model(conn)
+    bot: uuid.UUID = await ok(
         conn,
         insert(Bot)
-        .values(account_id=account_id, mode=mode, symbol=kw.pop("symbol", SYMBOL), timeframe="1h", status=status, **kw)
+        .values(
+            account_id=account_id,
+            mode=mode,
+            symbol=kw.pop("symbol", SYMBOL),
+            timeframe="1h",
+            status="STOPPED",
+            model_version=model,
+            **kw,
+        )
         .returning(Bot.id),
     )
+    audit = await ok(
+        conn,
+        insert(AuditLog)
+        .values(
+            actor="api",
+            action="bot.start.live",
+            confirmed=True,
+            account_id=account_id,
+            bot_id=bot,
+            target=model,
+            ts_ms=func.ctb_unix_now_ms(),
+        )
+        .returning(AuditLog.id),
+    )
+    await conn.execute(
+        insert(BotStart).values(
+            bot_id=bot,
+            account_id=account_id,
+            mode=mode,
+            model_version=model,
+            confirmed_audit_id=audit,
+            started_at_ms=func.ctb_unix_now_ms(),
+        )
+    )
+    # Зі `STOPPED` — лише в `STARTING` (гард), далі — потрібний статус.
+    await conn.execute(update(Bot).where(Bot.id == bot).values(status="STARTING"))
+    if status != "STARTING" or reasons:
+        await conn.execute(update(Bot).where(Bot.id == bot).values(status=status, pause_reasons=reasons))
+    return bot
 
 
 def signal_values(bot_id: uuid.UUID, model_version: str, entry_ms: int = T0, **overrides: Any) -> dict[str, Any]:
