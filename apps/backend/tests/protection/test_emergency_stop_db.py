@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 import uuid
 from collections import Counter
@@ -115,7 +116,13 @@ class Env:
     async def trigger(self, reason: str) -> None:
         self.triggers.append(reason)
 
-    def protocol(self, adapter: object | None = None, *, policy: EmergencyPolicy = POLICY) -> EmergencyStop:
+    def protocol(
+        self,
+        adapter: object | None = None,
+        *,
+        policy: EmergencyPolicy = POLICY,
+        on_task_died: Callable[[], None] | None = None,
+    ) -> EmergencyStop:
         return EmergencyStop(
             self.sessions,
             cast(ExchangeAdapter, self.fake if adapter is None else adapter),
@@ -126,6 +133,7 @@ class Env:
             sleeper=self.sleep,
             reconcile=self.trigger,
             rng=random.Random(7),  # noqa: S311 — детермінований jitter
+            on_task_died=on_task_died,
         )
 
 
@@ -713,6 +721,54 @@ async def test_task_processes_the_run_on_start_and_on_wake(engine: AsyncEngine, 
         await protocol.stop()
     assert task is not None
     assert task.done()
+
+
+async def test_a_dead_task_calls_the_death_hook_and_can_be_started_again(
+    engine: AsyncEngine, fake_clock: FakeClock
+) -> None:
+    """T5.1 3/3: смерть задачі (не через `stop()`) — CRITICAL і хук нагляду акаунта (блок входів, перезапуск).
+    `stop()` хук не кличе. Збій самого хука не ламає колбек."""
+    env = await _env(engine, fake_clock)
+    died: list[str] = []
+    protocol = env.protocol(on_task_died=lambda: died.append("died"))
+    protocol.start()
+    first = protocol._task
+    assert first is not None
+    await protocol.wait_idle()
+    with capture_logs() as logs:
+        first.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await first
+        await asyncio.sleep(0)
+    assert died == ["died"]
+    assert [e["log_level"] for e in logs if e["event"] == "emergency_stop_task_died"] == ["critical"]
+    protocol.start()  # перезапуск нагляду
+    second = protocol._task
+    assert second is not None
+    assert second is not first
+    assert not second.done()
+    await protocol.stop()
+    await asyncio.sleep(0)
+    assert died == ["died"]
+
+
+async def test_a_failing_death_hook_is_logged(engine: AsyncEngine, fake_clock: FakeClock) -> None:
+    env = await _env(engine, fake_clock)
+
+    def broken() -> None:
+        raise RuntimeError("hook bug")
+
+    protocol = env.protocol(on_task_died=broken)
+    protocol.start()
+    task = protocol._task
+    assert task is not None
+    with capture_logs() as logs:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(0)
+    assert [e["log_level"] for e in logs if e["event"] == "emergency_stop_death_hook_failed"] == ["critical"]
+    await protocol.stop()
 
 
 async def test_task_resumes_an_interrupted_run_after_restart(engine: AsyncEngine, fake_clock: FakeClock) -> None:

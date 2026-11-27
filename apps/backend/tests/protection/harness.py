@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -266,6 +266,7 @@ async def make_harness(
     hanging: bool = False,
     fake: FakeExchangeAdapter | None = None,
     timeout_ms: int = TIMEOUT_MS,
+    on_worker_died: Callable[[str], None] | None = None,
 ) -> Harness:
     world = await make_world(engine)
     fake = fake if fake is not None else make_fake(wallet_balance="100000")
@@ -290,6 +291,7 @@ async def make_harness(
         equity=equity,
         reconcile=reconcile,
         emergency=waker,
+        on_worker_died=on_worker_died,
     )
     return Harness(
         world=world,

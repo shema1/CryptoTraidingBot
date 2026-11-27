@@ -640,6 +640,65 @@ async def test_status_write_failure_still_blocks_entries(
     assert [e["log_level"] for e in logs if e["event"] == "reconcile_trigger_not_recorded"] == ["critical"]
 
 
+# --- Знімний блок входів (T5.1, частина 3/3) ---
+
+
+async def test_a_hold_blocks_entries_until_released_and_a_new_reconcile_confirms(
+    running: tuple[World, AccountStream],
+) -> None:
+    """Блок нагляду акаунта знімається, але входи відкриває лише нова підтверджена звірка: зняття — тригер
+    (нове покоління, боти → `RECONCILING`), тож звірка, що почалась до зняття, нічого не підтверджує."""
+    world, stream = running
+    assert stream.confirm_reconciled(stream.begin_reconcile())
+    stream.hold_entries("task_died:stream")
+    assert stream.entries_held == frozenset({"task_died:stream"})
+    assert not stream.entries_confirmed
+    during = stream.begin_reconcile()
+    assert not stream.confirm_reconciled(during)
+    generation = stream.generation
+    await stream.release_entries("task_died:stream")
+    assert stream.entries_held == frozenset()
+    assert stream.generation == generation + 1
+    assert await _bot(world) == ("RECONCILING", [])
+    assert not stream.entries_confirmed
+    assert not stream.confirm_reconciled(during)  # звірка часу блоку
+    assert stream.confirm_reconciled(stream.begin_reconcile())
+    assert stream.entries_confirmed
+
+
+async def test_every_hold_must_be_released(running: tuple[World, AccountStream]) -> None:
+    _world, stream = running
+    stream.hold_entries("task_died:stream")
+    stream.hold_entries("task_died:emergency")
+    stream.hold_entries("task_died:stream")  # повтор тієї самої причини — одна причина
+    await stream.release_entries("task_died:stream")
+    assert stream.entries_held == frozenset({"task_died:emergency"})
+    assert not stream.confirm_reconciled(stream.begin_reconcile())
+    await stream.release_entries("task_died:emergency")
+    assert stream.confirm_reconciled(stream.begin_reconcile())
+
+
+async def test_releasing_an_absent_hold_changes_nothing(running: tuple[World, AccountStream]) -> None:
+    _world, stream = running
+    assert stream.confirm_reconciled(stream.begin_reconcile())
+    generation = stream.generation
+    with capture_logs() as logs:
+        await stream.release_entries("task_died:never")
+    assert stream.generation == generation
+    assert stream.entries_confirmed
+    assert [e["log_level"] for e in logs if e["event"] == "entries_release_unknown"] == ["warning"]
+
+
+async def test_a_release_does_not_lift_a_permanent_block(running: tuple[World, AccountStream]) -> None:
+    """`block_entries` (годинник, монітор лімітів) діє до рестарту: зняття блоку нагляду його не скасовує."""
+    _world, stream = running
+    stream.block_entries("clock_guard_stopped")
+    stream.hold_entries("task_died:stream")
+    await stream.release_entries("task_died:stream")
+    assert not stream.confirm_reconciled(stream.begin_reconcile())
+    assert not stream.entries_confirmed
+
+
 # --- Годинник ---
 
 

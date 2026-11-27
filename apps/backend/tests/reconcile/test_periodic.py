@@ -34,10 +34,10 @@ from app.reconcile.periodic import CREATED_ENTRY_MAX_AGE_MS, FAILED_TRIGGER_REAS
 from app.reconcile.stream import FILL_BACKFILL_OVERLAP_MS, FIRST_BACKFILL_LOOKBACK_MS, AccountStream, ReconcileToken
 from app.risk.models import EmergencyRun, EmergencyStep
 from app.trading.bot_status import mark_process_start
-from app.trading.models import Bot, Order, Position
+from app.trading.models import Bot, Fill, Order, Position
 from app.trading.order_state import NewOrder, OrderRef, begin_submission, create_order, transition_order
 from app.trading.submission import NOT_SENT_CODE
-from tests.db.factories import HOUR_MS, make_bot, make_model, make_signal
+from tests.db.factories import HOUR_MS, make_bot, make_model, make_order, make_signal
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL, limit, make_fake, market
 from tests.permits import permit_for
 from tests.reconcile import test_startup as _startup
@@ -632,6 +632,39 @@ async def test_failed_backfill_keeps_the_horizon(world: World) -> None:
     await reconcile.run_pass()
     account_windows = [start for start, symbol in world.fake.execution_starts if symbol is None]
     assert account_windows[1:] == [first_at - FILL_BACKFILL_OVERLAP_MS] * 2
+
+
+async def test_first_backfill_ignores_fills_recorded_by_this_process(world: World) -> None:
+    """Рішення власника (питання (б) рев'ю T5.1 2/3): поки свого REST-горизонту немає, перше вікно — як у стартової,
+    від останнього fill попереднього процесу. Fill, записаний потоком цього процесу, не зсуває вікно повз простій
+    (аномалія стартової `FILL_INGEST_FAILED` передає акаунт періодичній з діркою простою)."""
+    async with world.engine.begin() as conn:
+        order_id = await make_order(conn, world.account, "demo", world.bot, state="OPEN", exchange_order_id="ex-1")
+        for exec_id, ts, created in (
+            ("e-old", FAKE_NOW_MS - 7_200_000, world.process_started_at_ms - 1),
+            ("e-new", FAKE_NOW_MS + 60_000, world.process_started_at_ms + 10),
+        ):
+            await conn.execute(
+                insert(Fill).values(
+                    exec_id=exec_id,
+                    order_id=order_id,
+                    account_id=world.account,
+                    mode="demo",
+                    symbol=SYMBOL,
+                    side="BUY",
+                    price=D("60000"),
+                    qty=D("0.001"),
+                    fee=D("0"),
+                    fee_currency="USDT",
+                    is_maker=False,
+                    ts_ms=ts,
+                    created_at_ms=created,
+                )
+            )
+    reconcile = world.reconcile()
+    await reconcile.run_pass()
+    account_windows = [start for start, symbol in world.fake.execution_starts if symbol is None]
+    assert account_windows[0] == FAKE_NOW_MS - 7_200_000 - FILL_BACKFILL_OVERLAP_MS
 
 
 # --- крок 6: позиція живого входу ---

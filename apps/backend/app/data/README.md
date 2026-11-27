@@ -10,7 +10,7 @@
 > розкладом — колектор, T1.10; довга історія — воркер).
 > Колектор ліквідацій — T1.10 (`collector.py`): процес запущено, добова перевірка `data_gaps` ще відкрита.
 > Прогалини — T1.5 (`gaps.py`).
-> Контроль часу — T1.6 (`time_sync.py`); запуск у торговому процесі й перехід ботів у `RECONCILING` — T5.1.
+> Контроль часу — T1.6 (`time_sync.py`); запуск у торговому процесі (`guard_clock`, `app/trading/runtime.py`) і перехід ботів у `RECONCILING` — T5.1 (є).
 
 ## Розділи ТЗ
 
@@ -274,9 +274,9 @@ T3.2); правило біржі `server_time − recv_window ≤ timestamp < se
 вікна мінус час передачі, а годинник, що випереджає біржу приблизно на 1 с і більше, ламає **всі** приватні запити,
 включно з SL і закриттям (відкрите питання до ТЗ §4.3 — `docs/ai/tasks/T1.6.md`).
 
-> Заплановано: T5.1 — `ClockGuard` у торговому процесі (один на процес, `BybitAdapter` будь-якого режиму — `fetch_time`
-> публічний), `on_jump` → усі боти в `RECONCILING`, вихід — після звірки акаунта й `confirm_reconciled`, вихід з `run`
-> → блок нових входів; T4.4 — перевірка часу і квиток у стартовій звірці; T4.5 — квиток у періодичній звірці після
+> T5.1 (є): `ClockGuard` у торговому процесі — один на процес, на публічному mainnet (`guard_clock`), `on_jump` → усі
+> боти в `RECONCILING`, вихід — після звірки акаунта й `confirm_reconciled`, вихід з `run` → блок нових входів.
+> Заплановано: T4.4 — перевірка часу і квиток у стартовій звірці; T4.5 — квиток у періодичній звірці після
 > стрибка; T4.1/T5.2 — `state(scope).entries_allowed` перед входом, причина в `decision_log`; T3.2 —
 > `options.recvWindow` CCXT з `Settings.recv_window_ms`, retCode `10002` → `request_recheck`; T3.5 — реконект WS →
 > `request_recheck`; T5.6 — Telegram для `clock_drift_exceeded`, `clock_jump_detected`, `clock_recheck_requested`.

@@ -559,11 +559,9 @@ lock раніше за запис. Знімок, що почав читання 
 Backfill бере найраніший `launch_time_ms` серед режимів одного символу (demo і live ділять таблицю свічок);
 немає рядка — лишається `BACKFILL_START_MS`. Funding цей зсув не чіпає.
 
-> Заплановано: T5 — `refresh` при старті процесу і `refresh_if_due` у циклі (окремого entrypoint немає, як у
-> `ClockGuard`); T3.2 — після відхилення ордера викликати `refresh_after_rejection`; T4.1/T5.2 — `entry_block`
-> перед входом; T5.1 — не виходити в `RUNNING`, поки в `pause_reasons` стоїть `INSTRUMENT_NOT_TRADING`, і
-> стартовий `refresh` — лише після переведення ботів у `STARTING` (інакше `PAUSED` лише з цією причиною стане
-> `RUNNING` до стартової звірки); T3.2/T4.4 — виставляти і звіряти `PositionSize.leverage`
+> Стартовий `refresh` у торговому процесі — T5.1 (є: після переведення ботів у `STARTING`, лише свої акаунти; звірка не
+> виходить у `RUNNING`, поки стоїть `INSTRUMENT_NOT_TRADING`). Заплановано: T5.2 — `refresh_if_due` у циклі; T3.2 — після відхилення ордера викликати `refresh_after_rejection`; T4.1/T5.2 — `entry_block`
+> перед входом; T3.2/T4.4 — виставляти і звіряти `PositionSize.leverage`
 > (`app/risk/sizing.py`): воно може бути нижче за менше з конфігу та `max_leverage` кешу, бо відстань
 > до ліквідації має лишитись не меншою за `min_liq_distance_sl_multiple` відстаней до стопа; T5.6 — Telegram
 > для `instrument_not_trading`.

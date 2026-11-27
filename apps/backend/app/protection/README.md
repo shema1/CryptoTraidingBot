@@ -7,8 +7,10 @@
 > Реалізовано: T4.3 (PPM — `manager.py`, позиція з fills — `positions.py`, крок 1 Emergency Stop — `emergency.py`),
 > T4.6 (протокол Emergency Stop, кроки 1–6, — `EmergencyStop` у `emergency.py`; повернення `COMPLETED` → крок 2 —
 > `reopen_completed_run`, його кличе періодична звірка; ручний вихід — `release_emergency_stop`).
-> Заплановано: T5.1 (підключення PPM і `EmergencyStop` у торговому процесі), T6.2 (API виходу з підтвердженням). Стартова й періодична звірка (T4.4, T4.5) кличуть
-> `check_symbol` і `close_externally`.
+> T5.1: PPM і `EmergencyStop` кожного акаунта цього `HOST_ID` збирає торговий процес (`app/trading/runtime.py`); смерть
+> задачі Emergency Stop (`on_task_died`) чи воркера символу PPM (`on_worker_died`) — CRITICAL, знімний блок входів
+> акаунта і перезапуск з backoff (`docs/architecture/b2-bot.md`, розділ 4). Заплановано: T6.2 (API виходу з
+> підтвердженням). Стартова й періодична звірка (T4.4, T4.5) кличуть `check_symbol` і `close_externally`.
 
 Архітектура блоку Б1 (T4.3, T4.6): `docs/architecture/b1-trading-loop.md`.
 

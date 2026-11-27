@@ -21,7 +21,9 @@
 супервізора. Підтверджує покоління лише звірка (T4.4, T4.5): `begin_reconcile()` до її старту, `confirm_reconciled()`
 після успіху — лише якщо покоління не змінилось, потік підключений і підключився не пізніше старту звірки за
 монотонним часом. `entries_confirmed` — умова `RiskGate` (T4.1). Невдалий запис статусу в БД не знімає блок:
-покоління вже не підтверджене. Збій контролю годинника (`guard_clock`) блокує входи акаунта до рестарту процесу.
+покоління вже не підтверджене. Збій контролю годинника (`guard_clock`) блокує входи акаунта до рестарту процесу
+(`block_entries`, незнімний). Знімний блок нагляду акаунта (`hold_entries` / `release_entries`, T5.1): задача
+акаунта впала й перезапускається; зняття — тригер, тож входи відкриває лише звірка, підтверджена після нього.
 
 **Події** (розділ 3 документа блоку):
 - `StreamConnected` — статуси ботів, `ClockGuard.request_recheck(reason="private_ws_reconnect")`, дозавантаження
@@ -47,8 +49,8 @@
 - `PositionUpdate` — PPM символу (T4.3); `BalanceUpdate` — лише знімок капіталу (значення кадру wallet не
   використовується: кадр несе лише змінені монети — Demo 2026-11-19, T3.7).
 
-`ProtectionHooks` реалізує `app/protection/manager.ProtectionManager` (T4.3); без переданого (тести, до T5.1) — нічого.
-Звірку за тригером виконує T4.5.
+`ProtectionHooks` реалізує `app/protection/manager.ProtectionManager` (T4.3); без переданого (тести) — нічого;
+торговий процес передає PPM акаунта (T5.1). Звірку за тригером виконує T4.5.
 """
 
 from __future__ import annotations
@@ -163,7 +165,7 @@ class ProtectionHooks(Protocol):
 
 
 class _NoProtection:
-    """PPM не передано (тести; торговий процес підключає `ProtectionManager` у T5.1): подій нікому обробляти."""
+    """PPM не передано (тести; торговий процес підключає `ProtectionManager`, T5.1): подій нікому обробляти."""
 
     def fill_recorded(self, *, account_id: uuid.UUID, fill: ExchangeFill, result: FillResult) -> None:
         return None
@@ -293,6 +295,8 @@ class AccountStream:
         self._rest_horizon_ms: int | None = None
         self._unverified_start_ms: int | None = None
         self._entries_blocked: str | None = None
+        # Знімні блоки нагляду акаунта (задача впала й перезапускається, T5.1): знімає `release_entries`.
+        self._entries_held: set[str] = set()
         self.reconcile_requested = asyncio.Event()
         self.reconcile_requested.set()
         # Лок входів акаунта (`RiskGate`, Б1 §5): один на акаунт, бо супервізор — один на акаунт у процесі.
@@ -339,6 +343,7 @@ class AccountStream:
         return (
             self._running
             and self._entries_blocked is None
+            and not self._entries_held
             and self._connected_at_ms is not None
             and self._confirmed == self._generation
         )
@@ -356,6 +361,7 @@ class AccountStream:
         connected = self._connected_mono_ms
         if (
             self._entries_blocked is not None
+            or self._entries_held
             or token.generation != self._generation
             or self._connected_at_ms is None
             or connected is None
@@ -366,8 +372,36 @@ class AccountStream:
         return True
 
     def block_entries(self, reason: str) -> None:
-        """Входи акаунта заблоковано до рестарту процесу (напр., зупинився контроль годинника)."""
+        """Входи акаунта заблоковано до рестарту процесу (напр., зупинився контроль годинника). Не знімається."""
         self._entries_blocked = reason
+
+    @property
+    def entries_held(self) -> frozenset[str]:
+        """Причини знімного блоку входів (нагляд акаунта, T5.1)."""
+        return frozenset(self._entries_held)
+
+    def hold_entries(self, reason: str) -> None:
+        """Знімний блок входів акаунта (задача акаунта впала й перезапускається). Синхронно, до будь-якого `await`:
+        поки причина стоїть, `entries_confirmed` і `confirm_reconciled` дають `False`."""
+        if not reason:
+            raise ValueError("reason обов'язковий")
+        self._entries_held.add(reason)
+
+    async def release_entries(self, reason: str) -> None:
+        """Зняти причину знімного блоку. Зняття — тригер звірки (нове покоління, боти → `RECONCILING`): входи
+        відкриває лише звірка, що почалась після зняття й підтвердилась. Незнімний `block_entries` лишається.
+        Причини немає — нічого (попередження)."""
+        if reason not in self._entries_held:
+            _LOG.warning("entries_release_unknown", account_id=str(self._account_id), reason=reason)
+            return
+        self._entries_held.discard(reason)
+        _LOG.warning(
+            "entries_released",
+            account_id=str(self._account_id),
+            reason=reason,
+            still_held=sorted(self._entries_held),
+        )
+        await self.trigger(f"entries_released:{reason}")
 
     async def trigger(self, reason: str) -> None:
         """Тригер звірки: нове покоління, `reconcile_requested`, боти акаунта → `RECONCILING`. Не кидає винятків, крім
@@ -457,8 +491,8 @@ class AccountStream:
             self._running = False
             self._connected_at_ms = None
             self._connected_mono_ms = None
-            # Статуси ботів у БД тут не пишуться (процес може завершуватись): входи блокує покоління; T5.1, що
-            # зупиняє супервізор без завершення процесу, сам переводить ботів акаунта.
+            # Статуси ботів у БД тут не пишуться (процес може завершуватись): входи блокує покоління. Нагляд торгового
+            # процесу (T5.1), якщо потік помер без зупинки процесу, сам ставить блок і тригер (боти → `RECONCILING`).
             self._bump("supervisor_stopped")
 
     async def _read(self) -> None:

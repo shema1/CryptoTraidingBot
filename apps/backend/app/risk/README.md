@@ -6,7 +6,9 @@
 
 Чисті функції `costs.py`, `sizing.py` і `limits.py` уже є (T2.2). Облік капіталу акаунта — журнал біржі в `ledger` (`ledger.py`) і знімки `equity_snapshots` з корекцією піку й початку дня на депозити/виведення (`equity.py`) — T3.4. `RiskGate` (`gate.py`), одноразовий допуск на вхід (`permit.py`), версії `risk_config` (`config.py`) і запис відмов у `risk_events` / `decision_log` — T4.1. Статуси рахунку (`NORMAL` / `RESTRICTED` / `HALTED`), паузи ботів `DAILY_LOSS` / `COOLDOWN` і ручні вихід із `HALTED` та перезакріплення якорів — монітор лімітів (`monitor.py`, T4.2).
 
-> Заплановано: викликає `RiskGate` цикл бота — T5.2; запуск монітора в торговому процесі — T5.1; протокол Emergency Stop, який будить монітор, — T4.6; API ручних дій — T6.2.
+Монітор і `RiskGate` кожного акаунта збирає торговий процес (`app/trading/runtime.py`, T5.1): монітор з `emergency=` задачі Emergency Stop акаунта (T4.6), gate — з PPM і потоком того самого акаунта.
+
+> Заплановано: викликає `RiskGate` цикл бота — T5.2; API ручних дій — T6.2.
 
 ## Розділи ТЗ
 

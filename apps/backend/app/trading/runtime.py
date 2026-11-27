@@ -1,4 +1,4 @@
-"""Збирання торгового процесу: акаунти цього `HOST_ID`, супервізори Б1, реєстр «акаунт → адаптер» (T5.1, частина 2/3).
+"""Збирання торгового процесу: акаунти цього `HOST_ID`, супервізори Б1, реєстр «акаунт → адаптер», нагляд задач (T5.1).
 
 Контракт — `docs/architecture/b2-bot.md`, розділ 4 «Збирання торгового процесу». `TradingRuntime.run()` запускає
 `_work` (`app/__main__.py`) паралельно з API; завершується лише скасуванням. Падіння збирання (БД недоступна на
@@ -41,12 +41,20 @@
 `KEY_CHECK_RETRY_CAP_MS`), доки немає результату. Поки повтор іде, входів немає (допуск `KEY_CHECK`), захист
 зібраний (рішення 0043): звірки на кроці 0 біржу не опитують, боти лишаються `STARTING`.
 
-**Задача акаунта впала** (потік, звірки) — CRITICAL `runtime_task_died`, `AccountStream.block_entries` цього
-акаунта до рестарту процесу і тригер звірки (боти акаунта в БД → `RECONCILING`); інші задачі й акаунти працюють
-(спільного `TaskGroup` немає). Перезапуск задач і знімний блок — частина 3/3 (`> Заплановано: T5.1`).
+**Нагляд задач акаунта** (b2 §4 «Ізоляція»; спільного `TaskGroup` немає — смерть задачі одного акаунта не зупиняє
+захист цього акаунта й інші акаунти). Потік і задача звірок — під циклом нагляду (`_supervise`); Emergency Stop і
+воркер символу PPM тримають задачі самі й повідомляють смерть хуками (`on_task_died`, `on_worker_died`). Смерть (не під
+час зупинки; скасування ззовні — теж смерть): CRITICAL `runtime_task_died`, знімний блок входів акаунта
+(`AccountStream.hold_entries("task_died:<назва>")`, синхронно), тригер звірки (боти → `RECONCILING`), пауза
+`TASK_RESTART_BASE_MS` … `TASK_RESTART_CAP_MS` (серія скидається, якщо задача прожила `TASK_HEALTHY_MS`), перезапуск і
+`release_entries`. Зняття — новий тригер: входи відкриває лише звірка, підтверджена після нього. Задача звірок
+перезапускається зі стартової, якщо та не дійшла до кінця, інакше одразу з періодичної. Смерть самого нагляду
+(дефект) — незнімний `block_entries` до рестарту процесу. PPM після смерті воркера ще й сам ставить повторну
+перевірку символу (`_retry`): незахищена позиція не чекає паузи нагляду.
 
-**Зупинка** (скасування `run()`): звірки → перевірка ключів і знімок інструментів → `guard_clock` → потоки → задачі
-тригерів звірки → PPM → Emergency Stop → адаптери. Статуси ботів не пишуться: наступний старт процесу почне з кроку 1.
+**Зупинка** (скасування `run()`): перезапуски, що чекають → звірки → перевірка ключів і знімок інструментів →
+`guard_clock` → потоки → задачі тригерів звірки → PPM → Emergency Stop → адаптери. Під час зупинки смерть задач не
+обробляється (хуки й нагляд бачать `_stopping`). Статуси ботів не пишуться: наступний старт процесу почне з кроку 1.
 
 `BotLocks` — `asyncio.Lock` на бота (ТЗ §6.4): команди життєвого циклу й цикл свічки (T5.2) одного бота не йдуть
 паралельно. Лок створюється синхронно, без `await` між перевіркою й записом.
@@ -55,12 +63,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import random
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -102,6 +111,9 @@ __all__ = [
     "KEY_CHECK_RETRY_CAP_MS",
     "RECONCILE_RETRY_BASE_MS",
     "RECONCILE_RETRY_CAP_MS",
+    "TASK_HEALTHY_MS",
+    "TASK_RESTART_BASE_MS",
+    "TASK_RESTART_CAP_MS",
     "AccountAdapter",
     "AccountAdapterFactory",
     "AccountRuntime",
@@ -121,6 +133,11 @@ KEY_CHECK_RETRY_CAP_MS: Final = 300_000
 # Повтор стартової звірки (b2 §4 крок 8). Межа — щоб CRITICAL `startup_reconcile_blocked` не йшов частіше хвилини.
 RECONCILE_RETRY_BASE_MS: Final = 1_000
 RECONCILE_RETRY_CAP_MS: Final = 60_000
+# Перезапуск задачі акаунта, що впала (потік, звірки, Emergency Stop, воркер PPM; b2 §4 «Ізоляція»). Задача, що
+# прожила `TASK_HEALTHY_MS`, починає серію заново.
+TASK_RESTART_BASE_MS: Final = 1_000
+TASK_RESTART_CAP_MS: Final = 60_000
+TASK_HEALTHY_MS: Final = 60_000
 # Стартовий знімок правил інструментів (крок 11); далі — `refresh_if_due` циклу (T5.2).
 INSTRUMENT_REFRESH_ATTEMPTS: Final = 3
 _INSTRUMENT_RETRY_MS: Final = 5_000
@@ -234,8 +251,17 @@ class AccountRuntime:
     gate: RiskGate
     startup: StartupReconcile
     periodic: PeriodicReconcile
+    # Поточні задачі акаунта (`stream`, `reconcile`): після перезапуску — новий об'єкт задачі.
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    # Нагляд за `tasks` (цикл перезапуску) і перезапуски Emergency Stop / воркерів PPM, що чекають backoff.
+    supervisors: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    restarts: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    # Серія смертей задачі: кількість і монотонний час останнього (пере)запуску.
+    deaths: dict[str, int] = field(default_factory=dict)
+    started_mono_ms: dict[str, int] = field(default_factory=dict)
     startup_report: StartupReport | None = None
+    # Стартова звірка дійшла до кінця (крок 8): перезапуск задачі звірок іде одразу в періодичну.
+    startup_settled: bool = False
 
 
 class _KeyWatch:
@@ -387,7 +413,7 @@ class TradingRuntime:
                 "guard_clock", guard_clock(self._clock_guard(), streams, sleep=self._sleep), finite=False
             )
         for runtime in self._accounts.values():
-            self._spawn_account_task(runtime, "reconcile", self._reconcile_account(runtime))
+            self._spawn_supervised(runtime, "reconcile", functools.partial(self._reconcile_account, runtime))
         _LOG.info(
             "trading_runtime_assembled",
             host_id=self._host_id,
@@ -465,7 +491,7 @@ class TradingRuntime:
         # Крок 4: Emergency Stop — одразу, не чекаючи WS (протокол іде через REST).
         runtime.emergency.start()
         # Кроки 5–6: потік, потім PPM — до стартової звірки (вона кличе `check_symbol`).
-        self._spawn_account_task(runtime, "stream", runtime.stream.run())
+        self._spawn_supervised(runtime, "stream", runtime.stream.run)
         try:
             await runtime.protection.start()
         except asyncio.CancelledError:
@@ -488,6 +514,7 @@ class TradingRuntime:
             submission_policy=submission,
             sleeper=self._sleep,
             reconcile=link.trigger,
+            on_task_died=functools.partial(self._emergency_died, account_id),
         )
         monitor = RiskMonitor(self._sessions, account_id=account_id, emergency=emergency)
         protection = ProtectionManager(
@@ -501,6 +528,7 @@ class TradingRuntime:
             equity=link,
             reconcile=link.trigger,
             emergency=emergency,
+            on_worker_died=functools.partial(self._protection_worker_died, account_id),
         )
         clock = self._clock_guard()
         stream = AccountStream(
@@ -583,13 +611,160 @@ class TradingRuntime:
         self._process_tasks[name] = task
         task.add_done_callback(lambda done: self._task_done(done, name=name, runtime=None, finite=finite))
 
-    def _spawn_account_task(self, runtime: AccountRuntime, name: str, coro: Awaitable[None]) -> None:
-        task = asyncio.ensure_future(coro)
-        task.set_name(f"runtime-{name}-{runtime.account_id}")
-        runtime.tasks[name] = task
-        task.add_done_callback(lambda done: self._task_done(done, name=name, runtime=runtime, finite=False))
+    def _spawn_supervised(
+        self, runtime: AccountRuntime, name: str, factory: Callable[[], Coroutine[Any, Any, None]]
+    ) -> None:
+        """Задача акаунта під наглядом (`_supervise`). Смерть самого нагляду (дефект) — незнімний блок входів."""
+        supervisor = asyncio.ensure_future(self._supervise(runtime, name, factory))
+        supervisor.set_name(f"runtime-supervisor-{name}-{runtime.account_id}")
+        runtime.supervisors[name] = supervisor
+
+        def done(finished: asyncio.Task[None]) -> None:
+            if self._stopping:
+                return  # зупинка процесу — не смерть нагляду
+            self._task_done(finished, name=f"supervisor:{name}", runtime=runtime, finite=False)
+
+        supervisor.add_done_callback(done)
+
+    async def _supervise(
+        self, runtime: AccountRuntime, name: str, factory: Callable[[], Coroutine[Any, Any, None]]
+    ) -> None:
+        """Тримати задачу акаунта живою до зупинки процесу (b2 §4 «Ізоляція»). Задача нескінченна, тож будь-яке її
+        завершення не під час зупинки (виняток, скасування ззовні) — смерть: CRITICAL `runtime_task_died`, знімний
+        блок входів акаунта (`hold_entries`) і тригер звірки (боти → `RECONCILING`), перезапуск з backoff. Блок
+        знімається одразу після перезапуску, але зняття — новий тригер: входи відкриває лише звірка, підтверджена
+        після нього (`AccountStream.release_entries`). Скасування самого нагляду (зупинка) скасовує й задачу."""
+        hold: str | None = None
+        while True:
+            runtime.started_mono_ms[name] = monotonic_ms()
+            task = asyncio.ensure_future(factory())
+            task.set_name(f"runtime-{name}-{runtime.account_id}")
+            runtime.tasks[name] = task
+            # Блок — синхронно в момент смерті, до пробудження нагляду (b2 §4).
+            task.add_done_callback(functools.partial(self._hold_on_death, runtime, name))
+            if hold is not None:
+                _LOG.warning("runtime_task_restarted", task=name, account_id=str(runtime.account_id))
+                await runtime.stream.release_entries(hold)
+            try:
+                await asyncio.wait([task])
+            except asyncio.CancelledError:
+                task.cancel()
+                await asyncio.wait([task])
+                raise
+            if self._stopping:
+                return
+            hold = f"task_died:{name}"
+            await self._died(runtime, name, task, hold=hold)
+            if self._stopping:
+                return  # пауза скінчилась уже під час зупинки: не перезапускати й статуси не писати
+
+    def _hold_on_death(self, runtime: AccountRuntime, name: str, task: asyncio.Task[None]) -> None:
+        if not self._stopping:
+            runtime.stream.hold_entries(f"task_died:{name}")
+
+    async def _died(
+        self,
+        runtime: AccountRuntime,
+        name: str,
+        task: asyncio.Task[None] | None,
+        *,
+        hold: str,
+        repeat: bool = False,
+    ) -> None:
+        """Смерть задачі акаунта: CRITICAL, знімний блок входів, тригер звірки, пауза перед перезапуском. `repeat` —
+        задача знову померла, поки перезапуск чекав паузи: серія росте незалежно від часу з останнього старту.
+        `error_type` задач Emergency Stop і PPM — у їхніх власних подіях (`emergency_stop_task_died`,
+        `protection_worker_died`)."""
+        error = None if task is None or task.cancelled() else task.exception()
+        runtime.stream.hold_entries(hold)
+        _LOG.critical(
+            "runtime_task_died",
+            task=name,
+            account_id=str(runtime.account_id),
+            cancelled=task is not None and task.cancelled(),
+            error_type=None if error is None else type(error).__name__,
+            hint="входи акаунта заблоковано до перезапуску задачі й нової підтвердженої звірки; захист працює",
+        )
+        # Серія — синхронно, до першого `await`: повторна смерть посеред тригера бачить уже збільшений лічильник.
+        lived_ms = monotonic_ms() - runtime.started_mono_ms.get(name, monotonic_ms())
+        deaths = 1 if lived_ms >= TASK_HEALTHY_MS and not repeat else runtime.deaths.get(name, 0) + 1
+        runtime.deaths[name] = deaths
+        await runtime.stream.trigger(hold)
+        delay = _backoff_ms(deaths, base_ms=TASK_RESTART_BASE_MS, cap_ms=TASK_RESTART_CAP_MS, jitter=self._jitter())
+        _LOG.warning(
+            "runtime_task_restart_scheduled",
+            task=name,
+            account_id=str(runtime.account_id),
+            deaths=deaths,
+            delay_ms=delay,
+        )
+        await self._sleep(delay)
+
+    def _emergency_died(self, account_id: uuid.UUID) -> None:
+        """Хук `EmergencyStop(on_task_died=)`: мертва задача не має права мовчки лишити входи відкритими (`HALTED`
+        будив би мертву задачу). Блок — синхронно, перезапуск `start()` — після backoff."""
+        self._component_died(account_id, "emergency", lambda runtime: runtime.emergency.start())
+
+    def _protection_worker_died(self, account_id: uuid.UUID, symbol: str) -> None:
+        """Хук `ProtectionManager(on_worker_died=)`. PPM сам ставить повторну перевірку символу (`_retry`); нагляд
+        блокує входи акаунта і після backoff ще раз будить чергу символу (новий воркер)."""
+        self._component_died(
+            account_id,
+            f"protection:{symbol}",
+            lambda runtime: runtime.protection.check_symbol(symbol, reason="worker_restarted"),
+        )
+
+    def _component_died(self, account_id: uuid.UUID, name: str, restart: Callable[[AccountRuntime], None]) -> None:
+        """Смерть задачі, яку компонент Б1 тримає сам (Emergency Stop, воркер PPM). Синхронно: блок входів до
+        будь-якого `await`. Повторна смерть, поки перезапуск чекає, — новий перезапуск із довшою паузою (старий
+        скасовано, блок не знято)."""
+        if self._stopping:
+            return
+        runtime = self._accounts.get(account_id)
+        if runtime is None:
+            _LOG.critical("runtime_task_died_unknown_account", task=name, account_id=str(account_id))
+            return
+        hold = f"task_died:{name}"
+        runtime.stream.hold_entries(hold)
+        pending = runtime.restarts.pop(name, None)
+        if pending is not None:
+            pending.cancel()
+        task = asyncio.ensure_future(
+            self._restart_component(runtime, name, restart, hold=hold, repeat=pending is not None)
+        )
+        task.set_name(f"runtime-restart-{name}-{account_id}")
+        runtime.restarts[name] = task
+
+        def done(finished: asyncio.Task[None]) -> None:
+            if runtime.restarts.get(name) is finished:
+                del runtime.restarts[name]
+            if finished.cancelled():
+                return  # повторна смерть замінила перезапуск або процес зупиняється
+            self._task_done(finished, name=f"restart:{name}", runtime=runtime, finite=True)
+
+        task.add_done_callback(done)
+
+    async def _restart_component(
+        self,
+        runtime: AccountRuntime,
+        name: str,
+        restart: Callable[[AccountRuntime], None],
+        *,
+        hold: str,
+        repeat: bool,
+    ) -> None:
+        """Пауза й перезапуск компонента. Збій самого перезапуску (дефект) — `_task_done`: незнімний блок входів."""
+        await self._died(runtime, name, None, hold=hold, repeat=repeat)
+        if self._stopping:
+            return
+        runtime.started_mono_ms[name] = monotonic_ms()
+        restart(runtime)
+        _LOG.warning("runtime_task_restarted", task=name, account_id=str(runtime.account_id))
+        await runtime.stream.release_entries(hold)
 
     def _task_done(self, task: asyncio.Task[None], *, name: str, runtime: AccountRuntime | None, finite: bool) -> None:
+        """Смерть задачі процесу (`guard_clock`, перевірка ключа, знімок інструментів) або самого нагляду акаунта
+        (дефект): CRITICAL; для акаунта — незнімний блок входів до рестарту процесу і тригер звірки."""
         if self._stopping and task.cancelled():
             return
         error = None if task.cancelled() else task.exception()
@@ -658,7 +833,15 @@ class TradingRuntime:
             await self._sleep(delay)
 
     async def _reconcile_account(self, runtime: AccountRuntime) -> None:
-        """Крок 8 (стартова звірка з повтором), потім крок 9 (періодична до зупинки)."""
+        """Крок 8 (стартова звірка з повтором), потім крок 9 (періодична до зупинки). Перезапуск після смерті задачі:
+        стартова не дійшла до кінця — з неї ж, інакше одразу періодична."""
+        if not runtime.startup_settled:
+            await self._startup_reconcile(runtime)
+            runtime.startup_settled = True
+        await runtime.periodic.run()
+
+    async def _startup_reconcile(self, runtime: AccountRuntime) -> None:
+        """Крок 8: стартова звірка з повтором, доки не дійде до кінця (`_startup_settled`)."""
         account_id = runtime.account_id
         keys = self._keys[account_id]
         await keys.wait_round(0)
@@ -707,7 +890,6 @@ class TradingRuntime:
             failure=None if report.failure is None else report.failure.value,
             anomalies=[anomaly.value for anomaly in report.anomalies],
         )
-        await runtime.periodic.run()
 
     async def _refresh_instruments(self) -> None:
         """Крок 11: стартовий знімок правил по режиму — лише символи й паузи ботів своїх акаунтів."""
@@ -752,10 +934,11 @@ class TradingRuntime:
 
     async def _shutdown(self) -> None:
         accounts = list(self._accounts.values())
-        await _cancel(task for runtime in accounts for name, task in runtime.tasks.items() if name == "reconcile")
+        await _cancel(task for runtime in accounts for task in list(runtime.restarts.values()))
+        await _cancel(_supervisor_tasks(accounts, "reconcile"))
         await _cancel(task for name, task in self._process_tasks.items() if name != "guard_clock")
         await _cancel(task for name, task in self._process_tasks.items() if name == "guard_clock")
-        await _cancel(task for runtime in accounts for name, task in runtime.tasks.items() if name == "stream")
+        await _cancel(_supervisor_tasks(accounts, "stream"))
         await _cancel(list(self._triggers))
         for runtime in accounts:
             await _quietly("protection_stop_failed", runtime.account_id, runtime.protection.stop())
@@ -770,6 +953,17 @@ class TradingRuntime:
 
     async def _close_adapter(self, account_id: uuid.UUID, adapter: AccountAdapter) -> None:
         await _quietly("account_adapter_close_failed", account_id, adapter.aclose())
+
+
+def _supervisor_tasks(accounts: Iterable[AccountRuntime], name: str) -> list[asyncio.Task[None]]:
+    """Нагляд і поточна задача `name` кожного акаунта (зупинка: скасування нагляду скасовує й задачу)."""
+    found: list[asyncio.Task[None]] = []
+    for runtime in accounts:
+        for tasks in (runtime.supervisors, runtime.tasks):
+            task = tasks.get(name)
+            if task is not None:
+                found.append(task)
+    return found
 
 
 def _startup_settled(report: StartupReport) -> bool:

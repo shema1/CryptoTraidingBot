@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from decimal import Decimal
 
@@ -72,6 +73,59 @@ async def _until(condition: Callable[[], Awaitable[bool]], *, seconds: float = 5
             return
         await asyncio.sleep(0.01)
     raise AssertionError("умова не настала")
+
+
+# --- нагляд воркера символу (T5.1, частина 3/3) ---
+
+
+async def test_a_dead_worker_calls_the_hook_and_is_restarted(engine: AsyncEngine, fake_clock: FakeClock) -> None:
+    """Воркер символу, що завершився не через `stop()`: CRITICAL, хук нагляду акаунта (блок входів) і новий воркер
+    тієї самої черги з паузою, що росте (`_retry`). `stop()` хук не кличе."""
+    died: list[str] = []
+    harness = await make_harness(engine, fake_clock, on_worker_died=died.append)
+    try:
+        await harness.entry(native=True)
+        await harness.settle()
+        state = harness.ppm._symbols[SYMBOL]
+        worker = state.task
+        assert worker is not None
+        with capture_logs() as logs:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+            await asyncio.sleep(0)
+        assert died == [SYMBOL]
+        assert [e["log_level"] for e in logs if e["event"] == "protection_worker_died"] == ["critical"]
+
+        async def restarted() -> bool:
+            return state.task is not None and state.task is not worker
+
+        await _until(restarted)
+        harness.ppm.check_symbol(SYMBOL, reason="test")
+        await harness.settle()
+        assert (await harness.position()).protection_status == "PROTECTED"
+    finally:
+        await harness.ppm.stop()
+    assert died == [SYMBOL]
+
+
+async def test_a_failing_worker_hook_is_logged(engine: AsyncEngine, fake_clock: FakeClock) -> None:
+    def broken(symbol: str) -> None:
+        raise RuntimeError("hook bug")
+
+    harness = await make_harness(engine, fake_clock, on_worker_died=broken)
+    try:
+        harness.ppm.check_symbol(SYMBOL, reason="test")
+        worker = harness.ppm._symbols[SYMBOL].task
+        assert worker is not None
+        with capture_logs() as logs:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+            await asyncio.sleep(0)
+        assert [e["log_level"] for e in logs if e["event"] == "protection_worker_hook_failed"] == ["critical"]
+    finally:
+        await harness.ppm.stop()
 
 
 # --- нова позиція ---

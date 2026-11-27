@@ -44,6 +44,7 @@ from app.trading.models import Bot
 from app.trading.runtime import (
     KEY_CHECK_RETRY_BASE_MS,
     RECONCILE_RETRY_BASE_MS,
+    TASK_RESTART_BASE_MS,
     AccountAdapter,
     BotLocks,
     PublicAdapter,
@@ -181,10 +182,20 @@ class World:
     # Сон рухає підмінний годинник (тести ескалації за `reconcile_escalation_s`).
     advance_clock: bool = False
 
+    # Дія на кожну паузу (до її кінця): напр., почати зупинку, поки нагляд чекає перезапуску.
+    on_sleep: Callable[[int], None] | None = None
+    # Паузи цієї тривалості чекають, доки подію не встановлять (перезапуск, що «висить» у backoff).
+    held_sleeps: dict[int, asyncio.Event] = field(default_factory=dict)
+
     async def sleep(self, ms: int) -> None:
         self.sleeps.append(ms)
         if self.advance_clock:
             self.clock.advance(ms)
+        gate = self.held_sleeps.get(ms)
+        if gate is not None:
+            await gate.wait()
+        if self.on_sleep is not None:
+            self.on_sleep(ms)
         await asyncio.sleep(0.005)
 
     def runtime(self, settings: Settings) -> TradingRuntime:
@@ -518,40 +529,290 @@ async def test_instrument_snapshot_cannot_release_a_bot_past_the_reconcile(world
 # --- задачі акаунта ---
 
 
-async def test_dead_account_task_blocks_entries_of_that_account_only(world: World) -> None:
+async def _both_running(world: World, runtime: TradingRuntime, pairs: Sequence[tuple[uuid.UUID, uuid.UUID]]) -> None:
+    for account_id, bot_id in pairs:
+        await _until(_confirmed(runtime, account_id), "звірку підтверджено")
+        await _until(_status_is(world, bot_id, "RUNNING"), "бот вийшов зі STARTING")
+
+
+def _status_is(world: World, bot_id: uuid.UUID, status: str) -> Callable[[], Awaitable[bool]]:
+    async def check() -> bool:
+        return (await world.status(bot_id))[0] == status
+
+    return check
+
+
+def _held(runtime: TradingRuntime, account_id: uuid.UUID) -> Callable[[], bool]:
+    return lambda: bool(runtime.accounts[account_id].stream.entries_held)
+
+
+@pytest.mark.parametrize("name", ["reconcile", "stream"])
+async def test_dead_account_task_blocks_that_account_and_is_restarted(world: World, name: str) -> None:
+    """Смерть задачі акаунта (b2 §4 «Ізоляція»): CRITICAL, знімний блок входів лише цього акаунта, боти →
+    `RECONCILING`, перезапуск з backoff; входи відкриває нова підтверджена звірка. Захист і інший акаунт — далі."""
     demo, demo_bot = await _own_account(world, "demo")
     testnet, testnet_bot = await _own_account(world, "testnet")
     runtime = world.runtime(_settings("demo", "testnet"))
     with capture_logs() as logs:
         async with _running(runtime):
-            for account_id, bot_id in ((demo, demo_bot), (testnet, testnet_bot)):
-                await _until(_confirmed(runtime, account_id), "звірку підтверджено")
-
-                async def running(b: uuid.UUID = bot_id) -> bool:
-                    return (await world.status(b))[0] == "RUNNING"
-
-                await _until(running, "бот вийшов зі STARTING")
+            await _both_running(world, runtime, [(demo, demo_bot), (testnet, testnet_bot)])
             dead = runtime.accounts[demo]
-            dead.tasks["reconcile"].cancel()
+            first = dead.tasks[name]
+            emergency_task = dead.emergency._task
+            first.cancel()
             await _until(lambda: not dead.stream.entries_confirmed, "входи акаунта заблоковано")
-
-            async def reconciling() -> bool:
-                return (await world.status(demo_bot))[0] == "RECONCILING"
-
-            # Статус ботів у БД відповідає блоку входів (тригер звірки).
-            await _until(reconciling, "боти акаунта з мертвою задачею — RECONCILING")
-            assert (await world.status(testnet_bot))[0] == "RUNNING"
+            await _until(lambda: dead.tasks[name] is not first, "задачу перезапущено")
+            assert not dead.tasks[name].done()
+            await _until(lambda: not dead.stream.entries_held, "знімний блок знято після перезапуску")
+            await _until(_confirmed(runtime, demo), "нова звірка підтвердила покоління")
+            await _until(_status_is(world, demo_bot, "RUNNING"), "бот знову RUNNING після звірки")
             alive = runtime.accounts[testnet]
             assert alive.stream.entries_confirmed is True
             assert not alive.tasks["reconcile"].done()
-            # Захист акаунта з мертвою задачею працює далі.
-            task = dead.emergency._task
-            assert task is not None
-            assert not task.done()
-            assert not dead.tasks["stream"].done()
+            # Захист акаунта з мертвою задачею весь час працював.
+            assert dead.emergency._task is emergency_task
+            assert emergency_task is not None
+            assert not emergency_task.done()
     died = [entry for entry in logs if entry["event"] == "runtime_task_died"]
-    assert [(entry["task"], entry["account_id"]) for entry in died] == [("reconcile", str(demo))]
-    assert died[0]["log_level"] == "critical"
+    assert [(entry["task"], entry["account_id"], entry["log_level"]) for entry in died] == [
+        (name, str(demo), "critical")
+    ]
+    # Між смертю і звіркою після зняття боти мертвого акаунта були `RECONCILING` (тригер), інший акаунт — ні.
+    changed = [
+        (entry["bot_id"], entry["status"], entry["reason"])
+        for entry in logs
+        if entry["event"] == "bot_status_changed" and entry["reason"].startswith(("task_died", "entries_released"))
+    ]
+    assert (str(demo_bot), "RECONCILING", f"task_died:{name}") in changed
+    assert all(bot_id == str(demo_bot) for bot_id, _status, _reason in changed)
+    scheduled = [entry for entry in logs if entry["event"] == "runtime_task_restart_scheduled"]
+    assert [(entry["task"], entry["delay_ms"]) for entry in scheduled] == [(name, TASK_RESTART_BASE_MS)]
+    assert _events(logs, "runtime_task_restarted") == 1
+
+
+async def test_a_restarted_reconcile_task_goes_straight_to_the_periodic(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(account, bot)])
+            account_runtime = runtime.accounts[account]
+            first = account_runtime.tasks["reconcile"]
+            first.cancel()
+            await _until(lambda: account_runtime.tasks["reconcile"] is not first, "задачу звірок перезапущено")
+            await _until(_confirmed(runtime, account), "періодична підтвердила звірку")
+    # Стартова не повторюється: покоління після зняття блоку підтверджує періодична.
+    assert _events(logs, "startup_reconcile_started") == 1
+    assert _events(logs, "periodic_reconcile_started") >= 1
+
+
+async def test_released_hold_does_not_open_entries_without_a_confirmed_reconcile(world: World) -> None:
+    """Перезапуск задачі знімає блок, але звірка, що падає, входів не відкриває (b2 §4: знятий блок після
+    перезапуску задачі акаунта не відкриває входи без підтвердженої звірки)."""
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(account, bot)])
+            dead = runtime.accounts[account]
+            exchange = world.exchanges[account]
+            exchange.fail_next("fetch_open_orders", Fault.unavailable(), times=1_000)
+            first = dead.tasks["stream"]
+            first.cancel()
+            await _until(lambda: _events(logs, "runtime_task_restarted") == 1, "задачу перезапущено")
+            await _until(lambda: not dead.stream.entries_held, "блок знято")
+            await _until(lambda: _events(logs, "periodic_reconcile_failed") >= 2, "звірки після зняття падають")
+            assert not dead.stream.entries_confirmed
+            assert (await world.status(bot))[0] == "RECONCILING"
+
+
+async def test_repeated_deaths_back_off(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(account, bot)])
+            dead = runtime.accounts[account]
+            for count in (1, 2, 3):
+                current = dead.tasks["stream"]
+                current.cancel()
+
+                def replaced(c: asyncio.Task[None] = current) -> bool:
+                    return dead.tasks["stream"] is not c
+
+                def recorded(n: int = count) -> bool:
+                    return _events(logs, "runtime_task_restarted") == n
+
+                await _until(replaced, "задачу перезапущено")
+                await _until(recorded, "перезапуск записано")
+    scheduled = [entry["delay_ms"] for entry in logs if entry["event"] == "runtime_task_restart_scheduled"]
+    assert scheduled == [TASK_RESTART_BASE_MS, 2 * TASK_RESTART_BASE_MS, 4 * TASK_RESTART_BASE_MS]
+
+
+async def test_dead_emergency_stop_task_blocks_entries_and_is_restarted(world: World) -> None:
+    """Мертва задача Emergency Stop не лишає входи відкритими (`HALTED` будив би мертву задачу): блок лише цього
+    акаунта, перезапуск `start()` з backoff, входи — після нової підтвердженої звірки."""
+    demo, demo_bot = await _own_account(world, "demo")
+    testnet, testnet_bot = await _own_account(world, "testnet")
+    runtime = world.runtime(_settings("demo", "testnet"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(demo, demo_bot), (testnet, testnet_bot)])
+            dead = runtime.accounts[demo]
+            first = dead.emergency._task
+            assert first is not None
+            first.cancel()
+            await _until(lambda: not dead.stream.entries_confirmed, "входи акаунта заблоковано")
+            await _until(lambda: dead.emergency._task not in (None, first), "задачу Emergency Stop перезапущено")
+            await _until(lambda: not dead.stream.entries_held, "блок знято")
+            await _until(_confirmed(runtime, demo), "нова звірка")
+            await _until(_status_is(world, demo_bot, "RUNNING"), "бот знову RUNNING")
+            assert runtime.accounts[testnet].stream.entries_confirmed is True
+    died = [(entry["task"], entry["account_id"]) for entry in logs if entry["event"] == "runtime_task_died"]
+    assert died == [("emergency", str(demo))]
+    assert _events(logs, "emergency_stop_task_died") == 1
+
+
+async def test_dead_protection_worker_blocks_entries_and_is_restarted(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(account, bot)])
+            dead = runtime.accounts[account]
+            dead.protection.check_symbol("BTCUSDT", reason="test")
+            worker = dead.protection._symbols["BTCUSDT"].task
+            assert worker is not None
+            worker.cancel()
+            await _until(_held(runtime, account), "входи акаунта заблоковано")
+            assert not dead.stream.entries_confirmed
+            await _until(lambda: not dead.stream.entries_held, "блок знято після перезапуску")
+            await _until(_confirmed(runtime, account), "нова звірка")
+            state = dead.protection._symbols["BTCUSDT"]
+            assert state.task is not worker
+    died = [(entry["task"], entry["account_id"]) for entry in logs if entry["event"] == "runtime_task_died"]
+    assert died == [("protection:BTCUSDT", str(account))]
+    assert _events(logs, "protection_worker_died") == 1
+
+
+async def test_a_backoff_ending_during_shutdown_does_not_restart_the_task(world: World) -> None:
+    """Рев'ю T5.1 3/3 (1): пауза нагляду закінчилась, коли зупинка вже почалась — задачу не перезапускати, блок не
+    знімати, статуси не писати."""
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+
+    def shutting_down(ms: int) -> None:
+        if ms == TASK_RESTART_BASE_MS:
+            runtime._stopping = True  # зупинка почалась посеред паузи нагляду
+
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(account, bot)])
+            dead = runtime.accounts[account]
+            first = dead.tasks["stream"]
+            world.on_sleep = shutting_down
+            first.cancel()
+            await _until(lambda: dead.supervisors["stream"].done(), "нагляд вийшов без перезапуску")
+            assert dead.tasks["stream"] is first
+            assert dead.stream.entries_held == frozenset({"task_died:stream"})
+    assert _events(logs, "runtime_task_restarted") == 0
+    assert _events(logs, "entries_released") == 0
+    assert [entry["task"] for entry in logs if entry["event"] == "runtime_task_died"] == ["stream"]
+
+
+async def test_a_component_restart_pending_at_shutdown_is_cancelled(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    gate = world.held_sleeps[TASK_RESTART_BASE_MS] = asyncio.Event()
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(account, bot)])
+            dead = runtime.accounts[account]
+            first = dead.emergency._task
+            assert first is not None
+            first.cancel()
+            await _until(lambda: "emergency" in dead.restarts, "перезапуск чекає паузи")
+            pending = dead.restarts["emergency"]
+        assert pending.cancelled()
+    gate.set()
+    assert _events(logs, "runtime_task_restarted") == 0
+    assert [entry["task"] for entry in logs if entry["event"] == "runtime_task_died"] == ["emergency"]
+
+
+async def test_a_repeated_component_death_keeps_the_hold_and_grows_the_backoff(world: World) -> None:
+    """Повторна смерть, поки перезапуск чекає: старий перезапуск скасовано, блок не знято, пауза довша."""
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    gate = world.held_sleeps[TASK_RESTART_BASE_MS] = asyncio.Event()
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(account, bot)])
+            dead = runtime.accounts[account]
+            dead.protection.check_symbol("BTCUSDT", reason="test")
+            state = dead.protection._symbols["BTCUSDT"]
+            worker = state.task
+            assert worker is not None
+            worker.cancel()
+            await _until(lambda: "protection:BTCUSDT" in dead.restarts, "перший перезапуск чекає паузи")
+            first_restart = dead.restarts["protection:BTCUSDT"]
+            # PPM сам відновив воркер (`_retry`); він знову помирає, поки нагляд чекає.
+            await _until(lambda: state.task is not None and state.task is not worker, "PPM відновив воркер")
+            second = state.task
+            assert second is not None
+            second.cancel()
+            await _until(lambda: first_restart.done(), "перший перезапуск скасовано")
+            assert first_restart.cancelled()
+            assert dead.stream.entries_held == frozenset({"task_died:protection:BTCUSDT"})
+            assert not dead.stream.entries_confirmed
+            await _until(lambda: not dead.stream.entries_held, "другий перезапуск зняв блок")
+            await _until(_confirmed(runtime, account), "нова звірка")
+            gate.set()
+    # Перша пауза могла скасуватися ще до запису (повторна смерть посеред тригера); друга — довша.
+    scheduled = [
+        (entry["deaths"], entry["delay_ms"]) for entry in logs if entry["event"] == "runtime_task_restart_scheduled"
+    ]
+    assert scheduled[-1] == (2, 2 * TASK_RESTART_BASE_MS)
+    assert _events(logs, "runtime_task_restarted") == 1
+
+
+async def test_a_reconcile_task_dying_before_the_startup_settles_restarts_the_startup(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+
+    def failing(exchange: _Exchange) -> None:
+        exchange.fail_next("fetch_open_orders", Fault.unavailable(), times=1_000)
+
+    world.prepare[account] = failing
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: _events(logs, "startup_reconcile_retry_scheduled") >= 1, "стартова повторюється")
+            account_runtime = runtime.accounts[account]
+            assert account_runtime.startup_settled is False
+            first = account_runtime.tasks["reconcile"]
+            first.cancel()
+            await _until(lambda: account_runtime.tasks["reconcile"] is not first, "задачу звірок перезапущено")
+            world.exchanges[account].clear_faults()
+            await _until(_status_is(world, bot, "RUNNING"), "стартова пройшла після перезапуску")
+            assert account_runtime.startup_settled is True
+            await _until(lambda: _events(logs, "periodic_reconcile_started") >= 1, "далі — періодична")
+    starts = [entry["event"] for entry in logs if entry["event"].endswith("reconcile_started")]
+    # Після перезапуску — знову стартова (кроки 3–8 ще не пройдено), періодична — лише після неї.
+    assert starts.count("startup_reconcile_started") >= 2
+    assert starts.index("periodic_reconcile_started") > len(starts) - 1 - starts[::-1].index(
+        "startup_reconcile_started"
+    )
+
+
+async def test_stopping_the_runtime_is_not_a_task_death(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _both_running(world, runtime, [(account, bot)])
+    assert _events(logs, "runtime_task_died") == 0
+    assert _events(logs, "emergency_stop_task_died") == 0
+    assert _events(logs, "protection_worker_died") == 0
+    assert (await world.status(bot))[0] == "RUNNING"
 
 
 async def test_runtime_runs_once(world: World) -> None:

@@ -1,10 +1,10 @@
 """Періодична звірка акаунта і розрив приватного WS (ТЗ §11.2, §11.4, §6.1; T4.5). Документ блоку —
 `docs/architecture/b1-trading-loop.md`, розділ 6.3 «Періодична».
 
-Одна задача на акаунт торгового процесу (`run()`, запуск — T5.1): прохід кожні `reconcile_interval_s` і одразу, коли
-`AccountStream.reconcile_requested` (ставить кожен тригер: розрив і нове підключення потоку, `SUBMISSION_UNKNOWN`,
-аномалія fills, стрибок годинника). Прапорець знімається **перед** стартом проходу: тригер посеред проходу дає ще
-один прохід. Прохід (`run_pass()`):
+Одна задача на акаунт торгового процесу (`run()`; запускає `app/trading/runtime.py` після стартової, T5.1): прохід кожні
+`reconcile_interval_s` і одразу, коли `AccountStream.reconcile_requested` (ставить кожен тригер: розрив і нове
+підключення потоку, `SUBMISSION_UNKNOWN`, аномалія fills, стрибок годинника). Прапорець знімається **перед** стартом
+проходу: тригер посеред проходу дає ще один прохід. Прохід (`run_pass()`):
 
 0. **Допуск акаунта** — `account_trading_block(...) is None` (як у стартовій): інакше біржа не опитується, прохід
    невдалий.
@@ -25,9 +25,11 @@
      `submit_order(PROTECTION, reconcile=stream.trigger)`). Розв'язано — `reconcile_requested` (новий прохід
      випустить ботів без невизначених ордерів); ескальовано — ні (наступний прохід за інтервалом розв'язує знову,
      кожен раз новий CRITICAL `submission_unknown_escalated` — дедуплікація T5.6).
-5. **Fills** від REST-горизонту (час попереднього повного дозавантаження цього процесу; перший раз — останній fill
-   акаунта в БД, без нього — `FIRST_BACKFILL_LOOKBACK_MS`) з перекриттям `FILL_BACKFILL_OVERLAP_MS`. Fill, що не
-   записався, горизонт не зсуває.
+5. **Fills** від REST-горизонту (час попереднього повного дозавантаження цього процесу; перший раз — як у стартової:
+   останній fill акаунта, записаний до `process_started_at_ms`, без нього — `FIRST_BACKFILL_LOOKBACK_MS`) з перекриттям
+   `FILL_BACKFILL_OVERLAP_MS`. Fill, записаний потоком цього процесу, перше вікно повз простій не зсуває (аномалія
+   стартової `FILL_INGEST_FAILED` передає акаунт сюди з діркою простою; рев'ю T5.1). Fill, що не записався,
+   горизонт не зсуває.
 6. **Позиції** — спільний крок. Відмінність від стартової: позиція біржі без позиції в БД на символі, де є вхід бота в
    дорозі (`CREATED`…`PENDING_CANCEL`), — не `UNKNOWN_POSITION` (пауза лише вручну), а дозавантаження fills символу,
    усиновлення входу й, якщо позиції в БД досі немає, аномалія `POSITION_ENTRY_IN_FLIGHT` (fill ще не дійшов).
@@ -70,9 +72,8 @@
    дублює). Другої задачі звірка не запускає. Збій перевірки прохід не обриває (повтор наступним проходом):
    передбачений — `warning`, інший — CRITICAL.
 
-Чого тут немає: запуску в процесі (T5.1), основного закриття за time-stop на свічці в циклі бота (T5.3: звірка —
-страховка того самого правила).
-"""
+Чого тут немає: запуску й перезапуску в процесі (`app/trading/runtime.py`, T5.1), основного закриття за time-stop на
+свічці в циклі бота (T5.3: звірка — страховка того самого правила)."""
 
 from __future__ import annotations
 
@@ -249,7 +250,8 @@ class PeriodicReconcile(AccountReconcile):
         self._process_started_at_ms = process_started_at_ms
         self._waiter: ReconcileWaiter = waiter if waiter is not None else _wait_event
         # Задача Emergency Stop акаунта (T4.6): будиться після повернення `COMPLETED`-запуску на крок 2 (крок 2а).
-        # Не передано (до T5.1) — CRITICAL `emergency_stop_requested` з тригером запуску (`LogOnlyEmergency`).
+        # Не передано (тести; торговий процес передає задачу акаунта, T5.1) — CRITICAL `emergency_stop_requested` з
+        # тригером запуску (`LogOnlyEmergency`).
         self._emergency = emergency
         self._interval_ms = settings.reconcile_interval_s * 1_000
         self._escalation_ms = settings.reconcile_escalation_s * 1_000
@@ -677,9 +679,17 @@ class PeriodicReconcile(AccountReconcile):
     async def _backfill(self, run: PassState) -> None:
         horizon = self._rest_horizon_ms
         if horizon is None:
+            # Свого горизонту ще немає — вікно як у стартової: від останнього fill попереднього процесу. Fill, який уже
+            # записав потік цього процесу, новіший за простій і зсунув би вікно повз нього (аномалія стартової
+            # `FILL_INGEST_FAILED` передає акаунт сюди з діркою простою; рішення власника, рев'ю T5.1 2/3).
             async with self._sessions() as session:
                 horizon = (
-                    await session.execute(select(func.max(Fill.ts_ms)).where(Fill.account_id == self._account_id))
+                    await session.execute(
+                        select(func.max(Fill.ts_ms)).where(
+                            Fill.account_id == self._account_id,
+                            Fill.created_at_ms < self._process_started_at_ms,
+                        )
+                    )
                 ).scalar_one_or_none()
             if horizon is None:
                 horizon = now_ms() - FIRST_BACKFILL_LOOKBACK_MS

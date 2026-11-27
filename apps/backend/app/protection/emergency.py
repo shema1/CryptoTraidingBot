@@ -709,6 +709,7 @@ class EmergencyStop:
         sleeper: Sleep,
         reconcile: ReconcileTrigger | None,
         rng: random.Random | None = None,
+        on_task_died: Callable[[], None] | None = None,
     ) -> None:
         self._sessions = sessions
         self._adapter = adapter
@@ -719,6 +720,8 @@ class EmergencyStop:
         self._sleep = sleeper
         self._reconcile = reconcile
         self._rng = rng if rng is not None else random.Random()  # noqa: S311 — jitter паузи, не криптографія
+        # Нагляд акаунта (T5.1): смерть задачі — блок входів акаунта і перезапуск (`start()`) з backoff.
+        self._on_task_died = on_task_died
         self._event = asyncio.Event()
         self._idle = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -769,6 +772,14 @@ class EmergencyStop:
             cancelled=task.cancelled(),
             error_type=None if task.cancelled() or task.exception() is None else type(task.exception()).__name__,
         )
+        if self._on_task_died is None:
+            return
+        try:
+            self._on_task_died()
+        except Exception as exc:  # noqa: BLE001 — колбек задачі: збій нагляду лише CRITICAL
+            _LOG.critical(
+                "emergency_stop_death_hook_failed", account_id=str(self._account_id), error_type=type(exc).__name__
+            )
 
     async def stop(self) -> None:
         """Зупинити задачу (завершення процесу). Перервана спроба кроку лишається `STARTED` → `interrupted`."""

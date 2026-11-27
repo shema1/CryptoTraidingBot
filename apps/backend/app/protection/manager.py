@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
@@ -253,6 +254,7 @@ class ProtectionManager:
         equity: EquityRequester | None = None,
         reconcile: ReconcileTrigger | None = None,
         emergency: EmergencyWaker | None = None,
+        on_worker_died: Callable[[str], None] | None = None,
     ) -> None:
         self._sessions = sessions
         self._adapter = adapter
@@ -264,6 +266,8 @@ class ProtectionManager:
         self._equity = equity
         self._reconcile = reconcile
         self._emergency = emergency
+        # Нагляд акаунта (T5.1): воркер символу помер — блок входів акаунта до перезапуску й нової звірки.
+        self._on_worker_died = on_worker_died
         self._symbols: dict[str, _Symbol] = {}
         self._degraded: set[str] = set()
         # Позиції, для яких примусове закриття не вдалося (запущено Emergency Stop): далі — лише постановка SL.
@@ -370,6 +374,34 @@ class ProtectionManager:
         state.queue.put_nowait(job)
         if state.task is None or state.task.done():
             state.task = asyncio.create_task(self._worker(symbol, state), name=f"ppm:{symbol}")
+            state.task.add_done_callback(functools.partial(self._worker_done, symbol))
+
+    def _worker_done(self, symbol: str, task: asyncio.Task[None]) -> None:
+        """Воркер символу нескінченний: завершення не через `stop()` — смерть. CRITICAL, новий воркер тієї самої
+        черги з паузою, що росте (`_retry`: незахищена позиція не чекає); спершу — хук нагляду акаунта (блок входів)."""
+        if self._closed:
+            return
+        error = None if task.cancelled() else task.exception()
+        _LOG.critical(
+            "protection_worker_died",
+            account_id=str(self._account_id),
+            symbol=symbol,
+            cancelled=task.cancelled(),
+            error_type=None if error is None else type(error).__name__,
+        )
+        try:
+            # Спершу блок входів (fail-closed), потім повтор черги символу.
+            if self._on_worker_died is not None:
+                self._on_worker_died(symbol)
+        except Exception as exc:  # noqa: BLE001 — колбек задачі: збій нагляду лише CRITICAL
+            _LOG.critical(
+                "protection_worker_hook_failed",
+                account_id=str(self._account_id),
+                symbol=symbol,
+                error_type=type(exc).__name__,
+            )
+        finally:
+            self._retry(symbol, "worker_died")
 
     async def _worker(self, symbol: str, state: _Symbol) -> None:
         while True:
