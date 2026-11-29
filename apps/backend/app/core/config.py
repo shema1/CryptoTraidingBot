@@ -91,6 +91,13 @@ UNKNOWN_ESCALATION_MAX_S: Final = 600
 DEFAULT_WS_STALE_S: Final = 30
 WS_STALE_MIN_S: Final = 10
 WS_STALE_MAX_S: Final = 120
+# Тайм-аут входу (ТЗ §7.1, §9.3 — без числа; рішення власника 2026-11-27, `docs/architecture/b2-bot.md` §6 і §14):
+# залишок вхідного ордера, що не виконався за стільки секунд від `OPEN`, скасовується через `PENDING_CANCEL` (не
+# локальний `EXPIRED`, рішення 0027). Нижня межа — щоб market на тонкому стакані не скасовувався раніше, ніж біржа
+# встигне звіт; верхня — щоб вхід не жив довше хвилини від рішення.
+DEFAULT_ENTRY_TIMEOUT_S: Final = 30
+ENTRY_TIMEOUT_MIN_S: Final = 5
+ENTRY_TIMEOUT_MAX_S: Final = 60
 # Періодична REST-звірка акаунта (ТЗ §11.2: кожні 15–30 с, налаштовується; документ блоку Б1, розділ 9; T4.5).
 DEFAULT_RECONCILE_INTERVAL_S: Final = 20
 RECONCILE_INTERVAL_MIN_S: Final = 15
@@ -234,6 +241,11 @@ class Settings(BaseSettings):
     # Скільки секунд без жодного кадру приватного потоку означає розрив (10 … 120):
     # `BybitAdapter(ws_stale_ms=ws_stale_s * 1000)`.
     ws_stale_s: Annotated[int, Field(ge=WS_STALE_MIN_S, le=WS_STALE_MAX_S)] = DEFAULT_WS_STALE_S
+
+    # --- Цикл бота (ТЗ §6.3, §7.1, b2 §6, T5.2) ---
+    # Скільки секунд від `OPEN` вхідний ордер може лишатися невиконаним (5 … 60); залишок скасовується через
+    # `PENDING_CANCEL`, виконаний шматок лишається позицією під SL.
+    entry_timeout_s: Annotated[int, Field(ge=ENTRY_TIMEOUT_MIN_S, le=ENTRY_TIMEOUT_MAX_S)] = DEFAULT_ENTRY_TIMEOUT_S
 
     # --- Періодична звірка (ТЗ §11.2, T4.5) ---
     # Інтервал REST-звірки акаунта, секунди (15 … 30); тригер (розрив WS, `SUBMISSION_UNKNOWN`, аномалія) — одразу.

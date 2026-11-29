@@ -702,8 +702,10 @@ async def test_a_backoff_ending_during_shutdown_does_not_restart_the_task(world:
     runtime = world.runtime(_settings("demo"))
 
     def shutting_down(ms: int) -> None:
-        if ms == TASK_RESTART_BASE_MS:
-            runtime._stopping = True  # зупинка почалась посеред паузи нагляду
+        # Зупинка почалась посеред паузи нагляду. Лише після смерті потоку: повтор звірки (`RECONCILE_RETRY_BASE_MS`)
+        # спить ті самі 1000 мс і під навантаженням увімкнув би зупинку ще до `cancel()` — смерть тоді вже не смерть.
+        if ms == TASK_RESTART_BASE_MS and runtime.accounts[account].stream.entries_held:
+            runtime._stopping = True
 
     with capture_logs() as logs:
         async with _running(runtime):

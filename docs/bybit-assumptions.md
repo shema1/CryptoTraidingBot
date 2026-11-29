@@ -16,6 +16,7 @@ Contract-набір на Demo — `uv run pytest -q -m demo tests/exchange/test_
 | `funding_settlement` | запис `SETTLEMENT` (funding) у журналі | Testnet |
 | `kline_finality_mainnet` | остаточність свічки після `KLINE_FINALITY_MARGIN_MS` | mainnet, лише публічні дані без ключа |
 | `key_permission_pairs` | яка пара дозволів ключа потрібна для linear (T3.9, розділ 15) | Testnet, окремі ключі `BYBIT_TESTNET_PROBE_*` |
+| `kline_ws_parity` | свічка публічного WS (`confirm`, перше оновлення) проти REST; години деривативів на testnet-хості (T5.2, розділ 17) | mainnet і Testnet, лише публічні дані без ключа |
 
 Testnet не є mainnet: стакан тонкий, комісії інші (див. нижче), mark і last ціни розходяться сильніше. Тому
 комісії й slippage на стопах тут перевірені лише як механіка. Реальні значення дадуть Demo-прогін (T5.11) і
@@ -308,6 +309,28 @@ Read-only публічні запити без ключів (`BTCUSDT`, `categor
   **порожній рядок** (нуль); тир 2: 2 000 000, 0.005, `mmDeduction` 510. Mainnet і Testnet збігаються.
 - Наслідок для `RiskGate`: MMR тиру 1 `BTCUSDT` — 0,33%, а не 0,5% з досліджень; розмір рахується за MMR і
   deduction біржі (T2.2), а номінал входу не вищий за `riskLimitValue` тиру 1.
+
+## 17. Публічний WS kline проти REST і деривативи Testnet (T5.2, mainnet і Testnet, 2026-11-27)
+
+`experiments/kline_ws_parity.py`, 12 хв (20:59–21:11 UTC), без ключів. Тема `kline.{1|60}.{BTC,ETH,SOL,DOGE}USDT`
+на `wss://stream.bybit.com/v5/public/linear` і `wss://stream-testnet.bybit.com/v5/public/linear`. Кожну свічку з
+`confirm = true` після кінця прогону запитано через `fetch_candles` адаптера (вже після `KLINE_FINALITY_MARGIN_MS`) і
+порівняно `open`, `high`, `low`, `close`, `volume` як `Decimal`.
+
+- **`confirm` = REST.** Mainnet — 52 свічки (48 M1 і 4 H1, межа 21:00), Testnet — 53 (49 M1 і 4 H1): **розбіжностей
+  0**. `confirm` для кожної свічки прийшов рівно один раз, оновлень тієї самої свічки після `confirm` не було.
+- **`open` першого оновлення свічки `t` = `open` REST.** 44 перевірки на кожному хості (свічки, що почались після
+  підписки), розбіжностей 0. Перше оновлення `t` приходить разом із `confirm` свічки `t-1`.
+- **Затримка `confirm` від кінця свічки** (за часом біржі): mainnet 100–1310 мс, медіана 194; Testnet 710–1150 мс
+  у звичайних хвилинах, але одна хвилина тонкого DOGEUSDT отримала перше оновлення й `confirm` лише через **24 с** після
+  кінця (у хвилині, схоже, не було угод). H1 межі 21:00: mainnet 143–371 мс, Testnet 710–1150 мс.
+- **Деривативи Testnet.** testnet-хост віддає години OI, premium, mark, index, long/short (`BTCUSDT`, 1h, останні
+  6 год — 6 рядків, остання година `[T-2h, T-1h)` уже є) і funding (9 подій за 72 год) — так само, як mainnet.
+- **Наслідок:** `TODO(verify-bybit)` b2 §5 «Звідки свічка» і крок 7 закрито — підтверджена WS-свічка торгує одразу,
+  `open[t]` береться з першого оновлення `t`. REST-резерв після `settled_end_ms + KLINE_FINALITY_MARGIN_MS` потрібен
+  не лише при розриві потоку: на тонкому ринку `confirm` може прийти на десятки секунд пізніше (сигнал тоді однаково
+  stale, вхід не йде). Testnet-бот із моделлю на деривативах стартувати може (b2 §14 п. 2): години беруться з
+  testnet-хоста. Перевірено на 1h лише одну межу; механіка закриття та сама, що на M1.
 
 ## Не перевірено і куди передано
 

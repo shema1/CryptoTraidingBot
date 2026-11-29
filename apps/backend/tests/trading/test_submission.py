@@ -1852,6 +1852,24 @@ async def test_an_invalid_request_is_not_sent(world: World) -> None:
     assert _places(world) == 0
 
 
+async def test_an_entry_with_protection_priority_is_refused_and_not_sent(world: World) -> None:
+    """Вхід не має права на `PROTECTION` (T4.8, рішення 0042): цей пріоритет не чекає паузу 429 / `10006` акаунта.
+    Дефект викликача — `ValueError`, але `CREATED` не лишається: вхід закривається `NOT_SENT`, сигнал протухає."""
+    signal = await _signal(world)
+    entry = await _create(world, _entry(world, signal))
+    with capture_logs() as logs, pytest.raises(ValueError, match="PROTECTION"):
+        await _submit(world, entry, priority=RequestPriority.PROTECTION)
+    assert _places(world) == 0
+    assert (await _events(world, entry.id))[-1] == ("CREATED", "REJECTED", "LOCAL", "entry_priority_protection")
+    assert await _signal_status(world, signal) == "EXPIRED_UNEXECUTED"
+    assert [e["log_level"] for e in logs if e["event"] == "entry_priority_protection"] == ["critical"]
+    # Вихід із `PROTECTION` — як і раніше.
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=QTY)
+    exit_ = await _create(world, _exit(world))
+    result = await _submit(world, exit_, priority=RequestPriority.PROTECTION)
+    assert result.outcome is SubmitOutcome.ACCEPTED
+
+
 @pytest.mark.parametrize("bot_error_recorded", [True, False])
 async def test_a_failure_to_create_the_exit_retry_is_critical(world: World, bot_error_recorded: bool) -> None:
     world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=QTY)

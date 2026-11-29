@@ -177,7 +177,8 @@
   2. читання БД;
   3. рішення;
   4. `create_order` + `begin_submission`.
-- `place_order` входу — після звільнення локу, з пріоритетом `RECONCILE` (ніколи не `PROTECTION`).
+- `place_order` входу — після звільнення локу, з пріоритетом `RECONCILE` (ніколи не `PROTECTION`: `submit_order`
+  входу з `PROTECTION` закриває вхід `NOT_SENT` і кидає `ValueError`, T5.2).
 - PPM, закриття, Emergency Stop і диспетчер лок входів **не беруть**.
 
 **Позиції акаунта** — гірше з двох джерел:

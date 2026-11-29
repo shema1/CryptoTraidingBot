@@ -337,6 +337,20 @@ async def _submit_once(
     if row.client_order_id != ref.client_order_id:
         raise ValueError("clientOrderId у ref не цього ордера")
     entry = not row.reduce_only
+    if entry and priority is RequestPriority.PROTECTION:
+        # Вхід не має права на `PROTECTION`: цей пріоритет не чекає паузу 429 / `10006` акаунта (T4.8, рішення 0042),
+        # і вхід під ним обійшов би паузу акаунта. Дефект викликача — `ValueError`; `CREATED` не лишається, щоб вхід
+        # не тримав бота й не відправився пізніше на застарілому сигналі.
+        _LOG.critical(
+            "entry_priority_protection",
+            order_id=str(row.id),
+            client_order_id=row.client_order_id,
+            bot_id=None if row.bot_id is None else str(row.bot_id),
+            symbol=row.symbol,
+        )
+        if row.state == "CREATED":
+            await _not_sent(sessions, row, reason="entry_priority_protection")
+        raise ValueError("вхід (reduce_only=False) не можна відправляти з пріоритетом PROTECTION")
     # Запит — до write-ahead: нерозбірний намір не має дійти навіть до `SUBMITTING`.
     try:
         request = order_request(row)

@@ -471,6 +471,24 @@ def test_ws_stale_boundaries_are_accepted(value: int) -> None:
     assert _settings(ws_stale_s=value).ws_stale_s == value
 
 
+# --- Цикл бота: тайм-аут входу (ТЗ §7.1, b2 §6 і §14, T5.2) ---
+
+
+def test_entry_timeout_default_and_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Рішення власника 2026-11-27: 30 с за замовчуванням, межі 5 … 60."""
+    from app.core.config import DEFAULT_ENTRY_TIMEOUT_S, ENTRY_TIMEOUT_MAX_S, ENTRY_TIMEOUT_MIN_S
+
+    assert _settings().entry_timeout_s == DEFAULT_ENTRY_TIMEOUT_S == 30
+    assert (ENTRY_TIMEOUT_MIN_S, ENTRY_TIMEOUT_MAX_S) == (5, 60)
+    for value in (5, 60):
+        assert _settings(entry_timeout_s=value).entry_timeout_s == value
+    for value in (4, 61, 0, -30):
+        with pytest.raises(ValidationError):
+            _settings(entry_timeout_s=value)
+    monkeypatch.setenv("ENTRY_TIMEOUT_S", "")
+    assert _settings().entry_timeout_s == 30
+
+
 # --- Position Protection Manager (ТЗ §9.2, §9.4, T4.3; документ блоку Б1, розділ 9) ---
 
 
