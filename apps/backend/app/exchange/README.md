@@ -40,6 +40,7 @@
 | `Candle`, `Instrument`, `Order`, `Fill`, `Position`, `Balance`, `FundingRate` | `types.py` | факти біржі: `Decimal`, час — `int` мс UTC, символ — канонічний CCXT (`BTC/USDT:USDT`) |
 | `PlaceOrderRequest`, `PositionProtection`, `OrderAck` | `types.py` | запити й підтвердження |
 | `StreamConnected`, `OrderUpdate`, `FillUpdate`, `PositionUpdate`, `BalanceUpdate` (`PrivateStreamEvent`) | `types.py` | події приватного потоку |
+| `KlineStreamConnected`, `KlineUpdate` (`KlineStreamEvent`) | `types.py` | події публічного потоку свічок (T5.2): `KlineUpdate.confirm` — свічку закрито, `candle()` — OHLCV як `Candle` |
 | `Side`, `PositionSide`, `OrderType`, `TimeInForce`, `TriggerBy`, `ExchangeOrderStatus`, `StopOrderType`, `ExecType`, `MarginMode`, `Timeframe` | `types.py` | enum-и; `Timeframe.duration_ms`, `ExchangeOrderStatus.is_terminal` (`TRIGGERED` і `UNKNOWN` — не термінальні) |
 | `CLIENT_ORDER_ID_RE`, `HOST_ID_RE`, `new_client_order_id(host_id)`, `client_order_host_id(id)` | `types.py` | формат `clientOrderId` = `tb` + `HOST_ID` + uuid4 hex (36 символів, ТЗ §7.2) — єдине джерело, з нього ж CHECK у `orders` |
 | `ClientOrderIdOrigin`, `client_order_id_origin(id)` | `types.py` | класифікація для звірки (ТЗ §11.4): `BOT` / `BOT_PREFIX_MALFORMED` (префікс `tb`, формат не наш — трактується як чужий комп'ютер) / `NOT_BOT` (ручний, біржовий) |
@@ -49,6 +50,7 @@
 | `BybitAdapter`, `ExchangeMode`, `BybitPublicClient`, `exchange_symbol`, `PRIVATE_HOSTS`, `PUBLIC_HOSTS` | `bybit.py` | публічні REST і `fetch_time` (нижче); хости режиму (`BybitHost`) — приватний і публічних даних; `exchange_symbol` — `BTC/USDT:USDT` → `BTCUSDT` без мережі; імпорт `from app.exchange.bybit import …` (пакет `app.exchange` CCXT не тягне) |
 | `liquidation_stream_url`, `liquidation_topic`, `parse_liquidation_message`, `read_liquidation_session`, `AiohttpLiquidationConnector` | `liquidations.py` | публічний WS ліквідацій (нижче); сирий aiohttp за модуль не виходить |
 | `BybitPrivateStream`, `private_stream_url`, `auth_signature`, `ping_interval_ms`, `PRIVATE_TOPICS`, `PRIVATE_WS_URLS`, `AiohttpPrivateConnector`, `PrivateConnector`, `PrivateSocket` | `bybit_private_ws.py` | приватний WS Bybit (T3.5, нижче): auth, підписка order/execution/position/wallet, розбір у `PrivateStreamEvent`, ping і «тиша» (`ws_stale_s`) |
+| `BybitKlineStream`, `public_stream_url`, `kline_topic`, `parse_kline_frame`, `PUBLIC_WS_URLS`, `KLINE_TOPIC_PREFIX`, `AiohttpPublicConnector`, `PublicConnector`, `PublicSocket` | `bybit_public_ws.py` | публічний WS свічок Bybit (T5.2, нижче): підписка `kline.{interval}.{SYMBOL}`, розбір у `KlineUpdate`, ping і «тиша» (`ws_stale_s`); одне з'єднання на виклик |
 | `KeyCheckResult`, `classify_key_info`, `check_key`, `key_fingerprint`, `SAFE_PERMISSIONS`, `TRADE_PERMISSIONS`, `ApiKeyInfo` | `key_check.py` | класифікація дозволів ключа (`GET /v5/user/query-api`, нижче «Ключі й акаунти»); модуль чистий — без `Settings` і БД |
 | `run_startup_key_checks`, `account_trading_block`, `key_statuses`, `unverifiable_confirmed`, `confirmation_target`, `current_key_fingerprint`, `credentials_for`, `expected_key_set`, `TradingBlock`, `AccountKeyStatus`, `UNVERIFIABLE_CONFIRM_ACTION`, `UNVERIFIABLE_CONFIRM_ACTOR` | `accounts.py` | прив'язка «акаунт ↔ режим ↔ ключ ↔ комп'ютер», перевірка при старті, допуск ботів (нижче) |
 | `ExchangeAccount`, `Instrument` (ORM) | `models.py` | таблиці `exchange_accounts`, `instruments` (ТЗ §6.4, §15); у кеші ще `launch_time_ms` (T1.7) |
@@ -91,7 +93,8 @@ ExchangeError
 ├── ExchangeOutcomeUnknown        результат невідомий: запит міг виконатися
 │   ├── ExchangeTimeout
 │   ├── ExchangeUnavailable       5xx, обрив з'єднання
-│   │   └── PrivateStreamLost     приватний WS втрачено
+│   │   ├── PrivateStreamLost     приватний WS втрачено
+│   │   └── PublicStreamLost      публічний WS свічок втрачено (T5.2)
 │   └── MalformedResponse         відповідь не вдалося нормалізувати
 ├── RateLimited(retry_after_ms, ip_ban, ip_limit)
 ├── DuplicateClientOrderId        ордер з цим clientOrderId УЖЕ є на біржі — НЕ відмова
@@ -118,6 +121,12 @@ ExchangeError
 - `place_order` / `cancel_order` / `set_*` адаптер не повторює; ідемпотентні читання — може (backoff, ліміт спроб).
 - `fetch_candles` — лише закриті **за часом біржі** (`close_time_ms ≤` час сервера, не локальний годинник), за
   зростанням, `[start_ms, end_ms)`.
+- `fetch_candle_open` (T5.2) — `open` свічки з `open_time_ms`, зокрема тієї, що формується (резерв `open[t]` входу);
+  `None` — біржа підтвердила, що свічки ще немає (не почалась або без угод). `open` після початку не змінюється.
+- `subscribe_kline_stream(symbol=, timeframe=)` (T5.2) — публічний async-генератор свічок ринку режиму адаптера, без
+  ключа; перша подія `KlineStreamConnected`, далі `KlineUpdate`; оновлення й `confirm` можуть губитися, дублюватися
+  й запізнюватися — закриття резервує REST (`app/trading/candle_feed.py`); втрата → `PublicStreamLost`, реконект —
+  новий виклик.
 - `fetch_order_by_client_id` — будь-який статус, з історією; `None` лише при підтвердженій відсутності.
 - `cancel_order` — рівно один з ідентифікаторів; `OrderNotActive`, якщо ордер уже не активний.
 - `fetch_open_orders` — включно з умовними (TP/SL) і ручними; `fetch_positions` — лише ненульові, hedge mode →
@@ -138,12 +147,12 @@ ExchangeError
   протоколу (у фейка акаунта немає). Адаптер не вирішує, чи можна збільшувати експозицію (це `RiskGate`, T4.1), і не перевіряє напрям руху
   SL (Position Protection Manager, T4.3).
 - Пріоритет черги: методи з фіксованим класом параметра не мають (`FIXED_METHOD_PRIORITY` у `rate_limit.py`:
-  `fetch_time` — `RECONCILE`, `fetch_instruments` / `fetch_candles` / `fetch_funding_history` /
+  `fetch_time` — `RECONCILE`, `fetch_instruments` / `fetch_candles` / `fetch_candle_open` / `fetch_funding_history` /
   `fetch_open_interest` / `fetch_premium_index` / `fetch_mark_price_candles` / `fetch_index_price_candles` /
   `fetch_long_short_ratio` — `DATA`,
   `set_position_protection` — `PROTECTION` і знизити його не можна). Решта REST-методів вимагають keyword
   `priority: RequestPriority` (зокрема публічні `fetch_ticker` і `fetch_risk_limit_tier1`, T4.1: їх читає `RiskGate`
-  з пріоритетом `RECONCILE`). `subscribe_private_stream` — не REST. Новий вхід рекомендовано як `DATA`
+  з пріоритетом `RECONCILE`). `subscribe_private_stream` і `subscribe_kline_stream` — не REST. Новий вхід рекомендовано як `DATA`
   (може почекати); закриття і SL — `PROTECTION`; звірка і розв'язання `SUBMISSION_UNKNOWN` — `RECONCILE`.
 
 **Перевірено в T3.7** (Testnet/Demo 2026-11-19, `docs/bybit-assumptions.md`): повторний `orderLinkId` — `110072` і
@@ -197,6 +206,10 @@ Demo зберігає ордери 7 днів (документація); `tradi
   інтерполяції. `limit` — найраніші N. Сторінка kline ≤ 1000 і від новіших до старіших, тож вікно йде від початку
   діапазону кроками не довшими за сторінку; повна сторінка, що не покриває всі слоти вікна, ділиться навпіл (інакше
   обрізання лишило б найновіші й загубило ранні). Інтервали: `1`, `5`, `15`, `30`, `60`, `120`, `240`, `360`, `720`, `D`.
+- `fetch_candle_open` (T5.2) — kline з `start = end = open_time_ms`, `limit=1`; рядок саме цієї свічки → `open`
+  (додатний, інакше `MalformedResponse`), рядка немає або `time` відповіді раніше за `open_time_ms` → `None`. Закритості
+  не вимагає: свічка, що формується, віддається одним рядком, і її `open` дорівнює остаточному (mainnet і Testnet,
+  18 з 18, `docs/bybit-assumptions.md` розділ 18). Невирівняний `open_time_ms` — `ValueError` до мережі.
 - `fetch_instruments` — увесь список `linear` (невідомий символ інакше дає retCode `10001`, а не порожній список),
   далі фільтр за `symbols`. Лишаються безстрокові з `contractType` `LinearPerpetual` або `Perpetual` (приклад у доках
   ще каже `Perpetual`; Testnet — `LinearPerpetual`), у яких `symbol == base+quote` і `quote == settle` — канонічний
@@ -380,6 +393,27 @@ order/execution/position (у wallet — немає), `entryPrice` і `updatedTim
 позицій. T3.7 (2026-11-19): pong — `{"op": "pong", "req_id", "args", "conn_id"}` без `success`; формат Demo той
 самий; кадр `wallet` несе лише змінені монети; `execution` приходить разом з `order` (order — ордер + TP + SL).
 
+## Публічний WebSocket свічок (`bybit_public_ws.py`, T5.2, ТЗ §5.5)
+
+`BybitAdapter.subscribe_kline_stream(symbol=, timeframe=)` — нове з'єднання на кожен виклик, без ключа:
+`BybitKlineStream.open()`. Адаптер створює потік сам на хості свого режиму (`PUBLIC_WS_URLS`: Demo і Live — mainnet,
+Testnet — testnet) з тим самим `ws_stale_ms`, що й приватний; `kline_stream` — готовий потік для тестів (без
+`ws_stale_ms`, лише того самого режиму). `aclose()` адаптера закриває і транспорт цього потоку.
+
+| Крок | Що відбувається | Збій |
+| --- | --- | --- |
+| підключення | `PUBLIC_WS_URLS[mode]`, aiohttp, відкриття ≤ 15 с | `PublicStreamLost` («connect failed») |
+| підписка | `{"req_id": тема, "op": "subscribe", "args": [тема]}`, тема `kline.{interval}.{SYMBOL}` (інтервал — той самий код, що REST) | відмова — `PublicStreamLost`, лог `kline_stream_subscribe_rejected`; немає відповіді за 10 с — «subscribe timeout» |
+| `KlineStreamConnected` | `connected_at_ms` — момент підтвердження підписки; оновлення до нього — одразу після | — |
+| оновлення | рядок `data` → `KlineUpdate`: `start` → `open_time_ms`, `end` має дорівнювати `start + tf − 1`, `interval` — темі, OHLCV — рядки `Decimal`, `confirm` — bool, `timestamp` → `exchange_ts_ms` (мс — число або рядок цифр) | зламаний кадр нашої теми — `PublicStreamLost` («unreadable», лог error): загублений мовчки `confirm` став би «тишею»; чужа тема і службові кадри — пропуск |
+| ping / «тиша» | ping `{"op":"ping"}` кожні `min(20 с, ws_stale_s / 2)`; будь-який кадр скидає таймер | жодного кадру довше `ws_stale_s` — `PublicStreamLost` («stale») |
+| закриття | `aclose()` генератора закриває сокет і зупиняє сторожа | — |
+
+Реконект із backoff і jitter, REST-резерв закриття свічки й зведення двох каналів — споживач
+`app/trading/candle_feed.py` (`app/trading/README.md`), як супервізор приватного потоку. Протокол перевірено на mainnet
+і Testnet (T5.2 1/5, `docs/bybit-assumptions.md` розділ 17: `confirm` = REST; 2/5, розділ 18: наскрізний прогін
+`CandleFeed`).
+
 ## Публічний потік ліквідацій (`liquidations.py`, T1.10)
 
 Окремо від CCXT: тема `allLiquidation.{symbol}` на `wss://stream.bybit.com/v5/public/linear` (demo і live — той самий
@@ -512,10 +546,14 @@ mainnet). Приватні (T3.2) — теж через `call`, у групі с
 - Збої: `fail_next(method, Fault.timeout(applied=True), times=n)` тощо — `applied=True` означає «виконано, але
   відповідь втрачено»; `Fault.config_error()` — `AdapterConfigError`; зовнішній ордер можна створити й зі статусом
   `UNKNOWN` (`place_external_order(..., status=...)`); `partial_fill_next(*chunks)`; WS — `ws_drop_next`, `ws_duplicate_next`, `ws_disconnect`;
+  публічний потік свічок (T5.2) — `push_kline(candle, confirm=)` (лише підписникам символу й таймфрейму; у REST-історію
+  не додає), `kline_drop_next`, `kline_duplicate_next`, `kline_disconnect` (`PublicStreamLost`), `kline_subscribers`;
+  збій підписки — `fail_next("subscribe_kline_stream", …)`; `fetch_candle_open` віддає `open` свічки з `add_candles`,
+  щойно вона почалась за часом біржі (свічку, що формується, `fetch_candles` не віддає);
   зовнішні дії — `place_external_order`, `open_external_position`, `close_position_externally`,
   `clear_position_protection`.
 - Огляд: `calls` / `calls_to(method)` (включно з невдалими викликами) зберігають `priority` (`None` лише в
-  `subscribe_private_stream`; в `args` пріоритет не дублюється), `all_orders()`, `stream_subscribers`,
+  `subscribe_private_stream` і `subscribe_kline_stream`; в `args` пріоритет не дублюється), `all_orders()`, `stream_subscribers`,
   `pending_stream_events()`. Фейк лімітер не викликає.
 - Id виконання (`exec_id`) глобально унікальний, як `execId` Bybit: `fake-exec-<сіль екземпляра>-<номер>` — тести з
   кількома Fake на одній БД не стикаються на `fills.exec_id UNIQUE`.
@@ -667,7 +705,9 @@ handshake), `test_bybit_private.py` (записані відповіді при�
 `Settings`; немає ключа — тест падає з інструкцією; обидва хости перевіряються до першого запиту, акаунт Testnet
 переводиться в `ISOLATED_MARGIN` і проходить `verify_account_config`; далі — увесь `ExchangeAdapterContract`, разом
 із приватним потоком: підписка, реконект, події циклу позиції з SL), `test_bybit_private_ws.py` (рукостискання, розбір,
-ping і «тиша», fail-closed, секрети, склейка з адаптером), `test_key_check.py` (класифікація, збої, відбиток,
+ping і «тиша», fail-closed, секрети, склейка з адаптером), `test_bybit_public_ws.py` (T5.2: хости режимів, тема, розбір
+kline і кожне зламане поле, підписка й відмова, таймаут підписки, ping і «тиша», обрив, `fetch_candle_open`, склейка з
+адаптером), `test_fake_klines.py` (потік свічок фейка: тема, дубль, пропуск, обрив, збій підписки, `fetch_candle_open`), `test_key_check.py` (класифікація, збої, відбиток,
 розбір відповіді), `test_accounts.py` (integration: набір режиму, чужий комп'ютер, запис результату, допуск цим
 процесом і ключем із `.env`, підтвердження за ключем і набором дозволів лише від `cli`, збіг `key_statuses` з
 `account_trading_block` за кожним результатом, відповідь API без відбитка), `test_keys_cli.py` (integration: `python -m app.keys confirm`
@@ -694,3 +734,4 @@ ping і «тиша», fail-closed, секрети, склейка з адапт�
 | T3.8 | `[x]` | черга лімітера на акаунт (`AccountRateLimiter`): UID-групи, пауза 429 / `10006` і backoff — свої; IP, резерв, пріоритети й IP-бан — спільні; адаптер із ключами вимагає черги акаунта |
 | T3.11 | `[x]` | область IP-бану за хостом Bybit (`BybitHost`, бан від Testnet/Demo не зупиняє Live), публічна черга Testnet (`for_public`), `retCode 10018` — пауза хоста з backoff |
 | T4.8 | `[x]` | `PROTECTION` черги акаунта не чекає паузу 429 / `10006` цієї черги; вікно групи, IP-вікно і пауза хоста (бан, `10018`) лишаються (рішення 0042) |
+| T5.2 | `[~]` | частина 2/5: публічний WS свічок (`bybit_public_ws.py`), `subscribe_kline_stream` і `fetch_candle_open` у протоколі, Bybit і фейку, `PublicStreamLost`; contract-набір доповнено |

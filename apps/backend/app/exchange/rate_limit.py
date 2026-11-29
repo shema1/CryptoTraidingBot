@@ -200,6 +200,7 @@ FIXED_METHOD_PRIORITY: Final[Mapping[str, RequestPriority]] = MappingProxyType(
         "fetch_time": RequestPriority.RECONCILE,
         "fetch_instruments": RequestPriority.DATA,
         "fetch_candles": RequestPriority.DATA,
+        "fetch_candle_open": RequestPriority.DATA,
         "fetch_funding_history": RequestPriority.DATA,
         "fetch_open_interest": RequestPriority.DATA,
         "fetch_premium_index": RequestPriority.DATA,

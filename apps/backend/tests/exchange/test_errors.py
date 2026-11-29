@@ -23,6 +23,7 @@ from app.exchange.errors import (
     OrderNotActive,
     OrderRejected,
     PrivateStreamLost,
+    PublicStreamLost,
     RateLimited,
     RequestRejected,
     is_definite_rejection,
@@ -39,6 +40,7 @@ from app.exchange.errors import (
         (ExchangeTimeout, ExchangeOutcomeUnknown),
         (ExchangeUnavailable, ExchangeOutcomeUnknown),
         (PrivateStreamLost, ExchangeUnavailable),
+        (PublicStreamLost, ExchangeUnavailable),
         (MalformedResponse, ExchangeOutcomeUnknown),
         (RateLimited, ExchangeError),
         (DuplicateClientOrderId, ExchangeError),
@@ -70,9 +72,10 @@ def test_not_a_rejection_by_inheritance(cls: type[BaseException]) -> None:
     assert issubclass(cls, RequestRejected) is False
 
 
-def test_private_stream_lost_means_outcome_unknown() -> None:
-    assert issubclass(PrivateStreamLost, ExchangeOutcomeUnknown) is True
-    assert issubclass(PrivateStreamLost, RequestRejected) is False
+@pytest.mark.parametrize("cls", [PrivateStreamLost, PublicStreamLost])
+def test_stream_lost_means_outcome_unknown(cls: type[BaseException]) -> None:
+    assert issubclass(cls, ExchangeOutcomeUnknown) is True
+    assert issubclass(cls, RequestRejected) is False
 
 
 @pytest.mark.parametrize("cls", [RequestRejected, OrderRejected, InsufficientMargin])
@@ -135,6 +138,7 @@ NOT_REJECTIONS: list[BaseException] = [
     ExchangeTimeout("x"),
     ExchangeUnavailable("x"),
     PrivateStreamLost("x"),
+    PublicStreamLost("x"),
     MalformedResponse("x"),
     RateLimited(retry_after_ms=1_000),
     # T3.11: IP-бан і 10018 для `place_order` — теж `SUBMISSION_UNKNOWN`, не відмова.

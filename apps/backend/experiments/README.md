@@ -14,6 +14,7 @@ PYTHONPATH=. uv run python -m experiments.journal_lag testnet|demo
 PYTHONPATH=. caffeinate -i uv run python -m experiments.funding_settlement            # Testnet, до 8 год
 PYTHONPATH=. uv run python -m experiments.kline_finality_mainnet                      # mainnet, лише публічні дані
 PYTHONPATH=. uv run python -m experiments.kline_ws_parity [хвилин]                    # mainnet і Testnet, публічний WS kline проти REST (T5.2)
+PYTHONPATH=. uv run python -m experiments.candle_feed_live [хвилин]                   # mainnet і Testnet, CandleFeed + fetch_candle_open проти REST (T5.2)
 PYTHONPATH=. uv run python -m experiments.key_permission_pairs                        # Testnet, ключі BYBIT_TESTNET_PROBE_* (T3.9)
 ```
 

@@ -39,6 +39,10 @@
   `Fault.config_error()` — `AdapterConfigError` (напр. позиція в hedge mode);
 - `partial_fill_next(*chunks)` — наступний MARKET/IOC ордер виконується частинами `chunks`, залишок скасовується;
 - WS: `ws_drop_next(n)`, `ws_duplicate_next(n)`, `ws_disconnect()` — події без підписника губляться, як у житті;
+- публічний WS свічок (T5.2): `push_kline(candle, confirm=)` — оновлення всім підписникам символу й таймфрейму,
+  `kline_drop_next(n)`, `kline_duplicate_next(n)`, `kline_disconnect()` (`PublicStreamLost`), `kline_subscribers()`;
+  збій підписки — `fail_next("subscribe_kline_stream", …)`. Свічка, що формується, лежить серед `add_candles` (її
+  `open` віддає `fetch_candle_open`, щойно вона почалась за часом біржі; `fetch_candles` її не віддає);
 - зовнішні дії: `place_external_order()`, `open_external_position()`, `close_position_externally()`,
   `clear_position_protection()`; зсув часу біржі — `server_time_offset_ms`.
 Журнал `calls` фіксує кожен виклик методу адаптера (включно з невдалими) і його `priority` — для перевірок
@@ -71,6 +75,7 @@ from app.exchange.errors import (
     OrderNotActive,
     OrderRejected,
     PrivateStreamLost,
+    PublicStreamLost,
     RateLimited,
     RequestRejected,
 )
@@ -86,6 +91,9 @@ from app.exchange.types import (
     FillUpdate,
     FundingRate,
     Instrument,
+    KlineStreamConnected,
+    KlineStreamEvent,
+    KlineUpdate,
     MarginMode,
     Order,
     OrderAck,
@@ -112,6 +120,7 @@ FakeMethod = Literal[
     "fetch_time",
     "fetch_instruments",
     "fetch_candles",
+    "fetch_candle_open",
     "fetch_funding_history",
     "fetch_ticker",
     "fetch_risk_limit_tier1",
@@ -127,6 +136,7 @@ FakeMethod = Literal[
     "fetch_executions",
     "fetch_transactions",
     "subscribe_private_stream",
+    "subscribe_kline_stream",
 ]
 _FAKE_METHODS: frozenset[str] = frozenset(get_args(FakeMethod))
 
@@ -214,7 +224,8 @@ class Fault:
 class FakeCall:
     """Один виклик методу адаптера: назва, аргументи, локальний час виклику (мс), пріоритет черги.
 
-    `priority` є `None` лише в `subscribe_private_stream` (не REST). В `args` пріоритет не дублюється.
+    `priority` є `None` лише в `subscribe_private_stream` і `subscribe_kline_stream` (не REST). В `args` пріоритет
+    не дублюється.
     """
 
     method: FakeMethod
@@ -392,6 +403,9 @@ class FakeExchangeAdapter:
         self._subscribers: list[asyncio.Queue[PrivateStreamEvent | _Disconnect]] = []
         self._ws_drop = 0
         self._ws_duplicate = 0
+        self._kline_subscribers: dict[tuple[str, Timeframe], list[asyncio.Queue[KlineStreamEvent | _Disconnect]]] = {}
+        self._kline_drop = 0
+        self._kline_duplicate = 0
 
     # ------------------------------------------------------------------ налаштування ринку (лише тести)
     def add_instrument(self, instrument: Instrument, *, last_price: Decimal, mark_price: Decimal | None = None) -> None:
@@ -517,6 +531,58 @@ class FakeExchangeAdapter:
         for queue in self._subscribers:
             queue.put_nowait(_DISCONNECT)
         self._subscribers.clear()
+
+    def push_kline(self, candle: Candle, *, confirm: bool, exchange_ts_ms: int | None = None) -> None:
+        """Оновлення свічки в публічний потік її символу й таймфрейму (`confirm=True` — біржа свічку закрила).
+
+        Свічку в REST-історію це не додає: для `fetch_candles` / `fetch_candle_open` — `add_candles`. Події без
+        підписника губляться; `kline_drop_next` / `kline_duplicate_next` діють на наступні оновлення.
+        """
+        update = KlineUpdate(
+            symbol=candle.symbol,
+            timeframe=candle.timeframe,
+            open_time_ms=candle.open_time_ms,
+            open=candle.open,
+            high=candle.high,
+            low=candle.low,
+            close=candle.close,
+            volume=candle.volume,
+            confirm=confirm,
+            exchange_ts_ms=self._exchange_now() if exchange_ts_ms is None else exchange_ts_ms,
+        )
+        if self._kline_drop > 0:
+            self._kline_drop -= 1
+            return
+        copies = 1
+        if self._kline_duplicate > 0:
+            self._kline_duplicate -= 1
+            copies = 2
+        for queue in self._kline_subscribers.get((candle.symbol, candle.timeframe), []):
+            for _ in range(copies):
+                queue.put_nowait(update)
+
+    def kline_drop_next(self, n: int = 1) -> None:
+        """Наступні `n` оновлень публічного потоку свічок губляться (для всіх підписників)."""
+        if type(n) is not int or n < 1:
+            raise ValueError("n має бути int ≥ 1")
+        self._kline_drop += n
+
+    def kline_duplicate_next(self, n: int = 1) -> None:
+        """Наступні `n` оновлень публічного потоку свічок доставляються двічі."""
+        if type(n) is not int or n < 1:
+            raise ValueError("n має бути int ≥ 1")
+        self._kline_duplicate += n
+
+    def kline_disconnect(self) -> None:
+        """Обрив публічного потоку свічок: кожен підписник після вже отриманих оновлень отримує `PublicStreamLost`."""
+        for queues in self._kline_subscribers.values():
+            for queue in queues:
+                queue.put_nowait(_DISCONNECT)
+        self._kline_subscribers.clear()
+
+    def kline_subscribers(self, symbol: str, timeframe: Timeframe) -> int:
+        """Скільки підписок на свічки символу й таймфрейму зараз живі (тест чекає реконекту)."""
+        return len(self._kline_subscribers.get((symbol, timeframe), []))
 
     @property
     def wallet_balance(self) -> Decimal:
@@ -715,6 +781,21 @@ class FakeExchangeAdapter:
 
         args = {"symbol": symbol, "timeframe": timeframe, "start_ms": start_ms, "end_ms": end_ms, "limit": limit}
         return self._run("fetch_candles", args, action, priority=FIXED_METHOD_PRIORITY["fetch_candles"])
+
+    async def fetch_candle_open(self, *, symbol: str, timeframe: Timeframe, open_time_ms: int) -> Decimal | None:
+        _require_ms("open_time_ms", open_time_ms)
+        if open_time_ms % timeframe.duration_ms != 0:
+            raise ValueError("open_time_ms не вирівняний за таймфреймом")
+
+        def action() -> Decimal | None:
+            self._known_symbol(symbol)
+            if open_time_ms > self._exchange_now():
+                return None
+            candle = self._candles.get((symbol, timeframe), {}).get(open_time_ms)
+            return None if candle is None else candle.open
+
+        args = {"symbol": symbol, "timeframe": timeframe, "open_time_ms": open_time_ms}
+        return self._run("fetch_candle_open", args, action, priority=FIXED_METHOD_PRIORITY["fetch_candle_open"])
 
     async def fetch_funding_history(
         self, *, symbol: str, start_ms: int, end_ms: int | None = None
@@ -922,6 +1003,26 @@ class FakeExchangeAdapter:
         finally:
             if queue in self._subscribers:
                 self._subscribers.remove(queue)
+
+    async def subscribe_kline_stream(
+        self, *, symbol: str, timeframe: Timeframe
+    ) -> AsyncGenerator[KlineStreamEvent, None]:
+        args = {"symbol": symbol, "timeframe": timeframe}
+        connected_at_ms = self._run("subscribe_kline_stream", args, self._exchange_now, priority=None)
+        queue: asyncio.Queue[KlineStreamEvent | _Disconnect] = asyncio.Queue()
+        subscribers = self._kline_subscribers.setdefault((symbol, timeframe), [])
+        subscribers.append(queue)
+        try:
+            yield KlineStreamConnected(connected_at_ms=connected_at_ms)
+            while True:
+                item = await queue.get()
+                if isinstance(item, _Disconnect):
+                    raise PublicStreamLost("injected disconnect")
+                yield item
+        finally:
+            current = self._kline_subscribers.get((symbol, timeframe), [])
+            if queue in current:
+                current.remove(queue)
 
     # ------------------------------------------------------------------ внутрішнє: виклики і збої
     def _run(

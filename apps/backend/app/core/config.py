@@ -86,7 +86,8 @@ DEFAULT_UNKNOWN_ESCALATION_S: Final = 60
 UNKNOWN_ESCALATION_MIN_S: Final = 30
 UNKNOWN_ESCALATION_MAX_S: Final = 600
 # «Тиша» приватного WS (ТЗ §11.2 п. 1: за замовчуванням 30 с): жодного кадру довше — потік втрачено, боти акаунта в
-# `RECONCILING`. Ping — кожні `min(20 с, ws_stale_s / 2)`. Нижня межа — щоб ping встигав двічі за вікно і коротка
+# `RECONCILING`. Та сама ознака — для публічного WS свічок (T5.2): потік втрачено, свічку закриває REST-резерв.
+# Ping — кожні `min(20 с, ws_stale_s / 2)`. Нижня межа — щоб ping встигав двічі за вікно і коротка
 # пауза мережі не давала звірку щохвилини; верхня — щоб розрив не лишався непоміченим понад дві хвилини.
 DEFAULT_WS_STALE_S: Final = 30
 WS_STALE_MIN_S: Final = 10
@@ -237,9 +238,9 @@ class Settings(BaseSettings):
         DEFAULT_UNKNOWN_ESCALATION_S
     )
 
-    # --- Приватний WebSocket (ТЗ §11.2, T3.5) ---
-    # Скільки секунд без жодного кадру приватного потоку означає розрив (10 … 120):
-    # `BybitAdapter(ws_stale_ms=ws_stale_s * 1000)`.
+    # --- WebSocket Bybit: приватний (ТЗ §11.2, T3.5) і публічний свічок (ТЗ §5.5, T5.2) ---
+    # Скільки секунд без жодного кадру потоку означає розрив (10 … 120):
+    # `BybitAdapter(ws_stale_ms=ws_stale_s * 1000)` — для обох потоків адаптера.
     ws_stale_s: Annotated[int, Field(ge=WS_STALE_MIN_S, le=WS_STALE_MAX_S)] = DEFAULT_WS_STALE_S
 
     # --- Цикл бота (ТЗ §6.3, §7.1, b2 §6, T5.2) ---

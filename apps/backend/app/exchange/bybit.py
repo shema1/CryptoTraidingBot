@@ -122,6 +122,7 @@ from app.exchange.types import (
     Fill,
     FundingRate,
     Instrument,
+    KlineStreamEvent,
     LongShortRatio,
     MarginMode,
     MarkIndexCandle,
@@ -147,6 +148,7 @@ from app.exchange.types import (
 if TYPE_CHECKING:
     from app.exchange.bybit_private import BybitCredentials, BybitPrivateClient
     from app.exchange.bybit_private_ws import BybitPrivateStream
+    from app.exchange.bybit_public_ws import BybitKlineStream
 
 _log = get_logger(__name__)
 
@@ -337,6 +339,7 @@ class BybitAdapter:
         on_recv_window_rejected: Callable[[], None] | None = None,
         private_stream: BybitPrivateStream | None = None,
         ws_stale_ms: int | None = None,
+        kline_stream: BybitKlineStream | None = None,
     ) -> None:
         """Без `credentials` і `private_client` приватні методи — `AdapterConfigError` до мережі (публічні дані — так).
 
@@ -357,6 +360,9 @@ class BybitAdapter:
         Приватний WS (T3.5): з `credentials` адаптер сам створює `BybitPrivateStream` того самого режиму
         (`ws_stale_ms` — `Settings.ws_stale_s` × 1000, за замовчуванням 30 с); `private_stream` — готовий потік
         (тести), без `credentials` і `ws_stale_ms`, лише того самого режиму. Без ключа потік — `AdapterConfigError`.
+
+        Публічний WS свічок (T5.2): адаптер сам створює `BybitKlineStream` хоста свого режиму з тим самим `ws_stale_ms`
+        (ключ не потрібен); `kline_stream` — готовий потік (тести), без `ws_stale_ms`, лише того самого режиму.
         """
         # Категорія — до створення клієнта: інша категорія не відкриває сесію і не ходить у мережу.
         if type(category) is not str or category != LINEAR_CATEGORY:
@@ -407,19 +413,26 @@ class BybitAdapter:
         elif recv_window_ms is not None:
             raise AdapterConfigError("recv_window_ms без credentials нічого не означає")
         self._private_client = private_client
+        from app.exchange.bybit_private_ws import DEFAULT_WS_STALE_MS, BybitPrivateStream
+        from app.exchange.bybit_public_ws import BybitKlineStream
+
+        stale = DEFAULT_WS_STALE_MS if ws_stale_ms is None else ws_stale_ms
         if private_stream is not None:
             if credentials is not None or ws_stale_ms is not None:
                 raise AdapterConfigError("private_stream передається без credentials і ws_stale_ms")
             if private_stream.mode is not mode:
                 raise AdapterConfigError("private_stream іншого режиму, ніж адаптер")
         elif credentials is not None:
-            from app.exchange.bybit_private_ws import DEFAULT_WS_STALE_MS, BybitPrivateStream
-
-            stale = DEFAULT_WS_STALE_MS if ws_stale_ms is None else ws_stale_ms
             private_stream = BybitPrivateStream(mode, credentials, stale_ms=stale)
-        elif ws_stale_ms is not None:
-            raise AdapterConfigError("ws_stale_ms без credentials нічого не означає")
         self._private_stream = private_stream
+        if kline_stream is not None:
+            if ws_stale_ms is not None:
+                raise AdapterConfigError("kline_stream передається без ws_stale_ms")
+            if kline_stream.mode is not mode:
+                raise AdapterConfigError("kline_stream іншого режиму, ніж адаптер")
+        else:
+            kline_stream = BybitKlineStream(mode, stale_ms=stale)
+        self._kline_stream = kline_stream
         self._closed = False
 
     @property
@@ -446,6 +459,7 @@ class BybitAdapter:
             await self._private_client.aclose()
         if self._private_stream is not None:
             await self._private_stream.aclose()
+        await self._kline_stream.aclose()
 
     async def fetch_time(self) -> int:
         """Час біржі, мс UTC. Пріоритет `RECONCILE`. Береться поле `time`, звірене з `timeNano`."""
@@ -556,6 +570,57 @@ class BybitAdapter:
         if limit is not None:
             return merged[:limit]
         return merged
+
+    async def fetch_candle_open(self, *, symbol: str, timeframe: Timeframe, open_time_ms: int) -> Decimal | None:
+        """`open` свічки з `open_time_ms`, зокрема тієї, що формується (REST kline `start = end = open_time_ms`).
+
+        Закритості не вимагає: `open` після початку свічки не змінюється (`docs/bybit-assumptions.md` розділ 18).
+        `None` — свічки у відповіді немає або вона ще не почалась за полем `time` відповіді. Пріоритет `DATA`.
+        """
+        exchange_id = _canonical_symbol(symbol)
+        if type(timeframe) is not Timeframe:
+            raise ValueError("timeframe має бути Timeframe")
+        _require_ms("open_time_ms", open_time_ms)
+        if open_time_ms % timeframe.duration_ms != 0:
+            raise ValueError("open_time_ms не вирівняний за таймфреймом")
+        self._ensure_open()
+        response = await self._read(
+            method="fetch_candle_open",
+            path=PATH_KLINE,
+            query={
+                "category": LINEAR_CATEGORY,
+                "symbol": exchange_id,
+                "interval": _INTERVAL[timeframe],
+                "start": str(open_time_ms),
+                "end": str(open_time_ms),
+                "limit": "1",
+            },
+        )
+        body = _success(response)
+        result = _result(body)
+        _require_linear(result)
+        if result.get("symbol") != exchange_id:
+            raise MalformedResponse("bybit: symbol відповіді kline не збігається із запитом")
+        rows = result.get("list")
+        if type(rows) is not list:
+            raise MalformedResponse("bybit: kline list не є масивом")
+        if _envelope_time(body) < open_time_ms:
+            return None
+        for row in rows:
+            if type(row) is not list or len(row) < 6:
+                raise MalformedResponse("bybit: свічка не є масивом із 6 полів")
+            if _ms(row[0], what="startTime") == open_time_ms:
+                return _positive_open(row[1])
+        return None
+
+    async def subscribe_kline_stream(
+        self, *, symbol: str, timeframe: Timeframe
+    ) -> AsyncGenerator[KlineStreamEvent, None]:
+        """Публічний WS свічок (T5.2, `bybit_public_ws.py`): нове з'єднання на кожен виклик, ключ не потрібен."""
+        self._ensure_open()
+        async with contextlib.aclosing(self._kline_stream.open(symbol=symbol, timeframe=timeframe)) as events:
+            async for event in events:
+                yield event
 
     async def fetch_funding_history(
         self, *, symbol: str, start_ms: int, end_ms: int | None = None
@@ -2195,6 +2260,13 @@ def _parse_klines(
     in_window = [candle for candle in merged if first <= candle.open_time_ms < window_end]
     closed = [candle for candle in in_window if candle.close_time_ms + KLINE_FINALITY_MARGIN_MS <= server]
     return closed, len(rows), len(in_window)
+
+
+def _positive_open(raw: object) -> Decimal:
+    value = _decimal(raw, what="open")
+    if value <= 0:
+        raise MalformedResponse("bybit: open свічки не додатний")
+    return value
 
 
 def _candle_row(row: object, *, symbol: str, timeframe: Timeframe) -> Candle:

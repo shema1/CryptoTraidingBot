@@ -660,6 +660,54 @@ class BalanceUpdate(_Model):
 PrivateStreamEvent = StreamConnected | OrderUpdate | FillUpdate | PositionUpdate | BalanceUpdate
 
 
+# --- Події публічного потоку свічок (ТЗ §5.5; T5.2) ---
+class KlineStreamConnected(_Model):
+    """Перша подія кожної підписки kline: з'єднання встановлено, підписку на тему свічок підтверджено."""
+
+    connected_at_ms: TimestampMs
+
+
+class KlineUpdate(_Model):
+    """Оновлення свічки `[open_time_ms, open_time_ms + timeframe)` з публічного WS.
+
+    `confirm=False` — свічка ще формується (OHLCV зміниться, `open` — ні); `confirm=True` — біржа її закрила, OHLCV
+    остаточні й дорівнюють REST-свічці (перевірено T5.2 1/5, `docs/bybit-assumptions.md` розділ 17). Перше оновлення
+    свічки `t` приходить разом із `confirm` свічки `t-1`. `exchange_ts_ms` — час оновлення за годинником біржі.
+    """
+
+    symbol: Symbol
+    timeframe: Timeframe
+    open_time_ms: TimestampMs
+    open: Price
+    high: Price
+    low: Price
+    close: Price
+    volume: NonNegativeDecimal
+    confirm: bool
+    exchange_ts_ms: TimestampMs
+
+    @model_validator(mode="after")
+    def _consistent(self) -> KlineUpdate:
+        self.candle()  # ті самі перевірки OHLC і вирівнювання, що в `Candle`
+        return self
+
+    def candle(self) -> Candle:
+        """OHLCV як `Candle`. Закритою свічкою вона є лише при `confirm=True`."""
+        return Candle(
+            symbol=self.symbol,
+            timeframe=self.timeframe,
+            open_time_ms=self.open_time_ms,
+            open=self.open,
+            high=self.high,
+            low=self.low,
+            close=self.close,
+            volume=self.volume,
+        )
+
+
+KlineStreamEvent = KlineStreamConnected | KlineUpdate
+
+
 class ClientOrderIdOrigin(StrEnum):
     """Чий ордер за його `clientOrderId` (ТЗ §6.4, §11.4).
 

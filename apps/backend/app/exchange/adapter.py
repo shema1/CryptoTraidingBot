@@ -49,6 +49,7 @@ from app.exchange.types import (
     Fill,
     FundingRate,
     Instrument,
+    KlineStreamEvent,
     MarginMode,
     Order,
     OrderAck,
@@ -99,6 +100,27 @@ class ExchangeAdapter(Protocol):
         `KLINE_FINALITY_MARGIN_MS`, 500 мс; фейк — без запасу): свічка в межах запасу ще не повертається, і це не
         пропуск. Запасу вистачає й на mainnet (T3.7, `docs/bybit-assumptions.md`).
         Пріоритет фіксований: `DATA`.
+        """
+        ...
+
+    async def fetch_candle_open(self, *, symbol: str, timeframe: Timeframe, open_time_ms: int) -> Decimal | None:
+        """`open` свічки з `open_time_ms`, зокрема тієї, що ще формується (резерв `open[t]` для входу, ТЗ §5.5; T5.2).
+
+        `None` — біржа підтвердила, що свічки ще немає: вона не почалась за часом біржі або в ній ще не було угод.
+        Мережева помилка — виняток, не `None`. `open` свічки після її початку не змінюється й дорівнює `open` закритої
+        REST-свічки та WS-оновлень (`docs/bybit-assumptions.md` розділи 17–18). Пріоритет фіксований: `DATA`.
+        """
+        ...
+
+    def subscribe_kline_stream(self, *, symbol: str, timeframe: Timeframe) -> AsyncGenerator[KlineStreamEvent, None]:
+        """Публічний потік свічок символу (ТЗ §5.5: WS — основний канал закриття свічки, REST — резерв; T5.2).
+
+        Ключів не потребує; хост — ринок режиму адаптера (Demo і Live — mainnet, Testnet — testnet). Перша подія —
+        `KlineStreamConnected` (підписку підтверджено), далі — `KlineUpdate` (`confirm=True` — свічку закрито).
+        Потік **ненадійний**: оновлення, і `confirm` теж, можуть загубитися, продублюватися або запізнитися (на тонкому
+        ринку — на десятки секунд). Тому закриття свічки резервує REST (`app/trading/candle_feed.py`). Втрата
+        з'єднання (обрив, ping, `ws_stale_s`, відмова підписки, нерозбірний кадр своєї теми) — `PublicStreamLost` з
+        ітератора; реконект — новий виклик. Споживач закриває потік `aclose()`.
         """
         ...
 

@@ -8,7 +8,8 @@ ExchangeError
 ├── ExchangeOutcomeUnknown        результат невідомий: запит міг виконатися
 │   ├── ExchangeTimeout
 │   ├── ExchangeUnavailable       5xx, обрив з'єднання
-│   │   └── PrivateStreamLost     приватний WS втрачено (ping/pong, `ws_stale_s`, обрив)
+│   │   ├── PrivateStreamLost     приватний WS втрачено (ping/pong, `ws_stale_s`, обрив)
+│   │   └── PublicStreamLost      публічний WS свічок втрачено (те саме, T5.2)
 │   └── MalformedResponse         відповідь не вдалося розібрати
 ├── RateLimited(retry_after_ms, ip_ban, ip_limit)   429 / 10006; ip_ban — 403 «access too frequent»; ip_limit — 10018
 ├── DuplicateClientOrderId        ордер з цим clientOrderId УЖЕ є на біржі — це НЕ відмова
@@ -57,6 +58,12 @@ class ExchangeUnavailable(ExchangeOutcomeUnknown):
 class PrivateStreamLost(ExchangeUnavailable):
     """Приватний WebSocket втрачено. Споживач переводить ботів акаунта в `RECONCILING` (ТЗ §11.2) і підписується
     знову; події, що прийшли без підписки, дозавантажуються через REST."""
+
+
+class PublicStreamLost(ExchangeUnavailable):
+    """Публічний WebSocket свічок (kline) втрачено: обрив, ping/`ws_stale_s`, відмова підписки, нерозбірний кадр своєї
+    теми (T5.2). Споживач (`app/trading/candle_feed.py`) підключається знову з backoff, а свічку, чий `confirm` міг
+    загубитися, закриває REST-резерв."""
 
 
 class MalformedResponse(ExchangeOutcomeUnknown):

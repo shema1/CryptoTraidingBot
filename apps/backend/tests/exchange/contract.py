@@ -41,6 +41,7 @@ from app.exchange.types import (
     ExchangeOrderStatus,
     FillUpdate,
     Instrument,
+    KlineStreamConnected,
     MarginMode,
     OrderType,
     OrderUpdate,
@@ -263,6 +264,46 @@ class ExchangeAdapterContract:
             symbol=contract_market.symbol, timeframe=contract_market.timeframe, start_ms=start, limit=2
         )
         assert limited == full[:2]
+
+    @pytest.mark.asyncio
+    async def test_fetch_candle_open_matches_closed_and_forming_candles(
+        self, adapter: ExchangeAdapter, contract_market: ContractMarket
+    ) -> None:
+        """`open` закритої свічки = `open` REST-свічки; свічка, що формується, — додатний `open` або `None` (угод ще
+        не було); свічка з майбутнього — `None` (T5.2)."""
+        tf_ms = contract_market.timeframe.duration_ms
+        candles = await adapter.fetch_candles(
+            symbol=contract_market.symbol,
+            timeframe=contract_market.timeframe,
+            start_ms=now_ms() - contract_market.history_bars * tf_ms,
+        )
+        assert candles != []
+        last = candles[-1]
+        closed_open = await adapter.fetch_candle_open(
+            symbol=contract_market.symbol, timeframe=contract_market.timeframe, open_time_ms=last.open_time_ms
+        )
+        assert closed_open == last.open
+        server_now = await adapter.fetch_time()
+        forming = (server_now // tf_ms) * tf_ms
+        forming_open = await adapter.fetch_candle_open(
+            symbol=contract_market.symbol, timeframe=contract_market.timeframe, open_time_ms=forming
+        )
+        assert forming_open is None or forming_open > 0
+        future = await adapter.fetch_candle_open(
+            symbol=contract_market.symbol, timeframe=contract_market.timeframe, open_time_ms=forming + 10 * tf_ms
+        )
+        assert future is None
+
+    @pytest.mark.asyncio
+    async def test_kline_stream_starts_with_connected(
+        self, adapter: ExchangeAdapter, contract_market: ContractMarket
+    ) -> None:
+        stream = adapter.subscribe_kline_stream(symbol=contract_market.symbol, timeframe=contract_market.timeframe)
+        try:
+            first = await anext(stream)
+            assert type(first) is KlineStreamConnected
+        finally:
+            await stream.aclose()
 
     @pytest.mark.asyncio
     async def test_fetch_funding_history_ascending_in_range(
