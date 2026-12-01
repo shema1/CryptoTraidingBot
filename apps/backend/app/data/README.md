@@ -28,6 +28,8 @@
 | `OpenInterest`, `PremiumIndex`, `MarkIndexCandle`, `LongShortRatio`, `LiquidationsHourly` | `models.py` | таблиці деривативів (ТЗ §4.4) |
 | `GAP_SOURCES`, `PRICE_TYPES`, `OPEN_GAP_INDEX` | `models.py` | джерела прогалин; `mark` / `index`; ім'я часткового UNIQUE відкритих прогалин |
 | `backfill_symbol`, `sync_market_data`, `run_backfill_job` | `backfill.py` | докачати один символ; прохід старту/розкладу; виконати задачу воркера (збій біржі на символі — `BackfillIncomplete` після решти символів) |
+| `store_candles` | `backfill.py` | записати закриті свічки 1h однією транзакцією, `ON CONFLICT DO NOTHING` (перша версія лишається); свічка, що закривається пізніше за `now + CLOCK_DRIFT_LIMIT_MS`, — `ValueError` (закриття підтвердила біржа, локальний годинник може відставати до 1 с). Пише цикл бота Demo/Live (T5.2, b2 §5 крок 1) |
+| `backfill_candle_range` | `backfill.py` | докачати саме інтервал `[start, end)` (не раніше лістингу, не пізніше останньої закритої) і авторитетно перезвести прогалини лише цього інтервалу (`detect_candle_gaps`; шматки рядка поза ним зберігаються). Курсор `max(час)` внутрішню дірку не закриває — цим її закриває бот (T5.2, b2 §5 крок 3) |
 | `enqueue_backfill_job`, `JOB_KIND_BACKFILL`, `BACKFILL_DEDUP_KEY` | `backfill.py` | поставити `jobs.kind = backfill_candles` (активна задача з цим ключем лише одна) |
 | `MarketDataSync`, `MarketDataSync.from_settings` | `backfill.py` | перший `run_if_due` — старт, далі кожні `BACKFILL_INTERVAL_S` секунд за монотонним годинником; невдалий прохід — повтор через backoff `SYNC_RETRY_BASE_MS` (30 с), ×2 до інтервалу, jitter `[пауза / 2, пауза]` |
 | `backfill_symbols`, `forming_open_ms`, `candles_closed_at`, `funding_known_at`, `backfill_is_due` | `backfill.py` | склад символів; межа закритої свічки; фільтр локального годинника; чи настав інтервал |
@@ -56,14 +58,17 @@
 | `ClockState`, `ClockBlockReason`, `ClockJump`, `ReconcileTicket`, `DriftSample`, `TimeSource` | `time_sync.py` | знімок стану області (`entries_allowed`, `block_reasons`, оцінка зсуву й похибки, епохи); коди `CLOCK_UNVERIFIED` / `CLOCK_DRIFT` / `CLOCK_JUMP_UNRECONCILED`; стрибок; квиток звірки; вимір; протокол `fetch_time` |
 | `CLOCK_JUMP_LIMIT_MS`, `JUMP_CHECK_INTERVAL_MS`, `DRIFT_CHECK_INTERVAL_MS`, `DRIFT_RECHECK_MS`, `DRIFT_CHECK_TIMEOUT_MS`, `DRIFT_RESULT_MAX_AGE_MS`, `DRIFT_SAMPLES`, `MAX_SAMPLE_RTT_MS`, `CLOCK_RATE_TOLERANCE_PPM` | `time_sync.py` | 1000 мс (= `CLOCK_DRIFT_LIMIT_MS`); тік 1 с; перевірка 10 хв; повтор 30 с, поки не підтверджено; дедлайн перевірки 30 с; вимір чинний 20 хв; 3 виміри; RTT ≤ 1000 мс; 100 ppm старіння |
 
-Виклик при старті і за розкладом — `MarketDataSync.run_if_due` (торговий процес підключить його разом із циклом
-бота, T5). Довша за `INLINE_MAX_BARS` (168 годин) дірка свічок або funding не качається в цьому процесі: створюється
+Виклик при старті і за розкладом — `MarketDataSync.run_if_due` у торговому процесі (задача `market_data`,
+`app/trading/runtime.py`, T5.2 3/5): лише ринок mainnet, символи ботів Demo/Live цього комп'ютера плюс
+`RESEARCH_SYMBOLS`, після `InstrumentCache.refresh_if_due` кожного режиму. Testnet-символи сюди не йдуть (рішення
+0044). Воркер і далі виконує задачі `backfill_candles` і `python -m app.jobs.enqueue market-data` (рішення 0023). Довша за `INLINE_MAX_BARS` (168 годин) дірка свічок або funding не качається в цьому процесі: створюється
 задача `backfill_candles`, її виконує `python -m app.jobs.worker` викликом `run_backfill_job`
 (`BackfillIncomplete` → статус `FAILED`, решту символів уже докачано). Хвіст ряду не пишеться раніше за
 початок — курсор це `max(час)` у БД. Після проходу свічок (і для символу, який цей прохід не качав) викликається
 `detect_candle_gaps` по сітці до `settled_end_ms(now)`: дірки пишуться в `data_gaps`, значення між свічками не
 добудовуються. Курсор за діркою позаду не повертається, тож внутрішню дірку цей прохід не закриє — рядок лишається
-відкритим, доки дані не з'являться в БД і детектор не пройде знов. Зіткнення з іншим процесом на тому самому ряді
+відкритим, доки дані не з'являться в БД і детектор не пройде знов. Дірку у вікні фіч свого символу закриває бот
+викликом `backfill_candle_range` саме цього інтервалу. Зіткнення з іншим процесом на тому самому ряді
 прогалин (`uq_data_gaps_open`) повторюється один раз; якщо й повтор зіткнувся — лог `data_gap_sync_conflict`, ряд
 пропускається до наступного проходу, решта символів і funding докачуються.
 

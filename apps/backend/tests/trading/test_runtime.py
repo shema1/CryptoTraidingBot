@@ -43,6 +43,7 @@ from app.trading.instrument_status import INSTRUMENT_NOT_TRADING
 from app.trading.models import Bot
 from app.trading.runtime import (
     KEY_CHECK_RETRY_BASE_MS,
+    MARKET_DATA_TICK_MS,
     RECONCILE_RETRY_BASE_MS,
     TASK_RESTART_BASE_MS,
     AccountAdapter,
@@ -185,7 +186,9 @@ class World:
     # Дія на кожну паузу (до її кінця): напр., почати зупинку, поки нагляд чекає перезапуску.
     on_sleep: Callable[[int], None] | None = None
     # Паузи цієї тривалості чекають, доки подію не встановлять (перезапуск, що «висить» у backoff).
-    held_sleeps: dict[int, asyncio.Event] = field(default_factory=dict)
+    # Пауза задачі даних ринку тримається, доки тест її не відпустить: інакше фейковий сон (5 мс) крутив би прохід
+    # без кінця, і зупинка процесу заставала б його посеред запиту до БД.
+    held_sleeps: dict[int, asyncio.Event] = field(default_factory=lambda: {MARKET_DATA_TICK_MS: asyncio.Event()})
 
     async def sleep(self, ms: int) -> None:
         self.sleeps.append(ms)
@@ -524,6 +527,53 @@ async def test_instrument_snapshot_cannot_release_a_bot_past_the_reconcile(world
         assert world.publics[ExchangeMode.DEMO].calls_to("fetch_instruments") != []
         await asyncio.sleep(0.05)
         assert await world.status(bot) == ("STARTING", [])
+
+
+# --- дані ринку (b2 §5 крок 5) ---
+
+RESEARCH = "SOL/USDT:USDT"
+
+
+async def test_market_data_backfills_mainnet_bots_and_research_only(world: World) -> None:
+    """Свічки й funding — лише публічний mainnet: символ бота Demo і `RESEARCH_SYMBOLS`; символ Testnet-бота в
+    `candles` не потрапляє (рішення 0044). Інструменти — до backfill, кожен режим своїм хостом."""
+    await _own_account(world, "demo")
+    await _own_account(world, "testnet", symbol="ETH/USDT:USDT")
+    settings = _settings("demo", "testnet").model_copy(update={"research_symbols": (RESEARCH,)})
+    runtime = world.runtime(settings)
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "прохід backfill")
+    synced = next(entry for entry in logs if entry["event"] == "market_data_synced")
+    assert synced["symbols"] == ["BTC/USDT:USDT", RESEARCH]
+    # Порожня БД — довга історія: її бере воркер (задача `backfill_candles`), а не торговий процес. Таблицю `jobs` тест
+    # не читає: задачі інших тестів воркера закомічені й несуть свої символи.
+    assert synced["job_symbols"] == ["BTC/USDT:USDT", RESEARCH]
+    testnet = world.publics[ExchangeMode.TESTNET]
+    assert testnet.calls_to("fetch_candles") == []
+    assert testnet.calls_to("fetch_funding_history") == []
+    events = [entry["event"] for entry in logs]
+    assert events.index("instruments_refreshed") < events.index("market_data_synced")
+
+
+async def test_a_failed_market_data_pass_does_not_kill_the_task(world: World) -> None:
+    """Збій БД чи біржі в проході — error і наступний тік, а не смерть задачі процесу."""
+    await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    tick = world.held_sleeps[MARKET_DATA_TICK_MS]
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "перший прохід")
+            world.publics[ExchangeMode.DEMO].fail_next("fetch_instruments", Fault.unavailable())
+            # Свіжість кешу інструментів минула: наступний прохід піде по знімок і впаде.
+            world.clock.advance(25 * 60 * 60 * 1000)
+            tick.set()
+            await _until(lambda: _events(logs, "instruments_refresh_failed") >= 1, "прохід зі збоєм")
+            failed = next(entry for entry in logs if entry["event"] == "instruments_refresh_failed")
+            assert failed["error_type"] == "ExchangeUnavailable"
+            task = runtime._process_tasks["market_data"]
+            assert not task.done()
+    assert _events(logs, "runtime_task_died") == 0
 
 
 # --- задачі акаунта ---

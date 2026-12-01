@@ -174,6 +174,19 @@ def feature_columns(enabled_sources: Collection[str]) -> tuple[str, ...]:
     return columns
 
 
+def sources_from_columns(columns: Sequence[str]) -> frozenset[str]:
+    """Джерела деривативів, з якими `feature_columns` дає рівно ці колонки (артефакт моделі зберігає колонки).
+
+    Колонки, яких цей код не відтворює (інший порядок, чужа колонка, повтор), — `ValueError`: буфер з іншим набором
+    джерел порахував би інший вектор, ніж той, на якому вчилась модель.
+    """
+    wanted = tuple(columns)
+    sources = frozenset(_COLUMN_SOURCE[name] for name in wanted if name in _COLUMN_SOURCE)
+    if feature_columns(sources) != wanted:
+        raise ValueError("колонки фіч не відтворюються жодним набором джерел")
+    return sources
+
+
 def feature_schema_hash(columns: Sequence[str]) -> str:
     """`sha256:` канонічного опису колонок і параметрів вікон. Той самий набір — той самий хеш."""
     payload = {
@@ -451,6 +464,11 @@ class FeatureBuffer:
         self._liquidations: dict[int, tuple[float, float]] = {}
         self._funding: dict[int, float] = {}
         self._gaps: dict[str, tuple[GapRange, ...]] = {}
+
+    @property
+    def newest_candle_ms(self) -> int | None:
+        """`open_time_ms` найновішої свічки буфера; порожній буфер — `None`."""
+        return self._newest
 
     def upsert_candle(self, bar: CandleBar) -> None:
         if not self._keeps(bar.open_time_ms):

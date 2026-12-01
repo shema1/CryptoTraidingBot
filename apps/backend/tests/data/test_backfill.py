@@ -20,6 +20,7 @@ from app.data.backfill import (
     BackfillStats,
     MarketDataSync,
     SessionFactory,
+    backfill_candle_range,
     backfill_is_due,
     backfill_job_params,
     backfill_symbol,
@@ -29,9 +30,11 @@ from app.data.backfill import (
     funding_known_at,
     parse_backfill_job_params,
     run_backfill_job,
+    store_candles,
     sync_market_data,
 )
 from app.data.models import Candle as StoredCandle
+from app.data.models import DataGap
 from app.data.models import FundingRate as StoredFunding
 from app.exchange.errors import ExchangeTimeout
 from app.exchange.fake import FakeExchangeAdapter, Fault
@@ -640,3 +643,115 @@ async def test_schedule_follows_the_monotonic_clock_not_wall_jumps(
     fake_clock.jump_wall(-26 * HOUR_MS)
     fake_clock.advance(HOUR_MS)
     assert await syncer.run_if_due() is not None
+
+
+# --- бот: запис закритої свічки і докачування інтервалу дірки (T5.2 3/5) ---
+
+
+async def _open_candle_gaps(conn: AsyncConnection, symbol: str = SYMBOL) -> list[tuple[int, int]]:
+    rows = await conn.execute(
+        select(DataGap.from_ms, DataGap.to_ms)
+        .where(DataGap.source == "candles", DataGap.symbol == symbol, DataGap.resolved_at_ms.is_(None))
+        .order_by(DataGap.from_ms)
+    )
+    return [(lo, hi) for lo, hi in rows.all()]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_store_candles_keeps_the_first_version(conn: AsyncConnection) -> None:
+    sessions = _sessions(conn)
+    first = hourly_candle(FAKE_NOW_MS - HOUR_MS, "100")
+    assert await store_candles(sessions, [first]) == 1
+    assert await store_candles(sessions, [hourly_candle(FAKE_NOW_MS - HOUR_MS, "999")]) == 0
+    assert await _closes(conn, SYMBOL) == {FAKE_NOW_MS - HOUR_MS: Decimal("100")}
+    assert await store_candles(sessions, []) == 0
+
+
+@pytest.mark.asyncio
+async def test_store_candles_refuses_a_forming_candle(conn: AsyncConnection) -> None:
+    with pytest.raises(ValueError, match="не закрита"):
+        await store_candles(_sessions(conn), [hourly_candle(FAKE_NOW_MS, "100")])
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_backfill_range_fills_an_inner_hole_the_cursor_skips(conn: AsyncConnection) -> None:
+    """Курсор `max(час)` не повертається за дірку позаду; докачування інтервалу — закриває її і рядок `data_gaps`."""
+    fake = make_fake()
+    opens = [FAKE_NOW_MS - offset * HOUR_MS for offset in range(6, 0, -1)]
+    fake.add_candles([hourly_candle(open_ms, "200") for open_ms in opens])
+    sessions = _sessions(conn)
+    hole = (opens[2], opens[4])
+    await store_candles(
+        sessions, [hourly_candle(open_ms, "200") for open_ms in opens if not hole[0] <= open_ms < hole[1]]
+    )
+    await sync_market_data(sessions, fake, symbols=(SYMBOL,), start_ms=opens[0])
+    assert await _open_candle_gaps(conn) == [hole]
+    before = len(fake.calls_to("fetch_candles"))
+
+    inserted = await backfill_candle_range(sessions, fake, symbol=SYMBOL, start_ms=hole[0], end_ms=hole[1])
+
+    assert inserted == 2
+    assert [call.args["start_ms"] for call in fake.calls_to("fetch_candles")[before:]] == [hole[0]]
+    assert await _open_candle_gaps(conn) == []
+    assert [open_ms for _symbol, open_ms in await _candle_opens(conn)] == opens
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_backfill_range_keeps_the_hole_the_exchange_does_not_have(conn: AsyncConnection) -> None:
+    fake = make_fake()
+    opens = [FAKE_NOW_MS - offset * HOUR_MS for offset in range(4, 0, -1)]
+    fake.add_candles([hourly_candle(open_ms, "200") for open_ms in (opens[0], opens[3])])
+    sessions = _sessions(conn)
+    await backfill_symbol(sessions, fake, symbol=SYMBOL, start_ms=opens[0])
+    assert await _open_candle_gaps(conn) == [(opens[1], opens[3])]
+
+    assert await backfill_candle_range(sessions, fake, symbol=SYMBOL, start_ms=opens[1], end_ms=opens[3]) == 0
+    assert await _open_candle_gaps(conn) == [(opens[1], opens[3])]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_backfill_range_does_not_scan_outside_its_interval(conn: AsyncConnection) -> None:
+    """Скан лише інтервалу: інша дірка ряду лишається як є, хоч би її вже й закрили дані."""
+    fake = make_fake()
+    opens = [FAKE_NOW_MS - offset * HOUR_MS for offset in range(6, 0, -1)]
+    sessions = _sessions(conn)
+    await store_candles(sessions, [hourly_candle(opens[0], "100"), hourly_candle(opens[5], "100")])
+    await backfill_symbol(sessions, make_fake(), symbol=SYMBOL, start_ms=opens[0])
+    assert await _open_candle_gaps(conn) == [(opens[1], opens[5])]
+    fake.add_candles([hourly_candle(open_ms, "200") for open_ms in opens[1:5]])
+
+    await backfill_candle_range(sessions, fake, symbol=SYMBOL, start_ms=opens[3], end_ms=opens[5])
+
+    assert await _open_candle_gaps(conn) == [(opens[1], opens[3])]
+
+
+@pytest.mark.asyncio
+async def test_backfill_range_needs_hour_aligned_bounds(conn: AsyncConnection) -> None:
+    with pytest.raises(ValueError, match="вирівняні"):
+        await backfill_candle_range(_sessions(conn), make_fake(), symbol=SYMBOL, start_ms=1, end_ms=HOUR_MS)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_backfill_range_failure_propagates_after_committed_pages(conn: AsyncConnection) -> None:
+    fake = make_fake()
+    fake.add_candles([hourly_candle(FAKE_NOW_MS - 2 * HOUR_MS, "100")])
+    fake.fail_next("fetch_candles", Fault.timeout())
+    with pytest.raises(ExchangeTimeout):
+        await backfill_candle_range(
+            _sessions(conn), fake, symbol=SYMBOL, start_ms=FAKE_NOW_MS - 2 * HOUR_MS, end_ms=FAKE_NOW_MS
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_store_candles_accepts_a_confirmed_candle_while_the_local_clock_lags(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    """Біржа підтвердила закриття, а локальний годинник відстає на 600 мс (у межах `CLOCK_DRIFT_LIMIT_MS`)."""
+    fake_clock.set_now(FAKE_NOW_MS - 600)
+    assert await store_candles(_sessions(conn), [hourly_candle(FAKE_NOW_MS - HOUR_MS, "100")]) == 1

@@ -42,4 +42,5 @@ premium, mark/index, long/short. Обрано, бо:
 - Документація: `apps/backend/app/data/README.md` посилається на це рішення. Примітки T1.10 у `docs/ai/TASKS.md`
   закривають відкрите питання.
 - Ризик: поки T5 не підключив `MarketDataSync` у торговому процесі, funding (як і свічки) за розкладом ніхто не
-  докачує. Це стан до T5, а не наслідок цього рішення.
+  докачує. Це стан до T5, а не наслідок цього рішення. Закрито T5.2 3/5: задача `market_data` торгового процесу
+  (`app/trading/runtime.py`) кличе `MarketDataSync.run_if_due` для ринку mainnet.

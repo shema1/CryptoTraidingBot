@@ -34,7 +34,11 @@
 10. `RiskGate` того самого адаптера й потоку, з `protection=` цього PPM (цикл бота — T5.2).
 11. Стартовий `InstrumentCache.refresh(reason="startup")` — після кроку 1, по режиму, для символів ботів своїх
    акаунтів, паузи — лише ботам своїх акаунтів (`account_ids`). Не вдалося за `INSTRUMENT_REFRESH_ATTEMPTS` — `error`,
-   далі кеш оновлює цикл (`refresh_if_due`, T5.2).
+   далі кеш оновлює задача даних ринку.
+12. Задача даних ринку `market_data` (b2 §5 крок 5, T5.2 3/5): після стартового знімка, кожні `MARKET_DATA_TICK_MS` —
+   `InstrumentCache.refresh_if_due` кожного режиму своїх акаунтів, потім `MarketDataSync.run_if_due` лише ринку
+   mainnet (символи ботів Demo/Live своїх акаунтів і `RESEARCH_SYMBOLS`; Testnet у `candles` не пише, рішення 0044).
+   Збій проходу — error і наступний тік.
 
 **Перевірка ключів** (`run_startup_key_checks`, T3.6) — окрема задача на акаунт, паралельно з API (пауза черги
 одного акаунта не затримує інші). `CHECK_FAILED` і збій раунду — повтор з backoff (`KEY_CHECK_RETRY_BASE_MS` …
@@ -77,6 +81,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.clock import monotonic_ms
 from app.core.config import Settings
 from app.core.logging import get_logger
+from app.data.backfill import MarketDataSync
 from app.data.time_sync import ClockGuard
 from app.exchange.accounts import (
     SourceFactory,
@@ -92,7 +97,7 @@ from app.exchange.instruments import InstrumentCache
 from app.exchange.key_check import KeyCheckResult
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import AccountRateLimiter, PublicRateLimiter, RateLimiter
-from app.exchange.types import Instrument
+from app.exchange.types import Candle, FundingRate, Instrument, Timeframe
 from app.protection.emergency import EmergencyPolicy, EmergencyStop
 from app.protection.manager import ProtectionManager, ProtectionPolicy
 from app.reconcile.common import AccountConfigCheck, ReconcileFailure
@@ -101,6 +106,7 @@ from app.reconcile.startup import StartupBlock, StartupReconcile, StartupReport
 from app.reconcile.stream import AccountStream, guard_clock
 from app.risk.gate import ProcessLock, RiskGate
 from app.risk.monitor import RiskMonitor
+from app.trading.bot_data import stores_candles
 from app.trading.bot_status import mark_process_start
 from app.trading.models import Bot
 from app.trading.submission import SubmissionPolicy
@@ -109,6 +115,7 @@ __all__ = [
     "INSTRUMENT_REFRESH_ATTEMPTS",
     "KEY_CHECK_RETRY_BASE_MS",
     "KEY_CHECK_RETRY_CAP_MS",
+    "MARKET_DATA_TICK_MS",
     "RECONCILE_RETRY_BASE_MS",
     "RECONCILE_RETRY_CAP_MS",
     "TASK_HEALTHY_MS",
@@ -141,6 +148,11 @@ TASK_HEALTHY_MS: Final = 60_000
 # Стартовий знімок правил інструментів (крок 11); далі — `refresh_if_due` циклу (T5.2).
 INSTRUMENT_REFRESH_ATTEMPTS: Final = 3
 _INSTRUMENT_RETRY_MS: Final = 5_000
+# Як часто задача даних ринку питає розклад (`refresh_if_due`, `run_if_due` самі вирішують, чи пора). Сам інтервал
+# backfill — `BACKFILL_INTERVAL_S`, свіжість інструментів — `INSTRUMENT_MAX_AGE_MS`.
+MARKET_DATA_TICK_MS: Final = 30_000
+# Ринок спільних таблиць `candles` / `funding_rates` — публічний mainnet (рішення 0044): той самий хост у Demo і Live.
+_MARKET_MODE: Final = ExchangeMode.DEMO
 _EXCHANGE: Final = "bybit"
 # Хост часу біржі для `ClockGuard` процесу: публічний mainnet (рішення власника 2026-11-27).
 _CLOCK_MODE: Final = ExchangeMode.DEMO
@@ -156,11 +168,26 @@ class AccountAdapter(ExchangeAdapter, AccountConfigCheck, Protocol):
 
 
 class PublicAdapter(Protocol):
-    """Публічні дані режиму: час біржі (`ClockGuard`) і правила інструментів (`InstrumentCache`)."""
+    """Публічні дані режиму: час біржі (`ClockGuard`), правила інструментів (`InstrumentCache`), свічки й funding
+    (`MarketDataSync`, лише mainnet)."""
 
     async def fetch_time(self) -> int: ...
 
     async def fetch_instruments(self, *, symbols: Collection[str] | None = None) -> list[Instrument]: ...
+
+    async def fetch_candles(
+        self,
+        *,
+        symbol: str,
+        timeframe: Timeframe,
+        start_ms: int,
+        end_ms: int | None = None,
+        limit: int | None = None,
+    ) -> list[Candle]: ...
+
+    async def fetch_funding_history(
+        self, *, symbol: str, start_ms: int, end_ms: int | None = None
+    ) -> list[FundingRate]: ...
 
     async def aclose(self) -> None: ...
 
@@ -394,6 +421,8 @@ class TradingRuntime:
         if own:
             # Крок 11: після кроку 1 (інакше `PAUSED` з єдиною причиною інструмента став би `RUNNING` повз звірку).
             self._spawn_process_task("instruments", self._refresh_instruments(), finite=True)
+            # b2 §5 крок 5: далі за розкладом — інструменти, потім свічки й funding mainnet.
+            self._spawn_process_task("market_data", self._market_data(), finite=False)
         for account in own:
             credentials, reason = credentials_for(self._settings, account.mode)
             if credentials is None:
@@ -912,6 +941,85 @@ class TradingRuntime:
                     )
                     if attempt < INSTRUMENT_REFRESH_ATTEMPTS:
                         await self._sleep(_INSTRUMENT_RETRY_MS)
+
+    async def _market_data(self) -> None:
+        """Дані ринку за розкладом (b2 §5 крок 5): спершу стартовий знімок інструментів, далі кожні
+        `MARKET_DATA_TICK_MS` — `InstrumentCache.refresh_if_due` кожного режиму своїх акаунтів, потім
+        `MarketDataSync.run_if_due` лише для mainnet. Збій проходу — error і наступний тік (повтор `MarketDataSync`
+        після збою — його власний backoff); задача не вмирає від збою біржі чи БД."""
+        startup = self._process_tasks.get("instruments")
+        if startup is not None:
+            await asyncio.wait([startup])
+        sync: MarketDataSync | None = None
+        synced: tuple[str, ...] = ()
+        while True:
+            try:
+                symbols = await self._refresh_instruments_if_due()
+                if not symbols:
+                    sync, synced = None, ()
+                elif symbols != synced or sync is None:
+                    # Новий набір символів — новий розклад: перший прохід одразу (символу нового бота потрібні дані).
+                    sync = MarketDataSync(
+                        self._sessions,
+                        self._public_adapter(_MARKET_MODE),
+                        symbols=symbols,
+                        start_ms=self._settings.backfill_start_ms,
+                        interval_ms=self._settings.backfill_interval_s * 1_000,
+                    )
+                    synced = symbols
+                result = None if sync is None else await sync.run_if_due()
+                if result is not None:
+                    _LOG.info(
+                        "market_data_synced",
+                        symbols=list(symbols),
+                        candles_inserted=result.inline.candles_inserted,
+                        funding_inserted=result.inline.funding_inserted,
+                        job_symbols=list(result.job_symbols),
+                        failed_symbols=list(result.failed_symbols),
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — дані ринку повторить наступний тік; захист від них не залежить
+                _LOG.error("market_data_pass_failed", error_type=type(exc).__name__)
+            await self._sleep(MARKET_DATA_TICK_MS)
+
+    async def _refresh_instruments_if_due(self) -> tuple[str, ...]:
+        """`refresh_if_due` кожного режиму своїх акаунтів (до backfill: долістинговий період інакше став би діркою).
+        Повертає символи mainnet для `MarketDataSync`: боти Demo/Live своїх акаунтів, потім `RESEARCH_SYMBOLS`."""
+        by_mode: dict[ExchangeMode, list[uuid.UUID]] = {}
+        for account in self._own.values():
+            by_mode.setdefault(account.mode, []).append(account.account_id)
+        async with self._sessions() as session:
+            rows = (
+                await session.execute(
+                    select(Bot.account_id, Bot.symbol).where(Bot.account_id.in_(list(self._own))).order_by(Bot.symbol)
+                )
+            ).all()
+        research = tuple(self._settings.research_symbols)
+        market: list[str] = []
+        for mode, account_ids in sorted(by_mode.items()):
+            symbols = sorted({row.symbol for row in rows if row.account_id in account_ids})
+            if stores_candles(mode):
+                market.extend(symbol for symbol in symbols if symbol not in market)
+                symbols = sorted({*symbols, *research})
+            if not symbols:
+                continue
+            cache = InstrumentCache(
+                self._sessions,
+                self._public_adapter(mode),
+                exchange=_EXCHANGE,
+                mode=mode.value,
+                symbols=symbols,
+                account_ids=account_ids,
+            )
+            try:
+                await cache.refresh_if_due()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — backfill іде далі; застарілі правила й так блокують входи
+                _LOG.error("instruments_refresh_failed", mode=mode.value, error_type=type(exc).__name__)
+        market.extend(symbol for symbol in research if symbol not in market)
+        return tuple(market)
 
     async def _refresh_mode(self, mode: ExchangeMode, account_ids: list[uuid.UUID]) -> None:
         async with self._sessions() as session:

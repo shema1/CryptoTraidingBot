@@ -11,7 +11,9 @@
    §14) і акаунт зібраний цим процесом (`assembled`: інакше `STARTING` ніколи не вийде зі звірки);
 3. немає активного (не `RELEASED`) запуску Emergency Stop і `risk_status ≠ HALTED`;
 4. модель придатна для режиму (`require_model_for_start`: Live — `APPROVED`, Demo/Testnet — ще `CANDIDATE`) і файли
-   збігаються з БД (`load_registered_model`); збій — відмова лише цього бота;
+   збігаються з БД (`load_registered_model`); збій — відмова лише цього бота. Дані моделі мають бути на ринку режиму:
+   поза mainnet модель на ліквідаціях не стартує (`liquidations_unavailable_for_mode`, рішення 0044 — колектор слухає
+   лише mainnet, REST історії ліквідацій не віддає);
 5. на символі немає іншого не-`STOPPED` бота (ТЗ §6.2; остаточно — `uq_bots_account_id_symbol_active`);
 6. Live — `confirm_audit_id`: підтверджений запис `audit_log` `bot.start.live` цього бота (`bot_id`, той самий
    акаунт) і моделі (`target`), не старший `LIVE_START_CONFIRM_MAX_AGE_MS`, ще не використаний (`bot_starts`,
@@ -49,9 +51,11 @@ from app.core.clock import CLOCK_DRIFT_LIMIT_MS, now_ms
 from app.core.config import Settings
 from app.core.logging import get_logger
 from app.exchange.accounts import account_trading_block
+from app.exchange.bybit import ExchangeMode
 from app.ml.artifacts import ArtifactError, load_registered_model, require_model_for_start
 from app.ml.models import ModelArtifact
 from app.risk.models import EmergencyRun, SystemState
+from app.trading.bot_data import mode_data_refusal, model_data_sources
 from app.trading.bot_status import (
     BotCommandRefused,
     BotStatusChange,
@@ -210,12 +214,20 @@ async def start_bot(
         )
         try:
             await require_model_for_start(session, model_version=model_version, mode=bot.mode)
-            await model_loader(session, model_version)
-        except (ArtifactError, OSError) as exc:
+            loaded = await model_loader(session, model_version)
+            metadata = getattr(loaded, "metadata", None)
+            if not isinstance(metadata, Mapping):
+                raise ArtifactError("завантажена модель без метаданих")
+            sources = model_data_sources(metadata)
+        except (ArtifactError, OSError, ValueError) as exc:
             # `ModelNotTradable` — підклас `ArtifactError`. Захист, звірку й інших ботів акаунта це не зупиняє.
             raise _refuse(
                 command, bot_id, "model_not_tradable", model_version=model_version, error_type=type(exc).__name__
             ) from exc
+        # Дані моделі мають існувати на ринку режиму: ліквідацій поза mainnet немає (рішення 0044).
+        data_refusal = mode_data_refusal(ExchangeMode(bot.mode), sources)
+        if data_refusal is not None:
+            raise _refuse(command, bot_id, data_refusal, model_version=model_version, mode=bot.mode)
     started = await _write_start(
         sessions,
         bot_id,

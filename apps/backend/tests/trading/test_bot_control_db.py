@@ -14,6 +14,7 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ from app.core.config import Settings
 from app.exchange.key_check import key_fingerprint
 from app.exchange.models import ExchangeAccount
 from app.ml.artifacts import ArtifactError
+from app.ml.features import DERIVATIVE_SOURCES, SOURCE_LIQUIDATIONS, feature_columns
 from app.ml.models import ModelArtifact
 from app.risk.models import EmergencyRun, SystemState
 from app.trading.bot_control import (
@@ -66,9 +68,16 @@ def _settings() -> Settings:
 SETTINGS = _settings()
 
 
+def _model_stub(sources: frozenset[str] = frozenset(DERIVATIVE_SOURCES) - {SOURCE_LIQUIDATIONS}) -> object:
+    """Завантажена модель: старт читає з неї лише метадані (колонки фіч → джерела даних)."""
+    return SimpleNamespace(
+        metadata={"label_type": "meta", "recipe": {"feature_columns": list(feature_columns(sources))}}
+    )
+
+
 async def _loaded(session: AsyncSession, model_version: str) -> object:
     """Підставний `load_registered_model`: файлів моделі в тестовій БД немає (межа — файли артефакту)."""
-    return object()
+    return _model_stub()
 
 
 @dataclass
@@ -322,6 +331,46 @@ async def test_start_is_refused_when_the_model_files_do_not_load(engine: AsyncEn
         raise ArtifactError("хеш файлу моделі не збігається з БД")
 
     refused = await _refused(world.start(model_loader=broken))
+    assert refused.reason == "model_not_tradable"
+    await _assert_still_stopped(world)
+
+
+async def test_a_testnet_bot_with_a_liquidations_model_is_refused(engine: AsyncEngine) -> None:
+    """Рішення 0044 (власник 2026-11-29): ліквідацій testnet-хоста немає ні в БД, ні в REST — вікна не буде ніколи."""
+    world = await _world(engine, mode="testnet")
+
+    async def with_liquidations(session: AsyncSession, model_version: str) -> object:
+        return _model_stub(frozenset(DERIVATIVE_SOURCES))
+
+    refused = await _refused(world.start(model_loader=with_liquidations))
+    assert refused.reason == "liquidations_unavailable_for_mode"
+    await _assert_still_stopped(world)
+
+
+@pytest.mark.parametrize("mode", ["demo", "testnet"])
+async def test_a_model_without_liquidations_starts_in_any_mode(engine: AsyncEngine, mode: str) -> None:
+    world = await _world(engine, mode=mode)
+    started = await world.start()
+    assert started.change.status_after == "STARTING"
+
+
+async def test_a_demo_bot_with_a_liquidations_model_starts(engine: AsyncEngine) -> None:
+    world = await _world(engine, mode="demo")
+
+    async def with_liquidations(session: AsyncSession, model_version: str) -> object:
+        return _model_stub(frozenset(DERIVATIVE_SOURCES))
+
+    started = await world.start(model_loader=with_liquidations)
+    assert started.change.status_after == "STARTING"
+
+
+async def test_a_model_with_unknown_feature_columns_is_not_tradable(engine: AsyncEngine) -> None:
+    world = await _world(engine)
+
+    async def foreign(session: AsyncSession, model_version: str) -> object:
+        return SimpleNamespace(metadata={"label_type": "meta", "recipe": {"feature_columns": ["alien", "log_ret_1"]}})
+
+    refused = await _refused(world.start(model_loader=foreign))
     assert refused.reason == "model_not_tradable"
     await _assert_still_stopped(world)
 
@@ -822,7 +871,7 @@ def _loader_doing(action: Any) -> Any:
 
     async def loader(session: AsyncSession, model_version: str) -> object:
         await action()
-        return object()
+        return _model_stub()
 
     return loader
 

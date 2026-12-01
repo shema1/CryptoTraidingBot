@@ -47,7 +47,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
 
-from app.core.clock import monotonic_ms, now_ms
+from app.core.clock import CLOCK_DRIFT_LIMIT_MS, monotonic_ms, now_ms
 from app.core.config import H1_MS, Settings
 from app.core.db import SYMBOL_RE, Base
 from app.core.logging import get_logger
@@ -269,6 +269,82 @@ async def backfill_symbol(
             funding_inserted=inserted_funding,
         )
     return BackfillStats(candles_inserted=inserted_candles, funding_inserted=inserted_funding)
+
+
+async def store_candles(sessions: SessionFactory, candles: Sequence[Candle]) -> int:
+    """Записати закриті свічки 1h однією транзакцією, `ON CONFLICT DO NOTHING`; повертає, скільки реально додано.
+
+    Перша записана версія свічки лишається назавжди. Цикл бота пише сюди закриту свічку Demo/Live (b2 §5 крок 1);
+    Testnet не пише (рішення 0044). Закриття підтвердила біржа (WS `confirm` або REST після запасу остаточності), а
+    локальний годинник може відставати від неї до `CLOCK_DRIFT_LIMIT_MS` (більша розбіжність блокує входи). Свічка,
+    що закривається пізніше за `now + CLOCK_DRIFT_LIMIT_MS`, — `ValueError`: у БД лише закриті.
+    """
+    current = now_ms()
+    for candle in candles:
+        if candle.timeframe is not BACKFILL_TIMEFRAME:
+            raise ValueError("у candles пишуться лише свічки 1h")
+        if candle.close_time_ms > current + CLOCK_DRIFT_LIMIT_MS:
+            raise ValueError("свічка ще не закрита: кінець пізніше за локальний годинник з допуском розбіжності")
+    if not candles:
+        return 0
+    async with _transaction(sessions) as session:
+        return await _insert_candles(session, candles)
+
+
+async def backfill_candle_range(
+    sessions: SessionFactory,
+    source: MarketDataSource,
+    *,
+    symbol: str,
+    start_ms: int,
+    end_ms: int,
+    fetch_limit: int = CANDLE_FETCH_LIMIT,
+) -> int:
+    """Докачати свічки 1h саме інтервалу `[start_ms, end_ms)` і перезвести прогалини цього інтервалу.
+
+    Курсор ряду (`max(час)`) внутрішню дірку не закриває — тому дірку вікна фіч бот докачує цим викликом (b2 §5
+    крок 3). Початок — не раніше лістингу з кешу інструментів (період до лістингу діркою не є), кінець — не пізніше
+    останньої закритої свічки. Після вставки — авторитетний скан `detect_candle_gaps` лише цього інтервалу: рядок,
+    що виходить за його межі, зберігає зовнішні шматки. Збій біржі летить далі; сторінки до нього закомічені.
+    """
+    if _SYMBOL.fullmatch(symbol) is None:
+        raise ValueError(f"symbol не в канонічному форматі CCXT: {symbol}")
+    _require_ms("start_ms", start_ms)
+    _require_ms("end_ms", end_ms)
+    if type(fetch_limit) is not int or fetch_limit < 1:
+        raise ValueError("fetch_limit має бути int ≥ 1")
+    step = BACKFILL_TIMEFRAME.duration_ms
+    if start_ms % step != 0 or end_ms % step != 0:
+        raise ValueError("межі інтервалу не вирівняні за 1h")
+    current = now_ms()
+    async with _transaction(sessions) as session:
+        floor = await _candle_floor(session, symbol=symbol, floor_ms=start_ms)
+    start = _align_forward(floor, step)
+    end = min(end_ms, forming_open_ms(current))
+    inserted = 0
+    cursor = start
+    while cursor < end:
+        try:
+            batch = await source.fetch_candles(
+                symbol=symbol, timeframe=BACKFILL_TIMEFRAME, start_ms=cursor, end_ms=end, limit=fetch_limit
+            )
+        except ExchangeError as exc:
+            _LOG.warning("backfill_range_failed", symbol=symbol, start_ms=cursor, error=type(exc).__name__)
+            raise
+        accepted = _accept_candles(batch, symbol=symbol, cursor=cursor, end=end, now=current)
+        if not accepted:
+            break
+        async with _transaction(sessions) as session:
+            inserted += await _insert_candles(session, accepted)
+        advanced = accepted[-1].open_time_ms + step
+        if advanced <= cursor or len(batch) < fetch_limit:
+            break
+        cursor = advanced
+    scan_end = min(end, settled_end_ms(current, BACKFILL_TIMEFRAME))
+    if start < scan_end:
+        await _sync_candle_gaps(sessions, symbol=symbol, start_ms=start, end_ms=scan_end)
+    _LOG.info("backfill_range", symbol=symbol, start_ms=start, end_ms=end, candles_inserted=inserted)
+    return inserted
 
 
 async def run_backfill_job(
@@ -572,6 +648,13 @@ async def _record_candle_gaps(sessions: SessionFactory, *, symbol: str, floor_ms
     # Дірки шукаємо від лістингу. Авторитетний скан починається раніше — з конфігу: уже відкритий
     # рядок `[BACKFILL_START, launch)` тоді закривається, а не лишається «поза сканом».
     candle_from = min(listed, end)
+    await _sync_candle_gaps(sessions, symbol=symbol, start_ms=candle_from, end_ms=end, history_from_ms=configured)
+
+
+async def _sync_candle_gaps(
+    sessions: SessionFactory, *, symbol: str, start_ms: int, end_ms: int, history_from_ms: int | None = None
+) -> None:
+    """`detect_candle_gaps` у власній транзакції; зіткнення з іншим процесом — повтор (`GAP_SYNC_ATTEMPTS`)."""
     for attempt in range(1, GAP_SYNC_ATTEMPTS + 1):
         try:
             async with _transaction(sessions) as session:
@@ -580,9 +663,9 @@ async def _record_candle_gaps(sessions: SessionFactory, *, symbol: str, floor_ms
                     exchange=EXCHANGE,
                     symbol=symbol,
                     timeframe=BACKFILL_TIMEFRAME,
-                    start_ms=candle_from,
-                    end_ms=end,
-                    history_from_ms=configured,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    history_from_ms=history_from_ms,
                 )
         except IntegrityError as exc:
             if not is_open_gap_conflict(exc):

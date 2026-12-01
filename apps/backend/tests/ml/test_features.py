@@ -49,6 +49,7 @@ from app.ml.features import (
     funding_gap_ranges,
     load_feature_gaps,
     sources_covering,
+    sources_from_columns,
 )
 
 HOUR = H1_MS
@@ -699,3 +700,32 @@ async def test_load_feature_gaps_reads_only_open_rows_of_the_window(conn: AsyncC
         "long_short": (),
         "liquidations": (GapRange(start - 10 * HOUR, start + 3 * HOUR),),
     }
+
+
+# --- джерела моделі з колонок артефакту (T5.2 3/5) ---
+
+
+@pytest.mark.parametrize(
+    "sources",
+    [frozenset(), frozenset(DERIVATIVE_SOURCES), frozenset({SOURCE_FUNDING, SOURCE_OPEN_INTEREST})],
+    ids=["none", "all", "funding_oi"],
+)
+def test_sources_from_columns_round_trips_feature_columns(sources: frozenset[str]) -> None:
+    columns = feature_columns(sources)
+    assert sources_from_columns(columns) == sources
+    assert FeatureBuffer(SYMBOL, enabled_sources=sources_from_columns(columns)).latest().columns == columns
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        ("log_ret_1",),
+        (*reversed(feature_columns(frozenset())),),
+        (*feature_columns(frozenset()), "alien"),
+        (*feature_columns(frozenset()), "log_ret_1"),
+    ],
+    ids=["missing", "reordered", "foreign", "repeated"],
+)
+def test_sources_from_columns_rejects_columns_this_code_does_not_build(columns: tuple[str, ...]) -> None:
+    with pytest.raises(ValueError, match="не відтворюються"):
+        sources_from_columns(columns)
