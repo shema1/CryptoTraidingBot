@@ -35,21 +35,15 @@
    усиновлення входу й, якщо позиції в БД досі немає, аномалія `POSITION_ENTRY_IN_FLIGHT` (fill ще не дійшов).
 7. **Плече** — спільний крок; `LEVERAGE_MISMATCH` знімається одразу в `STARTING`/`RECONCILING`, а в `PAUSED` — лише
    після підтвердженого проходу (інакше бот повернувся б у `RUNNING` за невдалого проходу).
-7а. **Time-stop** (ТЗ §6.6, §11.4 «додаткове правило»): `OPEN`-позиція з `max_hold_bars`, чий вік за `check_time_stop`
-   дійшов до межі (відлік — від відкриття свічки входу сигналу; без сигналу — `opened_at_ms`, округлений вниз до
-   таймфрейму бота), → **фонова задача на позицію** (одна між проходами; прохід її не чекає, її збій прохід не
-   обриває): свіже читання символу, перечитування позиції (закрита — нічого: нову позицію символу не зачепити);
-   позиції біржі немає чи інша сторона — нічого (крок 6); розмір біржі ≠ розміру з fills — нічого (крок 6,
-   `POSITION_SIZE_MISMATCH`); інакше `reduceOnly` market на розмір позиції, новий `clientOrderId`,
-   `submit_order(PROTECTION, reconcile=stream.trigger)`. Не запускається, коли вихід бота на символі ще в дорозі
-   (`SUBMITTING`…`PENDING_CANCEL` або `CREATED` молодший за `CREATED_ENTRY_MAX_AGE_MS`: його долю вирішить
-   відправка, розв'язання чи PPM; став `REJECTED`/`EXPIRED`/`CANCELED` без закриття — наступний прохід шле новий;
-   старший `CREATED`-вихід не відправлений і нічий — CRITICAL `periodic_created_exit_stale` раз на ордер, time-stop
-   його не чекає) і коли в акаунта активний Emergency Stop (закриває протокол, T4.6). Відмова біржі — CRITICAL
-   `periodic_time_stop_rejected`, повтор наступним проходом; невизначеність — ордер `SUBMISSION_UNKNOWN`, далі крок 4.
-   Збій задачі: передбачений — `warning`, повтор; непередбачений — CRITICAL і боти акаунта `ERROR`. Крок не впливає
-   на підтвердження проходу: закриття — захисна дія, а не умова звірки. Поле `positions.max_hold_bars` заповнює
-   `protection.positions._create` із сигналу входу бота (T5.3, рішення 0046); позицію без нього крок не закриває.
+7а. **Time-stop** (ТЗ §6.6, §11.4 «додаткове правило»; T5.3 2/3): `OPEN`-позиції з `max_hold_bars`, чий вік за
+   спільним предикатом `app/trading/time_stop.scan_time_stops` дійшов до межі (відлік — від відкриття свічки входу
+   сигналу; без сигналу — `opened_at_ms`, округлений вниз до таймфрейму бота), → лише пробудження виконавця time-stop
+   акаунта (`TimeStopExecutor.wake("periodic")`, `time_stops` у звіті). Сам крок нічого не шле: закриття
+   (`reduceOnly` market, ознака `TIME_STOP`, перевірки «вихід у дорозі», Emergency Stop, розмір біржі ≠ fills),
+   розв'язання власних невизначених виходів і повтор після `REJECTED` веде виконавець — окрема задача акаунта, що не
+   залежить від проходу (b2 §6). Межу не порахувати — warning (CRITICAL раз на позицію пише виконавець). Звірка без
+   виконавця (дефект збирання) — CRITICAL `periodic_time_stop_executor_missing` раз на екземпляр. Крок не впливає на
+   підтвердження проходу й ботів у `ERROR` не переводить.
 9. **Підтвердження** — лише без аномалій: `check_drift()`, `ClockGuard.confirm_reconciled(ticket)`,
    `AccountStream.confirm_reconciled(token)`, `system_state.last_reconcile_at_ms`.
 10. **Вихід** зі `RECONCILING` (і зі `STARTING`, якщо крок 1 пройшов) за умовами Б1 §4 (`_resume`, з перевіркою
@@ -72,8 +66,12 @@
    дублює). Другої задачі звірка не запускає. Збій перевірки прохід не обриває (повтор наступним проходом):
    передбачений — `warning`, інший — CRITICAL.
 
-Чого тут немає: запуску й перезапуску в процесі (`app/trading/runtime.py`, T5.1), основного закриття за time-stop на
-свічці в циклі бота (T5.3: звірка — страховка того самого правила)."""
+Чого тут немає: запуску й перезапуску в процесі (`app/trading/runtime.py`, T5.1), закриття за time-stop (виконавець
+акаунта `app/trading/time_stop.py`, T5.3).
+
+Повтор виходу після розв'язання (`Resolution.retry`, крок 4) несе ознаку `exit_reason`; повтор time-stop-виходу, що
+вперся в частковий UNIQUE (інший живий time-stop-вихід тієї самої позиції вже створив виконавець), не шлеться —
+warning `exit_retry_superseded` (`common.create_exit_retry`)."""
 
 from __future__ import annotations
 
@@ -97,7 +95,6 @@ from app.exchange.errors import AdapterConfigError
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Position as ExchangePosition
-from app.exchange.types import Timeframe
 from app.protection.emergency import (
     EmergencyWaker,
     LogOnlyEmergency,
@@ -115,14 +112,13 @@ from app.reconcile.common import (
     ReconcileFailure,
     ReconcileProtection,
     ReconcileStream,
+    create_exit_retry,
     expected_failure,
 )
 from app.reconcile.stream import FILL_BACKFILL_OVERLAP_MS, FIRST_BACKFILL_LOOKBACK_MS, ReconcileToken
-from app.risk.limits import check_time_stop
-from app.risk.models import SystemState
-from app.trading.models import Bot, Fill, Order, Position, Signal
-from app.trading.order_state import NewOrder, create_order
+from app.trading.models import Bot, Fill, Order, Position
 from app.trading.submission import ResolutionOutcome, Sleep, SubmitOutcome, resolve_unknown, submit_order
+from app.trading.time_stop import TimeStopWaker, scan_time_stops
 
 __all__ = [
     "CREATED_ENTRY_MAX_AGE_MS",
@@ -232,6 +228,7 @@ class PeriodicReconcile(AccountReconcile):
         sleeper: Sleep | None = None,
         waiter: ReconcileWaiter | None = None,
         emergency: EmergencyWaker | None = None,
+        time_stop: TimeStopWaker | None = None,
     ) -> None:
         super().__init__(
             sessions,
@@ -253,6 +250,10 @@ class PeriodicReconcile(AccountReconcile):
         # Не передано (тести; торговий процес передає задачу акаунта, T5.1) — CRITICAL `emergency_stop_requested` з
         # тригером запуску (`LogOnlyEmergency`).
         self._emergency = emergency
+        # Виконавець time-stop акаунта (T5.3 2/3): крок 7а лише будить його. Не передано (тести; торговий процес
+        # передає виконавця акаунта) — CRITICAL `periodic_time_stop_executor_missing` раз на екземпляр.
+        self._time_stop = time_stop
+        self._time_stop_missing_reported = False
         self._interval_ms = settings.reconcile_interval_s * 1_000
         self._escalation_ms = settings.reconcile_escalation_s * 1_000
         # REST-горизонт fills: до нього REST бачив усі виконання акаунта (крок 5).
@@ -260,10 +261,6 @@ class PeriodicReconcile(AccountReconcile):
         # Фонові розв'язання `SUBMISSION_UNKNOWN`: одна задача на ордер.
         self._resolving: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._stuck_reported: set[uuid.UUID] = set()
-        # Фонові закриття за time-stop (крок 7а): одна задача на позицію; про що вже було CRITICAL.
-        self._closing: dict[uuid.UUID, asyncio.Task[None]] = {}
-        self._stale_exits_reported: set[uuid.UUID] = set()
-        self._time_stop_check_failed: set[uuid.UUID] = set()
         # Серія невдалих проходів (монотонний час першого) і чи вже було CRITICAL ескалації.
         self._failing_since_mono: int | None = None
         self._escalated = False
@@ -278,8 +275,8 @@ class PeriodicReconcile(AccountReconcile):
 
     async def run(self) -> None:
         """Проходи до скасування: одразу при старті, далі кожні `reconcile_interval_s` або за `reconcile_requested`.
-        Скасування зупиняє й фонові розв'язання та закриття за time-stop (ордер розв'язання лишається
-        `SUBMISSION_UNKNOWN` — розв'яже наступний запуск або стартова звірка)."""
+        Скасування зупиняє й фонові розв'язання (ордер розв'язання лишається `SUBMISSION_UNKNOWN` — розв'яже
+        наступний запуск або стартова звірка)."""
         try:
             while True:
                 await self.run_pass()
@@ -288,20 +285,19 @@ class PeriodicReconcile(AccountReconcile):
             await self.close()
 
     async def settle(self) -> None:
-        """Дочекатись фонових розв'язань і закриттів за time-stop, запущених до цього моменту."""
-        tasks = [*self._resolving.values(), *self._closing.values()]
+        """Дочекатись фонових розв'язань, запущених до цього моменту."""
+        tasks = list(self._resolving.values())
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close(self) -> None:
-        """Скасувати фонові розв'язання й закриття за time-stop."""
-        tasks = [*self._resolving.values(), *self._closing.values()]
+        """Скасувати фонові розв'язання."""
+        tasks = list(self._resolving.values())
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._resolving.clear()
-        self._closing.clear()
 
     async def run_pass(self) -> PeriodicReport:
         """Один прохід (див. docstring модуля). Виняток не летить далі (крім скасування)."""
@@ -638,11 +634,9 @@ class PeriodicReconcile(AccountReconcile):
                 sleeper=self._sleeper,
                 priority=RequestPriority.RECONCILE,
             )
-            if resolution.retry is not None:
-                retry = resolution.retry
-                async with self._sessions() as session:
-                    ref = await create_order(session, retry, host_id=host_id)
-                    await session.commit()
+            retry = resolution.retry
+            ref = None if retry is None else await create_exit_retry(self._sessions, retry, host_id=host_id, log=log)
+            if retry is not None and ref is not None:
                 _LOG.warning("periodic_exit_retried", retry_order_id=str(ref.id), symbol=retry.symbol, **log)
                 result = await submit_order(
                     self._sessions,
@@ -749,209 +743,31 @@ class PeriodicReconcile(AccountReconcile):
     # --- крок 7а ---
 
     async def _time_stops(self, run: PassState) -> None:
-        """Позиції, чий вік дійшов до `max_hold_bars` (ТЗ §6.6, §11.4), закриваються `reduceOnly` market — фоновою
-        задачею на позицію (прохід мережевої відправки не чекає; збій закриття прохід не обриває)."""
-        now = now_ms()
+        """Позиції, чий вік дійшов до `max_hold_bars` (ТЗ §6.6, §11.4), — той самий предикат, що у виконавця
+        time-stop акаунта (`app/trading/time_stop.py`), і лише пробудження: закриття, розв'язання власних виходів і
+        перевірки «у дорозі» / Emergency Stop / розмір веде виконавець (T5.3 2/3). Прохід мережі тут не чекає."""
         async with self._sessions() as session:
-            emergency_run = await session.scalar(
-                select(SystemState.emergency_run_id).where(SystemState.account_id == self._account_id)
-            )
-            rows = (
-                await session.execute(
-                    select(Position, Bot.timeframe, Signal.entry_candle_open_time_ms)
-                    .join(Bot, Bot.id == Position.bot_id)
-                    .outerjoin(Signal, Signal.id == Position.signal_id)
-                    .where(
-                        Position.account_id == self._account_id,
-                        Position.status == "OPEN",
-                        Position.max_hold_bars.is_not(None),
-                    )
-                    .order_by(Position.symbol)
-                )
-            ).all()
-        due: list[Position] = []
-        for position, timeframe, entry_open_ms in rows:
-            if position.max_hold_bars is None:  # pragma: no cover — відсіяно запитом
-                continue
-            bar_ms = Timeframe(timeframe).duration_ms
-            # Межа — від відкриття свічки входу, не від fill (інакше time-stop запізнився б на бар, `check_time_stop`).
-            opened_ms = (
-                entry_open_ms if entry_open_ms is not None else position.opened_at_ms - position.opened_at_ms % bar_ms
-            )
-            try:
-                decision = check_time_stop(
-                    opened_at_ms=opened_ms, now_ms=now, max_hold_bars=position.max_hold_bars, bar_ms=bar_ms
-                )
-            except ValueError as exc:
-                # Не «не закривати назавжди»: перевірка повториться наступним проходом (інваріант 6); CRITICAL — раз на
-                # позицію (свічка входу в майбутньому — збій годинника чи даних, сам не мине).
-                log_method = _LOG.warning if position.id in self._time_stop_check_failed else _LOG.critical
-                self._time_stop_check_failed.add(position.id)
-                log_method(
-                    "periodic_time_stop_check_failed",
-                    account_id=str(self._account_id),
-                    position_id=str(position.id),
-                    symbol=position.symbol,
-                    error=str(exc)[:200],
-                )
-                continue
-            if decision.close:
-                due.append(position)
-        if not due:
-            return
-        if emergency_run is not None:
+            scan = await scan_time_stops(session, self._account_id, now=now_ms())
+        for position, error in scan.failed:
+            # CRITICAL раз на позицію пише виконавець; звірка лише попереджає (без дубля критичного сповіщення).
             _LOG.warning(
-                "periodic_time_stop_left_to_emergency",
+                "periodic_time_stop_check_failed",
                 account_id=str(self._account_id),
-                emergency_run_id=str(emergency_run),
-                positions=[str(position.id) for position in due],
+                position_id=str(position.id),
+                symbol=position.symbol,
+                error=error,
             )
+        if not scan.due:
             return
-        for position in due:
-            if position.id in self._closing:
-                continue  # закриття з попереднього проходу ще йде
-            if await self._exit_in_flight(position):
-                continue
-            run.time_stops.append(position.id)
-            self._closing[position.id] = asyncio.create_task(
-                self._time_stop_task(position, host_id=run.host_id), name=f"periodic-time-stop-{position.id}"
-            )
-
-    async def _exit_in_flight(self, position: Position) -> bool:
-        """Вихід бота на символі ще може змінити позицію — новий не шлемо. `CREATED`-вихід, старший за
-        `CREATED_ENTRY_MAX_AGE_MS`, «у дорозі» не вважається: без write-ahead він не відправлений, а закрити його
-        нікому (задачу-власника обірвано), тож інакше time-stop символу вимкнувся б назавжди; про такий — CRITICAL
-        раз на ордер."""
-        stale_before = now_ms() - CREATED_ENTRY_MAX_AGE_MS
-        exits = (
-            Order.account_id == self._account_id,
-            Order.symbol == position.symbol,
-            Order.reduce_only.is_(True),
-            Order.client_order_id.is_not(None),
-        )
-        async with self._sessions() as session:
-            in_flight = (
-                await session.execute(
-                    select(
-                        exists().where(
-                            *exits,
-                            Order.state.in_(_IN_FLIGHT),
-                            (Order.state != "CREATED") | (Order.created_at_ms >= stale_before),
-                        )
-                    )
-                )
-            ).scalar_one()
-            stale = (
-                await session.execute(
-                    select(Order.id, Order.client_order_id).where(
-                        *exits, Order.state == "CREATED", Order.created_at_ms < stale_before
-                    )
-                )
-            ).all()
-        log = {"account_id": str(self._account_id), "symbol": position.symbol, "position_id": str(position.id)}
-        for order_id, client_order_id in stale:
-            if order_id in self._stale_exits_reported:
-                continue
-            self._stale_exits_reported.add(order_id)
-            _LOG.critical(
-                "periodic_created_exit_stale",
-                order_id=str(order_id),
-                client_order_id=client_order_id,
-                hint="вихід лишився CREATED (відправку обірвано до write-ahead): на біржу не пішов; time-stop не чекає",
-                **log,
-            )
-        if in_flight:
-            _LOG.info("periodic_time_stop_exit_in_flight", **log)
-        return bool(in_flight)
-
-    async def _time_stop_task(self, position: Position, *, host_id: str) -> None:
-        symbol = position.symbol
-        log = {
-            "account_id": str(self._account_id),
-            "symbol": symbol,
-            "position_id": str(position.id),
-            "bot_id": str(position.bot_id),
-        }
-        try:
-            if await self._exit_in_flight(position):
-                return
-            exchange = await self._exchange_position(symbol)
-            # Позицію перечитуємо **після** читання біржі: за цей час її могли закрити й відкрити нову (тієї самої
-            # сторони) — закриття старої не має зачепити нову.
-            async with self._sessions() as session:
-                current = (
-                    await session.execute(select(Position).where(Position.id == position.id))
-                ).scalar_one_or_none()
-            if current is None or current.status != "OPEN":
-                _LOG.info("periodic_time_stop_position_closed", **log)
-                return
-            if exchange is None or exchange.side.value != current.side:
-                # Позиції на біржі немає або інша сторона: це крок 6 (закриття запису / аномалія), не time-stop.
-                _LOG.info(
-                    "periodic_time_stop_no_exchange_position",
-                    exchange_side=None if exchange is None else exchange.side.value,
-                    **log,
-                )
-                return
-            if exchange.qty != current.qty:
-                # Розмір біржі ≠ розміру з fills: це крок 6 (`POSITION_SIZE_MISMATCH`, CRITICAL, рішення людини) — не
-                # закривати разом із чужою (ручною) частиною; повтор наступним проходом.
-                _LOG.warning(
-                    "periodic_time_stop_size_mismatch",
-                    db_qty=str(current.qty),
-                    exchange_qty=str(exchange.qty),
-                    **log,
-                )
-                return
-            order = NewOrder(
-                account_id=current.account_id,
-                mode=current.mode,
-                bot_id=current.bot_id,
-                origin="BOT",
-                symbol=symbol,
-                side=_CLOSE_SIDE[current.side],
-                order_type="MARKET",
-                reduce_only=True,
-                qty=exchange.qty,
-                position_id=current.id,
-            )
-            async with self._sessions() as session:
-                ref = await create_order(session, order, host_id=host_id)
-                await session.commit()
-            _LOG.warning(
-                "periodic_time_stop_close",
-                client_order_id=ref.client_order_id,
-                qty=str(exchange.qty),
-                max_hold_bars=current.max_hold_bars,
-                **log,
-            )
-            result = await submit_order(
-                self._sessions,
-                self._adapter,
-                ref,
-                priority=RequestPriority.PROTECTION,
-                policy=self._policy,
-                sleeper=self._sleeper,
-                host_id=host_id,
-                reconcile=self._stream.trigger,
-            )
-            if result.outcome is SubmitOutcome.REJECTED:
+        run.time_stops.extend(position.id for position in scan.due)
+        if self._time_stop is None:
+            if not self._time_stop_missing_reported:
+                self._time_stop_missing_reported = True
                 _LOG.critical(
-                    "periodic_time_stop_rejected",
-                    client_order_id=result.order.client_order_id,
-                    hint="біржа відхилила закриття за time-stop: повтор наступним проходом новим ордером; під SL",
-                    **log,
+                    "periodic_time_stop_executor_missing",
+                    account_id=str(self._account_id),
+                    positions=[str(position.id) for position in scan.due],
+                    hint="звірка без виконавця time-stop (дефект збирання): позиції на time-stop лише під біржовим SL",
                 )
-            elif result.outcome is SubmitOutcome.ESCALATED:
-                # Ордер лишився `SUBMISSION_UNKNOWN`: його розв'язує крок 4 (фонова задача), повтор виходу — там.
-                _LOG.critical("periodic_time_stop_escalated", client_order_id=result.order.client_order_id, **log)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 — фонова задача: класифікація збою, як для проходу
-            if expected_failure(exc):
-                _LOG.warning("periodic_time_stop_failed", error_type=type(exc).__name__, error=str(exc)[:200], **log)
-                return
-            _LOG.critical("periodic_time_stop_crashed", error_type=type(exc).__name__, error=str(exc)[:200], **log)
-            await self._bots_to_error()
-        finally:
-            self._closing.pop(position.id, None)
+            return
+        self._time_stop.wake("periodic")

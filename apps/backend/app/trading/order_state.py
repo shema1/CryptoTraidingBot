@@ -29,6 +29,10 @@ Fills (T3.4, `app/trading/fills.py`): ордер, створений самою 
 (`origin = 'ORPHAN'`, стан — за статусом біржі, далі його ведуть fills; вхід прив'язується до активного бота символу,
 рішення власника 2026-11-24).
 
+Time-stop (T5.3 2/3, рішення 0046): `NewOrder.exit_reason = "TIME_STOP"` — ознака виходу за часом (лише `reduce_only`
+з `position_id`, CHECK БД, незмінна). Частковий UNIQUE `TIME_STOP_INDEX` тримає один нетермінальний time-stop-вихід
+на позицію: друга вставка — `IntegrityError`, яку `is_time_stop_conflict` відрізняє від інших порушень.
+
 `exchange_target` — у який стан веде статус ордера біржі (`ExchangeOrderStatus`). Як застосувати статус, що
 «перестрибує» стан (напр. `SUBMITTING` + `FILLED` — через `OPEN`) або застарів, вирішує той, хто обробляє події
 біржі (T3.3, T3.4).
@@ -45,7 +49,7 @@ from types import MappingProxyType
 from typing import Any, Final, NoReturn
 
 from sqlalchemy import func, insert, select, text, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import now_ms
@@ -75,6 +79,10 @@ from app.trading.models import (
 )
 
 _LOG = get_logger("app.trading.order_state")
+
+# Частковий UNIQUE «один нетермінальний time-stop-вихід на позицію» (міграція 0013, рішення 0046).
+TIME_STOP_INDEX: Final = "uq_orders_time_stop_position_active"
+_UNIQUE_VIOLATION: Final = "23505"
 
 _EXCHANGE: Final = frozenset({"WS", "REST"})
 _LOCAL: Final = frozenset({"LOCAL"})
@@ -225,6 +233,8 @@ class NewOrder:
     time_in_force: str | None = None
     sl_price: Decimal | None = None
     tp_price: Decimal | None = None
+    # Ознака виходу (`ORDER_EXIT_REASONS`): `TIME_STOP` — вихід за time-stop (b2 §6). Повтор виходу її переносить.
+    exit_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,6 +501,7 @@ async def _insert_order(session: AsyncSession, order: NewOrder, *, client_order_
                 price=order.price,
                 sl_price=order.sl_price,
                 tp_price=order.tp_price,
+                exit_reason=order.exit_reason,
                 state="CREATED",
                 version=1,
                 created_at_ms=now,
@@ -1162,3 +1173,14 @@ def _check_submission_permit(ref: OrderRef, bot_id: uuid.UUID | None, permit: En
         return
     _LOG.warning("entry_blocked", order_id=str(ref.id), bot_id=None if bot_id is None else str(bot_id), reason=reason)
     raise SubmissionBlocked(ref.id, bot_id=bot_id, blocking=(), reason=reason)
+
+
+def is_time_stop_conflict(exc: BaseException) -> bool:
+    """Чи це друга вставка живого time-stop-виходу тієї самої позиції (`TIME_STOP_INDEX`): інший вихід за часом уже
+    в дорозі, новий не потрібен. Інше порушення цілісності — не гонка, а помилка (не гасити)."""
+    if not isinstance(exc, IntegrityError):
+        return False
+    orig = exc.orig
+    if orig is None or getattr(orig, "sqlstate", None) != _UNIQUE_VIOLATION:
+        return False
+    return getattr(orig.__cause__, "constraint_name", None) == TIME_STOP_INDEX

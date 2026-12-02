@@ -350,6 +350,12 @@ async def test_each_account_gets_one_wired_set_and_its_bots_run_after_the_reconc
             assert wired.monitor._emergency is wired.emergency
             assert wired.protection._emergency is wired.emergency
             assert wired.periodic._emergency is wired.emergency
+            # Виконавець time-stop акаунта (T5.3 2/3): адаптер і тригер звірки цього акаунта, той самий об'єкт будить
+            # крок 7а періодичної звірки; задача — під наглядом акаунта.
+            assert wired.periodic._time_stop is wired.time_stop
+            assert wired.time_stop._adapter is wired.adapter
+            assert wired.time_stop._reconcile.__self__.stream is wired.stream  # type: ignore[attr-defined]
+            assert not wired.tasks["time_stop"].done()
             task = wired.emergency._task
             assert task is not None
             assert not task.done()
@@ -614,7 +620,7 @@ def _held(runtime: TradingRuntime, account_id: uuid.UUID) -> Callable[[], bool]:
     return lambda: bool(runtime.accounts[account_id].stream.entries_held)
 
 
-@pytest.mark.parametrize("name", ["reconcile", "stream"])
+@pytest.mark.parametrize("name", ["reconcile", "stream", "time_stop"])
 async def test_dead_account_task_blocks_that_account_and_is_restarted(world: World, name: str) -> None:
     """Смерть задачі акаунта (b2 §4 «Ізоляція»): CRITICAL, знімний блок входів лише цього акаунта, боти →
     `RECONCILING`, перезапуск з backoff; входи відкриває нова підтверджена звірка. Захист і інший акаунт — далі."""
@@ -1048,6 +1054,7 @@ async def test_active_bots_get_one_task_with_their_own_account_objects(world: Wo
             assert context.stream is wired.stream
             assert context.market is cast(object, world.publics[mode])
             assert context.bot_lock is runtime.bot_locks.lock(bot_id)
+            assert context.time_stop is wired.time_stop
             assert context.clock is runtime.clock_guard
             assert not wired.bots[bot_id].done()
         # Повторний прохід пошуку не запускає другу задачу живому боту.

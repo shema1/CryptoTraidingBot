@@ -36,7 +36,7 @@ from app.exchange.types import (
 from app.exchange.types import Order as ExchangeOrder
 from app.risk.models import EmergencyRun, SystemState
 from app.risk.permit import EntryPermit
-from app.trading.models import Bot, DecisionLog, Order, OrderEvent, Signal
+from app.trading.models import Bot, DecisionLog, Order, OrderEvent, Position, Signal
 from app.trading.order_state import (
     NewOrder,
     OrderConflict,
@@ -65,7 +65,7 @@ from app.trading.submission import (
     submit_order,
 )
 from tests.db.dbutil import make_engine
-from tests.db.factories import make_account, make_bot, make_model, make_signal
+from tests.db.factories import make_account, make_bot, make_model, make_signal, position_values
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL, make_fake
 from tests.permits import permit_for
 
@@ -451,6 +451,87 @@ async def test_exit_retries_are_bounded_and_then_escalated(world: World) -> None
     assert [o.state for o in await _bot_orders(world)] == ["REJECTED"] * (MAX_EXIT_RETRIES + 1)
     assert await _bot_status(world) == "ERROR"
     assert [e["reason"] for e in logs if e["event"] == "submission_unknown_escalated"] == ["exit_retries_exhausted"]
+
+
+async def _position(world: World) -> uuid.UUID:
+    async with world.engine.begin() as conn:
+        return (
+            await conn.execute(
+                insert(Position).values(position_values(world.bot, world.account)).returning(Position.id)
+            )
+        ).scalar_one()
+
+
+async def test_time_stop_exit_retry_keeps_the_time_stop_mark(world: World) -> None:
+    """Повтор виходу після «не знайдено» (`_exit_retry`) переносить `exit_reason`: інакше повтор time-stop випав би з
+    часткового UNIQUE «один живий time-stop-вихід на позицію» (b2 §6, T5.3 2/3)."""
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=QTY)
+    position = await _position(world)
+    ref = await _create(world, _exit(world, position_id=position, exit_reason="TIME_STOP"))
+    world.fake.fail_next("place_order", Fault.unavailable())
+    result = await _submit(world, ref, priority=RequestPriority.PROTECTION)
+    orders = await _bot_orders(world)
+    assert result.outcome is SubmitOutcome.ACCEPTED
+    assert [(o.state, o.exit_reason, o.position_id) for o in orders] == [
+        ("REJECTED", "TIME_STOP", position),
+        ("OPEN", "TIME_STOP", position),
+    ]
+
+
+async def test_resolution_retry_of_a_time_stop_exit_keeps_the_mark(world: World) -> None:
+    """`Resolution.retry` (звірка виконує його сама) несе ту саму ознаку; вихід без ознаки — без неї."""
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=QTY)
+    position = await _position(world)
+    marked = await _make_unknown(
+        world, await _create(world, _exit(world, position_id=position, exit_reason="TIME_STOP"))
+    )
+    resolution = await resolve_unknown(world.sessions, world.fake, marked.id, policy=POLICY, sleeper=world.sleep)
+    assert resolution.retry is not None
+    assert (resolution.retry.exit_reason, resolution.retry.position_id) == ("TIME_STOP", position)
+    plain = await _make_unknown(world, await _create(world, _exit(world)))
+    resolution = await resolve_unknown(world.sessions, world.fake, plain.id, policy=POLICY, sleeper=world.sleep)
+    assert resolution.retry is not None
+    assert resolution.retry.exit_reason is None
+
+
+async def test_time_stop_retry_superseded_by_a_live_time_stop_exit_is_not_an_error(world: World) -> None:
+    """Повтор time-stop-виходу впирається в UNIQUE (інший живий time-stop-вихід тієї самої позиції вже створено —
+    виконавець акаунта): повтор не потрібен, це не `exit_retry_failed` і не бот `ERROR`."""
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=QTY)
+    position = await _position(world)
+    ref = await _create(world, _exit(world, position_id=position, exit_reason="TIME_STOP"))
+    world.fake.fail_next("place_order", Fault.unavailable())
+    hooks = FlakySessions(world.sessions)
+    original = world.fake.fetch_positions
+    competitor: list[OrderRef] = []
+
+    async def insert_competitor() -> None:
+        competitor.append(await _create(world, _exit(world, position_id=position, exit_reason="TIME_STOP")))
+
+    async def then_competitor(*, priority: RequestPriority, symbols: object = None) -> object:
+        # Читання позицій — останнє перед «не знайдено → REJECTED»: наступна сесія після цього коміту — створення
+        # повтору, і конкурент вставляється якраз перед нею.
+        hooks.after_commit = lambda: setattr(hooks, "before_next", insert_competitor)
+        return await original(priority=priority, symbols=symbols)  # type: ignore[arg-type]
+
+    world.fake.fetch_positions = then_competitor  # type: ignore[assignment,method-assign]
+    with capture_logs() as logs:
+        result = await submit_order(
+            hooks,  # type: ignore[arg-type]
+            world.fake,
+            ref,
+            priority=RequestPriority.PROTECTION,
+            policy=POLICY,
+            sleeper=world.sleep,
+            host_id=HOST,
+        )
+    assert result.outcome is SubmitOutcome.NOT_FOUND
+    assert result.order.id == ref.id
+    assert len(competitor) == 1
+    assert [e["log_level"] for e in logs if e["event"] == "exit_retry_superseded"] == ["warning"]
+    assert not [e for e in logs if e["event"] == "exit_retry_failed"]
+    assert await _bot_status(world) == "RUNNING"
+    assert [(o.id, o.state) for o in await _bot_orders(world)] == [(ref.id, "REJECTED"), (competitor[0].id, "CREATED")]
 
 
 # --- Біржа недоступна, невідомий статус, невідповідність, WS ---

@@ -53,7 +53,10 @@
 зібраний (рішення 0043): звірки на кроці 0 біржу не опитують, боти лишаються `STARTING`.
 
 **Нагляд задач акаунта** (b2 §4 «Ізоляція»; спільного `TaskGroup` немає — смерть задачі одного акаунта не зупиняє
-захист цього акаунта й інші акаунти). Потік і задача звірок — під циклом нагляду (`_supervise`); Emergency Stop і
+захист цього акаунта й інші акаунти). Потік, задача звірок і виконавець time-stop (`time_stop`, T5.3 2/3:
+`TimeStopExecutor` того самого адаптера, тригер звірки — потік акаунта; той самий об'єкт будять крок 7а
+`PeriodicReconcile(time_stop=)` і свічки ботів через `BotContext.time_stop`; запускається одразу після потоку, не
+чекаючи звірки) — під циклом нагляду (`_supervise`); Emergency Stop і
 воркер символу PPM тримають задачі самі й повідомляють смерть хуками (`on_task_died`, `on_worker_died`). Смерть (не під
 час зупинки; скасування ззовні — теж смерть): CRITICAL `runtime_task_died`, знімний блок входів акаунта
 (`AccountStream.hold_entries("task_died:<назва>")`, синхронно), тригер звірки (боти → `RECONCILING`), пауза
@@ -63,10 +66,10 @@
 (дефект) — незнімний `block_entries` до рестарту процесу. PPM після смерті воркера ще й сам ставить повторну
 перевірку символу (`_retry`): незахищена позиція не чекає паузи нагляду.
 
-**Зупинка** (скасування `run()`): перезапуски, що чекають → звірки → пошук і задачі ботів → перевірка ключів і
-знімок інструментів → `guard_clock` → потоки → задачі тригерів звірки → PPM → Emergency Stop → адаптери. Під час
-зупинки смерть задач не обробляється (хуки й нагляд бачать `_stopping`). Статуси ботів не пишуться: наступний
-старт процесу почне з кроку 1.
+**Зупинка** (скасування `run()`): перезапуски, що чекають → звірки → виконавець time-stop → пошук і задачі ботів →
+перевірка ключів і знімок інструментів → `guard_clock` → потоки → задачі тригерів звірки → PPM → Emergency Stop →
+адаптери. Під час зупинки смерть задач не обробляється (хуки й нагляд бачать `_stopping`). Статуси ботів не
+пишуться: наступний старт процесу почне з кроку 1.
 
 `BotLocks` — `asyncio.Lock` на бота (ТЗ §6.4): команди життєвого циклу й цикл свічки (T5.2) одного бота не йдуть
 паралельно. Лок створюється синхронно, без `await` між перевіркою й записом.
@@ -119,6 +122,7 @@ from app.trading.bot_loop import ACTIVE_BOT_STATUSES, BotContext, MarketSource, 
 from app.trading.bot_status import mark_error, mark_process_start
 from app.trading.models import Bot
 from app.trading.submission import SubmissionPolicy
+from app.trading.time_stop import TimeStopExecutor
 
 __all__ = [
     "BOT_SCAN_MS",
@@ -294,7 +298,9 @@ class AccountRuntime:
     gate: RiskGate
     startup: StartupReconcile
     periodic: PeriodicReconcile
-    # Поточні задачі акаунта (`stream`, `reconcile`): після перезапуску — новий об'єкт задачі.
+    # Виконавець time-stop акаунта (T5.3 2/3): окрема задача під наглядом, будять свічки ботів і крок 7а звірки.
+    time_stop: TimeStopExecutor
+    # Поточні задачі акаунта (`stream`, `reconcile`, `time_stop`): після перезапуску — новий об'єкт задачі.
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     # Задачі ботів акаунта (b2 §5): бот → задача циклу.
     bots: dict[uuid.UUID, asyncio.Task[None]] = field(default_factory=dict)
@@ -548,6 +554,8 @@ class TradingRuntime:
         runtime.emergency.start()
         # Кроки 5–6: потік, потім PPM — до стартової звірки (вона кличе `check_symbol`).
         self._spawn_supervised(runtime, "stream", runtime.stream.run)
+        # Виконавець time-stop (b2 §6): не чекає звірки — йому досить адаптера, що підписує запити (рішення 0043).
+        self._spawn_supervised(runtime, "time_stop", runtime.time_stop.run)
         try:
             await runtime.protection.start()
         except asyncio.CancelledError:
@@ -622,6 +630,16 @@ class TradingRuntime:
             protection=protection,
             sleeper=self._sleep,
         )
+        time_stop = TimeStopExecutor(
+            self._sessions,
+            adapter,
+            account_id=account_id,
+            host_id=self._host_id,
+            policy=submission,
+            sleeper=self._sleep,
+            reconcile=link.trigger,
+            process_started_at_ms=self._process_started_at_ms,
+        )
         periodic = PeriodicReconcile(
             self._sessions,
             adapter,
@@ -634,6 +652,7 @@ class TradingRuntime:
             protection=protection,
             sleeper=self._sleep,
             emergency=emergency,
+            time_stop=time_stop,
         )
         return AccountRuntime(
             account_id=account_id,
@@ -646,6 +665,7 @@ class TradingRuntime:
             gate=gate,
             startup=startup,
             periodic=periodic,
+            time_stop=time_stop,
         )
 
     def _clock_guard(self) -> ClockGuard:
@@ -995,6 +1015,7 @@ class TradingRuntime:
             policy=self._submission,
             sleeper=self._sleep,
             entry_timeout_s=self._settings.entry_timeout_s,
+            time_stop=runtime.time_stop,
         )
         task = asyncio.ensure_future(self._bot_runner(context))
         task.set_name(f"runtime-bot-{bot_id}")
@@ -1179,6 +1200,7 @@ class TradingRuntime:
         accounts = list(self._accounts.values())
         await _cancel(task for runtime in accounts for task in list(runtime.restarts.values()))
         await _cancel(_supervisor_tasks(accounts, "reconcile"))
+        await _cancel(_supervisor_tasks(accounts, "time_stop"))
         await _cancel(_supervisor_tasks(accounts, "bots"))
         await _cancel(task for runtime in accounts for task in list(runtime.bots.values()))
         await _cancel(task for name, task in self._process_tasks.items() if name != "guard_clock")

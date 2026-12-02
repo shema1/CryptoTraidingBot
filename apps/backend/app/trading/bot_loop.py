@@ -14,7 +14,9 @@
 **Одна закрита свічка `t-1`** (`on_candle`, під `asyncio.Lock` бота; `T` — відкриття `t`):
 1. бот `STOPPED` (або рядка немає) — задача завершується без помилки; інакше свічка обробляється за будь-якого
    статусу (b2 §5): `BotMarketData.on_closed` — буфер, запис (Demo/Live), цілісність вікна, `DATA_GAP`;
-2. місця виклику time-stop (T5.3) і `MODEL_SWAP` (T5.4) — без логіки;
+2. time-stop: синхронне пробудження виконавця акаунта (`TimeStopWaker.wake("candle")`, T5.3 2/3; закриття веде
+   виконавець `app/trading/time_stop.py`, лок бота на час відправки не тримається); місце виклику `MODEL_SWAP`
+   (T5.4) — без логіки;
 3. свої сигнали `NEW`/`EXECUTING`: вхідний ордер термінальний з виконанням — `DONE`, без виконання —
    `EXPIRED_UNEXECUTED` + `decision_log`; ордера немає і сигнал stale — `EXPIRED_UNEXECUTED`; живий ордер — далі за
    його станом;
@@ -92,6 +94,7 @@ from app.trading.entry_timeout import EntryTimeouts
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, Position, Signal
 from app.trading.order_state import NewOrder, SubmissionBlocked, check_entry_allowed, create_order
 from app.trading.submission import SubmissionPolicy, SubmitOutcome, submit_order
+from app.trading.time_stop import TimeStopWaker
 
 __all__ = [
     "ACTIVE_BOT_STATUSES",
@@ -325,6 +328,7 @@ class BotLoop:
         policy: SubmissionPolicy,
         sleeper: Callable[[int], Awaitable[None]],
         entry_timeouts: EntryTimeouts,
+        time_stop: TimeStopWaker,
         max_signal_age_ms: int = DEFAULT_MAX_SIGNAL_AGE_MS,
     ) -> None:
         if gate.account_id != account_id:
@@ -349,6 +353,7 @@ class BotLoop:
         self._policy = policy
         self._sleeper = sleeper
         self._entry_timeouts = entry_timeouts
+        self._time_stop = time_stop
         self._max_age_ms = max_signal_age_ms
         self._processed: set[int] = set()
         self._log = _LOG.bind(bot_id=str(bot_id), account_id=str(account_id), symbol=symbol, mode=mode)
@@ -465,8 +470,10 @@ class BotLoop:
             return True
 
     async def _time_stop_hook(self, decision_ms: int) -> None:
-        """Місце виклику time-stop (b2 §5 крок 2, розділ 6): T5.3 будить тут виконавця акаунта. Зараз — нічого."""
-        return None
+        """Time-stop (b2 §5 крок 2, розділ 6; T5.3 2/3): на кожній свічці, за будь-якого статусу, крім `STOPPED`, і
+        навіть без кандидата входу — розбудити виконавця акаунта. Синхронно й без мережі: відправку веде виконавець,
+        лок бота на час відправки не тримається (b2 §11)."""
+        self._time_stop.wake("candle")
 
     async def _model_swap_hook(self, decision_ms: int) -> None:
         """Місце виклику `MODEL_SWAP` на межі свічки (b2 §7): T5.4. Зараз — нічого."""
@@ -930,6 +937,8 @@ class BotContext:
     policy: SubmissionPolicy
     sleeper: Callable[[int], Awaitable[None]]
     entry_timeout_s: int
+    # Виконавець time-stop **цього** акаунта (T5.3 2/3): свічка бота його будить.
+    time_stop: TimeStopWaker
 
 
 async def run_bot(context: BotContext) -> None:
@@ -1003,6 +1012,7 @@ async def run_bot(context: BotContext) -> None:
         policy=context.policy,
         sleeper=context.sleeper,
         entry_timeouts=entry_timeouts,
+        time_stop=context.time_stop,
     )
     _LOG.info(
         "bot_loop_started",

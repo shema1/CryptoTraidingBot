@@ -16,7 +16,10 @@
    `SUBMISSION_UNKNOWN` (тригер — теж; розв'яже звірка, T4.5); збій БД після відправки — лог CRITICAL
    `submission_record_failed` і (якщо БД дозволяє) бот `ERROR`;
 4. вихід, що виявився `REJECTED` при розв'язанні («не знайдено» чи відхилено біржею), при відкритій позиції
-   повторюється **новим** ордером з новим `clientOrderId` (не більше `MAX_EXIT_RETRIES`). Вхід не повторюється ніколи.
+   повторюється **новим** ордером з новим `clientOrderId` (не більше `MAX_EXIT_RETRIES`) з тією самою ознакою
+   `exit_reason` (T5.3). Повтор time-stop-виходу, що вперся в частковий UNIQUE (інший живий time-stop-вихід тієї
+   самої позиції вже є — його створив виконавець акаунта), не потрібен: warning `exit_retry_superseded`, результат
+   попереднього ордера. Вхід не повторюється ніколи.
 
 **Пізній вхід** (Б1 §2, §6.4; T4.6): між комітом write-ahead і `place_order` входу стан акаунта й бота читається ще
 раз — свіжою сесією, якомога ближче до відправки. Активний Emergency Stop (`emergency_run_id`), бот не `RUNNING`, акаунт
@@ -73,6 +76,7 @@ from enum import StrEnum
 from typing import Any, Final, TypeVar
 
 from sqlalchemy import func, insert, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import CLOCK_DRIFT_LIMIT_MS, monotonic_ms, now_ms
@@ -95,6 +99,7 @@ from app.trading.order_state import (
     begin_submission,
     create_order,
     exchange_target,
+    is_time_stop_conflict,
     record_exchange_order_id,
     transition_order,
 )
@@ -300,16 +305,22 @@ async def submit_order(
             async with sessions() as session:
                 current = await create_order(session, retry, host_id=host_id)
                 await session.commit()
-        except Exception as exc:
-            # Вихід не повторено, а позиція відкрита: CRITICAL і бот `ERROR` (якщо БД дозволяє), виняток — далі.
-            _LOG.critical(
-                "exit_retry_failed",
+        except IntegrityError as exc:
+            if not is_time_stop_conflict(exc):
+                await _exit_retry_failed(sessions, retry, result, exc)
+                raise
+            # Інший живий time-stop-вихід тієї самої позиції вже є (виконавець акаунта встиг першим): повтор не
+            # потрібен — закриття веде той ордер (b2 §6). Не збій і не бот `ERROR`.
+            _LOG.warning(
+                "exit_retry_superseded",
                 previous_order_id=str(result.order.id),
                 bot_id=None if retry.bot_id is None else str(retry.bot_id),
                 symbol=retry.symbol,
-                error_type=type(exc).__name__,
+                position_id=None if retry.position_id is None else str(retry.position_id),
             )
-            await _bot_error_best_effort(sessions, retry.bot_id, order_id=result.order.id, reason="exit_retry_failed")
+            return result
+        except Exception as exc:
+            await _exit_retry_failed(sessions, retry, result, exc)
             raise
         _LOG.warning(
             "exit_retried",
@@ -320,6 +331,20 @@ async def submit_order(
             symbol=retry.symbol,
             attempt=retries,
         )
+
+
+async def _exit_retry_failed(
+    sessions: async_sessionmaker[AsyncSession], retry: NewOrder, result: SubmitResult, exc: BaseException
+) -> None:
+    """Вихід не повторено, а позиція відкрита: CRITICAL і бот `ERROR` (якщо БД дозволяє); виняток летить далі."""
+    _LOG.critical(
+        "exit_retry_failed",
+        previous_order_id=str(result.order.id),
+        bot_id=None if retry.bot_id is None else str(retry.bot_id),
+        symbol=retry.symbol,
+        error_type=type(exc).__name__,
+    )
+    await _bot_error_best_effort(sessions, retry.bot_id, order_id=result.order.id, reason="exit_retry_failed")
 
 
 async def _submit_once(
@@ -924,6 +949,8 @@ def _exit_retry(row: Order, positions: list[Position]) -> NewOrder | None:
         position_id=row.position_id,
         price=row.price,
         time_in_force=row.time_in_force,
+        # Ознака виходу за часом переходить у повтор: інакше повтор випав би з часткового UNIQUE (b2 §6, T5.3).
+        exit_reason=row.exit_reason,
     )
 
 

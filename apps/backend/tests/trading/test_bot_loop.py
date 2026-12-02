@@ -197,6 +197,17 @@ async def _sleep_forever(_ms: int) -> None:
     await asyncio.Event().wait()
 
 
+class StubTimeStop:
+    """Виконавець time-stop акаунта (`TimeStopWaker`): пробудження і чи тримав цикл лок бота в момент виклику."""
+
+    def __init__(self, bot_lock: asyncio.Lock) -> None:
+        self.bot_lock = bot_lock
+        self.wakes: list[tuple[str, bool]] = []
+
+    def wake(self, reason: str) -> None:
+        self.wakes.append((reason, self.bot_lock.locked()))
+
+
 class Harness:
     def __init__(self, world: World, clock: FakeClock) -> None:
         self.world = world
@@ -244,6 +255,7 @@ class Harness:
         world.fake.set_leverage = leverage  # type: ignore[method-assign]
         world.fake.cancel_order = cancel  # type: ignore[method-assign]
         self.timeouts = self.entry_timeouts()
+        self.time_stop = StubTimeStop(self.bot_lock)
 
     def entry_timeouts(self) -> EntryTimeouts:
         return EntryTimeouts(
@@ -277,6 +289,7 @@ class Harness:
             policy=POLICY,
             sleeper=_sleep,
             entry_timeouts=self.timeouts,
+            time_stop=self.time_stop,
         )
 
     async def signals(self) -> list[Any]:
@@ -379,6 +392,23 @@ async def test_same_candle_twice_gives_one_signal_and_one_entry(harness: Harness
     assert len(await harness.entries()) == 1
     assert harness.model.decisions == 1  # другий екземпляр бачить рядок сигналу і не рахує вдруге
     assert harness.calls.count("place_order") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["RUNNING", "PAUSED", "RECONCILING", "ERROR"])
+async def test_every_candle_wakes_the_time_stop_executor_whatever_the_status(harness: Harness, status: str) -> None:
+    """b2 §5 крок 2: time-stop не пропускається ніколи — ні без кандидата входу, ні в `PAUSED` / `ERROR`. Цикл лише
+    будить виконавця акаунта (синхронно, без мережі під локом бота, b2 §11); відправку веде виконавець."""
+    await harness.set_bot(status=status, pause_reasons=["MANUAL"] if status == "PAUSED" else [])
+    await harness.loop().on_candle(_candle())
+    assert harness.time_stop.wakes == [("candle", True)]
+
+
+@pytest.mark.asyncio
+async def test_stopped_bot_does_not_wake_the_time_stop_executor(harness: Harness) -> None:
+    await harness.set_bot(status="STOPPED")
+    assert await harness.loop().on_candle(_candle()) is False
+    assert harness.time_stop.wakes == []
 
 
 async def _entry_numbers(harness: Harness) -> list[tuple[str, int | None, Decimal | None, Decimal | None]]:
@@ -788,6 +818,7 @@ def _context(harness: Harness, **overrides: Any) -> BotContext:
         "policy": POLICY,
         "sleeper": _sleep,
         "entry_timeout_s": 30,
+        "time_stop": harness.time_stop,
     }
     values.update(overrides)
     return BotContext(**values)

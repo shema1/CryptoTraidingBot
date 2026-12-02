@@ -45,7 +45,7 @@
 | Стартова звірка | `app/reconcile/startup.py` | T4.4 |
 | Спільні кроки звірки (3, 4 — невідправлені входи, 5 — допоміжне, 6, 7, 9–10), стан відомих ордерів | `app/reconcile/common.py` | T4.4, T4.5 (є) |
 | Правило «стан ордера біржі → БД» (одне для `OrderUpdate` і REST-звірки) | `app/reconcile/orders.py` | T3.5, T4.5 (є) |
-| Періодична звірка, повтор time-stop (крок 7а) (є) | `app/reconcile/periodic.py` | T4.5 |
+| Періодична звірка (є); крок 7а будить виконавця time-stop акаунта (`app/trading/time_stop.py`, T5.3 2/3) | `app/reconcile/periodic.py` | T4.5, T5.3 |
 | Emergency Stop | `app/protection/emergency.py` | T4.6 |
 
 Блок змінює `submission.py` у чотирьох місцях (і `order_state.begin_submission` — перевірку статусу акаунта, T4.2):
@@ -389,7 +389,7 @@
 > Реалізовано: T4.4 — старт процесу (`app/reconcile/startup.py`, `StartupReconcile`, кроки 0–10; README модуля;
 > runbook `docs/runbooks/startup-reconcile.md`); T4.5, частина 1/3 — спільні кроки обох звірок (`app/reconcile/common.py`)
 > і стан відомих ордерів у кроці 3; частина 2/3 — періодична (`app/reconcile/periodic.py`, `PeriodicReconcile`; runbook
-> `docs/runbooks/periodic-reconcile.md`); частина 3/3 — повтор time-stop (крок 7а періодичної). Запуск обох
+> `docs/runbooks/periodic-reconcile.md`); частина 3/3 — повтор time-stop (крок 7а періодичної; з T5.3 2/3 крок лише будить виконавця time-stop акаунта). Запуск обох
 > звірок у процесі й повтор стартової — T5.1 (`app/trading/runtime.py`).
 
 Одна процедура на акаунт за таблицею §11.4. Звірка стартує в поточному поколінні й не раніше `connected_at_ms`.
@@ -480,15 +480,13 @@
   проходу.
 - Невдалий прохід при ще підтвердженому поколінні (боти `RUNNING`) — тригер `periodic_reconcile_failed`: боти →
   `RECONCILING`, входи заблоковані (ТЗ §11.4).
-- Крок 7а — позиція з віком понад `positions.max_hold_bars` (`check_time_stop`: від відкриття свічки входу сигналу,
-  без сигналу — `opened_at_ms`, округлений вниз до таймфрейму бота) → фонова задача на позицію (прохід не чекає, збій
-  прохід не обриває): свіже читання символу, перечитування позиції (закрита — нічого), позиція біржі тієї самої
-  сторони й розміру, що з fills (інакше — крок 6) → повторне закриття `reduceOnly` market новим `clientOrderId`,
-  `submit_order(PROTECTION)` (§6.6). Не шле, поки на символі вихід бота в дорозі (`SUBMITTING`…`PENDING_CANCEL` або
-  свіжий `CREATED`; старший за 15 с `CREATED` — CRITICAL, не чекаємо) або в акаунта активний Emergency Stop (закриває
-  протокол); відмова — CRITICAL, повтор наступним проходом. На підтвердження проходу не впливає. Основне закриття на
-  свічці — T5.3 (частина 2/3, виконавець акаунта). `positions.max_hold_bars` пише `protection.positions._create` із
-  сигналу входу (T5.3 1/3, рішення 0046). > Заплановано: T5.3 (виконавець time-stop).
+- Крок 7а — позиція з віком понад `positions.max_hold_bars` (спільний предикат `time_stop.scan_time_stops`:
+  `check_time_stop` від відкриття свічки входу сигналу, без сигналу — `opened_at_ms`, округлений вниз до таймфрейму
+  бота) → пробудження виконавця time-stop акаунта (T5.3 2/3, `docs/architecture/b2-bot.md` §6). Сам крок не шле:
+  закриття `reduceOnly` market з ознакою `TIME_STOP`, перевірки «вихід у дорозі», Emergency Stop і розміру, розв'язання
+  власних невизначених виходів і повтор після `REJECTED` веде виконавець — окрема задача акаунта, що не залежить від
+  проходу звірки (§6.6). На підтвердження проходу не впливає, ботів у `ERROR` не переводить.
+  `positions.max_hold_bars` пише `protection.positions._create` із сигналу входу (T5.3 1/3, рішення 0046).
 - Вхідні `CREATED`-ордери, старші за 15 с (`CREATED_ENTRY_MAX_AGE_MS`), → `NOT_SENT` (той самий шлях, що в
   `submit_order`, спільний зі стартовою кроком 4), бо інакше Emergency Stop чекав би їх вічно.
 - Крок 2а (T4.6, є) — після решти проходу, за будь-якого його результату (крок 0 пройшов). Запуск `RUNNING` — лише

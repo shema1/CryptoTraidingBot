@@ -26,7 +26,8 @@
    справа їхнього власника, `submission`/PPM): `CREATED`-входи → `NOT_SENT` (`submit_order` без допуску: допуск
    попереднього процесу не пережив рестарт, рішення 0036); `CREATED`-виходи не чіпаються (рішення PPM, лог `warning`);
    `SUBMITTING`/`SUBMISSION_UNKNOWN` → `resolve_unknown(process_restarted=True)` (паралельно — кожен ордер
-   незалежний), `Resolution.retry` виконує звірка (`create_order` + `submit_order`, `PROTECTION`). Ескалація —
+   незалежний), `Resolution.retry` виконує звірка (`common.create_exit_retry` — та сама ознака `exit_reason`, конфлікт
+   UNIQUE time-stop — `exit_retry_superseded` без відправки, T5.3; + `submit_order`, `PROTECTION`). Ескалація —
    аномалія (CRITICAL і бот `ERROR` уже зробив `submission`); `seen_then_missing`/`intent_mismatch` — runbook.
 5. **Fills** (`backfill_fills`, `REST`): від останнього fill акаунта, записаного **до старту процесу**
    (`fills.created_at_ms < process_started_at_ms`; fill, записаний уже потоком цього процесу, не зсуває вікно повз
@@ -114,12 +115,12 @@ from app.reconcile.common import (
     ReconcileFailure,
     ReconcileProtection,
     ReconcileStream,
+    create_exit_retry,
     expected_failure,
 )
 from app.reconcile.stream import FILL_BACKFILL_OVERLAP_MS, FIRST_BACKFILL_LOOKBACK_MS, ReconcileToken
 from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Fill, Order, Signal
-from app.trading.order_state import create_order
 from app.trading.submission import (
     Resolution,
     ResolutionOutcome,
@@ -452,9 +453,9 @@ class StartupReconcile(AccountReconcile):
         if resolution.retry is None:
             return
         retry = resolution.retry
-        async with self._sessions() as session:
-            ref = await create_order(session, retry, host_id=run.host_id)
-            await session.commit()
+        ref = await create_exit_retry(self._sessions, retry, host_id=run.host_id, log=log)
+        if ref is None:
+            return
         _LOG.warning("startup_exit_retried", retry_order_id=str(ref.id), symbol=retry.symbol, **log)
         result = await submit_order(
             self._sessions,
