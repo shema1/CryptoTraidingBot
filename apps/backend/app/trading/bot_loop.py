@@ -1,13 +1,15 @@
-"""Цикл бота на закритті свічки (ТЗ §5.5, §5.5.1, §6.3; T5.2 4/5).
+"""Цикл бота на закритті свічки (ТЗ §5.5, §5.5.1, §6.3; T5.2 4/5, тайм-аут входу — 5/5).
 
 Контракт — `docs/architecture/b2-bot.md` §5 «Порядок однієї закритої свічки», «Прогрів», «Відновлення», §8–§11.
 Одна задача на бота (`run_bot`), під наглядом акаунта в `TradingRuntime` (смерть задачі — бот `ERROR`, захист
 акаунта працює далі). Свічки дає `CandleFeed` (WS основний канал, REST резерв), дані й цілісність вікна —
 `BotMarketData`.
 
-**Старт задачі** (`run_bot`): рядок бота → модель (`require_model_for_start` + `load_registered_model`, файли — у
-потоці) → `BotMarketData.restore()` → `CandleFeed(after_open_ms=)` у фоновій задачі → прогрів інференсу на рядку
-буфера (без сигналу й ордера) → відновлення своїх `NEW`/`EXECUTING` (таблиця b2 §5) → свічки.
+**Старт задачі** (`run_bot`): рядок бота → перший прохід таймера `entry_timeout_s` (`EntryTimeouts.check`: вік
+вхідного ордера після рестарту, до моделі й даних) → модель (`require_model_for_start` + `load_registered_model`,
+файли — у потоці) → `BotMarketData.restore()` → `CandleFeed(after_open_ms=)` і таймер `EntryTimeouts.run()` у фонових
+задачах (падіння будь-якої — смерть задачі бота) → прогрів інференсу на рядку буфера (без сигналу й ордера) →
+відновлення своїх `NEW`/`EXECUTING` (таблиця b2 §5) → свічки.
 
 **Одна закрита свічка `t-1`** (`on_candle`, під `asyncio.Lock` бота; `T` — відкриття `t`):
 1. бот `STOPPED` (або рядка немає) — задача завершується без помилки; інакше свічка обробляється за будь-якого
@@ -83,6 +85,7 @@ from app.risk.gate import EntryRejection, EntryRequest, ProcessLock, RiskGate
 from app.risk.permit import EntryPermit, PermitError
 from app.trading.bot_data import BotDataSource, BotMarketData, WindowCheck, model_data_sources
 from app.trading.candle_feed import CandleFeed, ClosedCandle, KlineSource
+from app.trading.entry_timeout import EntryTimeouts
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, Position, Signal
 from app.trading.order_state import NewOrder, SubmissionBlocked, check_entry_allowed, create_order
 from app.trading.submission import SubmissionPolicy, SubmitOutcome, submit_order
@@ -300,6 +303,7 @@ class BotLoop:
         host_id: str,
         policy: SubmissionPolicy,
         sleeper: Callable[[int], Awaitable[None]],
+        entry_timeouts: EntryTimeouts,
         max_signal_age_ms: int = DEFAULT_MAX_SIGNAL_AGE_MS,
     ) -> None:
         if gate.account_id != account_id:
@@ -323,6 +327,7 @@ class BotLoop:
         self._host_id = host_id
         self._policy = policy
         self._sleeper = sleeper
+        self._entry_timeouts = entry_timeouts
         self._max_age_ms = max_signal_age_ms
         self._processed: set[int] = set()
         self._log = _LOG.bind(bot_id=str(bot_id), account_id=str(account_id), symbol=symbol, mode=mode)
@@ -330,34 +335,43 @@ class BotLoop:
     # --- задача ---
 
     async def run(self) -> None:
-        """Потік свічок у фоні, прогрів, відновлення, далі свічки — доки бот не `STOPPED`. Падіння потоку — виняток."""
+        """Потік свічок і таймер `entry_timeout_s` у фоні, прогрів, відновлення, далі свічки — доки бот не
+        `STOPPED`. Падіння потоку чи таймера — виняток (смерть задачі бота)."""
         feed_task = asyncio.ensure_future(self._feed.run())
         feed_task.set_name(f"bot-candle-feed-{self._bot_id}")
+        # Таймер — окрема задача поруч з очікуванням свічки (b2 §6): перший прохід одразу, до відновлення.
+        timer_task = asyncio.ensure_future(self._entry_timeouts.run())
+        timer_task.set_name(f"bot-entry-timeout-{self._bot_id}")
+        background = (feed_task, timer_task)
         try:
             self.warm_up()
             await self.recover()
             while True:
-                closed = await self._next_closed(feed_task)
+                closed = await self._next_closed(background)
                 if not await self.on_candle(closed):
                     self._log.info("bot_loop_finished", reason="bot_stopped")
                     return
         finally:
-            feed_task.cancel()
-            await asyncio.gather(feed_task, return_exceptions=True)
+            for task in background:
+                task.cancel()
+            await asyncio.gather(*background, return_exceptions=True)
             await self._data.aclose()
 
-    async def _next_closed(self, feed_task: asyncio.Task[None]) -> ClosedCandle:
+    async def _next_closed(self, background: Sequence[asyncio.Task[None]]) -> ClosedCandle:
         getter = asyncio.ensure_future(self._feed.next_closed())
         try:
-            await asyncio.wait([getter, feed_task], return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait([getter, *background], return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
             getter.cancel()
             raise
         if getter.done():
             return getter.result()
         getter.cancel()
-        feed_task.result()  # виняток потоку — смерть задачі бота
-        raise RuntimeError("потік свічок завершився без винятку")
+        for task in background:
+            if task.done():
+                task.result()  # виняток потоку чи таймера — смерть задачі бота
+                raise RuntimeError(f"фонова задача бота {task.get_name()} завершилась без винятку")
+        raise AssertionError("недосяжно")  # pragma: no cover
 
     def warm_up(self) -> None:
         """Прогрів інференсу на рядку буфера до першої торгової свічки (ТЗ §5.5, b2 §5 «Прогрів»)."""
@@ -859,6 +873,7 @@ class BotContext:
     host_id: str
     policy: SubmissionPolicy
     sleeper: Callable[[int], Awaitable[None]]
+    entry_timeout_s: int
 
 
 async def run_bot(context: BotContext) -> None:
@@ -875,6 +890,18 @@ async def run_bot(context: BotContext) -> None:
         raise LookupError(f"бота {context.bot_id} немає")
     if bot.account_id != context.account_id or bot.mode != context.mode.value:
         raise ValueError("бот не цього акаунта або режиму")
+    entry_timeouts = EntryTimeouts(
+        context.sessions,
+        context.adapter,
+        bot_id=context.bot_id,
+        account_id=context.account_id,
+        timeout_s=context.entry_timeout_s,
+        reconcile=context.stream.trigger,
+        sleeper=context.sleeper,
+    )
+    # Вік ордера після рестарту (b2 §6): старша за тайм-аут відкрита решта входу скасовується на старті задачі, до
+    # моделі, даних і відновлення, а не на першій свічці. Далі таймер тікає в `BotLoop.run`.
+    await entry_timeouts.check()
     if bot.model_version is None:
         raise ArtifactError("у бота немає model_version")
     model = await load_bot_model(context.sessions, model_version=bot.model_version, mode=bot.mode)
@@ -919,6 +946,7 @@ async def run_bot(context: BotContext) -> None:
         host_id=context.host_id,
         policy=context.policy,
         sleeper=context.sleeper,
+        entry_timeouts=entry_timeouts,
     )
     _LOG.info(
         "bot_loop_started",

@@ -26,14 +26,16 @@ from app.core.clock import FakeClock
 from app.exchange.bybit import ExchangeMode
 from app.exchange.fake import Fault, FaultKind
 from app.exchange.rate_limit import RequestPriority
-from app.exchange.types import Candle, OrderAck, PlaceOrderRequest, PositionSide, Timeframe
+from app.exchange.types import Candle, OrderAck, OrderType, PlaceOrderRequest, PositionSide, Side, Timeframe
 from app.ml.artifacts import ArtifactError
 from app.ml.features import FEATURE_LOOKBACK_BARS, FeatureBuffer, FeatureRows, feature_schema_hash
 from app.ml.trade_sim import SimCandle
+from app.reconcile.orders import apply_exchange_order
 from app.trading.bot_data import WindowCheck
 from app.trading.bot_loop import BotContext, BotLoop, Verdict, run_bot
 from app.trading.candle_feed import CandleSource, ClosedCandle
-from app.trading.models import DecisionLog, Order, Position, Signal
+from app.trading.entry_timeout import EntryTimeouts
+from app.trading.models import DecisionLog, Order, OrderEvent, Position, Signal
 from app.trading.submission import SubmissionPolicy
 from tests.db.conftest import migrated_db, test_db_lock, test_db_url
 from tests.db.factories import order_values, position_values
@@ -185,6 +187,11 @@ async def _sleep(_ms: int) -> None:
     return None
 
 
+async def _sleep_forever(_ms: int) -> None:
+    """Сон таймера `entry_timeout_s` у тестах циклу: один прохід на старті, далі проходи — явним `check()`."""
+    await asyncio.Event().wait()
+
+
 class Harness:
     def __init__(self, world: World, clock: FakeClock) -> None:
         self.world = world
@@ -211,9 +218,39 @@ class Harness:
                 await self.on_leverage()
             await real_leverage(priority=priority, symbol=symbol, leverage=leverage)
 
+        real_cancel = world.fake.cancel_order
+
+        async def cancel(
+            *,
+            priority: RequestPriority,
+            symbol: str,
+            client_order_id: str | None = None,
+            exchange_order_id: str | None = None,
+        ) -> None:
+            self.calls.append("cancel_order")
+            self.priorities.append(priority)
+            await real_cancel(
+                priority=priority, symbol=symbol, client_order_id=client_order_id, exchange_order_id=exchange_order_id
+            )
+
         self.on_leverage: Any = None
+        self.timer_sleep: Any = _sleep_forever
         world.fake.place_order = place  # type: ignore[method-assign]
         world.fake.set_leverage = leverage  # type: ignore[method-assign]
+        world.fake.cancel_order = cancel  # type: ignore[method-assign]
+        self.timeouts = self.entry_timeouts()
+
+    def entry_timeouts(self) -> EntryTimeouts:
+        return EntryTimeouts(
+            self.world.sessions,
+            self.world.fake,
+            bot_id=self.world.bot,
+            account_id=self.world.account,
+            timeout_s=30,
+            reconcile=self.stream.trigger,
+            sleeper=lambda ms: self.timer_sleep(ms),
+            jitter=lambda ms: ms,  # без jitter: межі повтору в тестах точні
+        )
 
     def loop(self) -> BotLoop:
         return BotLoop(
@@ -234,6 +271,7 @@ class Harness:
             host_id=HOST,
             policy=POLICY,
             sleeper=_sleep,
+            entry_timeouts=self.timeouts,
         )
 
     async def signals(self) -> list[Any]:
@@ -519,7 +557,7 @@ async def test_lost_process_lock_is_not_a_signal_refusal(harness: Harness) -> No
 # --- закриття сигналів і відновлення (ТЗ §6.3; b2 §5 «Відновлення») ---
 
 
-async def _entry_order(harness: Harness, signal_id: uuid.UUID, **values: Any) -> uuid.UUID:
+async def _entry_order(harness: Harness, signal_id: uuid.UUID | None, **values: Any) -> uuid.UUID:
     async with harness.world.engine.begin() as conn:
         order_id: uuid.UUID = (
             await conn.execute(
@@ -680,6 +718,7 @@ def _context(harness: Harness, **overrides: Any) -> BotContext:
         "host_id": HOST,
         "policy": POLICY,
         "sleeper": _sleep,
+        "entry_timeout_s": 30,
     }
     values.update(overrides)
     return BotContext(**values)
@@ -702,3 +741,272 @@ async def test_run_bot_without_model_files_dies_before_any_data(harness: Harness
         await run_bot(_context(harness))
     assert harness.world.fake.calls_to("fetch_candles") == []
     assert await harness.signals() == []
+
+
+# --- тайм-аут входу `entry_timeout_s` (T5.2 5/5; b2 §6; рішення 0027) ---
+
+
+async def _order(harness: Harness, order_id: uuid.UUID) -> Any:
+    async with harness.world.sessions() as session:
+        return (await session.execute(select(Order).where(Order.id == order_id))).scalar_one()
+
+
+async def _events(harness: Harness, order_id: uuid.UUID) -> list[tuple[str | None, str, str, str | None]]:
+    async with harness.world.sessions() as session:
+        rows = (
+            await session.execute(
+                select(OrderEvent.from_state, OrderEvent.to_state, OrderEvent.source, OrderEvent.reason)
+                .where(OrderEvent.order_id == order_id)
+                .order_by(OrderEvent.id)
+            )
+        ).all()
+    return [(row.from_state, row.to_state, row.source, row.reason) for row in rows]
+
+
+async def _resting_entry(harness: Harness, signal_id: uuid.UUID) -> uuid.UUID:
+    """Вхід, що стоїть на біржі (LIMIT нижче ринку: MARKET фейк виконує одразу) і записаний у БД як `OPEN`."""
+    price = PRICE - D("1000")
+    order_id = await _entry_order(harness, signal_id, state="OPEN", order_type="LIMIT", price=price)
+    order = await _order(harness, order_id)
+    await harness.world.fake.place_order(
+        PlaceOrderRequest(
+            symbol=SYMBOL,
+            client_order_id=order.client_order_id,
+            side=Side.BUY,
+            order_type=OrderType.LIMIT,
+            qty=order.qty,
+            reduce_only=False,
+            price=price,
+        ),
+        priority=RequestPriority.RECONCILE,
+    )
+    harness.calls.clear()
+    harness.priorities.clear()
+    return order_id
+
+
+async def _exchange_fact(harness: Harness, order_id: uuid.UUID) -> Any:
+    order = await _order(harness, order_id)
+    fact = await harness.world.fake.fetch_order_by_client_id(
+        priority=RequestPriority.RECONCILE, symbol=SYMBOL, client_order_id=order.client_order_id
+    )
+    assert fact is not None
+    return fact
+
+
+@pytest.mark.asyncio
+async def test_entry_rest_is_canceled_after_the_timeout_from_open_through_pending_cancel(harness: Harness) -> None:
+    signal_id = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200, status="EXECUTING")
+    order_id = await _resting_entry(harness, signal_id)
+    harness.clock.advance(10_000)
+    async with harness.world.engine.begin() as conn:  # біржа підтвердила ордер через 10 с після створення
+        await conn.execute(
+            insert(OrderEvent).values(order_id=order_id, from_state="SUBMITTING", to_state="OPEN", source="REST")
+        )
+    harness.clock.advance(29_999)
+    await harness.timeouts.check()
+    assert harness.calls == []  # відлік — від `OPEN`, не від створення
+    harness.clock.advance(1)
+    await harness.timeouts.check()
+    assert harness.calls == ["cancel_order"]
+    assert harness.priorities == [RequestPriority.RECONCILE]  # не PROTECTION
+    # Не локальний `EXPIRED`: write-ahead `PENDING_CANCEL`, ордер лишається активним до факту біржі.
+    assert (await _order(harness, order_id)).state == "PENDING_CANCEL"
+    assert (await _events(harness, order_id))[-1] == ("OPEN", "PENDING_CANCEL", "LOCAL", "ENTRY_TIMEOUT")
+    assert harness.stream.triggers == []  # біржа прийняла скасування: звірка не потрібна
+    fact = await _exchange_fact(harness, order_id)
+    assert fact.status.value == "CANCELED"
+    # Підтвердження — факт біржі (WS); сигнал закриває цикл на наступній свічці.
+    async with harness.world.sessions() as session, session.begin():
+        await apply_exchange_order(session, account_id=harness.world.account, order=fact, source="WS", reason="ws")
+    assert (await _order(harness, order_id)).state == "CANCELED"
+    harness.model.side = None
+    await harness.loop().on_candle(_candle(T + HOUR))
+    assert await _status(harness, signal_id) == "EXPIRED_UNEXECUTED"
+    assert ("ORDER", "EXPIRED_UNEXECUTED", "ENTRY_ORDER_CANCELED") in await harness.journal()
+
+
+@pytest.mark.asyncio
+async def test_entry_filled_on_the_exchange_but_not_yet_in_db_reconciles_only_if_the_resend_sees_it_again(
+    harness: Harness,
+) -> None:
+    # MARKET фейк виконує одразу, а fills ще не дійшли: у БД вхід `OPEN`, на біржі — `FILLED`.
+    await harness.loop().on_candle(_candle())
+    [entry] = await harness.entries()
+    assert entry.state == "OPEN"
+    harness.clock.advance(30_000)
+    await harness.timeouts.check()
+    assert (await _order(harness, entry.id)).state == "PENDING_CANCEL"  # `→ FILLED` — легальний перехід далі
+    assert harness.stream.triggers == []  # fills, найпевніше, уже в дорозі по WS
+    harness.clock.advance(5_000)
+    await harness.timeouts.check()
+    assert harness.stream.triggers == ["entry_timeout_cancel_not_active"]  # не дійшли — звірка добере fills
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_pending_cancel_is_resent_with_backoff_and_uncertainty_triggers_reconcile(
+    harness: Harness,
+) -> None:
+    signal_id = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200, status="EXECUTING")
+    # Ордер без події `OPEN` (біржа його не знає): відлік від `created_at_ms`.
+    order_id = await _entry_order(harness, signal_id, state="OPEN")
+    harness.clock.advance(30_000)
+    await harness.timeouts.check()
+    assert (await _order(harness, order_id)).state == "PENDING_CANCEL"
+    # Біржа: «немає серед активних», факту немає — невизначеність, тригер звірки.
+    assert harness.stream.triggers == ["entry_timeout_cancel_not_active"]
+    assert harness.calls == ["cancel_order"]
+    await harness.timeouts.check()
+    harness.clock.advance(4_999)
+    await harness.timeouts.check()
+    assert harness.calls == ["cancel_order"]  # повтор не раніше 5 с
+    harness.clock.advance(1)
+    await harness.timeouts.check()
+    assert harness.calls == ["cancel_order"] * 2
+    harness.clock.advance(5_000)
+    await harness.timeouts.check()
+    assert harness.calls == ["cancel_order"] * 2  # пауза подвоїлась: 10 с
+    harness.clock.advance(5_000)
+    await harness.timeouts.check()
+    assert harness.calls == ["cancel_order"] * 3
+    assert (await _order(harness, order_id)).state == "PENDING_CANCEL"
+
+
+@pytest.mark.asyncio
+async def test_resend_that_applies_the_canceled_fact_does_not_trigger_reconcile(harness: Harness) -> None:
+    signal_id = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200, status="EXECUTING")
+    order_id = await _resting_entry(harness, signal_id)
+    harness.clock.advance(30_000)
+    await harness.timeouts.check()
+    assert (await _order(harness, order_id)).state == "PENDING_CANCEL"  # WS-підтвердження загубилось
+    harness.clock.advance(5_000)
+    await harness.timeouts.check()
+    assert harness.calls == ["cancel_order"] * 2
+    # Повтор: «немає серед активних» з фактом `CANCELED` — застосовано чисто, звірка акаунта не потрібна.
+    assert (await _order(harness, order_id)).state == "CANCELED"
+    assert harness.stream.triggers == []
+    harness.clock.advance(60_000)
+    await harness.timeouts.check()
+    assert harness.calls == ["cancel_order"] * 2  # термінальний ордер таймер більше не чіпає
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_cancel_escalates_once_per_order_and_keeps_retrying(harness: Harness) -> None:
+    signal_id = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200, status="EXECUTING")
+    await _entry_order(harness, signal_id, state="OPEN")  # біржа його не знає: підтвердження не буде
+    harness.clock.advance(30_000)
+    with capture_logs() as logs:
+        for step in (0, 5_000, 10_000, 20_000, 40_000, 60_000, 60_000):
+            harness.clock.advance(step)
+            await harness.timeouts.check()
+    assert harness.calls == ["cancel_order"] * 7
+    escalated = [entry for entry in logs if entry["event"] == "entry_timeout_cancel_escalated"]
+    assert [(entry["attempts"], entry["log_level"]) for entry in escalated] == [(5, "critical")]
+
+
+@pytest.mark.asyncio
+async def test_failed_cancel_keeps_pending_cancel_and_triggers_reconcile(harness: Harness) -> None:
+    signal_id = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200, status="EXECUTING")
+    order_id = await _resting_entry(harness, signal_id)
+    harness.world.fake.fail_next("cancel_order", Fault(FaultKind.UNAVAILABLE))
+    harness.clock.advance(30_000)
+    await harness.timeouts.check()
+    assert (await _order(harness, order_id)).state == "PENDING_CANCEL"
+    assert harness.stream.triggers == ["entry_timeout_cancel_failed"]
+    assert (await _exchange_fact(harness, order_id)).status.value == "NEW"
+    # Новий процес (пам'яті повторів немає): `PENDING_CANCEL` після `FAILED` скасовується одразу на старті.
+    await harness.entry_timeouts().check()
+    assert (await _exchange_fact(harness, order_id)).status.value == "CANCELED"
+
+
+@pytest.mark.asyncio
+async def test_timer_touches_only_old_live_entries_of_its_own_bot(harness: Harness) -> None:
+    other = await harness.world.add_bot("ETH/USDT:USDT")
+    own = await harness.world.signal(entry_ms=T - HOUR, computed_at_ms=T - HOUR + 200, status="EXECUTING")
+    foreign = await harness.world.signal(bot=other, entry_ms=T, computed_at_ms=T + 200, status="EXECUTING")
+    await _entry_order(harness, own, state="FILLED", filled_qty=D("0.010"))
+    exit_order = await _entry_order(harness, None, state="OPEN", reduce_only=True, origin="BOT")
+    async with harness.world.engine.begin() as conn:
+        foreign_order: uuid.UUID = (
+            await conn.execute(
+                insert(Order)
+                .values(
+                    order_values(
+                        harness.world.account,
+                        harness.world.mode,
+                        other,
+                        signal_id=foreign,
+                        state="OPEN",
+                        symbol="ETH/USDT:USDT",
+                    )
+                )
+                .returning(Order.id)
+            )
+        ).scalar_one()
+    harness.clock.advance(60_000)
+    young_signal = await harness.world.signal(entry_ms=T + HOUR, computed_at_ms=T + HOUR + 200, status="EXECUTING")
+    young = await _entry_order(harness, young_signal, state="PARTIALLY_FILLED", filled_qty=D("0.005"))
+    await harness.timeouts.check()
+    assert harness.calls == []
+    assert (await _order(harness, exit_order)).state == "OPEN"  # вихід — не вхід: таймер його не чіпає
+    assert (await _order(harness, foreign_order)).state == "OPEN"
+    harness.clock.advance(30_000)
+    await harness.timeouts.check()
+    # Залишок частково виконаного входу скасовується; виконаний шматок лишається позицією (ТЗ §9.3).
+    assert (await _order(harness, young)).state == "PENDING_CANCEL"
+    assert (await _order(harness, exit_order)).state == "OPEN"
+
+
+@pytest.mark.asyncio
+async def test_timer_works_without_the_bot_lock_and_in_any_bot_status(harness: Harness) -> None:
+    await harness.loop().on_candle(_candle())
+    [entry] = await harness.entries()
+    await harness.set_bot(status="RECONCILING")
+    harness.clock.advance(30_000)
+    async with harness.bot_lock:  # лок бота тримає, напр., `submit_order` до `unknown_escalation_s`
+        await asyncio.wait_for(harness.timeouts.check(), timeout=5)
+    assert (await _order(harness, entry.id)).state == "PENDING_CANCEL"
+
+
+@pytest.mark.asyncio
+async def test_run_cancels_an_old_entry_before_recovery_and_dies_with_the_timer(harness: Harness) -> None:
+    signal_id = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200, status="EXECUTING")
+    order_id = await _entry_order(harness, signal_id, state="OPEN")
+    harness.clock.advance(30_000)
+    started = asyncio.Event()
+
+    async def failing_sleep(_ms: int) -> None:
+        started.set()
+        raise RuntimeError("timer broke")
+
+    harness.timer_sleep = failing_sleep
+    with pytest.raises(RuntimeError, match="timer broke"):
+        await asyncio.wait_for(harness.loop().run(), timeout=5)
+    assert started.is_set()
+    assert (await _order(harness, order_id)).state == "PENDING_CANCEL"
+
+
+@pytest.mark.asyncio
+async def test_run_bot_cancels_an_old_entry_on_start_before_the_model_and_data(harness: Harness) -> None:
+    signal_id = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200, status="EXECUTING")
+    order_id = await _entry_order(harness, signal_id, state="OPEN")
+    harness.clock.advance(31_000)
+    # Модель без файлів: задача бота вмирає (`ERROR`), але вік ордера вже перевірено на старті.
+    with pytest.raises(ArtifactError):
+        await run_bot(_context(harness))
+    assert (await _order(harness, order_id)).state == "PENDING_CANCEL"
+    assert harness.world.fake.calls_to("fetch_candles") == []
+
+
+def test_entry_timeout_bounds_are_enforced(harness: Harness) -> None:
+    for bad in (4, 61, 30.0):
+        with pytest.raises(ValueError, match="entry_timeout_s"):
+            EntryTimeouts(
+                harness.world.sessions,
+                harness.world.fake,
+                bot_id=harness.world.bot,
+                account_id=harness.world.account,
+                timeout_s=bad,  # type: ignore[arg-type]
+                reconcile=harness.stream.trigger,
+                sleeper=_sleep,
+            )

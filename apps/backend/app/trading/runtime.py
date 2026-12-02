@@ -298,6 +298,10 @@ class AccountRuntime:
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     # Задачі ботів акаунта (b2 §5): бот → задача циклу.
     bots: dict[uuid.UUID, asyncio.Task[None]] = field(default_factory=dict)
+    # Боти, чия задача в цьому процесі вмерла (b2 §4: перезапуску немає). Поки бот активний у БД (`ERROR` не записано
+    # або прохід пошуку прочитав статус до смерті), нова задача йому не запускається, а запис `ERROR` повторюється.
+    # Бот зник з активних (`ERROR`, `STOPPED`) — запис знімається: новий старт людиною знову дасть задачу.
+    dead_bots: set[uuid.UUID] = field(default_factory=set)
     # Нагляд за `tasks` (цикл перезапуску) і перезапуски Emergency Stop / воркерів PPM, що чекають backoff.
     supervisors: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     restarts: dict[str, asyncio.Task[None]] = field(default_factory=dict)
@@ -944,7 +948,8 @@ class TradingRuntime:
         )
 
     async def _bots(self, runtime: AccountRuntime) -> None:
-        """Крок 13: активні боти акаунта без живої задачі — запустити задачу. Збій проходу — error і наступний."""
+        """Крок 13: активні боти акаунта без живої задачі — запустити задачу; бот, чия задача вмерла в цьому процесі, —
+        не запускати, а повторити запис `ERROR` (`dead_bots`). Збій проходу — error і наступний."""
         while True:
             try:
                 async with self._sessions() as session:
@@ -957,7 +962,11 @@ class TradingRuntime:
                             )
                         ).all()
                     )
+                runtime.dead_bots &= set(bot_ids)
                 for bot_id in bot_ids:
+                    if bot_id in runtime.dead_bots:
+                        self._schedule_mark_error(bot_id)
+                        continue
                     current = runtime.bots.get(bot_id)
                     if current is None or current.done():
                         self._spawn_bot(runtime, bot_id)
@@ -985,6 +994,7 @@ class TradingRuntime:
             host_id=self._host_id,
             policy=self._submission,
             sleeper=self._sleep,
+            entry_timeout_s=self._settings.entry_timeout_s,
         )
         task = asyncio.ensure_future(self._bot_runner(context))
         task.set_name(f"runtime-bot-{bot_id}")
@@ -995,11 +1005,16 @@ class TradingRuntime:
     def _bot_done(self, runtime: AccountRuntime, bot_id: uuid.UUID, task: asyncio.Task[None]) -> None:
         """Кінець задачі бота. Бот `STOPPED` — нормальне завершення. Виняток чи скасування ззовні (не зупинка процесу)
         — смерть: CRITICAL і бот `ERROR` (b2 §4 «Ізоляція»: захист акаунта працює далі, перезапуску немає)."""
-        if runtime.bots.get(bot_id) is task:
-            del runtime.bots[bot_id]
         if self._stopping:
+            if runtime.bots.get(bot_id) is task:
+                del runtime.bots[bot_id]
             return
         error = None if task.cancelled() else task.exception()
+        if error is not None or task.cancelled():
+            # Синхронно, до звільнення слота: прохід пошуку, що вже прочитав `RUNNING`, другої задачі не запустить.
+            runtime.dead_bots.add(bot_id)
+        if runtime.bots.get(bot_id) is task:
+            del runtime.bots[bot_id]
         if error is None and not task.cancelled():
             _LOG.info("bot_task_finished", bot_id=str(bot_id), account_id=str(runtime.account_id))
             return
@@ -1012,6 +1027,9 @@ class TradingRuntime:
             error=None if error is None else str(error)[:200],
             hint="бот ERROR: нових входів немає, захист і звірка акаунта працюють; вихід з ERROR — людина",
         )
+        self._schedule_mark_error(bot_id)
+
+    def _schedule_mark_error(self, bot_id: uuid.UUID) -> None:
         marker = asyncio.ensure_future(self._mark_bot_error(bot_id))
         self._triggers.add(marker)
         marker.add_done_callback(self._triggers.discard)

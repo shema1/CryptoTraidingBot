@@ -1123,9 +1123,12 @@ async def test_backfill_window_ignores_fills_recorded_by_this_process(world: Wor
     """Fill, записаний уже потоком цього процесу, новіший за простій, не зсуває вікно повз простій (T3.5)."""
     async with world.engine.begin() as conn:
         order_id = await make_order(conn, world.account, "demo", world.bot, state="OPEN", exchange_order_id="ex-1")
+        # `exec_id` унікальний на всю БД воркера, а БД між тестами не чиститься: літерал збігався з тестом-близнюком
+        # іншого файлу на тому самому воркері (`uq_fills_exec_id`, нестабільний тест з T5.2 1/5).
+        suffix = uuid.uuid4().hex[:8]
         for exec_id, ts, created in (
-            ("e-old", FAKE_NOW_MS - 7_200_000, world.process_started_at_ms - 1),
-            ("e-new", FAKE_NOW_MS + 60_000, world.process_started_at_ms + 10),
+            (f"e-old-{suffix}", FAKE_NOW_MS - 7_200_000, world.process_started_at_ms - 1),
+            (f"e-new-{suffix}", FAKE_NOW_MS + 60_000, world.process_started_at_ms + 10),
         ):
             await conn.execute(
                 insert(Fill).values(

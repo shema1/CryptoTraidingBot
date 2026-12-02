@@ -1083,6 +1083,40 @@ async def test_dead_bot_task_marks_the_bot_error_and_is_not_restarted(world: Wor
     assert _events(logs, "runtime_task_died") == 0
 
 
+async def test_dead_bot_whose_error_was_not_recorded_is_not_restarted_and_error_is_retried(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Рев'ю T5.2: запис `ERROR` не вдався — бот лишився `RUNNING`, і прохід пошуку перезапустив би мертву задачу.
+    _account, bot_id = await _own_account(world, "demo")
+    from app.trading.bot_status import mark_error as real_mark_error
+
+    failures = {"left": 1}
+
+    async def flaky_mark_error(session: AsyncSession, bot: uuid.UUID) -> Any:
+        if failures["left"] > 0:
+            failures["left"] -= 1
+            raise RuntimeError("db blip")
+        return await real_mark_error(session, bot)
+
+    monkeypatch.setattr("app.trading.runtime.mark_error", flaky_mark_error)
+
+    async def crash(_context: BotContext) -> None:
+        raise ValueError("model files")
+
+    world.bot_plans[bot_id] = crash
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: _events(logs, "bot_error_not_recorded") == 1, "запис ERROR не вдався")
+            assert (await world.status(bot_id))[0] in ("STARTING", "RUNNING")  # бот активний, задачі немає
+            world.held_sleeps[BOT_SCAN_MS].set()
+            await _until(_status_is(world, bot_id, "ERROR"), "ERROR записано повторним проходом пошуку")
+            await _until(lambda: world.sleeps.count(BOT_SCAN_MS) >= 4, "кілька проходів пошуку")
+            assert len(world.bot_contexts) == 1  # мертвій задачі нової не запущено
+            assert bot_id not in runtime.accounts[_account].dead_bots  # бот уже не активний — запис знято
+    assert _events(logs, "bot_task_died") == 1
+
+
 async def test_bot_task_that_ends_by_itself_is_not_a_death(world: World) -> None:
     _account, bot_id = await _own_account(world, "demo", bot_status="STARTING")
     finished = asyncio.Event()
