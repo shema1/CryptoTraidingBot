@@ -16,7 +16,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import pytest_asyncio
@@ -39,9 +39,11 @@ from app.exchange.types import Order
 from app.reconcile.startup import StartupBlock
 from app.risk.config import save_risk_limits
 from app.trading.bot_control import BotControlRefused, start_bot
+from app.trading.bot_loop import BotContext
 from app.trading.instrument_status import INSTRUMENT_NOT_TRADING
 from app.trading.models import Bot
 from app.trading.runtime import (
+    BOT_SCAN_MS,
     KEY_CHECK_RETRY_BASE_MS,
     MARKET_DATA_TICK_MS,
     RECONCILE_RETRY_BASE_MS,
@@ -159,7 +161,8 @@ class World:
     def public_factory(self, mode: ExchangeMode, lane: PublicRateLimiter) -> PublicAdapter:
         exchange = _exchange()
         self.publics[mode] = exchange
-        return exchange
+        # Fake не має годин деривативів (`MarketSource`): задачі ботів тут — заглушки `bot_runner`, дані не читаються.
+        return exchange  # type: ignore[return-value]
 
     @asynccontextmanager
     async def key_sources(
@@ -188,7 +191,21 @@ class World:
     # Паузи цієї тривалості чекають, доки подію не встановлять (перезапуск, що «висить» у backoff).
     # Пауза задачі даних ринку тримається, доки тест її не відпустить: інакше фейковий сон (5 мс) крутив би прохід
     # без кінця, і зупинка процесу заставала б його посеред запиту до БД.
-    held_sleeps: dict[int, asyncio.Event] = field(default_factory=lambda: {MARKET_DATA_TICK_MS: asyncio.Event()})
+    # Так само пошук ботів акаунта: перший прохід одразу, далі — коли тест відпустить паузу.
+    held_sleeps: dict[int, asyncio.Event] = field(
+        default_factory=lambda: {MARKET_DATA_TICK_MS: asyncio.Event(), BOT_SCAN_MS: asyncio.Event()}
+    )
+    # Задачі ботів (`bot_runner`): контексти запусків і сценарій задачі на бота (за замовчуванням — чекає зупинки).
+    bot_contexts: list[BotContext] = field(default_factory=list)
+    bot_plans: dict[uuid.UUID, Callable[[BotContext], Awaitable[None]]] = field(default_factory=dict)
+
+    async def bot_runner(self, context: BotContext) -> None:
+        self.bot_contexts.append(context)
+        plan = self.bot_plans.get(context.bot_id)
+        if plan is not None:
+            await plan(context)
+            return
+        await asyncio.Event().wait()
 
     async def sleep(self, ms: int) -> None:
         self.sleeps.append(ms)
@@ -211,6 +228,7 @@ class World:
             key_sources=self.key_sources,
             adapter_factory=self.adapter_factory,
             public_factory=self.public_factory,
+            bot_runner=self.bot_runner,
             sleep=self.sleep,
             jitter=lambda: 1.0,
         )
@@ -1002,3 +1020,93 @@ async def test_long_failing_startup_reconcile_escalates_once(world: World) -> No
     assert escalated[0]["log_level"] == "critical"
     assert escalated[0]["failing_ms"] >= settings.reconcile_escalation_s * 1_000
     assert _events(logs, "periodic_reconcile_started") == 0
+
+
+# --- задачі ботів (T5.2 4/5; b2 §4 «Ізоляція», §5) ---
+
+
+async def test_active_bots_get_one_task_with_their_own_account_objects(world: World) -> None:
+    demo, demo_bot = await _own_account(world, "demo", bot_status="STARTING")
+    testnet, testnet_bot = await _own_account(world, "testnet", bot_status="PAUSED", pause_reasons=["MANUAL"])
+    _stopped_account, stopped_bot = await _own_account(world, "live", bot_status="STOPPED")
+    async with world.engine.begin() as conn:
+        error_bot = await make_bot(conn, demo, "demo", status="ERROR", symbol="ETH/USDT:USDT")
+    runtime = world.runtime(_settings("demo", "testnet", "live"))
+    async with _running(runtime):
+        await _until(lambda: len(world.bot_contexts) == 2, "задачі обох активних ботів")
+        by_bot = {context.bot_id: context for context in world.bot_contexts}
+        assert set(by_bot) == {demo_bot, testnet_bot}
+        for account_id, bot_id, mode in (
+            (demo, demo_bot, ExchangeMode.DEMO),
+            (testnet, testnet_bot, ExchangeMode.TESTNET),
+        ):
+            context = by_bot[bot_id]
+            wired = runtime.accounts[account_id]
+            assert (context.account_id, context.mode) == (account_id, mode)
+            assert context.adapter is wired.adapter
+            assert context.gate is wired.gate
+            assert context.stream is wired.stream
+            assert context.market is cast(object, world.publics[mode])
+            assert context.bot_lock is runtime.bot_locks.lock(bot_id)
+            assert context.clock is runtime.clock_guard
+            assert not wired.bots[bot_id].done()
+        # Повторний прохід пошуку не запускає другу задачу живому боту.
+        world.held_sleeps[BOT_SCAN_MS].set()
+        await _until(lambda: world.sleeps.count(BOT_SCAN_MS) >= 6, "кілька проходів пошуку")
+        assert len(world.bot_contexts) == 2
+    assert stopped_bot not in by_bot
+    assert error_bot not in by_bot
+
+
+async def test_dead_bot_task_marks_the_bot_error_and_is_not_restarted(world: World) -> None:
+    account, bot_id = await _own_account(world, "demo")
+
+    async def crash(_context: BotContext) -> None:
+        raise ValueError("model files")
+
+    world.bot_plans[bot_id] = crash
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(_status_is(world, bot_id, "ERROR"), "бот ERROR після смерті задачі")
+            world.held_sleeps[BOT_SCAN_MS].set()
+            await _until(lambda: world.sleeps.count(BOT_SCAN_MS) >= 4, "кілька проходів пошуку")
+            assert len(world.bot_contexts) == 1
+            # Захист і звірки акаунта живі; блоку входів акаунта смерть бота не ставить.
+            wired = runtime.accounts[account]
+            assert not wired.tasks["reconcile"].done()
+            assert not wired.stream.entries_held
+    died = [entry for entry in logs if entry["event"] == "bot_task_died"]
+    assert [(entry["bot_id"], entry["error_type"], entry["log_level"]) for entry in died] == [
+        (str(bot_id), "ValueError", "critical")
+    ]
+    assert _events(logs, "runtime_task_died") == 0
+
+
+async def test_bot_task_that_ends_by_itself_is_not_a_death(world: World) -> None:
+    _account, bot_id = await _own_account(world, "demo", bot_status="STARTING")
+    finished = asyncio.Event()
+
+    async def stop(_context: BotContext) -> None:
+        finished.set()
+
+    world.bot_plans[bot_id] = stop
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await asyncio.wait_for(finished.wait(), WAIT_S)
+            await _until(lambda: _events(logs, "bot_task_finished") == 1, "задача бота завершилась")
+    assert _events(logs, "bot_task_died") == 0
+    assert (await world.status(bot_id))[0] != "ERROR"
+
+
+async def test_stopping_the_runtime_cancels_bot_tasks_without_marking_errors(world: World) -> None:
+    _account, bot_id = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: len(world.bot_contexts) == 1, "задача бота")
+            task = runtime.accounts[_account].bots[bot_id]
+        assert task.cancelled()
+    assert _events(logs, "bot_task_died") == 0
+    assert (await world.status(bot_id))[0] != "ERROR"

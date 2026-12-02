@@ -470,6 +470,10 @@ class FeatureBuffer:
         """`open_time_ms` найновішої свічки буфера; порожній буфер — `None`."""
         return self._newest
 
+    def candle(self, open_time_ms: int) -> CandleBar | None:
+        """Свічка буфера з цим `open_time_ms` або `None`."""
+        return self._candles.get(open_time_ms)
+
     def upsert_candle(self, bar: CandleBar) -> None:
         if not self._keeps(bar.open_time_ms):
             return

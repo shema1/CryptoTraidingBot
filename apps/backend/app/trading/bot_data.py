@@ -46,6 +46,7 @@ import asyncio
 import uuid
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from enum import StrEnum
 from typing import Any, Final, Protocol
 
@@ -96,6 +97,7 @@ from app.ml.features import (
     load_feature_gaps,
     sources_from_columns,
 )
+from app.ml.trade_sim import SimCandle
 from app.trading.bot_status import add_pause_reason, remove_pause_reason
 
 __all__ = [
@@ -252,6 +254,11 @@ class BotMarketData:
         if refusal is not None:
             raise ValueError(f"дані моделі недоступні для режиму {mode.value}: {refusal}")
         self.buffer = FeatureBuffer(symbol, enabled_sources=enabled)
+        # Свічка, що випала з вікна буфера на останній події (`T − FEATURE_LOOKBACK_BARS − 1` год): правилу треба на
+        # одну закриту свічку більше, ніж фічам (`entry_series`).
+        self._evicted: CandleBar | None = None
+        # Кеш перетворення свічок буфера в `SimCandle` (Decimal) за `open_time_ms`.
+        self._sim: dict[int, tuple[CandleBar, SimCandle]] = {}
         self._sessions = sessions
         self._bot_id = bot_id
         self._symbol = symbol
@@ -277,6 +284,8 @@ class BotMarketData:
         if candle.close_time_ms > now_ms() + CLOCK_DRIFT_LIMIT_MS:
             # Закриття підтвердила біржа; локальний годинник може відставати від неї до межі розбіжності.
             raise ValueError("свічка ще не закрита: кінець пізніше за локальний годинник з допуском розбіжності")
+        # Свічка `t-1 − FEATURE_LOOKBACK_BARS` зараз випаде з вікна буфера; правило її ще читає (`entry_series`).
+        self._evicted = self.buffer.candle(candle.open_time_ms - FEATURE_LOOKBACK_MS)
         self.buffer.upsert_candle(_bar(candle))
         self._store.persist(candle)
         return await self.check(candle.close_time_ms)
@@ -301,6 +310,52 @@ class BotMarketData:
             self._log.warning("bot_data_gap_persists", decision_ms=decision_ms, gaps=[gap.payload() for gap in after])
         # Інференсу цієї свічки немає, навіть якщо докачування встигло (b2 §5 крок 3).
         return WindowCheck(decision_ms, gaps, None)
+
+    def entry_series(self, decision_ms: int, entry_open: Decimal) -> tuple[SimCandle, ...]:
+        """Ряд для первинного правила й ATR(t-1) на відкритті `T = decision_ms` (b2 §5 крок 7).
+
+        Закриті свічки буфера до `T` у Decimal (`SimCandle`, як у дослідженні), попереду — свічка, що випала з вікна
+        на останній події, якщо вона саме `T − (FEATURE_LOOKBACK_BARS + 1)·1h`. Останньою — **копія** свічки входу
+        `t`: усі ціни дорівнюють `entry_open` (свічка ще не закрита; правило її OHLC не читає). Копія не потрапляє в
+        буфер, у фічі й у БД.
+
+        Ціни буфера — float з Decimal біржі/БД; `Decimal(repr(float))` повертає те саме число (ціни Bybit мають
+        не більше 15 значущих цифр), а EMA правила й так рахується на `float(close)` — тож ряд дорівнює ряду
+        дослідження з БД (parity-тест `tests/trading/test_bot_loop.py`). Перевірки цілісності тут немає: ряд
+        береться лише після цілого вікна (`WindowCheck.row`); дірку правило й ATR самі бачать як «немає сигналу».
+        """
+        if type(decision_ms) is not int or decision_ms % HOUR_MS != 0:
+            raise ValueError("decision_ms має бути відкриттям години")
+        if type(entry_open) is not Decimal or not entry_open.is_finite() or entry_open <= 0:
+            raise ValueError("entry_open має бути додатний Decimal")
+        bars = [bar for bar in self.buffer.snapshot().candles if bar.open_time_ms < decision_ms]
+        evicted = self._evicted
+        if (
+            evicted is not None
+            and evicted.open_time_ms == decision_ms - FEATURE_LOOKBACK_MS - HOUR_MS
+            and (not bars or bars[0].open_time_ms > evicted.open_time_ms)
+        ):
+            bars.insert(0, evicted)
+        series = [self._sim_candle(bar) for bar in bars]
+        self._sim = {bar.open_time_ms: self._sim[bar.open_time_ms] for bar in bars}
+        series.append(
+            SimCandle(open_time_ms=decision_ms, open=entry_open, high=entry_open, low=entry_open, close=entry_open)
+        )
+        return tuple(series)
+
+    def _sim_candle(self, bar: CandleBar) -> SimCandle:
+        cached = self._sim.get(bar.open_time_ms)
+        if cached is not None and cached[0] == bar:
+            return cached[1]
+        sim = SimCandle(
+            open_time_ms=bar.open_time_ms,
+            open=_decimal(bar.open),
+            high=_decimal(bar.high),
+            low=_decimal(bar.low),
+            close=_decimal(bar.close),
+        )
+        self._sim[bar.open_time_ms] = (bar, sim)
+        return sim
 
     async def aclose(self) -> None:
         """Дочекатися фонових записів свічок (зупинка задачі бота)."""
@@ -644,6 +699,11 @@ def _bar(candle: Candle) -> CandleBar:
         close=float(candle.close),
         volume=float(candle.volume),
     )
+
+
+def _decimal(value: float) -> Decimal:
+    """Ціна буфера назад у Decimal: найкоротший `repr` float повертає число, з якого float зроблено."""
+    return Decimal(repr(value))
 
 
 def _in_hole(symbol: str, ts_ms: int, wanted: str, hole: GapRange) -> bool:

@@ -83,15 +83,17 @@ class Backend:
 
 
 @pytest_asyncio.fixture
-async def start_backend(test_db_url: URL, tmp_path: Path) -> AsyncIterator[Any]:
+async def start_backend(migrated_db: URL, tmp_path: Path) -> AsyncIterator[Any]:
+    # БД на `head`: процес зі старту читає `exchange_accounts` (T5.1). Під xdist БД воркера створюється порожньою, і
+    # без `migrated_db` тест залежав би від того, чи інший тест на цьому воркері вже накотив міграції.
     started: list[Backend] = []
 
     async def start(name: str, lock_wait_s: int = 1) -> Backend:
         env = dict(os.environ)
-        assert test_db_url.database is not None
+        assert migrated_db.database is not None
         env.update(
             {
-                "POSTGRES_DB": test_db_url.database,
+                "POSTGRES_DB": migrated_db.database,
                 "LOCK_WAIT_S": str(lock_wait_s),
                 "LOG_DIR": str(tmp_path / name),
                 "LOG_CONSOLE": "true",

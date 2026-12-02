@@ -39,6 +39,13 @@
    `InstrumentCache.refresh_if_due` кожного режиму своїх акаунтів, потім `MarketDataSync.run_if_due` лише ринку
    mainnet (символи ботів Demo/Live своїх акаунтів і `RESEARCH_SYMBOLS`; Testnet у `candles` не пише, рішення 0044).
    Збій проходу — error і наступний тік.
+13. Задачі ботів (b2 §4 «Ізоляція», §5; T5.2 4/5): задача акаунта `bots` (під наглядом, як потік і звірки) одразу і
+   далі кожні `BOT_SCAN_MS` знаходить ботів акаунта в `ACTIVE_BOT_STATUSES` без живої задачі й запускає
+   `bot_runner` (`bot_loop.run_bot`) з адаптером, gate і потоком **цього** акаунта, публічним адаптером режиму бота
+   і локом бота (`BotLocks`). Задача бота завершується сама, коли бот `STOPPED`. Смерть (виняток або скасування
+   ззовні, не під час зупинки) — CRITICAL `bot_task_died` і бот `ERROR` (`mark_error`, своя транзакція); без
+   перезапуску: вихід з `ERROR` — лише людина. Захист акаунта це не зупиняє. Збій одного проходу пошуку — error і
+   наступний прохід.
 
 **Перевірка ключів** (`run_startup_key_checks`, T3.6) — окрема задача на акаунт, паралельно з API (пауза черги
 одного акаунта не затримує інші). `CHECK_FAILED` і збій раунду — повтор з backoff (`KEY_CHECK_RETRY_BASE_MS` …
@@ -56,9 +63,10 @@
 (дефект) — незнімний `block_entries` до рестарту процесу. PPM після смерті воркера ще й сам ставить повторну
 перевірку символу (`_retry`): незахищена позиція не чекає паузи нагляду.
 
-**Зупинка** (скасування `run()`): перезапуски, що чекають → звірки → перевірка ключів і знімок інструментів →
-`guard_clock` → потоки → задачі тригерів звірки → PPM → Emergency Stop → адаптери. Під час зупинки смерть задач не
-обробляється (хуки й нагляд бачать `_stopping`). Статуси ботів не пишуться: наступний старт процесу почне з кроку 1.
+**Зупинка** (скасування `run()`): перезапуски, що чекають → звірки → пошук і задачі ботів → перевірка ключів і
+знімок інструментів → `guard_clock` → потоки → задачі тригерів звірки → PPM → Emergency Stop → адаптери. Під час
+зупинки смерть задач не обробляється (хуки й нагляд бачать `_stopping`). Статуси ботів не пишуться: наступний
+старт процесу почне з кроку 1.
 
 `BotLocks` — `asyncio.Lock` на бота (ТЗ §6.4): команди життєвого циклу й цикл свічки (T5.2) одного бота не йдуть
 паралельно. Лок створюється синхронно, без `await` між перевіркою й записом.
@@ -107,11 +115,13 @@ from app.reconcile.stream import AccountStream, guard_clock
 from app.risk.gate import ProcessLock, RiskGate
 from app.risk.monitor import RiskMonitor
 from app.trading.bot_data import stores_candles
-from app.trading.bot_status import mark_process_start
+from app.trading.bot_loop import ACTIVE_BOT_STATUSES, BotContext, MarketSource, run_bot
+from app.trading.bot_status import mark_error, mark_process_start
 from app.trading.models import Bot
 from app.trading.submission import SubmissionPolicy
 
 __all__ = [
+    "BOT_SCAN_MS",
     "INSTRUMENT_REFRESH_ATTEMPTS",
     "KEY_CHECK_RETRY_BASE_MS",
     "KEY_CHECK_RETRY_CAP_MS",
@@ -125,6 +135,7 @@ __all__ = [
     "AccountAdapterFactory",
     "AccountRuntime",
     "BotLocks",
+    "BotRunner",
     "PublicAdapter",
     "PublicAdapterFactory",
     "TradingRuntime",
@@ -151,6 +162,8 @@ _INSTRUMENT_RETRY_MS: Final = 5_000
 # Як часто задача даних ринку питає розклад (`refresh_if_due`, `run_if_due` самі вирішують, чи пора). Сам інтервал
 # backfill — `BACKFILL_INTERVAL_S`, свіжість інструментів — `INSTRUMENT_MAX_AGE_MS`.
 MARKET_DATA_TICK_MS: Final = 30_000
+# Як часто задача акаунта `bots` шукає активних ботів без задачі (старт людиною, рестарт процесу).
+BOT_SCAN_MS: Final = 15_000
 # Ринок спільних таблиць `candles` / `funding_rates` — публічний mainnet (рішення 0044): той самий хост у Demo і Live.
 _MARKET_MODE: Final = ExchangeMode.DEMO
 _EXCHANGE: Final = "bybit"
@@ -167,9 +180,10 @@ class AccountAdapter(ExchangeAdapter, AccountConfigCheck, Protocol):
     async def aclose(self) -> None: ...
 
 
-class PublicAdapter(Protocol):
+class PublicAdapter(MarketSource, Protocol):
     """Публічні дані режиму: час біржі (`ClockGuard`), правила інструментів (`InstrumentCache`), свічки й funding
-    (`MarketDataSync`, лише mainnet)."""
+    (`MarketDataSync`, лише mainnet), дані й потік свічок ботів режиму (`MarketSource`: `BotMarketData`,
+    `CandleFeed`)."""
 
     async def fetch_time(self) -> int: ...
 
@@ -196,6 +210,8 @@ class PublicAdapter(Protocol):
 AccountAdapterFactory = Callable[[uuid.UUID, ExchangeMode, BybitCredentials, AccountRateLimiter], AccountAdapter]
 # (режим, публічна черга хоста режиму) → публічний адаптер.
 PublicAdapterFactory = Callable[[ExchangeMode, PublicRateLimiter], PublicAdapter]
+# Задача одного бота (`bot_loop.run_bot`; у тестах — заглушка).
+BotRunner = Callable[[BotContext], Coroutine[Any, Any, None]]
 
 
 def bybit_account_adapter(settings: Settings) -> AccountAdapterFactory:
@@ -280,6 +296,8 @@ class AccountRuntime:
     periodic: PeriodicReconcile
     # Поточні задачі акаунта (`stream`, `reconcile`): після перезапуску — новий об'єкт задачі.
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    # Задачі ботів акаунта (b2 §5): бот → задача циклу.
+    bots: dict[uuid.UUID, asyncio.Task[None]] = field(default_factory=dict)
     # Нагляд за `tasks` (цикл перезапуску) і перезапуски Emergency Stop / воркерів PPM, що чекають backoff.
     supervisors: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     restarts: dict[str, asyncio.Task[None]] = field(default_factory=dict)
@@ -330,6 +348,7 @@ class TradingRuntime:
         key_sources: SourceFactory | None = None,
         adapter_factory: AccountAdapterFactory | None = None,
         public_factory: PublicAdapterFactory | None = None,
+        bot_runner: BotRunner | None = None,
         sleep: SleepMs | None = None,
         jitter: Jitter | None = None,
     ) -> None:
@@ -346,6 +365,8 @@ class TradingRuntime:
         self._key_sources = key_sources if key_sources is not None else bybit_source_factory(limiter, settings)
         self._adapter_factory = adapter_factory if adapter_factory is not None else bybit_account_adapter(settings)
         self._public_factory = public_factory if public_factory is not None else bybit_public_adapter
+        self._bot_runner = bot_runner if bot_runner is not None else run_bot
+        self._submission = SubmissionPolicy.from_settings(settings)
         self._sleep = sleep if sleep is not None else _sleep_ms
         self._jitter = jitter if jitter is not None else random.random
         self._accounts: dict[uuid.UUID, AccountRuntime] = {}
@@ -443,6 +464,8 @@ class TradingRuntime:
             )
         for runtime in self._accounts.values():
             self._spawn_supervised(runtime, "reconcile", functools.partial(self._reconcile_account, runtime))
+            # Крок 13: задачі ботів акаунта (b2 §5).
+            self._spawn_supervised(runtime, "bots", functools.partial(self._bots, runtime))
         _LOG.info(
             "trading_runtime_assembled",
             host_id=self._host_id,
@@ -920,6 +943,100 @@ class TradingRuntime:
             anomalies=[anomaly.value for anomaly in report.anomalies],
         )
 
+    async def _bots(self, runtime: AccountRuntime) -> None:
+        """Крок 13: активні боти акаунта без живої задачі — запустити задачу. Збій проходу — error і наступний."""
+        while True:
+            try:
+                async with self._sessions() as session:
+                    bot_ids = list(
+                        (
+                            await session.scalars(
+                                select(Bot.id)
+                                .where(Bot.account_id == runtime.account_id, Bot.status.in_(ACTIVE_BOT_STATUSES))
+                                .order_by(Bot.symbol)
+                            )
+                        ).all()
+                    )
+                for bot_id in bot_ids:
+                    current = runtime.bots.get(bot_id)
+                    if current is None or current.done():
+                        self._spawn_bot(runtime, bot_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — пошук повторить наступний прохід; захист від нього не залежить
+                _LOG.error("bot_scan_failed", account_id=str(runtime.account_id), error_type=type(exc).__name__)
+            await self._sleep(BOT_SCAN_MS)
+
+    def _spawn_bot(self, runtime: AccountRuntime, bot_id: uuid.UUID) -> None:
+        """Задача циклу бота з об'єктами **цього** акаунта (адаптер, gate, потік) і публічним адаптером режиму бота
+        (b2 §4 крок 2: адаптер, бот і акаунт — один режим; режим бота звіряє `run_bot`)."""
+        context = BotContext(
+            sessions=self._sessions,
+            bot_id=bot_id,
+            account_id=runtime.account_id,
+            mode=runtime.mode,
+            adapter=runtime.adapter,
+            gate=runtime.gate,
+            stream=runtime.stream,
+            market=self._public_adapter(runtime.mode),
+            clock=self._clock_guard(),
+            instance_lock=self._instance_lock,
+            bot_lock=self._bot_locks.lock(bot_id),
+            host_id=self._host_id,
+            policy=self._submission,
+            sleeper=self._sleep,
+        )
+        task = asyncio.ensure_future(self._bot_runner(context))
+        task.set_name(f"runtime-bot-{bot_id}")
+        runtime.bots[bot_id] = task
+        task.add_done_callback(functools.partial(self._bot_done, runtime, bot_id))
+        _LOG.info("bot_task_started", bot_id=str(bot_id), account_id=str(runtime.account_id))
+
+    def _bot_done(self, runtime: AccountRuntime, bot_id: uuid.UUID, task: asyncio.Task[None]) -> None:
+        """Кінець задачі бота. Бот `STOPPED` — нормальне завершення. Виняток чи скасування ззовні (не зупинка процесу)
+        — смерть: CRITICAL і бот `ERROR` (b2 §4 «Ізоляція»: захист акаунта працює далі, перезапуску немає)."""
+        if runtime.bots.get(bot_id) is task:
+            del runtime.bots[bot_id]
+        if self._stopping:
+            return
+        error = None if task.cancelled() else task.exception()
+        if error is None and not task.cancelled():
+            _LOG.info("bot_task_finished", bot_id=str(bot_id), account_id=str(runtime.account_id))
+            return
+        _LOG.critical(
+            "bot_task_died",
+            bot_id=str(bot_id),
+            account_id=str(runtime.account_id),
+            cancelled=task.cancelled(),
+            error_type=None if error is None else type(error).__name__,
+            error=None if error is None else str(error)[:200],
+            hint="бот ERROR: нових входів немає, захист і звірка акаунта працюють; вихід з ERROR — людина",
+        )
+        marker = asyncio.ensure_future(self._mark_bot_error(bot_id))
+        self._triggers.add(marker)
+        marker.add_done_callback(self._triggers.discard)
+
+    async def _mark_bot_error(self, bot_id: uuid.UUID) -> None:
+        try:
+            async with self._sessions() as session, session.begin():
+                change = await mark_error(session, bot_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — статус не записано: CRITICAL; входів однаково немає (задачі немає)
+            _LOG.critical("bot_error_not_recorded", bot_id=str(bot_id), error_type=type(exc).__name__)
+            return
+        if change is not None:
+            _LOG.warning(
+                "bot_status_changed",
+                bot_id=str(bot_id),
+                account_id=str(change.account_id),
+                symbol=change.symbol,
+                status_before=change.status_before,
+                status=change.status_after,
+                pause_reasons=list(change.reasons_after),
+                reason="bot_task_died",
+            )
+
     async def _refresh_instruments(self) -> None:
         """Крок 11: стартовий знімок правил по режиму — лише символи й паузи ботів своїх акаунтів."""
         by_mode: dict[ExchangeMode, list[uuid.UUID]] = {}
@@ -1044,6 +1161,8 @@ class TradingRuntime:
         accounts = list(self._accounts.values())
         await _cancel(task for runtime in accounts for task in list(runtime.restarts.values()))
         await _cancel(_supervisor_tasks(accounts, "reconcile"))
+        await _cancel(_supervisor_tasks(accounts, "bots"))
+        await _cancel(task for runtime in accounts for task in list(runtime.bots.values()))
         await _cancel(task for name, task in self._process_tasks.items() if name != "guard_clock")
         await _cancel(task for name, task in self._process_tasks.items() if name == "guard_clock")
         await _cancel(_supervisor_tasks(accounts, "stream"))

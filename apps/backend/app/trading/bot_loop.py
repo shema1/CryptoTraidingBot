@@ -1,0 +1,932 @@
+"""Цикл бота на закритті свічки (ТЗ §5.5, §5.5.1, §6.3; T5.2 4/5).
+
+Контракт — `docs/architecture/b2-bot.md` §5 «Порядок однієї закритої свічки», «Прогрів», «Відновлення», §8–§11.
+Одна задача на бота (`run_bot`), під наглядом акаунта в `TradingRuntime` (смерть задачі — бот `ERROR`, захист
+акаунта працює далі). Свічки дає `CandleFeed` (WS основний канал, REST резерв), дані й цілісність вікна —
+`BotMarketData`.
+
+**Старт задачі** (`run_bot`): рядок бота → модель (`require_model_for_start` + `load_registered_model`, файли — у
+потоці) → `BotMarketData.restore()` → `CandleFeed(after_open_ms=)` у фоновій задачі → прогрів інференсу на рядку
+буфера (без сигналу й ордера) → відновлення своїх `NEW`/`EXECUTING` (таблиця b2 §5) → свічки.
+
+**Одна закрита свічка `t-1`** (`on_candle`, під `asyncio.Lock` бота; `T` — відкриття `t`):
+1. бот `STOPPED` (або рядка немає) — задача завершується без помилки; інакше свічка обробляється за будь-якого
+   статусу (b2 §5): `BotMarketData.on_closed` — буфер, запис (Demo/Live), цілісність вікна, `DATA_GAP`;
+2. місця виклику time-stop (T5.3) і `MODEL_SWAP` (T5.4) — без логіки;
+3. свої сигнали `NEW`/`EXECUTING`: вхідний ордер термінальний з виконанням — `DONE`, без виконання —
+   `EXPIRED_UNEXECUTED` + `decision_log`; ордера немає і сигнал stale — `EXPIRED_UNEXECUTED`; живий ордер — далі за
+   його станом;
+4. свічку `T` уже оброблено в пам'яті (дубль каналу, повтор після винятку інференсу) — далі нічого; свіжий сигнал `T`
+   без ордера (повтор після збою) — відновлення, як у таблиці b2 §5;
+5. вікно неціле (`row is None`) — інференсу немає; рядок сигналу `T` уже є в БД — теж (b2 §9);
+6. `open[t]` — `CandleFeed.open_price` з межею `T + max_signal_age_ms − OPEN_PRICE_RESERVE_MS`; `None` — входу немає;
+7. ряд правила (`BotMarketData.entry_series`: закриті свічки + копія `t` з `open[t]`) → `primary_side`; `None` —
+   сигналу немає;
+8. ATR(t-1) (`atr_before_entry`, той самий, що в дослідженні) і інференс: meta — `infer_entry`, `rule_only` —
+   `accept_primary`. Будь-який виняток — error `bot_inference_failed`, свічка вже позначена обробленою, сигналу немає;
+9. сигнал однією транзакцією разом із `decision_log` (`SIGNAL`): `SKIP` — одразу `EXPIRED_UNEXECUTED` з причиною
+   правила; `ENTER` з відкритою позицією бота чи живим вхідним ордером (`POSITION_OPEN`), stale (`SIGNAL_STALE`),
+   бот не `RUNNING` (`BOT_NOT_RUNNING`), годинник (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`) — одразу
+   `EXPIRED_UNEXECUTED` з другим рядком журналу; інакше `NEW`. `UNIQUE (bot_id, entry_candle_open_time_ms)`:
+   рядок уже є — новий не вставляється, входу немає;
+10. вхід (`_enter`): `ensure_held()` (виняток летить далі: lock втрачено) → `gate.admit` (відмова — сигнал
+    `EXPIRED_UNEXECUTED`, журнал пише gate) → `set_leverage(permit.leverage)` з межею в залишок допуску (збій —
+    `LEVERAGE_FAILED`) → `stream.entries_confirmed` ще раз під локом входів (`ENTRIES_NOT_CONFIRMED`) →
+    `check_entry_allowed` у своїй транзакції (`ENTRY_BLOCKED`) → `NEW → EXECUTING` і `create_order(permit=)` однією
+    транзакцією (`PermitError` — `PERMIT_EXPIRED`) → `submit_order(RECONCILE, permit=, reconcile=stream.trigger)`.
+    Після будь-якої відмови сигнал не лишається в `NEW`.
+
+Журнал: `stage = SIGNAL` — рішення моделі й відмови до gate, `RISK` — gate, `ORDER` — плече, звірка, блок входу,
+ордер. Статус бота цикл не пише (крім `DATA_GAP` через `BotMarketData`): `ERROR` після смерті задачі ставить нагляд.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any, Final, Protocol
+
+from sqlalchemy import and_, insert, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.clock import monotonic_ms, now_ms
+from app.core.logging import get_logger
+from app.exchange.adapter import ExchangeAdapter
+from app.exchange.bybit import ExchangeMode
+from app.exchange.errors import ExchangeError
+from app.exchange.instruments import entry_block
+from app.exchange.models import Instrument as InstrumentRow
+from app.exchange.rate_limit import RequestPriority
+from app.exchange.types import PositionSide, Timeframe
+from app.ml.artifacts import (
+    ArtifactError,
+    LoadedModel,
+    accept_primary,
+    cost_model_of,
+    infer_entry,
+    load_registered_model,
+    require_model_for_start,
+    strategy_from_metadata,
+    target_params_of,
+    warm_up_model,
+)
+from app.ml.decision import ENTER
+from app.ml.features import FeatureBuffer, FeatureRows
+from app.ml.strategy import primary_side
+from app.ml.trade_sim import SimCandle, atr_before_entry
+from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
+from app.risk.gate import EntryRejection, EntryRequest, ProcessLock, RiskGate
+from app.risk.permit import EntryPermit, PermitError
+from app.trading.bot_data import BotDataSource, BotMarketData, WindowCheck, model_data_sources
+from app.trading.candle_feed import CandleFeed, ClosedCandle, KlineSource
+from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, Position, Signal
+from app.trading.order_state import NewOrder, SubmissionBlocked, check_entry_allowed, create_order
+from app.trading.submission import SubmissionPolicy, SubmitOutcome, submit_order
+
+__all__ = [
+    "ACTIVE_BOT_STATUSES",
+    "OPEN_PRICE_RESERVE_MS",
+    "PROCESSED_MEMORY",
+    "BotContext",
+    "BotLoop",
+    "EntryStream",
+    "LoadedBotModel",
+    "MarketSource",
+    "TradingModel",
+    "Verdict",
+    "load_bot_model",
+    "run_bot",
+]
+
+_LOG = get_logger(__name__)
+
+# Статуси, у яких задача бота запускається (b2 §5: свічка обробляється, поки бот не `STOPPED`). `ERROR` і
+# `EMERGENCY_STOP` нової задачі не отримують: вихід з них — лише людина; задача, що вже йде, працює далі.
+ACTIVE_BOT_STATUSES: Final = ("STARTING", "RUNNING", "PAUSED", "RECONCILING")
+# Запас від межі `open[t]` до `max_signal_age_ms`: інференс і читання біржі gate мають встигнути до протухання.
+OPEN_PRICE_RESERVE_MS: Final = 1_000
+# Скільки останніх свічок пам'ятати як «оброблено» (дубль каналу приходить лише на останню).
+PROCESSED_MEMORY: Final = 48
+_SIGNAL_OPEN: Final = ("NEW", "EXECUTING")
+_PRIORITY: Final = RequestPriority.RECONCILE
+_EXCHANGE: Final = "bybit"
+_SKIP_PREDICTION: Final = "NONE"
+
+
+@dataclass(frozen=True, slots=True)
+class Verdict:
+    """Рішення моделі на кандидата: `ENTER` / `SKIP`, прогноз сигналу, `p` і край (`rule_only` — без них)."""
+
+    decision: str
+    prediction: str
+    probability: Decimal | None
+    expected_edge_atr: Decimal | None
+    reason: str | None
+
+
+class TradingModel(Protocol):
+    """Модель бота в пам'яті: правило, рішення, прогрів (`LoadedBotModel`; у тестах — заглушка)."""
+
+    @property
+    def version(self) -> str: ...
+
+    @property
+    def sources(self) -> frozenset[str]: ...
+
+    def primary(self, series: Sequence[SimCandle]) -> PositionSide | None: ...
+
+    def decide(self, row: FeatureRows, side: PositionSide, *, entry: Decimal, atr: Decimal) -> Verdict: ...
+
+    def warm_up(self, row: FeatureRows) -> None: ...
+
+
+class LoadedBotModel:
+    """Модель із `load_registered_model` для live-інференсу бота в режимі `mode`. `direct` не торгує (рішення 0022)."""
+
+    def __init__(self, loaded: LoadedModel, *, mode: str) -> None:
+        metadata = loaded.metadata
+        label_type = metadata.get("label_type")
+        if label_type not in ("meta", "rule_only"):
+            raise ArtifactError(f"live-інференс лише meta або rule_only, не {label_type}")
+        version = metadata.get("model_version")
+        if type(version) is not str or not version:
+            raise ArtifactError("у метаданих немає model_version")
+        primary = metadata.get("primary_strategy")
+        if not isinstance(primary, Mapping):
+            raise ArtifactError("у метаданих немає primary_strategy")
+        self._loaded = loaded
+        self._mode = mode
+        self._label_type = str(label_type)
+        self._version = version
+        self._spec = strategy_from_metadata(primary)
+        self._costs = cost_model_of(metadata)
+        self._params = target_params_of(metadata)
+        self._sources = model_data_sources(metadata)
+
+    @property
+    def version(self) -> str:
+        return self._version
+
+    @property
+    def sources(self) -> frozenset[str]:
+        return self._sources
+
+    @property
+    def label_type(self) -> str:
+        return self._label_type
+
+    def primary(self, series: Sequence[SimCandle]) -> PositionSide | None:
+        """`primary_side` правила моделі на свічці входу — останній у ряді (b2 §5 крок 7)."""
+        return primary_side(self._spec, series, len(series) - 1)
+
+    def decide(self, row: FeatureRows, side: PositionSide, *, entry: Decimal, atr: Decimal) -> Verdict:
+        """Meta — `infer_entry` (калібрована `p`, `decide_entry`); `rule_only` — `accept_primary` (b2 §5 крок 8)."""
+        if self._label_type == "rule_only":
+            accepted = accept_primary(self._loaded, side, mode=self._mode)
+            return Verdict(ENTER, accepted.value, None, None, None)
+        decision = infer_entry(
+            self._loaded,
+            _row_values(row),
+            mode=self._mode,
+            columns=row.columns,
+            side=side,
+            entry=entry,
+            atr=atr,
+            costs=self._costs,
+            params=self._params,
+        )
+        prediction = side.value if decision.decision == ENTER else _SKIP_PREDICTION
+        return Verdict(decision.decision, prediction, decision.probability, decision.expected_edge_atr, decision.reason)
+
+    def warm_up(self, row: FeatureRows) -> None:
+        """Прогрів (b2 §5 «Прогрів», `warm_up_model`): статус, схема й бібліотеки, для meta — один прохід бустера на
+        рядку буфера, якщо він валідний. Без сигналу й ордера. Розбіжність — виняток (бот не торгує)."""
+        valid = row.entry_open_time_ms.size == 1 and bool(row.valid[0])
+        warm_up_model(self._loaded, _row_values(row) if valid else None, mode=self._mode, columns=row.columns)
+
+
+def _row_values(row: FeatureRows) -> list[float]:
+    if row.entry_open_time_ms.size != 1:
+        raise ValueError("потрібен рівно один рядок фіч")
+    return [float(value) for value in row.values[0]]
+
+
+async def load_bot_model(
+    sessions: async_sessionmaker[AsyncSession], *, model_version: str, mode: str
+) -> LoadedBotModel:
+    """Модель бота: статус дозволяє режим (`require_model_for_start`), файли звірені з БД (`load_registered_model`,
+    читання — у потоці). Збій — виняток (задача бота не стартує, бот `ERROR`)."""
+    async with sessions() as session:
+        await require_model_for_start(session, model_version=model_version, mode=mode)
+        loaded = await load_registered_model(session, model_version)
+    return LoadedBotModel(loaded, mode=mode)
+
+
+class MarketData(Protocol):
+    """`BotMarketData` для циклу."""
+
+    buffer: FeatureBuffer
+
+    async def on_closed(self, candle: Any) -> WindowCheck: ...
+
+    def entry_series(self, decision_ms: int, entry_open: Decimal) -> tuple[SimCandle, ...]: ...
+
+    async def aclose(self) -> None: ...
+
+
+class Feed(Protocol):
+    """`CandleFeed` для циклу."""
+
+    async def run(self) -> None: ...
+
+    async def next_closed(self) -> ClosedCandle: ...
+
+    async def open_price(self, open_time_ms: int, *, deadline_ms: int) -> Decimal | None: ...
+
+
+class EntryStream(Protocol):
+    """`AccountStream` акаунта: підтверджене покоління звірки і тригер звірки (`submit_order(reconcile=)`)."""
+
+    @property
+    def entries_confirmed(self) -> bool: ...
+
+    async def trigger(self, reason: str) -> None: ...
+
+
+class ClockView(Protocol):
+    def state(self, scope: str | None = None) -> Any: ...
+
+
+class MarketSource(BotDataSource, KlineSource, Protocol):
+    """Публічний адаптер режиму бота: свічки, funding, деривативи (`BotMarketData`), потік і `open[t]`
+    (`CandleFeed`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _OpenSignal:
+    id: uuid.UUID
+    entry_ms: int
+    computed_at_ms: int
+    decision: str
+    order_id: uuid.UUID | None
+    order_state: str | None
+    filled_qty: Decimal | None
+
+
+class BotLoop:
+    """Цикл одного бота. Див. docstring модуля."""
+
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        *,
+        bot_id: uuid.UUID,
+        account_id: uuid.UUID,
+        symbol: str,
+        mode: str,
+        model: TradingModel,
+        data: MarketData,
+        feed: Feed,
+        gate: RiskGate,
+        adapter: ExchangeAdapter,
+        stream: EntryStream,
+        clock: ClockView,
+        instance_lock: ProcessLock,
+        bot_lock: asyncio.Lock,
+        host_id: str,
+        policy: SubmissionPolicy,
+        sleeper: Callable[[int], Awaitable[None]],
+        max_signal_age_ms: int = DEFAULT_MAX_SIGNAL_AGE_MS,
+    ) -> None:
+        if gate.account_id != account_id:
+            raise ValueError("gate іншого акаунта")
+        if type(max_signal_age_ms) is not int or not 0 < max_signal_age_ms <= DEFAULT_MAX_SIGNAL_AGE_MS:
+            raise ValueError("max_signal_age_ms має бути в (0, DEFAULT_MAX_SIGNAL_AGE_MS]")
+        self._sessions = sessions
+        self._bot_id = bot_id
+        self._account_id = account_id
+        self._symbol = symbol
+        self._mode = mode
+        self._model = model
+        self._data = data
+        self._feed = feed
+        self._gate = gate
+        self._adapter = adapter
+        self._stream = stream
+        self._clock = clock
+        self._instance_lock = instance_lock
+        self._bot_lock = bot_lock
+        self._host_id = host_id
+        self._policy = policy
+        self._sleeper = sleeper
+        self._max_age_ms = max_signal_age_ms
+        self._processed: set[int] = set()
+        self._log = _LOG.bind(bot_id=str(bot_id), account_id=str(account_id), symbol=symbol, mode=mode)
+
+    # --- задача ---
+
+    async def run(self) -> None:
+        """Потік свічок у фоні, прогрів, відновлення, далі свічки — доки бот не `STOPPED`. Падіння потоку — виняток."""
+        feed_task = asyncio.ensure_future(self._feed.run())
+        feed_task.set_name(f"bot-candle-feed-{self._bot_id}")
+        try:
+            self.warm_up()
+            await self.recover()
+            while True:
+                closed = await self._next_closed(feed_task)
+                if not await self.on_candle(closed):
+                    self._log.info("bot_loop_finished", reason="bot_stopped")
+                    return
+        finally:
+            feed_task.cancel()
+            await asyncio.gather(feed_task, return_exceptions=True)
+            await self._data.aclose()
+
+    async def _next_closed(self, feed_task: asyncio.Task[None]) -> ClosedCandle:
+        getter = asyncio.ensure_future(self._feed.next_closed())
+        try:
+            await asyncio.wait([getter, feed_task], return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            getter.cancel()
+            raise
+        if getter.done():
+            return getter.result()
+        getter.cancel()
+        feed_task.result()  # виняток потоку — смерть задачі бота
+        raise RuntimeError("потік свічок завершився без винятку")
+
+    def warm_up(self) -> None:
+        """Прогрів інференсу на рядку буфера до першої торгової свічки (ТЗ §5.5, b2 §5 «Прогрів»)."""
+        started = monotonic_ms()
+        self._model.warm_up(self._data.buffer.latest())
+        self._log.info(
+            "bot_warmup_done",
+            model_version=self._model.version,
+            duration_ms=monotonic_ms() - started,
+        )
+
+    # --- відновлення ---
+
+    async def recover(self) -> None:
+        """Свої `NEW`/`EXECUTING` після рестарту (b2 §5 «Відновлення»): термінальні ордери закрити, stale — протух,
+        свіжий сигнал `ENTER` без ордера — один вхід через gate (як крок 14), якщо він ще можливий."""
+        async with self._bot_lock:
+            fresh = await self._settle_signals()
+            for signal in fresh:
+                await self._resume(signal)
+
+    async def _resume(self, signal: _OpenSignal) -> None:
+        open_price = await self._feed.open_price(signal.entry_ms, deadline_ms=self._open_deadline(signal.entry_ms))
+        if open_price is None:
+            await self._expire(signal.id, stage="SIGNAL", reason="OPEN_PRICE_UNAVAILABLE")
+            return
+        series = self._data.entry_series(signal.entry_ms, open_price)
+        try:
+            atr = atr_before_entry(series, len(series) - 1)
+        except ValueError as exc:  # `NoAtr` — підклас: буфер не доходить до свічки входу
+            await self._expire(signal.id, stage="SIGNAL", reason="NO_ATR", details={"error": str(exc)[:200]})
+            return
+        refusal = await self._refusal(signal.entry_ms, signal.computed_at_ms)
+        if refusal is not None:
+            reason, details = refusal
+            await self._expire(signal.id, stage="SIGNAL", reason=reason, details=details)
+            return
+        self._log.warning("bot_signal_resumed", signal_id=str(signal.id), entry_ms=signal.entry_ms)
+        await self._enter(signal.id, atr=atr, reference_price=open_price)
+
+    # --- свічка ---
+
+    async def on_candle(self, closed: ClosedCandle) -> bool:
+        """Одна закрита свічка `t-1`. `False` — бот `STOPPED`, задача завершується."""
+        async with self._bot_lock:
+            status = await self._bot_status()
+            if status is None or status == "STOPPED":
+                return False
+            check = await self._data.on_closed(closed.candle)
+            decision_ms = check.decision_ms
+            await self._time_stop_hook(decision_ms)
+            await self._model_swap_hook(decision_ms)
+            fresh = await self._settle_signals()
+            if decision_ms in self._processed:
+                self._log.info("bot_candle_already_processed", decision_ms=decision_ms)
+                return True
+            self._remember(decision_ms)
+            # Свіжий сигнал без ордера тієї самої свічки (повтор після збою): нового не вставляти — відновлення.
+            same = [signal for signal in fresh if signal.entry_ms == decision_ms]
+            if same:
+                await self._resume(same[0])
+                return True
+            if check.row is None:
+                return True
+            if await self._signal_exists(decision_ms):
+                # Рядок цієї свічки вже є (b2 §9): не рахувати й не вставляти вдруге; його веде крок 3 / ордер.
+                self._log.info("bot_signal_exists", decision_ms=decision_ms)
+                return True
+            await self._candidate(closed, check.row, decision_ms)
+            return True
+
+    async def _time_stop_hook(self, decision_ms: int) -> None:
+        """Місце виклику time-stop (b2 §5 крок 2, розділ 6): T5.3 будить тут виконавця акаунта. Зараз — нічого."""
+        return None
+
+    async def _model_swap_hook(self, decision_ms: int) -> None:
+        """Місце виклику `MODEL_SWAP` на межі свічки (b2 §7): T5.4. Зараз — нічого."""
+        return None
+
+    def _remember(self, decision_ms: int) -> None:
+        self._processed.add(decision_ms)
+        if len(self._processed) > PROCESSED_MEMORY:
+            self._processed = set(sorted(self._processed)[-PROCESSED_MEMORY:])
+
+    def _open_deadline(self, decision_ms: int) -> int:
+        return decision_ms + self._max_age_ms - OPEN_PRICE_RESERVE_MS
+
+    async def _candidate(self, closed: ClosedCandle, row: FeatureRows, decision_ms: int) -> None:
+        open_price = await self._feed.open_price(decision_ms, deadline_ms=self._open_deadline(decision_ms))
+        if open_price is None:
+            self._log.warning("bot_entry_open_unavailable", decision_ms=decision_ms)
+            return
+        try:
+            series = self._data.entry_series(decision_ms, open_price)
+            side = self._model.primary(series)
+            if side is None:
+                return
+            atr = atr_before_entry(series, len(series) - 1)
+            verdict = self._model.decide(row, side, entry=open_price, atr=atr)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — b2 §5 крок 9: будь-який збій інференсу = без входу цієї свічки
+            self._log.error(
+                "bot_inference_failed",
+                decision_ms=decision_ms,
+                model_version=self._model.version,
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            return
+        computed = now_ms()
+        refusal: tuple[str, dict[str, Any]] | None = None
+        if verdict.decision == ENTER:
+            refusal = await self._refusal(decision_ms, computed)
+        signal_id = await self._insert_signal(
+            decision_ms, row=row, side=side, verdict=verdict, computed_at_ms=computed, refusal=refusal
+        )
+        self._log.info(
+            "bot_signal",
+            signal_id=None if signal_id is None else str(signal_id),
+            decision_ms=decision_ms,
+            primary_signal=side.value,
+            decision=verdict.decision,
+            reason=verdict.reason if refusal is None else refusal[0],
+            probability=None if verdict.probability is None else str(verdict.probability),
+            latency_ms=computed - decision_ms,
+            candle_source=closed.source.value,
+            candle_received_ms=closed.received_at_ms,
+        )
+        if signal_id is None or verdict.decision != ENTER or refusal is not None:
+            return
+        await self._enter(signal_id, atr=atr, reference_price=open_price)
+
+    async def _refusal(self, decision_ms: int, computed_at_ms: int) -> tuple[str, dict[str, Any]] | None:
+        """Умови до gate (b2 §5 кроки 11, 13 і stale): відкрита позиція бота або живий вхідний ордер, вік сигналу,
+        статус `RUNNING`, годинник, інструмент. Перша відмова — `(причина, деталі)`."""
+        current = now_ms()
+        async with self._sessions() as session:
+            position = await session.scalar(
+                select(Position.id).where(Position.bot_id == self._bot_id, Position.status == "OPEN").limit(1)
+            )
+            if position is not None:
+                return "POSITION_OPEN", {"position_id": str(position)}
+            live_entry = await session.scalar(
+                select(Order.id)
+                .where(
+                    Order.bot_id == self._bot_id,
+                    Order.reduce_only.is_(False),
+                    Order.state.not_in(ORDER_TERMINAL_STATES),
+                )
+                .limit(1)
+            )
+            if live_entry is not None:
+                return "POSITION_OPEN", {"entry_order_id": str(live_entry)}
+            if (
+                entry_is_stale(
+                    computed_at_ms=computed_at_ms,
+                    entry_candle_open_time_ms=decision_ms,
+                    max_signal_age_ms=self._max_age_ms,
+                )
+                or current - decision_ms > self._max_age_ms
+            ):
+                return "SIGNAL_STALE", {"computed_at_ms": computed_at_ms, "now_ms": current}
+            status = await session.scalar(select(Bot.status).where(Bot.id == self._bot_id))
+            if status != "RUNNING":
+                return "BOT_NOT_RUNNING", {"status": status}
+            clock = self._clock.state(str(self._account_id))
+            if not clock.entries_allowed:
+                reasons = getattr(clock, "block_reasons", ())  # `ClockState` знає причини, протокол gate — ні
+                return "CLOCK_BLOCKED", {"block_reasons": [str(reason) for reason in reasons]}
+            row = await session.get(InstrumentRow, (_EXCHANGE, self._mode, self._symbol), populate_existing=True)
+            block = entry_block(
+                status=None if row is None else row.status,
+                updated_at_ms=None if row is None else row.updated_at_ms,
+                now_ms_value=current,
+            )
+            if block is not None:
+                return "INSTRUMENT_BLOCKED", {"block": str(block)}
+        return None
+
+    async def _insert_signal(
+        self,
+        decision_ms: int,
+        *,
+        row: FeatureRows,
+        side: PositionSide,
+        verdict: Verdict,
+        computed_at_ms: int,
+        refusal: tuple[str, dict[str, Any]] | None,
+    ) -> uuid.UUID | None:
+        """Сигнал і журнал однією транзакцією. Уже є рядок цієї свічки — `None` (нового не вставляти)."""
+        final = verdict.decision == ENTER and refusal is None
+        status = "NEW" if final else "EXPIRED_UNEXECUTED"
+        async with self._sessions() as session, session.begin():
+            signal_id = (
+                await session.execute(
+                    pg_insert(Signal)
+                    .values(
+                        bot_id=self._bot_id,
+                        entry_candle_open_time_ms=decision_ms,
+                        features_candle_open_time_ms=decision_ms - _HOUR_MS,
+                        computed_at_ms=computed_at_ms,
+                        feature_schema_hash=row.schema_hash,
+                        model_version=self._model.version,
+                        primary_signal=side.value,
+                        prediction=verdict.prediction,
+                        probability=verdict.probability,
+                        expected_edge_atr=verdict.expected_edge_atr,
+                        decision=verdict.decision,
+                        status=status,
+                        created_at_ms=computed_at_ms,
+                        updated_at_ms=computed_at_ms,
+                    )
+                    .on_conflict_do_nothing(index_elements=["bot_id", "entry_candle_open_time_ms"])
+                    .returning(Signal.id)
+                )
+            ).scalar_one_or_none()
+            if signal_id is None:
+                self._log.warning("bot_signal_duplicate", decision_ms=decision_ms)
+                return None
+            await session.execute(
+                insert(DecisionLog).values(
+                    bot_id=self._bot_id,
+                    signal_id=signal_id,
+                    stage="SIGNAL",
+                    decision=verdict.decision,
+                    reason_code=verdict.reason,
+                    probability=verdict.probability,
+                    expected_edge_atr=verdict.expected_edge_atr,
+                    details={
+                        "primary_signal": side.value,
+                        "model_version": self._model.version,
+                        "latency_ms": computed_at_ms - decision_ms,
+                    },
+                    ts_ms=computed_at_ms,
+                )
+            )
+            if refusal is not None:
+                reason, details = refusal
+                await session.execute(
+                    insert(DecisionLog).values(
+                        bot_id=self._bot_id,
+                        signal_id=signal_id,
+                        stage="SIGNAL",
+                        decision="EXPIRED_UNEXECUTED",
+                        reason_code=reason,
+                        details=details,
+                        ts_ms=computed_at_ms,
+                    )
+                )
+        return signal_id
+
+    # --- вхід ---
+
+    async def _enter(self, signal_id: uuid.UUID, *, atr: Decimal, reference_price: Decimal) -> None:
+        """b2 §5 крок 14. Після будь-якої відмови сигнал `EXPIRED_UNEXECUTED`; `NOT_SENT` закриває `submission`."""
+        # Lock процесу втрачено — виняток летить далі: це не відмова сигналу, процес завершується (b2 §5 крок 14).
+        self._instance_lock.ensure_held()
+        request = EntryRequest(bot_id=self._bot_id, signal_id=signal_id, atr=atr, reference_price=reference_price)
+        async with self._gate.admit(request) as outcome:
+            if isinstance(outcome, EntryRejection):
+                # Журнал відмови вже пише gate (`risk_events`, `decision_log`): другого рядка немає.
+                await self._expire(signal_id, stage=None, reason=str(outcome.reason))
+                return
+            await self._enter_with(signal_id, outcome)
+
+    async def _enter_with(self, signal_id: uuid.UUID, permit: EntryPermit) -> None:
+        try:
+            await asyncio.wait_for(
+                self._adapter.set_leverage(priority=_PRIORITY, symbol=self._symbol, leverage=permit.leverage),
+                timeout=permit.remaining_ms / 1_000,
+            )
+        except (TimeoutError, ExchangeError) as exc:
+            await self._expire(
+                signal_id,
+                stage="ORDER",
+                reason="LEVERAGE_FAILED",
+                details={"error_type": type(exc).__name__, "leverage": format(permit.leverage, "f")},
+            )
+            return
+        # Блок входів, поставлений після рішення gate (розрив WS, смерть задачі, `block_entries`), не відкликає
+        # виданий допуск: перевірка ще раз під локом входів безпосередньо перед write-ahead (рев'ю T5.1 3/3).
+        if not self._stream.entries_confirmed:
+            await self._expire(signal_id, stage="ORDER", reason="ENTRIES_NOT_CONFIRMED")
+            return
+        try:
+            async with self._sessions() as session, session.begin():
+                await check_entry_allowed(session, self._bot_id)
+        except SubmissionBlocked as exc:
+            await self._expire(signal_id, stage="ORDER", reason="ENTRY_BLOCKED", details={"reason": exc.reason})
+            return
+        try:
+            async with self._sessions() as session, session.begin():
+                moved = (
+                    await session.execute(
+                        update(Signal)
+                        .where(Signal.id == signal_id, Signal.status == "NEW")
+                        .values(status="EXECUTING", updated_at_ms=now_ms())
+                        .returning(Signal.id)
+                    )
+                ).scalar_one_or_none()
+                if moved is None:
+                    self._log.warning("bot_signal_not_new", signal_id=str(signal_id))
+                    return
+                ref = await create_order(
+                    session, self._entry_order(signal_id, permit), host_id=self._host_id, permit=permit
+                )
+        except PermitError as exc:
+            await self._expire(signal_id, stage="ORDER", reason="PERMIT_EXPIRED", details={"error": str(exc)[:200]})
+            return
+        result = await submit_order(
+            self._sessions,
+            self._adapter,
+            ref,
+            priority=_PRIORITY,
+            policy=self._policy,
+            sleeper=self._sleeper,
+            host_id=self._host_id,
+            permit=permit,
+            reconcile=self._stream.trigger,
+        )
+        log = self._log.info if result.outcome in (SubmitOutcome.ACCEPTED, SubmitOutcome.FOUND) else self._log.warning
+        log(
+            "bot_entry_submitted",
+            signal_id=str(signal_id),
+            order_id=str(result.order.id),
+            client_order_id=result.order.client_order_id,
+            outcome=result.outcome.value,
+            state=result.order.state,
+        )
+
+    def _entry_order(self, signal_id: uuid.UUID, permit: EntryPermit) -> NewOrder:
+        """Вхід бота — `MARKET`; кількість, SL і TP — дослівно з допуску (b2 §5 крок 14, §6)."""
+        return NewOrder(
+            account_id=self._account_id,
+            mode=self._mode,
+            bot_id=self._bot_id,
+            origin="BOT",
+            symbol=self._symbol,
+            side="BUY" if permit.side is PositionSide.LONG else "SELL",
+            order_type="MARKET",
+            reduce_only=False,
+            qty=permit.qty,
+            signal_id=signal_id,
+            sl_price=permit.stop_price,
+            tp_price=permit.take_profit_price,
+        )
+
+    # --- сигнали ---
+
+    async def _settle_signals(self) -> list[_OpenSignal]:
+        """Свої `NEW`/`EXECUTING` (b2 §5 крок 10 і таблиця відновлення). Повертає свіжі `ENTER` без ордера."""
+        async with self._sessions() as session:
+            rows = (
+                await session.execute(
+                    select(
+                        Signal.id,
+                        Signal.entry_candle_open_time_ms,
+                        Signal.computed_at_ms,
+                        Signal.decision,
+                        Order.id.label("order_id"),
+                        Order.state,
+                        Order.filled_qty,
+                    )
+                    .outerjoin(Order, and_(Order.signal_id == Signal.id, Order.reduce_only.is_(False)))
+                    .where(Signal.bot_id == self._bot_id, Signal.status.in_(_SIGNAL_OPEN))
+                    .order_by(Signal.entry_candle_open_time_ms)
+                )
+            ).all()
+        current = now_ms()
+        fresh: list[_OpenSignal] = []
+        for row in rows:
+            signal = _OpenSignal(
+                id=row.id,
+                entry_ms=row.entry_candle_open_time_ms,
+                computed_at_ms=row.computed_at_ms,
+                decision=row.decision,
+                order_id=row.order_id,
+                order_state=row.state,
+                filled_qty=row.filled_qty,
+            )
+            if signal.order_id is not None:
+                if signal.order_state not in ORDER_TERMINAL_STATES:
+                    continue  # ордер живий: сигнал іде за його станом
+                if signal.filled_qty is not None and signal.filled_qty > 0:
+                    await self._close(signal.id, "DONE")
+                else:
+                    await self._expire(
+                        signal.id,
+                        stage="ORDER",
+                        reason=f"ENTRY_ORDER_{signal.order_state}",
+                        order_id=signal.order_id,
+                        details={"order_state": signal.order_state},
+                    )
+                continue
+            stale = (
+                entry_is_stale(
+                    computed_at_ms=signal.computed_at_ms,
+                    entry_candle_open_time_ms=signal.entry_ms,
+                    max_signal_age_ms=self._max_age_ms,
+                )
+                or current - signal.entry_ms > self._max_age_ms
+            )
+            if stale:
+                await self._expire(
+                    signal.id,
+                    stage="SIGNAL",
+                    reason="SIGNAL_STALE",
+                    details={"entry_ms": signal.entry_ms, "now_ms": current},
+                )
+            elif signal.decision != ENTER:
+                await self._expire(signal.id, stage="SIGNAL", reason="SIGNAL_SKIPPED")
+            else:
+                fresh.append(signal)
+        return fresh
+
+    async def _close(self, signal_id: uuid.UUID, status: str) -> None:
+        async with self._sessions() as session, session.begin():
+            changed = (
+                await session.execute(
+                    update(Signal)
+                    .where(Signal.id == signal_id, Signal.status.in_(_SIGNAL_OPEN))
+                    .values(status=status, updated_at_ms=now_ms())
+                    .returning(Signal.id)
+                )
+            ).scalar_one_or_none()
+        if changed is not None:
+            self._log.info("bot_signal_closed", signal_id=str(signal_id), status=status)
+
+    async def _expire(
+        self,
+        signal_id: uuid.UUID,
+        *,
+        stage: str | None,
+        reason: str,
+        details: dict[str, Any] | None = None,
+        order_id: uuid.UUID | None = None,
+    ) -> None:
+        """Сигнал `EXPIRED_UNEXECUTED` лише з `NEW`/`EXECUTING`; рядок журналу — у тій самій транзакції (`stage =
+        None` — журнал уже написав gate)."""
+        current = now_ms()
+        async with self._sessions() as session, session.begin():
+            changed = (
+                await session.execute(
+                    update(Signal)
+                    .where(Signal.id == signal_id, Signal.status.in_(_SIGNAL_OPEN))
+                    .values(status="EXPIRED_UNEXECUTED", updated_at_ms=current)
+                    .returning(Signal.id)
+                )
+            ).scalar_one_or_none()
+            if changed is None:
+                return  # сигнал уже закрив інший писач (submission, звірка)
+            if stage is not None:
+                await session.execute(
+                    insert(DecisionLog).values(
+                        bot_id=self._bot_id,
+                        signal_id=signal_id,
+                        order_id=order_id,
+                        stage=stage,
+                        decision="EXPIRED_UNEXECUTED",
+                        reason_code=reason,
+                        details=details,
+                        ts_ms=current,
+                    )
+                )
+        self._log.info("bot_signal_expired", signal_id=str(signal_id), stage=stage, reason=reason)
+
+    async def _signal_exists(self, decision_ms: int) -> bool:
+        async with self._sessions() as session:
+            found = await session.scalar(
+                select(Signal.id).where(Signal.bot_id == self._bot_id, Signal.entry_candle_open_time_ms == decision_ms)
+            )
+        return found is not None
+
+    async def _bot_status(self) -> str | None:
+        async with self._sessions() as session:
+            status: str | None = await session.scalar(select(Bot.status).where(Bot.id == self._bot_id))
+        return status
+
+
+_HOUR_MS: Final = Timeframe.H1.duration_ms
+
+
+@dataclass(frozen=True, slots=True)
+class BotContext:
+    """Що задача бота бере в зібраного акаунта й процесу (`TradingRuntime`, b2 §4)."""
+
+    sessions: async_sessionmaker[AsyncSession]
+    bot_id: uuid.UUID
+    account_id: uuid.UUID
+    mode: ExchangeMode
+    adapter: ExchangeAdapter
+    gate: RiskGate
+    stream: EntryStream
+    market: MarketSource
+    clock: ClockView
+    instance_lock: ProcessLock
+    bot_lock: asyncio.Lock
+    host_id: str
+    policy: SubmissionPolicy
+    sleeper: Callable[[int], Awaitable[None]]
+
+
+async def run_bot(context: BotContext) -> None:
+    """Задача бота (b2 §4 «Ізоляція», §5): модель, дані, потік свічок, цикл. Виняток — смерть задачі (бот `ERROR`)."""
+    async with context.sessions() as session:
+        bot = (
+            await session.execute(
+                select(Bot.account_id, Bot.mode, Bot.symbol, Bot.timeframe, Bot.model_version).where(
+                    Bot.id == context.bot_id
+                )
+            )
+        ).one_or_none()
+    if bot is None:
+        raise LookupError(f"бота {context.bot_id} немає")
+    if bot.account_id != context.account_id or bot.mode != context.mode.value:
+        raise ValueError("бот не цього акаунта або режиму")
+    if bot.model_version is None:
+        raise ArtifactError("у бота немає model_version")
+    model = await load_bot_model(context.sessions, model_version=bot.model_version, mode=bot.mode)
+    timeframe = Timeframe(bot.timeframe)
+    data = BotMarketData(
+        context.sessions,
+        context.market,
+        bot_id=context.bot_id,
+        symbol=bot.symbol,
+        mode=context.mode,
+        timeframe=timeframe,
+        sources=model.sources,
+    )
+    try:
+        after = await data.restore()
+    except BaseException:
+        await data.aclose()
+        raise
+    feed = CandleFeed(
+        context.market,
+        symbol=bot.symbol,
+        timeframe=timeframe,
+        after_open_ms=after,
+        sleep=context.sleeper,
+        bot_id=str(context.bot_id),
+    )
+    loop = BotLoop(
+        context.sessions,
+        bot_id=context.bot_id,
+        account_id=context.account_id,
+        symbol=bot.symbol,
+        mode=bot.mode,
+        model=model,
+        data=data,
+        feed=feed,
+        gate=context.gate,
+        adapter=context.adapter,
+        stream=context.stream,
+        clock=context.clock,
+        instance_lock=context.instance_lock,
+        bot_lock=context.bot_lock,
+        host_id=context.host_id,
+        policy=context.policy,
+        sleeper=context.sleeper,
+    )
+    _LOG.info(
+        "bot_loop_started",
+        bot_id=str(context.bot_id),
+        account_id=str(context.account_id),
+        symbol=bot.symbol,
+        mode=bot.mode,
+        model_version=model.version,
+        after_open_ms=after,
+    )
+    await loop.run()

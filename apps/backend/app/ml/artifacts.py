@@ -608,9 +608,12 @@ async def load_registered_model(session: AsyncSession, model_version: str) -> Lo
     Поля, які змінює перехід статусу (`status`, `live_corridor`, `n_trials_total`, `metrics`,
     `corridor_replicates`), беруться з БД: файл — лише копія, і невдалий запис файлу не робить модель
     непридатною. Решта (правило, `decision_rule`, витрати, таргет, схема, рецепт, хеші) — лише разом із БД.
+
+    Файли читаються в потоці (`asyncio.to_thread`): торговий процес не блокує event loop читанням бустера (рев'ю
+    T5.1 1/3, T5.2 4/5).
     """
     row = await _model(session, model_version)
-    loaded = load_model(_directory_of(row))
+    loaded = await asyncio.to_thread(load_model, _directory_of(row))
     stored = dict(row.metadata_json)
     if _immutable(loaded.metadata) != _immutable(stored):
         raise ArtifactError("model_metadata.json не збігається з БД")
@@ -729,6 +732,26 @@ def infer_entry(
         calibrator=loaded.calibrator,
         rule=_rule(loaded.metadata["decision_rule"]),
     )
+
+
+def warm_up_model(
+    loaded: LoadedModel,
+    values: Sequence[float] | None,
+    *,
+    mode: str,
+    columns: Sequence[str],
+) -> None:
+    """Прогрів live-моделі при старті бота (ТЗ §5.5, b2 §5 «Прогрів»): статус торгує в `mode`, середовище збігається з
+    артефактом (`assert_runtime`), для meta — один прохід бустера на `values` (рядок буфера), якщо він є. Результат не
+    повертається: ні сигналу, ні рішення з прогріву не буває. `columns` — колонки поточного коду фіч; `rule_only` —
+    звіряє колонки свого рецепта, як `accept_primary`."""
+    _require_tradable(loaded, mode)
+    if loaded.metadata.get("label_type") == "rule_only":
+        assert_runtime(loaded.metadata, loaded.metadata["recipe"]["feature_columns"])
+        return
+    assert_runtime(loaded.metadata, columns)
+    if values is not None:
+        predict_probability(loaded, values, PositionSide.LONG, columns=columns)
 
 
 def accept_primary(

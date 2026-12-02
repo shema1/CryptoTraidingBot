@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import math
+import random
 import uuid
 from collections.abc import AsyncIterator, Iterable
 from decimal import Decimal
@@ -44,6 +46,8 @@ from app.ml.features import (
     derivative_window,
     feature_columns,
 )
+from app.ml.strategy import BREAKOUT, EMA_CROSS, primary_side
+from app.ml.trade_sim import SimCandle, atr_before_entry
 from app.trading.bot_data import (
     BotMarketData,
     GapKind,
@@ -700,3 +704,91 @@ async def test_an_invalid_feature_row_is_a_data_gap_too(world: _World) -> None:
     assert [gap.kind for gap in check.gaps] == [GapKind.ROW]
     assert check.row is None
     assert await world.status() == ("PAUSED", ["DATA_GAP"])
+
+
+# --- ряд первинного правила: parity з дослідженням (b2 §5 крок 7; передача T2.7) ---
+
+
+def _wave_candles(start_ms: int, end_ms: int) -> list[Candle]:
+    """Ряд із хвилею (перетини EMA 20/50 і пробої каналу 24 трапляються) і шумом; ціни — з кроком 0.1."""
+    rng = random.Random(7)  # noqa: S311 — детермінований тестовий ряд
+    candles: list[Candle] = []
+    for ts in range(start_ms, end_ms, HOUR_MS):
+        n = ts // HOUR_MS
+        mid = 60000 + 2500 * math.sin(2 * math.pi * n / 160) + rng.uniform(-150, 150)
+        open_ = Decimal(str(round(mid + rng.uniform(-60, 60), 1)))
+        close = Decimal(str(round(mid + rng.uniform(-60, 60), 1)))
+        high = max(open_, close) + Decimal(str(round(rng.uniform(5, 120), 1)))
+        low = min(open_, close) - Decimal(str(round(rng.uniform(5, 120), 1)))
+        candles.append(
+            Candle(
+                symbol=SYMBOL,
+                timeframe=Timeframe.H1,
+                open_time_ms=ts,
+                open=open_,
+                high=high,
+                low=low,
+                close=close,
+                volume=Decimal("10"),
+            )
+        )
+    return candles
+
+
+@pytest.mark.asyncio
+async def test_entry_series_matches_research_history_for_rule_and_atr(world: _World) -> None:
+    """Буфер тримає рівно `FEATURE_LOOKBACK_BARS` свічок, а попередня EMA правила читає на одну більше: ряд циклу
+    додає свічку, що випала з вікна, і копію свічки входу. Напрямок правила й ATR(t-1) — ті самі, що на повній
+    історії дослідження (свічки з Decimal)."""
+    await world.make_bot("testnet")
+    steps = 160
+    history = _wave_candles(WINDOW_START - 400 * HOUR_MS, T + (steps + 1) * HOUR_MS)
+    world.fake.add_candles(history)
+    research = [
+        SimCandle(open_time_ms=c.open_time_ms, open=c.open, high=c.high, low=c.low, close=c.close) for c in history
+    ]
+    index_of = {bar.open_time_ms: index for index, bar in enumerate(research)}
+    data = world.data(ExchangeMode.TESTNET)
+    world.clock.set_now(T)
+    assert await data.restore() == T - HOUR_MS
+    sides = {EMA_CROSS.name: 0, BREAKOUT.name: 0}
+    for step in range(steps):
+        open_ms = T + step * HOUR_MS
+        world.clock.set_now(open_ms + HOUR_MS)
+        check = await data.on_closed(history[index_of[open_ms]])
+        decision = check.decision_ms
+        index = index_of[decision]
+        entry_open = research[index].open
+        series = data.entry_series(decision, entry_open)
+        assert len(series) == FEATURE_LOOKBACK_BARS + 2
+        assert list(series[:-1]) == research[index - FEATURE_LOOKBACK_BARS - 1 : index]
+        assert series[-1].open_time_ms == decision
+        assert series[-1].open == series[-1].close == entry_open
+        for spec in (EMA_CROSS, BREAKOUT):
+            live = primary_side(spec, series, len(series) - 1)
+            assert live == primary_side(spec, research, index), (spec.name, decision)
+            sides[spec.name] += live is not None
+        assert atr_before_entry(series, len(series) - 1) == atr_before_entry(research, index)
+    await data.aclose()
+    # Тест має сенс, лише якщо правила справді спрацьовували.
+    assert sides[EMA_CROSS.name] >= 1
+    assert sides[BREAKOUT.name] >= 1
+
+
+@pytest.mark.asyncio
+async def test_entry_series_without_the_evicted_bar_is_shorter_not_padded(world: _World) -> None:
+    """Свічки, що випала з вікна, немає (дірка на її місці) — ряд коротший, і правило бачить «немає історії», а не
+    підставлену ціну."""
+    await world.make_bot("testnet")
+    world.fake.add_candles(_candles(WINDOW_START, T))
+    data = world.data(ExchangeMode.TESTNET)
+    await data.restore()
+    data.buffer._candles.pop(WINDOW_START)  # type: ignore[attr-defined]
+    world.fake.add_candles([_candle(T)])
+    world.clock.set_now(T + HOUR_MS)
+    await data.on_closed(_candle(T))
+    series = data.entry_series(T + HOUR_MS, Decimal("1000"))
+    assert series[0].open_time_ms > T + HOUR_MS - (FEATURE_LOOKBACK_BARS + 1) * HOUR_MS
+    with pytest.raises(ValueError, match="Decimal"):
+        data.entry_series(T + HOUR_MS, 1000.0)  # type: ignore[arg-type]
+    await data.aclose()

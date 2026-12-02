@@ -150,6 +150,12 @@ class EntryPermit:
     def expired(self) -> bool:
         return monotonic_ms() >= self._expires_mono_ms
 
+    @property
+    def remaining_ms(self) -> int:
+        """Скільки мс допуск ще живий (монотонний годинник); 0 — прострочений. Межа очікування `set_leverage`
+        циклу бота (b2 §5 крок 14): пауза 429 не тримає лок входів довше за допуск."""
+        return max(0, self._expires_mono_ms - monotonic_ms())
+
     def require_usable(self) -> None:
         """`PermitError`, якщо допуск уже використано або він прострочений."""
         if self._consumed:
