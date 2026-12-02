@@ -44,6 +44,10 @@ AUDIT_ACTION_RISK_ANCHORS_RESET = "risk.anchors.reset"
 # Старт Live-бота (T5.1, рішення 0045): `bot_id` — бот, `target` — `model_version`, з якою він стартує.
 # `bot_starts.confirmed_audit_id`; не старший за `bot_control.LIVE_START_CONFIRM_MAX_AGE_MS` і одноразовий.
 AUDIT_ACTION_BOT_START_LIVE = "bot.start.live"
+# Призначення pending-моделі Live-бота або відкат (T5.4, рішення 0047): `bot_id` — бот, `target` — нова
+# `model_version`. `bot_model_swaps.confirmed_audit_id`; не старший за `bot_control.LIVE_START_CONFIRM_MAX_AGE_MS` і
+# одноразовий.
+AUDIT_ACTION_BOT_MODEL_SWAP_LIVE = "bot.model.swap.live"
 
 
 class AuditLog(Base):

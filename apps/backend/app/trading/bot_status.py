@@ -38,6 +38,11 @@ version` (OCC). Програна гонка — перечитати рядок 
   лишаються; з `EMERGENCY_STOP` — відмова (лише `mark_emergency_released`). Відкрита позиція чи нетермінальний ордер
   — `IntegrityError` від `ctb_bots_guard`.
 
+Pending-модель (T5.4, рішення 0047) — той самий рядок і той самий OCC `version`, тому теж тут: `write_pending_model`
+(призначити pending, лише якщо модель і статус бота ті самі, що перевірив викликач; умови й підтвердження —
+`app/trading/bot_control.set_pending_model` / `rollback_model`) і `clear_pending_model_row`. Статус і причини вони не
+чіпають. Модель активного бота змінюється лише на pending (гард `ctb_bot_model_guard`, міграція 0014).
+
 Модуль не комітить і не логує: транзакція й лог — за викликачем (лог — після коміту, щоб відкат не лишав запису
 про статус, якого в БД немає).
 """
@@ -69,6 +74,7 @@ __all__ = [
     "bot_start",
     "bot_stop",
     "check_status_transition",
+    "clear_pending_model_row",
     "emergency_released",
     "emergency_stop",
     "escalate_error",
@@ -93,6 +99,7 @@ __all__ = [
     "stopped_bot_has_position",
     "with_pause_reason",
     "without_pause_reason",
+    "write_pending_model",
 ]
 
 _ACTIVE: Final = ("STARTING", "RUNNING", "PAUSED", "RECONCILING")
@@ -566,3 +573,51 @@ async def mark_bot_stop(
     """Зупинка людиною (`bot_stop`). Відкрита позиція чи нетермінальний ордер бота — `IntegrityError` від
     `ctb_bots_guard` (транзакцію викликача відкотити)."""
     return await _change(session, bot_id, bot_stop, attempts=attempts, now_ms_value=now_ms_value)
+
+
+# --- pending-модель (T5.4 1/3) ---
+
+
+async def write_pending_model(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    pending: str,
+    *,
+    expect_model: str,
+    expect_previous: str | None = None,
+    excluded_statuses: Iterable[str] = (),
+    now_ms_value: int | None = None,
+) -> int | None:
+    """`pending_model_version` ← `pending`, `version + 1`, лише якщо модель бота — `expect_model`, статус не з
+    `excluded_statuses` і (для відкату) `previous_model_version` — `expect_previous`. Інакше рядок не змінено й
+    повертається `None` (бот змінився після перевірки); новий `version` — інакше. Статус і причини не чіпає."""
+    conditions = [Bot.id == bot_id, Bot.model_version == expect_model]
+    excluded = tuple(excluded_statuses)
+    if excluded:
+        conditions.append(Bot.status.not_in(excluded))
+    if expect_previous is not None:
+        conditions.append(Bot.previous_model_version == expect_previous)
+    version = (
+        await session.execute(
+            update(Bot)
+            .where(*conditions)
+            .values(pending_model_version=pending, version=Bot.version + 1, updated_at_ms=_now(now_ms_value))
+            .returning(Bot.version)
+        )
+    ).scalar_one_or_none()
+    return None if version is None else int(version)
+
+
+async def clear_pending_model_row(
+    session: AsyncSession, bot_id: uuid.UUID, *, now_ms_value: int | None = None
+) -> int | None:
+    """Скасувати pending за будь-якого статусу. Pending немає — `None`; інакше новий `version`."""
+    version = (
+        await session.execute(
+            update(Bot)
+            .where(Bot.id == bot_id, Bot.pending_model_version.is_not(None))
+            .values(pending_model_version=None, version=Bot.version + 1, updated_at_ms=_now(now_ms_value))
+            .returning(Bot.version)
+        )
+    ).scalar_one_or_none()
+    return None if version is None else int(version)

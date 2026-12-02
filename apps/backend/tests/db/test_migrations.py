@@ -32,6 +32,7 @@ APPEND_ONLY = {
     "risk_config",
     "trial_invalidations",
     "bot_starts",
+    "bot_model_swaps",
 }
 FUNCTIONS = {
     "ctb_unix_now_ms",
@@ -44,6 +45,7 @@ FUNCTIONS = {
     "ctb_account_system_state",
     "ctb_equity_reanchor_guard",
     "ctb_bot_start_guard",
+    "ctb_bot_model_guard",
 }
 # CHECK `premium_index` про діапазон години. 0001: open теж у [low, high]; 0004 (T1.9): open — close попередньої
 # години (так рахує Bybit), обмежені лише high, low і close.
@@ -134,6 +136,11 @@ TIME_STOP_0013_INDEXES_SQL = (
     "SELECT indexname FROM pg_indexes WHERE indexname IN"
     " ('uq_orders_time_stop_position_active', 'uq_decision_log_order_id_slippage') ORDER BY 1"
 )
+# 0014 (T5.4): попередня модель бота, журнал запитів на перемикання, гард моделі бота.
+MODEL_SWAP_0014_SQL = (
+    "SELECT table_name || '.' || column_name FROM information_schema.columns"
+    " WHERE (table_name, column_name) IN (('bots', 'previous_model_version')) ORDER BY 1"
+)
 GUARD_0011_SQL = (
     "SELECT position('frozen while HALTED' in prosrc) > 0 FROM pg_proc WHERE proname = 'ctb_system_state_guard'"
 )
@@ -176,6 +183,15 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0014 (T5.4): відкат прибирає гард моделі бота, журнал запитів і колонку попередньої моделі.
+    assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0013"]
+    assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == []
+    assert "ctb_bot_model_guard" not in await _functions(migrated_db)
+    expected -= {"bot_model_swaps"}
+    assert await _public_tables(migrated_db) == expected
 
     # 0013 (T5.3): відкат прибирає колонки, індекси і тригер незмінності ознаки виходу.
     assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS
@@ -314,8 +330,10 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert FUNCTIONS.isdisjoint(await _functions(migrated_db))
 
     await run_alembic(migrated_db, "upgrade", "head")
-    assert await _public_tables(migrated_db) == expected | {"bot_starts"}
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0013"]
+    assert await _public_tables(migrated_db) == expected | {"bot_starts", "bot_model_swaps"}
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0014"]
+    assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
+    assert "ctb_bot_model_guard" in await _functions(migrated_db)
     assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS
     assert "ctb_orders_exit_reason_guard" in await _functions(migrated_db)
     assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [True]
@@ -404,6 +422,8 @@ async def test_guard_triggers_installed(migrated_db: URL) -> None:
         "emergency_runs:trg_emergency_runs_confirmed_audit",
         "bot_starts:trg_bot_starts_confirmed_audit",
         "bots:trg_bots_start_guard",
+        "bot_model_swaps:trg_bot_model_swaps_confirmed_audit",
+        "bots:trg_bots_model_guard",
         "models:trg_models_confirmed_audit",
         "system_state:trg_system_state_guard",
         "exchange_accounts:trg_exchange_accounts_system_state",

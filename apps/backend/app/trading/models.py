@@ -101,6 +101,9 @@ ORDER_ORIGINS: tuple[str, ...] = ("BOT", "MANUAL_TEST", "ORPHAN", "EXCHANGE")
 # Формат `clientOrderId` (`tb` + HOST_ID + uuid4 hex, 36 символів, ТЗ §7.2) — `CLIENT_ORDER_ID_RE` з
 # `app/exchange/types.py` (єдине джерело для CHECK і для `PlaceOrderRequest`).
 
+# --- Запит на перемикання моделі бота (T5.4, міграція 0014) ---
+BOT_MODEL_SWAP_KINDS: tuple[str, ...] = ("SET", "ROLLBACK")
+
 # --- Позиція (ТЗ §9, §11.4) ---
 POSITION_STATUSES: tuple[str, ...] = ("OPEN", "CLOSED", "CLOSED_EXTERNALLY")
 PROTECTION_STATUSES: tuple[str, ...] = ("ENTRY_FILLED_UNPROTECTED", "PROTECTED")
@@ -125,6 +128,10 @@ class Bot(Base):
         CheckConstraint(
             "pending_model_version IS NULL OR pending_model_version IS DISTINCT FROM model_version",
             name="pending_model_differs",
+        ),
+        CheckConstraint(
+            "previous_model_version IS NULL OR previous_model_version IS DISTINCT FROM model_version",
+            name="previous_model_differs",
         ),
         CheckConstraint("version >= 1", name="version_positive"),
         ForeignKeyConstraint(["account_id", "mode"], ["exchange_accounts.id", "exchange_accounts.mode"]),
@@ -151,6 +158,9 @@ class Bot(Base):
     pause_reasons: Mapped[list[str]] = mapped_column(ARRAY(Text), default=list, server_default=text("'{}'"))
     model_version: Mapped[str | None] = mapped_column(Text, ForeignKey("models.model_version"))
     pending_model_version: Mapped[str | None] = mapped_column(Text, ForeignKey("models.model_version"))
+    # Модель до останнього `MODEL_SWAP` (T5.4, міграція 0014): відкат однією дією кладе її в pending. Активний бот
+    # змінює модель лише на pending і тим самим записом запам'ятовує стару тут (гард `ctb_bot_model_guard`).
+    previous_model_version: Mapped[str | None] = mapped_column(Text, ForeignKey("models.model_version"))
     config: Mapped[dict[str, Any]] = mapped_column(default=dict, server_default=text("'{}'"))
     version: Mapped[int] = mapped_column(default=1, server_default=text("1"))
     created_at_ms: Mapped[CreatedMs]
@@ -184,6 +194,39 @@ class BotStart(Base):
     model_version: Mapped[str] = mapped_column(Text, ForeignKey("models.model_version"))
     confirmed_audit_id: Mapped[int | None] = mapped_column(ForeignKey("audit_log.id"))
     started_at_ms: Mapped[TimeMs]
+
+
+class BotModelSwap(Base):
+    """Запит людини на перемикання моделі бота (T5.4 1/3, рішення 0047, ТЗ §5.4.1). Append-only, рядок на запит.
+
+    `kind` — `SET` (призначити pending) або `ROLLBACK` (pending ← `bots.previous_model_version`); `model_version` —
+    нова модель (pending), `from_model_version` — модель бота в момент запиту. Live — лише з `confirmed_audit_id`:
+    підтверджений `audit_log` `bot.model.swap.live` цього бота (`bot_id`) і нової моделі (`target`), не старший за
+    10 хв за часом БД (тригер `ctb_require_confirmed_audit('bot.model.swap.live', 'bot_start')`, міграція 0014).
+    `UNIQUE (confirmed_audit_id)`: один запис — один запит. Live-бот отримує pending лише з рядком цієї таблиці в тій
+    самій транзакції (гард `ctb_bot_model_guard`). Саме перемикання — процедура `MODEL_SWAP` на межі свічки (T5.4 2/3).
+    """
+
+    __tablename__ = "bot_model_swaps"
+    __table_args__ = (
+        enum_check("mode", MODES),
+        enum_check("kind", BOT_MODEL_SWAP_KINDS),
+        CheckConstraint("mode <> 'live' OR confirmed_audit_id IS NOT NULL", name="live_requires_confirmation"),
+        CheckConstraint("model_version <> from_model_version", name="model_changes"),
+        ForeignKeyConstraint(["bot_id", "account_id", "mode"], ["bots.id", "bots.account_id", "bots.mode"]),
+        UniqueConstraint("confirmed_audit_id"),
+        Index("ix_bot_model_swaps_bot_id_requested_at_ms", "bot_id", "requested_at_ms"),
+    )
+
+    id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
+    bot_id: Mapped[uuid.UUID]
+    account_id: Mapped[uuid.UUID]
+    mode: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    model_version: Mapped[str] = mapped_column(Text, ForeignKey("models.model_version"))
+    from_model_version: Mapped[str] = mapped_column(Text, ForeignKey("models.model_version"))
+    confirmed_audit_id: Mapped[int | None] = mapped_column(ForeignKey("audit_log.id"))
+    requested_at_ms: Mapped[TimeMs]
 
 
 class Signal(Base):

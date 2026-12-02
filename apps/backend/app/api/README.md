@@ -40,6 +40,7 @@
 | `AUDIT_ACTION_RISK_LOOSEN`, `AUDIT_ACTION_EMERGENCY_RELEASE`, `AUDIT_ACTION_MODEL_APPROVE`, `AUDIT_ACTION_TRIAL_INVALIDATE` | `models.py` | дії, що підтверджують небезпечні зміни (`risk.config.loosen`, `emergency.release`, `model.approve`, `trial.invalidate`) |
 | `UNVERIFIABLE_CONFIRM_ACTION` | `app/exchange/accounts.py` | `keys.unverifiable_confirmed` — людина з терміналу підтвердила, що в ключа з результатом `UNVERIFIABLE` немає права виводу (`app/keys.py`, `actor = cli`, `confirmed = true`, `target` = відбиток ключа й набору дозволів; запис іншого `actor` допуску не дає; рішення 0032). Через API не пишеться |
 | `AUDIT_ACTION_BOT_START_LIVE` | `models.py` | `bot.start.live` — підтвердження старту Live-бота людиною (T5.1, рішення 0045): `bot_id` — бот, `target` — `model_version`; `bot_starts.confirmed_audit_id` (`UNIQUE`), не старший 10 хв (тригер `ctb_require_confirmed_audit('bot.start.live', 'bot_start')`, міграція 0012; перевіряє й `bot_control.start_bot`). Пише API після підтвердження в UI (T6.2) |
+| `AUDIT_ACTION_BOT_MODEL_SWAP_LIVE` | `models.py` | `bot.model.swap.live` — підтвердження призначення pending-моделі Live-бота або відкату (T5.4, рішення 0047): `bot_id` — бот, `target` — нова `model_version`; `bot_model_swaps.confirmed_audit_id` (`UNIQUE`), не старший 10 хв (тригер `ctb_require_confirmed_audit('bot.model.swap.live', 'bot_start')`, міграція 0014; перевіряє й `bot_control.set_pending_model` / `rollback_model`). Пише API після підтвердження в UI (T6.2) |
 | `AUDIT_ACTION_FORCE_TAKEOVER` | `models.py` | `instance.force_takeover` — ручне перехоплення single-instance lock торгового процесу (пише `app/core/instance_lock.py` до завершення сесії-власника, `actor = cli`, `confirmed = true` після введення `TAKEOVER` у терміналі; ні на що не посилається) |
 
 ## Безпека запиту (порядок middleware, зовні → всередину)
@@ -189,12 +190,13 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 - На записи `audit_log` посилаються небезпечні дії через `confirmed_audit_id`: `risk_config` (послаблення
   лімітів, дія `risk.config.loosen`), `emergency_runs` (вихід з Emergency Stop, `emergency.release`), `models`
   (`APPROVED`, `model.approve`), `trial_invalidations` (позначка спроби ML недійсною, `trial.invalidate`, міграція
-  `0006`, рішення 0015), `bot_starts` (старт Live-бота, `bot.start.live`, міграція `0012`, рішення 0045). Тригер
+  `0006`, рішення 0015), `bot_starts` (старт Live-бота, `bot.start.live`, міграція `0012`, рішення 0045), `bot_model_swaps` (pending-модель або
+  відкат Live-бота, `bot.model.swap.live`, міграція `0014`, рішення 0047). Тригер
   `ctb_require_confirmed_audit()` пропускає лише запис із
   `confirmed = true`, саме цією дією і тією самою ціллю: `account_id` акаунта (`risk_config`, `emergency_runs`),
   `target = model_version` (`models`), `target` = id спроби (`trial_invalidations`) або `bot_id` бота з
-  `target = model_version` і не старший 10 хв за часом БД (`bot_starts`). Один запис підтверджує лише
-  одну дію (`UNIQUE (confirmed_audit_id)` у кожній із п'яти таблиць). `confirmed = true` пише лише API після підтвердження в UI (T6.2)
+  `target = model_version` і не старший 10 хв за часом БД (`bot_starts`, `bot_model_swaps`). Один запис підтверджує лише
+  одну дію (`UNIQUE (confirmed_audit_id)` у кожній із шести таблиць). `confirmed = true` пише лише API після підтвердження в UI (T6.2)
   і торговий процес при ручному перехопленні lock після введення `TAKEOVER` у терміналі (`instance.force_takeover`, T0.6).
 - `api_idempotency_keys` (міграція `0002`, T0.7) — змінюючі запити API: `idempotency_key` (PK, CHECK формату),
   `method` (`POST`/`PUT`/`PATCH`/`DELETE`), `path`, `request_hash` (SHA-256 hex), `owner` (`instance_id` процесу),
