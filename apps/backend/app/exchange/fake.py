@@ -1271,6 +1271,7 @@ class FakeExchangeAdapter:
             is_maker=is_maker,
             exec_type=ExecType.TRADE,
             ts_ms=ts,
+            stop_order_type=order.stop_order_type,  # як `stopOrderType` виконання Bybit (T5.3 3/3)
         )
         self._fills.append(fill)
         filled = order.filled_qty + qty

@@ -343,6 +343,12 @@ class BotMarketData:
         )
         return tuple(series)
 
+    def candle_open(self, open_time_ms: int) -> Decimal | None:
+        """`open` закритої свічки буфера з цим `open_time_ms` (Decimal, як `entry_series`) або `None`, якщо її в буфері
+        немає. Опорна ціна slippage time-stop-виходу (T5.3 3/3): на Testnet свічки в БД не пишуться (рішення 0044)."""
+        bar = self.buffer.candle(open_time_ms)
+        return None if bar is None else _decimal(bar.open)
+
     def _sim_candle(self, bar: CandleBar) -> SimCandle:
         cached = self._sim.get(bar.open_time_ms)
         if cached is not None and cached[0] == bar:

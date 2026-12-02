@@ -2938,6 +2938,9 @@ def _parse_fill(row: dict[str, object]) -> Fill | None:
             is_maker=_flag(row, "isMaker"),
             exec_type=kind,
             ts_ms=_ms(row.get("execTime"), what="execTime"),
+            # `stopOrderType` є і в WS `execution`, і в REST `execution/list` (документація v5, context7 2026-12-02;
+            # Testnet — `test_triggered_stop_loss_execution_carries_stop_order_type`). Порожнє / `UNKNOWN` — `None`.
+            stop_order_type=bybit_codes.stop_order_type(_optional_text(row, "stopOrderType")),
         )
     )
 

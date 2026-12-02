@@ -23,7 +23,7 @@ from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
 from app.exchange.rate_limit import RequestPriority
-from app.exchange.types import ExecType, PositionProtection, PositionSide, Side
+from app.exchange.types import ExecType, PositionProtection, PositionSide, Side, StopOrderType
 from app.exchange.types import Fill as ExchangeFill
 from app.trading.fills import (
     INGEST_ATTEMPTS,
@@ -340,6 +340,25 @@ async def test_exchange_created_order_is_imported_and_its_qty_grows(world: World
         ).one()
     assert tuple(row) == ("EXCHANGE", world.bot, None, "FILLED", D("0.010"), D("0.010"), False, "MARKET")
     assert await _events(world, result.order_id) == [("FILLED", "WS")]
+
+
+@pytest.mark.parametrize(
+    ("stop_order_type", "expected"),
+    [(StopOrderType.STOP_LOSS, "STOP_LOSS"), (StopOrderType.TAKE_PROFIT, "TAKE_PROFIT"), (None, None)],
+    ids=["sl", "tp", "none"],
+)
+async def test_exchange_order_import_keeps_the_stop_order_type_of_its_first_fill(
+    world: World, stop_order_type: StopOrderType | None, expected: str | None
+) -> None:
+    """Тип умовного ордера біржі (`stopOrderType` виконання) — у `payload` події імпорту: за ним цикл бота відрізняє
+    спрацювання SL від TP і від ручного закриття (slippage, T5.3 3/3). Окремої колонки немає."""
+    fill = _fill(None, side=Side.SELL, stop_order_type=stop_order_type)
+    result = await ingest_fill(world.sessions, account_id=world.account, fill=fill, source="WS")
+    async with world.engine.connect() as conn:
+        payload = (
+            await conn.execute(select(OrderEvent.payload).where(OrderEvent.order_id == result.order_id))
+        ).scalar_one()
+    assert payload == {"exec_id": fill.exec_id, "exec_type": "TRADE", "stop_order_type": expected}
 
 
 async def test_liquidation_fill_is_imported_as_reduce_only(world: World) -> None:

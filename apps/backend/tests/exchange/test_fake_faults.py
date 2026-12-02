@@ -1577,3 +1577,21 @@ async def _run_trades(trades: list[tuple[Side, int, int]]) -> None:
 @given(trades=st.lists(_trade, min_size=1, max_size=15))
 def test_position_equals_signed_sum_of_fills(trades: list[tuple[Side, int, int]]) -> None:
     asyncio.run(_run_trades(trades))
+
+
+@pytest.mark.asyncio
+async def test_fills_of_position_stops_carry_their_stop_order_type(fake: FakeExchangeAdapter) -> None:
+    """Як на Bybit (`stopOrderType` виконання, T5.3 3/3): fill спрацювання SL/TP позиції несе тип умовного ордера,
+    fill звичайного ордера — ні."""
+    await _open(fake, Side.BUY, stop_loss="58000", take_profit="63000")
+    fake.set_price(SYMBOL, last=D("57990"), mark=D("58000"))
+    fake.set_price(SYMBOL, last=D("60000"), mark=D("60000"))
+    await _open(fake, Side.BUY, stop_loss="58000", take_profit="63000")
+    fake.set_price(SYMBOL, last=D("63010"), mark=D("63000"))
+    fills = await fake.fetch_executions(priority=RequestPriority.RECONCILE, start_ms=0)
+    assert [(fill.side, fill.stop_order_type) for fill in fills] == [
+        (Side.BUY, None),
+        (Side.SELL, StopOrderType.STOP_LOSS),
+        (Side.BUY, None),
+        (Side.SELL, StopOrderType.TAKE_PROFIT),
+    ]

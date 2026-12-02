@@ -42,15 +42,15 @@
 | Цикл на закритті свічки: сигнал, gate, вхід, відновлення; задачі ботів під наглядом акаунта | `app/trading/bot_loop.py` (`BotLoop`, `run_bot`) + `runtime.py` (задача акаунта `bots`) | T5.2 (4/5 — є) |
 | Тайм-аут входу (`entry_timeout_s`): таймер від `OPEN`, вік ордера на старті задачі бота | `app/trading/entry_timeout.py` (`EntryTimeouts`) | T5.2 (5/5 — є) |
 | Time-stop: виконавець акаунта, спільний предикат із кроком 7а звірки | `app/trading/time_stop.py` (`TimeStopExecutor`, `scan_time_stops`, `symbol_exits`) | T5.3 (2/3 — є) |
-| Slippage у `decision_log`, `max_hold_bars` | цикл бота + `positions._create` | T5.3 (`max_hold_bars` — 1/3, є; slippage — 3/3) |
+| Slippage у `decision_log`, `max_hold_bars` | `app/trading/slippage.py` (крок 11 циклу) + `positions._create` | T5.3 (`max_hold_bars` — 1/3, slippage — 3/3; є) |
 | `MODEL_SWAP` | цикл, на межі свічки | T5.4 |
 
 Вже є і лише споживається: `bot_status` (запис статусу), `order_state`, `submission`, `RiskGate.admit`,
 `FeatureBuffer`, `primary_side`, `infer_entry`, `accept_primary`, `decide_entry`, `check_time_stop`,
 `MarketDataSync`, `InstrumentCache`, `has_open_gap`.
 
-> Заплановано: T5.3 3/3 (slippage, тести входу LONG/SHORT), T5.4 (перемикання моделі). Time-stop — T5.3 2/3 (є). Потік свічок, дані бота, ядро циклу й
-> тайм-аут входу — T5.2 (є).
+> Заплановано: T5.4 (перемикання моделі). Time-stop, slippage і тести входу LONG/SHORT — T5.3 (є). Потік свічок, дані бота,
+> ядро циклу й тайм-аут входу — T5.2 (є).
 > Збирання і життєвий цикл — T5.1 (`app/trading/runtime.py`, `app/trading/bot_control.py`).
 
 ## 3. Статуси бота й OCC
@@ -421,6 +421,8 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
     (Б1). Цикл її не замінює.
 16. Fill входу підхоплює PPM (потік, не цикл). Позиція без підтвердженого SL довше `protection_timeout_s` не живе —
     це інваріант PPM, цикл його не дублює.
+17. Наприкінці свічки (після кроків 1–16, за будь-якого статусу, крім `STOPPED`) — slippage термінальних ордерів бота
+    з виконанням у `decision_log` (розділ 6 «Slippage», T5.3 3/3). Збій кроку — error, свічка вже оброблена.
 
 Як зроблено кроки 1, 3–6 (T5.2 3/5) — `BotMarketData` (`app/trading/bot_data.py`), один на бота; цикл (частина 4/5)
 кличе `restore()` на старті задачі бота і `on_closed(candle)` на кожну закриту свічку:
@@ -598,8 +600,9 @@ fill не є власником: рестарт між fill і записом з
   бачить її і виходить. Перевірка «є задача» → `await` → реєстрація заборонена: два пробудження в одну мить дали б
   два ордери.
 - **Перевірка «вихід у дорозі» в БД** (після рестарту і проти виходів PPM / Emergency Stop): нетермінальний
-  `reduceOnly` на символі — не слати; `CREATED`-вихід, старший за 15 с, — CRITICAL і `abandon_created` (`NOT_SENT`),
-  бо відправити його нікому; активний Emergency Stop — не слати, закриття веде протокол.
+  `reduceOnly` на символі — не слати; власний `CREATED` time-stop-вихід, старший за 15 с, — CRITICAL і
+  `abandon_created` (`NOT_SENT`), бо відправити його нікому (чужий застарілий `CREATED` PPM / Emergency Stop — лише
+  CRITICAL, див. «Як зроблено»); активний Emergency Stop — не слати, закриття веде протокол.
 - **UNIQUE у БД (інваріант 11, рішення власника 2026-11-27).** Міграція T5.3 додає ознаку виходу за часом на ордері і
   частковий UNIQUE: один нетермінальний time-stop-вихід на `position_id`. Друга вставка — `IntegrityError`, ордер не
   шлеться. Застарілий `CREATED` знімається до вставки (попередній пункт), тож символ навічно не блокується. Повтор
@@ -621,7 +624,8 @@ fill не є власником: рестарт між fill і записом з
   `position_id` для позицій на time-stop і для позицій із власним нетермінальним time-stop-виходом; реєстрація — без
   `await` між перевіркою й записом.
 - **Власний вихід позиції**: `CREATED` старший за межу — `abandon_created` (`NOT_SENT`) і CRITICAL
-  `time_stop_created_exit_abandoned`, далі новий вихід; знімається **лише власний** (з ознакою), застарілий
+  `time_stop_created_exit_abandoned`, далі новий вихід (встиг у `SUBMITTING` — `ALREADY_RESOLVED`, без CRITICAL, у
+  дорозі); знімається **лише власний** (з ознакою), застарілий
   `CREATED`-вихід PPM / Emergency Stop — CRITICAL `time_stop_created_exit_stale` раз на ордер, у дорозі не
   вважається, виконавець його не чіпає (рішення власника 2026-12-02). `SUBMITTING` попереднього процесу —
   `resolve_unknown(process_restarted=True)`; цього процесу — у дорозі. `SUBMISSION_UNKNOWN` попереднього процесу —
@@ -635,7 +639,9 @@ fill не є власником: рестарт між fill і записом з
   створив виконавець), — warning `exit_retry_superseded`, а не `exit_retry_failed` і бот `ERROR` (`submit_order` і
   `common.create_exit_retry` кроку 4 обох звірок).
 - **Збої**: передбачений — warning `time_stop_failed`, повтор на наступному проході; непередбачений — CRITICAL
-  `time_stop_crashed` і виняток з `run()`: нагляд ставить знімний блок входів акаунта, тригер звірки й перезапускає
+  `time_stop_crashed` і виняток з `run()` — але лише після того, як дійдуть до кінця задачі інших позицій, що вже йдуть
+  (рев'ю T5.3: позиція, що стабільно падає, інакше скасовувала б time-stop усіх позицій акаунта на кожному
+  перезапуску); нагляд ставить знімний блок входів акаунта, тригер звірки й перезапускає
   виконавця з backoff (розділ 4). Ботів у `ERROR` виконавець не переводить (крім того, що вже робить
   `resolve_unknown` при ескалації). Зупинка скасовує задачі позицій: перерваний вихід лишається `SUBMISSION_UNKNOWN`.
 
@@ -643,6 +649,11 @@ fill не є власником: рестарт між fill і записом з
 послаблення), `tests/reconcile/test_periodic.py` (7а будить і не шле), `tests/trading/test_submission.py` (ознака в
 повторах, `exit_retry_superseded`), `tests/trading/test_bot_loop.py` (свічка будить за будь-якого статусу, крім
 `STOPPED`), `tests/trading/test_runtime.py` (збирання й нагляд `time_stop`).
+
+> Заплановано: T5.12 (рев'ю T5.3): backoff з jitter і CRITICAL раз на серію для повторів після прямої відмови біржі
+> (зараз — новий ордер на кожному проході); межа свічки в `wake` (зараз межа від `now_ms()`, пробудження після
+> `on_closed`); розв'язання власного `SUBMITTING` живого процесу без задачі після `unknown_escalation_s`; перевірка
+> «позиція в БД `OPEN`» у повторах `submit_order` і кроку 4 звірок; `Timeframe` бота в `try` у `scan_time_stops`.
 
 Ширший індекс «один нетермінальний `reduce_only` на символ» **заборонений**. Закриття PPM
 (`ProtectionManager._send_close`) і Emergency Stop (`EmergencyStop._close`) перевірки «у дорозі» не роблять і мають
@@ -659,12 +670,45 @@ fill не є власником: рестарт між fill і записом з
 `slippage_atr`, повтор свічки ловить конфлікт і не дублює (інакше дублі спотворять середні для T5.8).
 Систематичне перевищення моделі витрат — попередження. Перекалібрування моделі — поза блоком (T5.8).
 
-> Заплановано: T5.3 3/3. Тести: LONG і SHORT входу через цикл; slippage понад ліміт — ордера немає; повтор свічки не
-> дублює рядок slippage. Уже є (T5.3 1/3–2/3): позиція входу бота має `max_hold_bars`; `REJECTED` time-stop
-> повторюється з новим `clientOrderId`; свічка й крок 7а в одну мить дають один вихід; друга вставка
-> time-stop-виходу — `IntegrityError`; time-stop у дорозі не заважає закриттю PPM і Emergency Stop; прохід звірки
-> впав на кроці 5 або допуск непорожній — time-stop однаково закриває; рестарт із time-stop-виходом у `SUBMITTING`
-> плюс `KEY_CHECK` — вихід розв'язується і позиція закривається; закриття LONG і SHORT за time-stop.
+Як зроблено (T5.3 3/3) — `app/trading/slippage.py`, крок 11 `BotLoop.on_candle` (після кроків 1–10, щоб журнал не
+затримував вхід; за будь-якого статусу, крім `STOPPED`). Рішення власника 2026-12-02:
+
+- **Одиниці й знак:** частки ATR(t-1) входу (`signals.entry_atr` / `positions.entry_atr`), «+» — проти угоди (купили
+  дорожче чи продали дешевше за опорну ціну). Середня ціна — з `fills`.
+- **Опорна ціна** (`reason_code` рядка): `ENTRY` — `open[t]` (`signals.reference_price`); `TIME_STOP` — ордер з
+  `exit_reason = 'TIME_STOP'`, від `open` свічки межі (`time_stop_start_ms` + `max_hold_bars` барів, як
+  `scan_time_stops`; ціна — з буфера бота `BotMarketData.candle_open`, бо Testnet свічок у БД не пише; немає — рядок
+  пізніше); `STOP_LOSS` / `TAKE_PROFIT` — ордер біржі (`EXCHANGE`) з типом умовного ордера, від `positions.sl_price` /
+  `tp_price`, лише коли позиція вже не `OPEN` (fills виходу ще можуть доходити).
+- **Як відрізнити SL від TP і від ручного закриття** (варіант власника A, 2026-12-02): `stopOrderType` виконання Bybit
+  (WS `execution` і REST `execution/list`, обидва — Testnet 2026-12-02) → `Fill.stop_order_type` в адаптері й фейку →
+  `payload` події імпорту ордера біржі (`fills.py`, без нової колонки). Ордер біржі без типу (ручне закриття з UI) —
+  без рядка.
+- **Без рядка:** виходи PPM і Emergency Stop (`BOT`, `reduce_only`, без ознаки time-stop), ручні, ліквідація й ADL,
+  ордери без опорної ціни чи ATR. Кандидати — ордери не старші за `SLIPPAGE_LOOKBACK_MS` (7 діб).
+- **Очікуване моделлю** — `CostModel` артефакту (`TradingModel.cost_model`), нога як у `trade_sim`: вхід і time-stop —
+  `ENTRY`, SL — `STOP`, TP — `TARGET`; у `details` разом із цінами, ATR, версією моделі, часом першого fill
+  (`first_fill_ms`) і для входу й time-stop — відкриттям опорної свічки й затримкою (`reference_ms`, `delay_ms`):
+  пізній вихід видно в рядку (відсікати такі рядки з серії — рішення T5.8). Рядок: `stage = RESULT`,
+  `decision = SLIPPAGE`.
+- **Попередження:** середнє останніх 20 рядків одного типу бота понад середнє очікуване — warning
+  `slippage_exceeds_cost_model` раз на серію (`SlippageWatch`, у пам'яті циклу; після рестарту — ще раз), доки
+  середнє не повернеться в межу.
+- **Збій** — error `bot_slippage_failed`, задача бота живе: це журнал, а не захист і не рішення про вхід; рядок
+  допише наступна свічка. Рядок одного ордера, який не порахувати, — error `slippage_row_failed` у savepoint, рядки
+  інших ордерів пишуться (рев'ю T5.3).
+
+Тести (T5.3 3/3) — `tests/trading/test_slippage.py` (знак, нога моделі, серія), `tests/trading/test_bot_loop.py`
+(розділ «slippage»: вхід LONG і SHORT через цикл, SL/TP з допуску по різні боки, один рядок на ордер при повторі
+свічки й новому екземплярі циклу, котирування понад `max_slippage_bps` — ні плеча, ні ордера, SL і TP після закриття
+позиції, time-stop від `open` межі і без неї в буфері, виходи без рядка, попередження раз на серію, збій не зупиняє
+цикл), `tests/trading/test_fills.py` (тип у `payload` імпорту), адаптер і фейк (`test_bybit_private.py`,
+`test_bybit_private_ws.py`, `test_fake_faults.py`) і Testnet (`test_triggered_stop_loss_execution_carries_stop_order_type`).
+Уже є (T5.3 1/3–2/3): позиція входу бота має `max_hold_bars`; `REJECTED` time-stop
+повторюється з новим `clientOrderId`; свічка й крок 7а в одну мить дають один вихід; друга вставка
+time-stop-виходу — `IntegrityError`; time-stop у дорозі не заважає закриттю PPM і Emergency Stop; прохід звірки
+впав на кроці 5 або допуск непорожній — time-stop однаково закриває; рестарт із time-stop-виходом у `SUBMITTING`
+плюс `KEY_CHECK` — вихід розв'язується і позиція закривається; закриття LONG і SHORT за time-stop.
 
 ## 7. `MODEL_SWAP`
 
@@ -719,7 +763,7 @@ Emergency Stop цикл не блокує і не чекає його завер
 
 ## 9. Ідемпотентність повторної обробки свічки
 
-> Свічка, сигнал і вхід — є (T5.2), статус бота (OCC) — є (T5.1), time-stop — є (T5.3 2/3).
+> Свічка, сигнал і вхід — є (T5.2), статус бота (OCC) — є (T5.1), time-stop і slippage — є (T5.3).
 
 Повтор після рестарту, дубль WS і резервний REST тієї самої свічки дають той самий підсумок.
 
@@ -732,6 +776,7 @@ Emergency Stop цикл не блокує і не чекає його завер
 | `clientOrderId` | `UNIQUE`, новий на кожен ордер | повтор відправки того самого входу заборонений; вихід після `REJECTED` — новий id |
 | Статус бота | `version` | програна гонка — перечитати |
 | Time-stop | частковий UNIQUE: один нетермінальний time-stop-вихід на `position_id`; виконавець акаунта реєструє задачу синхронно (розділ 6) | другий виклик бачить задачу або ловить `IntegrityError` і не шле. PPM і Emergency Stop цей індекс не зачіпає |
+| Slippage | частковий `UNIQUE decision_log(order_id) WHERE slippage_atr IS NOT NULL` (розділ 6) | `ON CONFLICT DO NOTHING`: повтор свічки, другий екземпляр циклу чи рестарт рядка не дублюють |
 
 Два проходи одного бота серіалізує `asyncio.Lock`. Два боти одного акаунта ділять лок входів gate, не лок один одного.
 

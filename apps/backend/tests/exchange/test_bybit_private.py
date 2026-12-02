@@ -1201,3 +1201,26 @@ async def test_ip_event_pause_ignores_the_uid_reset_header(fake_clock: FakeClock
         assert caught.value.ip_limit is False
         assert caught.value.retry_after_ms is not None
         assert caught.value.retry_after_ms > 500_000
+
+
+@pytest.mark.asyncio
+async def test_execution_carries_the_stop_order_type_of_a_position_stop(fake_clock: FakeClock) -> None:
+    """`stopOrderType` виконання (T5.3 3/3): спрацювання SL/TP позиції відрізняється від інших ордерів без
+    `orderLinkId`, бо slippage SL рахується від SL, TP — від TP, а ручне закриття — не рахується зовсім."""
+    start = FAKE_NOW_MS - DAY
+    rows = _list(
+        [
+            _exec_row(execId="e-sl", execTime=str(start + 1), orderLinkId="", stopOrderType="StopLoss"),
+            _exec_row(execId="e-tp", execTime=str(start + 2), orderLinkId="", stopOrderType="TakeProfit"),
+            _exec_row(execId="e-un", execTime=str(start + 3), stopOrderType="UNKNOWN"),
+            _exec_row(execId="e-no", execTime=str(start + 4)),
+        ]
+    )
+    async with _open(fake_clock, lambda _p, _q: _raw(rows)) as (adapter, _limiter, _private):
+        fills = await adapter.fetch_executions(priority=RequestPriority.RECONCILE, start_ms=start, end_ms=FAKE_NOW_MS)
+    assert [(fill.exec_id, fill.stop_order_type) for fill in fills] == [
+        ("e-sl", StopOrderType.STOP_LOSS),
+        ("e-tp", StopOrderType.TAKE_PROFIT),
+        ("e-un", None),
+        ("e-no", None),
+    ]

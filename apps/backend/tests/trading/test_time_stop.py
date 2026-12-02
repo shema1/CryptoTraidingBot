@@ -13,8 +13,9 @@ from collections.abc import Awaitable, Callable, MutableMapping
 from typing import Any
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 
+import app.trading.time_stop as time_stop_module
 from app.exchange.errors import ExchangeUnavailable
 from app.exchange.fake import Fault
 from app.exchange.models import ExchangeAccount
@@ -24,15 +25,15 @@ from app.protection.emergency import request_emergency_stop
 from app.reconcile.periodic import CREATED_ENTRY_MAX_AGE_MS
 from app.trading.models import Bot, Order, Position
 from app.trading.order_state import NewOrder, OrderRef, begin_submission, create_order, transition_order
-from app.trading.submission import NOT_SENT_CODE, SubmissionPolicy, submit_order
+from app.trading.submission import NOT_SENT_CODE, SubmissionPolicy, abandon_created, submit_order
 from app.trading.time_stop import (
     CREATED_EXIT_MAX_AGE_MS,
     TIME_STOP_EXIT_REASON,
     TIME_STOP_TICK_MS,
     TimeStopExecutor,
 )
-from tests.db.factories import HOUR_MS
-from tests.exchange.factories import SYMBOL
+from tests.db.factories import HOUR_MS, make_bot, position_values
+from tests.exchange.factories import OTHER_SYMBOL, SYMBOL
 from tests.reconcile.test_periodic import (
     World,
     _aged_position,
@@ -477,6 +478,29 @@ async def test_own_stale_created_exit_is_abandoned_before_a_new_one(
         assert row.state == "CREATED"
 
 
+async def test_stale_created_exit_already_moved_on_is_not_reported_as_abandoned(
+    world: World, logs: list[MutableMapping[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Рев'ю T5.3: власний `CREATED` устиг у `SUBMITTING` між читанням і `abandon_created` (`ALREADY_RESOLVED`) —
+    нічого не знято: без CRITICAL `time_stop_created_exit_abandoned` і без нового виходу (старий у дорозі)."""
+    position_id = await _aged_position(world, age_bars=2)
+    own = await _time_stop_exit(world, position_id, state="CREATED", age_ms=CREATED_EXIT_MAX_AGE_MS + 1_000)
+
+    # Гонка без підміни логіки: справжній `abandon_created`, але перед ним «інший обробник» (власник задачі, що ще
+    # живий) встигає write-ahead `CREATED → SUBMITTING`; перший `SELECT` виконавця вже бачив `CREATED`.
+    real_abandon = abandon_created
+
+    async def abandon_after_move(*args: Any, **kwargs: Any) -> Any:
+        await begin_submission(world.sessions, own)
+        return await real_abandon(*args, **kwargs)
+
+    monkeypatch.setattr(time_stop_module, "abandon_created", abandon_after_move)
+    await _pass(_executor(world))
+    assert _events(logs, "time_stop_created_exit_abandoned", "critical") == []
+    assert _closes(world) == []
+    assert (await _order(world, str(own.client_order_id))).state == "SUBMITTING"
+
+
 # --- не слати: Emergency Stop, розмір, позиція закрита ---
 
 
@@ -591,6 +615,52 @@ async def test_unexpected_failure_kills_the_executor_for_the_supervisor(
         status = await session.scalar(select(Bot.status).where(Bot.id == world.bot))
     assert status != "ERROR"
     assert not executor.closing
+
+
+async def test_crash_of_one_position_does_not_cancel_the_close_of_another(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Рев'ю T5.3: непередбачений збій задачі однієї позиції (ETH) не скасовує закриття іншої (BTC), що вже йде —
+    `run()` дочікується сусідніх задач і лише потім віддає виняток нагляду. Інакше позиція, що стабільно падає,
+    скасовувала б time-stop усіх позицій акаунта на кожному перезапуску (серія `SUBMISSION_UNKNOWN`)."""
+    btc = await _aged_position(world, age_bars=2)
+    entry_ms = world.clock.now_ms() - world.clock.now_ms() % HOUR_MS - 2 * HOUR_MS
+    async with world.engine.begin() as conn:
+        eth_bot = await make_bot(conn, world.account, symbol=OTHER_SYMBOL)
+        eth: uuid.UUID = (
+            await conn.execute(
+                insert(Position)
+                .values(
+                    position_values(eth_bot, world.account, symbol=OTHER_SYMBOL, max_hold_bars=2, opened_at_ms=entry_ms)
+                )
+                .returning(Position.id)
+            )
+        ).scalar_one()
+
+    async def defect_for_eth() -> None:
+        task = asyncio.current_task()
+        if task is not None and task.get_name() == f"time-stop-{eth}":
+            raise RuntimeError("injected defect")
+
+    world.fake.on_reread.append(defect_for_eth)
+    world.hold = asyncio.Event()  # розв'язання виходу BTC «в польоті»
+    world.fake.fail_next("place_order", Fault.timeout())
+    executor = _executor(world, tick_ms=3_600_000)
+    task = asyncio.ensure_future(executor.run())
+    try:
+        await _until(lambda: bool(_events(logs, "time_stop_crashed", "critical")), "збій задачі ETH")
+        await _until(lambda: executor.closing == frozenset({btc}), "задача BTC висить у розв'язанні")
+        assert not task.done()  # виконавець не помер, доки BTC не закінчив
+        world.hold.set()
+        with pytest.raises(RuntimeError, match="injected defect"):
+            await asyncio.wait_for(task, 10)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    # BTC закрито до кінця (не скасовано посеред розв'язання): «не знайдено» → новий вихід з ознакою time-stop.
+    assert await _exchange_qty(world) == D("0")
+    states = {order.state for order in await _orders(world) if order.position_id == btc}
+    assert "SUBMISSION_UNKNOWN" not in states
 
 
 # --- run(): інтервал, пробудження, зупинка ---

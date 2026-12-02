@@ -37,7 +37,7 @@
 | Що | Де | Опис |
 | --- | --- | --- |
 | `ExchangeAdapter` | `adapter.py` | `Protocol` з 18 методами ТЗ §3; docstring кожного методу — контракт (див. нижче) |
-| `Candle`, `Instrument`, `Order`, `Fill`, `Position`, `Balance`, `FundingRate` | `types.py` | факти біржі: `Decimal`, час — `int` мс UTC, символ — канонічний CCXT (`BTC/USDT:USDT`) |
+| `Candle`, `Instrument`, `Order`, `Fill`, `Position`, `Balance`, `FundingRate` | `types.py` | факти біржі: `Decimal`, час — `int` мс UTC, символ — канонічний CCXT (`BTC/USDT:USDT`). `Fill.stop_order_type` — `stopOrderType` виконання (WS і REST): `STOP_LOSS` / `TAKE_PROFIT` — спрацювання SL/TP позиції, `None` — звичайний ордер (T5.3 3/3, Testnet 2026-12-02; фейк — так само) |
 | `PlaceOrderRequest`, `PositionProtection`, `OrderAck` | `types.py` | запити й підтвердження |
 | `StreamConnected`, `OrderUpdate`, `FillUpdate`, `PositionUpdate`, `BalanceUpdate` (`PrivateStreamEvent`) | `types.py` | події приватного потоку |
 | `KlineStreamConnected`, `KlineUpdate` (`KlineStreamEvent`) | `types.py` | події публічного потоку свічок (T5.2): `KlineUpdate.confirm` — свічку закрито, `candle()` — OHLCV як `Candle` |

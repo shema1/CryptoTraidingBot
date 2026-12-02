@@ -208,6 +208,13 @@ T4.6) треба знати, що в списку відкритих ордер�
 ## 10. `execution/list`
 
 - `endTime` **включний**: запит зі `startTime = endTime = execTime` повертає це виконання.
+- **`stopOrderType` у виконанні** (T5.3 3/3, Testnet 2026-12-02 — і REST `execution/list`, і приватний WS
+  `execution`): спрацювання SL позиції дає виконання з `orderLinkId = ""` і `stopOrderType = StopLoss` (TP —
+  `TakeProfit`, лише за документацією: на Testnet не відтворювалось); звичайний ордер — `UNKNOWN` або поля немає. Адаптер кладе тип у `Fill.stop_order_type`, `fills.py` —
+  у `payload` події імпорту ордера біржі: за ним цикл бота пише slippage SL / TP, а ручне закриття без `orderLinkId`
+  — ні. Тест: `tests/exchange/test_bybit_testnet_contract.py::test_triggered_stop_loss_execution_carries_stop_order_type`
+  (SL на 0,03% нижче mark спрацював, прогін 26–31 с; тест читає потік увесь час очікування — без читання приватний
+  WS «застаріває» за `ws_stale_s`).
 
 ## 11. Приватний WebSocket (T3.5)
 

@@ -23,6 +23,7 @@ time-stop-виходом. Задача на `position_id` реєструєтьс
 1. Власний нетермінальний time-stop-вихід позиції (не більше одного — частковий UNIQUE):
    - `CREATED`, старший за `CREATED_EXIT_MAX_AGE_MS`, — відправку обірвано до write-ahead, відправити його нікому:
      `abandon_created` (`NOT_SENT`) і CRITICAL, далі — як без виходу (інакше UNIQUE заблокував би символ навічно);
+     встиг у `SUBMITTING` (`ALREADY_RESOLVED`) — у дорозі, без CRITICAL;
      молодший — у дорозі;
    - `SUBMITTING` попереднього процесу (`created_at_ms` < старту) — `resolve_unknown(process_restarted=True)`; цього
      процесу — у дорозі (відправка може бути ще в польоті);
@@ -44,7 +45,8 @@ time-stop-виходом. Задача на `position_id` реєструєтьс
    невизначеність, що ескалувала, — CRITICAL, ордер розв'язує наступний прохід (п. 1) або звірка.
 
 Збій задачі: передбачений (біржа, програна гонка, таймаут, конфлікт блокувань) — warning і повтор на наступному
-проході; непередбачений — CRITICAL `time_stop_crashed` і виняток з `run()` (нагляд перезапускає виконавця).
+проході; непередбачений — CRITICAL `time_stop_crashed` і виняток з `run()` (нагляд перезапускає виконавця) — після
+того, як дійдуть до кінця задачі інших позицій: збій однієї позиції не скасовує закриття сусідніх (рев'ю T5.3).
 Зупинка (`run()` скасовано) скасовує задачі позицій: перерваний вихід лишається `SUBMISSION_UNKNOWN` і розв'язується.
 
 Закриття PPM (`ProtectionManager._send_close`) і Emergency Stop (`EmergencyStop._close`) перевірки «у дорозі» не
@@ -97,6 +99,7 @@ __all__ = [
     "TimeStopWaker",
     "scan_time_stops",
     "symbol_exits",
+    "time_stop_start_ms",
 ]
 
 _LOG = get_logger(__name__)
@@ -138,6 +141,12 @@ class TimeStopScan:
     failed: tuple[tuple[Position, str], ...] = ()
 
 
+def time_stop_start_ms(*, entry_open_ms: int | None, opened_at_ms: int, bar_ms: int) -> int:
+    """Початок відліку time-stop: `open` свічки входу сигналу; без сигналу — `opened_at_ms`, округлений вниз до бару
+    (b2 §6). Межа — `початок + max_hold_bars · bar_ms` (`check_time_stop`); її ж бере slippage time-stop-виходу."""
+    return entry_open_ms if entry_open_ms is not None else opened_at_ms - opened_at_ms % bar_ms
+
+
 async def scan_time_stops(
     session: AsyncSession, account_id: uuid.UUID, *, now: int, position_id: uuid.UUID | None = None
 ) -> TimeStopScan:
@@ -164,9 +173,7 @@ async def scan_time_stops(
         if position.max_hold_bars is None:  # pragma: no cover — відсіяно запитом
             continue
         bar_ms = Timeframe(timeframe).duration_ms
-        opened_ms = (
-            entry_open_ms if entry_open_ms is not None else position.opened_at_ms - position.opened_at_ms % bar_ms
-        )
+        opened_ms = time_stop_start_ms(entry_open_ms=entry_open_ms, opened_at_ms=position.opened_at_ms, bar_ms=bar_ms)
         try:
             decision = check_time_stop(
                 opened_at_ms=opened_ms, now_ms=now, max_hold_bars=position.max_hold_bars, bar_ms=bar_ms
@@ -296,19 +303,25 @@ class TimeStopExecutor:
 
     async def run(self) -> None:
         """Проходи до скасування: одразу при старті, далі за пробудженням або кожні `tick_ms`. Непередбачений збій
-        задачі позиції — виняток (смерть задачі акаунта). Будь-який вихід скасовує задачі позицій."""
+        задачі позиції — виняток (смерть задачі акаунта), але лише після того, як дійдуть до кінця задачі інших позицій
+        (рев'ю T5.3: позиція, що стабільно падає, не скасовує time-stop сусідів на кожному перезапуску). Скасування
+        ззовні (зупинка) скасовує задачі позицій."""
         self._failure = None
         try:
             while True:
                 self._event.clear()
                 await self.run_pass()
-                self._raise_failure()
+                await self._raise_failure()
                 await self._waiter(self._event, self._tick_ms)
-                self._raise_failure()
+                await self._raise_failure()
         finally:
             await self.close()
 
-    def _raise_failure(self) -> None:
+    async def _raise_failure(self) -> None:
+        if self._failure is None:
+            return
+        # Нових проходів немає; задачі, що вже йдуть (відправка, розв'язання), закінчуються, а не скасовуються.
+        await self.settle()
         failure, self._failure = self._failure, None
         if failure is not None:
             raise failure
@@ -499,6 +512,10 @@ class TimeStopExecutor:
             result = await abandon_created(
                 self._sessions, own.id, created_before_ms=created_before, reason="time_stop_created_stale"
             )
+            if result.outcome is not SubmitOutcome.NOT_SENT:
+                # Стан уже змінив інший обробник (write-ahead встиг): нічого не знято, ордер у дорозі (рев'ю T5.3).
+                self._log.info("time_stop_exit_in_flight", outcome=result.outcome.value, **log)
+                return True
             self._log.critical(
                 "time_stop_created_exit_abandoned",
                 outcome=result.outcome.value,

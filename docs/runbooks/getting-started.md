@@ -162,8 +162,11 @@ cd apps/backend && uv run python -m app
 позицій, Emergency Stop і звірки (`trading_runtime_assembled` у лозі). Боти виходять зі `STARTING` лише після
 стартової звірки й лише з допущеним ключем. Для кожного бота процес веде цикл на закритті свічки (`bot_loop_started` у
 лозі): сигнал моделі, вхід лише з `RUNNING` і лише через Risk Engine, тайм-аут невиконаного входу `ENTRY_TIMEOUT_S`.
-Time-stop (закриття за `max_hold_bars`, ТЗ §6.6) поки робить лише періодична звірка (крок 7а, раз на прохід); основне
-закриття на свічці — T5.3. `max_hold_bars` дорівнює горизонту моделі; скоротити його можна ключем
+Time-stop (закриття за `max_hold_bars`, ТЗ §6.6) веде виконавець time-stop акаунта: його будять свічка бота, крок 7а
+періодичної звірки і власний інтервал 15 с (`time_stop_close` у лозі). Фактичний slippage входу, time-stop і
+спрацювань SL/TP цикл пише в журнал рішень (`decision_log`, `stage = RESULT`, `decision = SLIPPAGE`) на наступній
+свічці; систематично гірший за модель витрат — warning `slippage_exceeds_cost_model`. `max_hold_bars` дорівнює
+горизонту моделі; скоротити його можна ключем
 `bots.config["max_hold_bars"]` (довше за горизонт — обрізається, зламане значення — вхід не відкривається,
 `MAX_HOLD_BARS_INVALID` у журналі рішень).
 Ще процес сам докачує дані ринку: кожні 30 с перевіряє свіжість правил інструментів своїх режимів, а раз на
@@ -343,8 +346,10 @@ Testnet — окрема «пісочниця» Bybit з тестовими гр
 Що робить набір: перевіряє, що обидва хости — Testnet (до першого запиту); перемикає **тестовий** акаунт у режим
 маржі `ISOLATED_MARGIN` (на Unified Trading Account — для всього акаунта Testnet); перевіряє one-way; далі —
 contract-тести: час, інструменти, свічки, баланс, далекий LIMIT-ордер і його скасування, дубль `clientOrderId`,
-вхід MARKET з SL/TP → підтягування SL → вихід reduceOnly → виконання. Позицію, яка вже була за `BTCUSDT`, набір не
-чіпає й падає на передумові.
+вхід MARKET з SL/TP → підтягування SL → вихід reduceOnly → виконання. Окремий тест ставить SL на 0,03% нижче mark і
+чекає спрацювання до 240 с (виконання має нести `stopOrderType = StopLoss`); тихий ринок Testnet — тест падає з
+підказкою перезапустити, позицію він закриває сам. Позицію, яка вже була за `BTCUSDT`, набір не чіпає й падає на
+передумові.
 
 Дозволи ключів (лише читання, без ордерів) — Testnet і Demo окремими маркерами; для Demo потрібен ключ
 `BYBIT_DEMO_API_KEY` / `_SECRET`, створений у демо-акаунті Bybit (bybit.com → Demo Trading → API Management, ті самі
@@ -452,7 +457,9 @@ cd apps/web && npm run dev    # http://127.0.0.1:5173
 | бот у `RECONCILING` довго, лог `reconcile_escalated` / `periodic_…` | періодична звірка не вдається (розрив WS, біржа недоступна, розбіжність) | `docs/runbooks/periodic-reconcile.md` |
 | лог `runtime_task_died` (CRITICAL), боти акаунта в `RECONCILING` | задача акаунта (потік, звірки, Emergency Stop, захист символу) впала; процес перезапускає її з паузою 1 с … 60 с, входи акаунта закриті до нової звірки, захист працює | нічого негайно; часті повтори — дефект: `docs/runbooks/periodic-reconcile.md`, «Задача акаунта впала» |
 | бот у `EMERGENCY_STOP`, лог `emergency_stop_*` / `emergency_*` (CRITICAL) | Emergency Stop акаунта (просадка `HALTED`, PPM не зміг закрити позицію, кнопка): нові входи заблоковано, позиції закриваються; вихід — лише вручну | `docs/runbooks/emergency-stop.md` — кроки, сповіщення, умови виходу |
-| лог `periodic_time_stop_rejected` (CRITICAL) або бот `PAUSED` з `COOLDOWN` після `CLOSED_EXTERNALLY` | біржа відхилила закриття позиції за time-stop (повтор кожен прохід) / позиція, закрита поза ботом, рахується збитком у серії (рішення 0040) | `docs/runbooks/periodic-reconcile.md`, розділ «Time-stop» |
+| лог `time_stop_rejected` (CRITICAL) або бот `PAUSED` з `COOLDOWN` після `CLOSED_EXTERNALLY` | біржа відхилила закриття позиції за time-stop (повтор наступним проходом виконавця) / позиція, закрита поза ботом, рахується збитком у серії (рішення 0040) | `docs/runbooks/periodic-reconcile.md`, розділ «Time-stop» |
+| лог `slippage_exceeds_cost_model` (warning) | середній фактичний slippage останніх 20 входів (або SL, TP, time-stop) бота гірший за модель витрат артефакту: бектест оптимістичніший за реальність | торгівлю не зупиняє; порівняти `slippage_atr` і `details.expected_slippage_atr` у `decision_log` (`decision = 'SLIPPAGE'`), перекалібрувати модель витрат і перенавчити модель (T5.8) |
+| лог `bot_slippage_failed` або `slippage_row_failed` (error) | не вдалося записати slippage (БД, буфер бота) або рядок одного ордера (`order_id` у лозі) | бот працює далі, рядок допише наступна свічка; повторюється щогодини — дивитись `error` у лозі |
 | health → 503, `"database": false` | БД недоступна | `docker compose ps`, крок 4 |
 | змінюючий запит → 503 `IDEMPOTENCY_STORE_UNAVAILABLE` | не застосовано міграції або БД недоступна | `uv run alembic upgrade head` |
 | 403 `HOST_NOT_ALLOWED` / `ORIGIN_NOT_ALLOWED` | запит не на `127.0.0.1:<API_PORT>` або UI з адреси поза `API_ALLOWED_ORIGINS` | відкривати UI з `http://127.0.0.1:5173` або додати адресу в `API_ALLOWED_ORIGINS` |

@@ -168,7 +168,13 @@ async def record_fill(session: AsyncSession, *, account_id: uuid.UUID, fill: Exc
                 await _exchange_order(session, account_id=account_id, mode=mode, fill=fill),
                 source=source,
                 reason="exchange_fill",
-                payload={"exec_id": fill.exec_id, "exec_type": fill.exec_type.value},
+                # Тип умовного ордера біржі — лише тут: окремої колонки немає, за ним цикл бота відрізняє
+                # спрацювання SL від TP і від ручного закриття (slippage, T5.3 3/3).
+                payload={
+                    "exec_id": fill.exec_id,
+                    "exec_type": fill.exec_type.value,
+                    "stop_order_type": None if fill.stop_order_type is None else fill.stop_order_type.value,
+                },
             )
             order_id = ref.id
         else:

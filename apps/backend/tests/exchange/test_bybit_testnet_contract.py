@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from decimal import Decimal
 
 import pytest
 import pytest_asyncio
@@ -23,8 +25,30 @@ from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import PRIVATE_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
 from app.exchange.rate_limit import BybitHost, ProcessRole, RateLimitConfig, RateLimiter, RequestPriority
-from app.exchange.types import MarginMode, Timeframe
-from tests.exchange.contract import ContractMarket, ExchangeAdapterContract
+from app.exchange.types import (
+    FillUpdate,
+    MarginMode,
+    OrderType,
+    PlaceOrderRequest,
+    PositionProtection,
+    PositionSide,
+    PrivateStreamEvent,
+    Side,
+    StopOrderType,
+    StreamConnected,
+    Timeframe,
+    new_client_order_id,
+)
+from tests.exchange.contract import (
+    ContractMarket,
+    ExchangeAdapterContract,
+    _ceil_to_step,
+    _close_own_long_quietly,
+    _floor_to_step,
+    _instrument,
+    _last_close,
+    _poll,
+)
 
 _SYMBOL = "BTC/USDT:USDT"
 _TESTNET_PRIVATE = f"https://{PRIVATE_HOSTS[ExchangeMode.TESTNET]}"
@@ -85,3 +109,93 @@ def contract_market() -> ContractMarket:
 @pytest.mark.testnet
 class TestBybitTestnetContract(ExchangeAdapterContract):
     """Contract-набір на Bybit Testnet."""
+
+
+# SL біля mark: тригер за `MarkPrice` (адаптер завжди передає `slTriggerBy`). Testnet 2026-11-19 (T3.7): SL на 0,05%
+# нижче mark спрацював за ~27 с; тут 0,03% і межа 240 с — щоб тихий ринок не давав хибних падінь.
+_STOP_GAP = Decimal("0.0003")
+_STOP_WAIT_S = 240
+
+
+@pytest.mark.testnet
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_triggered_stop_loss_execution_carries_stop_order_type(
+    adapter: ExchangeAdapter, contract_market: ContractMarket
+) -> None:
+    """`stopOrderType` у виконанні спрацювання SL позиції (T5.3 3/3, `TODO(verify-bybit)` знято цим тестом): fill
+    без `orderLinkId` з `StopLoss` — за ним цикл бота пише slippage SL, а не TP і не ручного закриття. Перевіряються
+    обидва канали: приватний WS `execution` (у live перший fill зазвичай приходить звідти, а тип пишеться в імпорт
+    ордера один раз) і REST `execution/list`. Набір відкриває мінімальну позицію і закриває лише власний вхід, якщо SL
+    не спрацював."""
+    symbol = contract_market.symbol
+    instrument = await _instrument(adapter, symbol)
+    reference = await _last_close(adapter, contract_market)
+    qty = _ceil_to_step(
+        max(instrument.min_qty, instrument.min_notional * Decimal("1.1") / reference), instrument.qty_step
+    )
+    assert await adapter.fetch_positions(symbols=[symbol], priority=RequestPriority.RECONCILE) == [], (
+        "передумова: позиції за символом немає"
+    )
+    started_ms = await adapter.fetch_time() - 60_000
+    stream = adapter.subscribe_private_stream()
+    seen: list[PrivateStreamEvent] = []
+    entered = False
+    try:
+        assert type(await anext(stream)) is StreamConnected
+        entered = True  # до виклику: вхід міг виконатися, навіть якщо відповідь втрачено
+        await adapter.place_order(
+            PlaceOrderRequest(
+                symbol=symbol,
+                client_order_id=new_client_order_id(contract_market.host_id),
+                side=Side.BUY,
+                order_type=OrderType.MARKET,
+                qty=qty,
+                reduce_only=False,
+                stop_loss=_floor_to_step(reference * Decimal("0.8"), instrument.tick_size),
+            ),
+            priority=RequestPriority.RECONCILE,
+        )
+        [position] = await adapter.fetch_positions(symbols=[symbol], priority=RequestPriority.RECONCILE)
+        await adapter.set_position_protection(
+            PositionProtection(
+                symbol=symbol,
+                position_side=PositionSide.LONG,
+                stop_loss=_floor_to_step(position.mark_price * (1 - _STOP_GAP), instrument.tick_size),
+            )
+        )
+        # Чекаємо спрацювання за самим потоком (читання тримає з'єднання живим: без нього потік «застаріває»).
+
+        def stop_filled(events: list[PrivateStreamEvent]) -> bool:
+            return any(
+                isinstance(e, FillUpdate) and e.fill.client_order_id is None and e.fill.side is Side.SELL
+                for e in events
+            )
+
+        async def read() -> None:
+            while not stop_filled(seen):
+                seen.append(await anext(stream))
+
+        try:
+            await asyncio.wait_for(read(), timeout=_STOP_WAIT_S)
+        except TimeoutError:
+            pytest.fail(f"SL не спрацював за {_STOP_WAIT_S} с (тихий ринок Testnet) — перезапустіть тест")
+        ws_closes = [
+            e.fill
+            for e in seen
+            if isinstance(e, FillUpdate) and e.fill.client_order_id is None and e.fill.side is Side.SELL
+        ]
+        assert {f.stop_order_type for f in ws_closes} == {StopOrderType.STOP_LOSS}
+        fills = await _poll(
+            lambda: adapter.fetch_executions(priority=RequestPriority.RECONCILE, start_ms=started_ms, symbol=symbol),
+            lambda found: any(f.client_order_id is None and f.side is Side.SELL for f in found),
+            "виконання SL",
+        )
+        closes = [f for f in fills if f.client_order_id is None and f.side is Side.SELL]
+        assert closes != []
+        assert {f.stop_order_type for f in closes} == {StopOrderType.STOP_LOSS}
+        assert all(f.stop_order_type is None for f in fills if f.client_order_id is not None)
+    finally:
+        await stream.aclose()
+        if entered:
+            await _close_own_long_quietly(adapter, contract_market, qty)

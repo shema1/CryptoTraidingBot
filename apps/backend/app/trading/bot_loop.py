@@ -41,9 +41,14 @@
     `check_entry_allowed` у своїй транзакції (`ENTRY_BLOCKED`) → `NEW → EXECUTING` і `create_order(permit=)` однією
     транзакцією (`PermitError` — `PERMIT_EXPIRED`) → `submit_order(RECONCILE, permit=, reconcile=stream.trigger)`.
     Після будь-якої відмови сигнал не лишається в `NEW`.
+11. slippage (`app/trading/slippage.py`, T5.3 3/3) — після кроків 1–10, за будь-якого статусу, крім `STOPPED`:
+    термінальні ордери бота з виконанням (вхід, time-stop, спрацювання SL/TP біржі після закриття позиції) — по
+    рядку `decision_log` (`RESULT`, `SLIPPAGE`) на ордер, `ON CONFLICT DO NOTHING`; середнє останніх 20 рядків типу
+    понад модель витрат — warning `slippage_exceeds_cost_model` раз на серію. Збій — error, бот працює далі.
 
 Журнал: `stage = SIGNAL` — рішення моделі й відмови до gate, `RISK` — gate, `ORDER` — плече, звірка, блок входу,
-ордер. Статус бота цикл не пише (крім `DATA_GAP` через `BotMarketData`): `ERROR` після смерті задачі ставить нагляд.
+ордер, `RESULT` — фактичний slippage (крок 11). Статус бота цикл не пише (крім `DATA_GAP` через `BotMarketData`):
+`ERROR` після смерті задачі ставить нагляд.
 """
 
 from __future__ import annotations
@@ -84,7 +89,7 @@ from app.ml.decision import ENTER
 from app.ml.features import FeatureBuffer, FeatureRows
 from app.ml.strategy import primary_side
 from app.ml.trade_sim import SimCandle, atr_before_entry
-from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
+from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, CostModel, entry_is_stale
 from app.risk.gate import EntryRejection, EntryRequest, ProcessLock, RiskGate
 from app.risk.limits import bot_max_hold_bars
 from app.risk.permit import EntryPermit, PermitError
@@ -93,6 +98,7 @@ from app.trading.candle_feed import CandleFeed, ClosedCandle, KlineSource
 from app.trading.entry_timeout import EntryTimeouts
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, Position, Signal
 from app.trading.order_state import NewOrder, SubmissionBlocked, check_entry_allowed, create_order
+from app.trading.slippage import SlippageWatch, check_series, record_slippage
 from app.trading.submission import SubmissionPolicy, SubmitOutcome, submit_order
 from app.trading.time_stop import TimeStopWaker
 
@@ -149,6 +155,9 @@ class TradingModel(Protocol):
     @property
     def horizon_bars(self) -> int: ...
 
+    @property
+    def cost_model(self) -> CostModel: ...
+
     def primary(self, series: Sequence[SimCandle]) -> PositionSide | None: ...
 
     def decide(self, row: FeatureRows, side: PositionSide, *, entry: Decimal, atr: Decimal) -> Verdict: ...
@@ -195,6 +204,11 @@ class LoadedBotModel:
     def horizon_bars(self) -> int:
         """Горизонт `target_params` моделі — найдовший time-stop входу (ТЗ §6.6)."""
         return self._params.horizon_bars
+
+    @property
+    def cost_model(self) -> CostModel:
+        """Модель витрат артефакту — очікуваний slippage для порівняння з фактичним (ТЗ §5.2.2, T5.3 3/3)."""
+        return self._costs
 
     def primary(self, series: Sequence[SimCandle]) -> PositionSide | None:
         """`primary_side` правила моделі на свічці входу — останній у ряді (b2 §5 крок 7)."""
@@ -251,6 +265,8 @@ class MarketData(Protocol):
     async def on_closed(self, candle: Any) -> WindowCheck: ...
 
     def entry_series(self, decision_ms: int, entry_open: Decimal) -> tuple[SimCandle, ...]: ...
+
+    def candle_open(self, open_time_ms: int) -> Decimal | None: ...
 
     async def aclose(self) -> None: ...
 
@@ -356,6 +372,7 @@ class BotLoop:
         self._time_stop = time_stop
         self._max_age_ms = max_signal_age_ms
         self._processed: set[int] = set()
+        self._slippage_watch = SlippageWatch()
         self._log = _LOG.bind(bot_id=str(bot_id), account_id=str(account_id), symbol=symbol, mode=mode)
 
     # --- задача ---
@@ -446,28 +463,79 @@ class BotLoop:
             status = await self._bot_status()
             if status is None or status == "STOPPED":
                 return False
-            check = await self._data.on_closed(closed.candle)
-            decision_ms = check.decision_ms
-            await self._time_stop_hook(decision_ms)
-            await self._model_swap_hook(decision_ms)
-            fresh = await self._settle_signals()
-            if decision_ms in self._processed:
-                self._log.info("bot_candle_already_processed", decision_ms=decision_ms)
-                return True
-            self._remember(decision_ms)
-            # Свіжий сигнал без ордера тієї самої свічки (повтор після збою): нового не вставляти — відновлення.
-            same = [signal for signal in fresh if signal.entry_ms == decision_ms]
-            if same:
-                await self._resume(same[0])
-                return True
-            if check.row is None:
-                return True
-            if await self._signal_exists(decision_ms):
-                # Рядок цієї свічки вже є (b2 §9): не рахувати й не вставляти вдруге; його веде крок 3 / ордер.
-                self._log.info("bot_signal_exists", decision_ms=decision_ms)
-                return True
-            await self._candidate(closed, check.row, decision_ms)
+            await self._candle_steps(closed)
+            # Після входу, щоб журнал не затримував сигнал (ціль затримки — < 1 с, ТЗ §5.5).
+            await self._record_slippage()
             return True
+
+    async def _candle_steps(self, closed: ClosedCandle) -> None:
+        """Кроки 1–10 docstring модуля для бота не `STOPPED`."""
+        check = await self._data.on_closed(closed.candle)
+        decision_ms = check.decision_ms
+        await self._time_stop_hook(decision_ms)
+        await self._model_swap_hook(decision_ms)
+        fresh = await self._settle_signals()
+        if decision_ms in self._processed:
+            self._log.info("bot_candle_already_processed", decision_ms=decision_ms)
+            return
+        self._remember(decision_ms)
+        # Свіжий сигнал без ордера тієї самої свічки (повтор після збою): нового не вставляти — відновлення.
+        same = [signal for signal in fresh if signal.entry_ms == decision_ms]
+        if same:
+            await self._resume(same[0])
+            return
+        if check.row is None:
+            return
+        if await self._signal_exists(decision_ms):
+            # Рядок цієї свічки вже є (b2 §9): не рахувати й не вставляти вдруге; його веде крок 3 / ордер.
+            self._log.info("bot_signal_exists", decision_ms=decision_ms)
+            return
+        await self._candidate(closed, check.row, decision_ms)
+
+    async def _record_slippage(self) -> None:
+        """Крок 11: slippage термінальних ордерів бота з виконанням у `decision_log` і попередження про систематичне
+        перевищення моделі витрат (`app/trading/slippage.py`, b2 §6; T5.3 3/3).
+
+        Це журнал, а не захист і не рішення про вхід: збій — error `bot_slippage_failed` і наступна свічка (рядки
+        пишуться лише раз, тож пропуск не дублює й не губить їх, поки ордер у вікні `SLIPPAGE_LOOKBACK_MS`). Задачу
+        бота він не вбиває: смерть дала б `ERROR` і зупинила б входи через журнал."""
+        try:
+            written = await record_slippage(
+                self._sessions,
+                bot_id=self._bot_id,
+                now=now_ms(),
+                costs=self._model.cost_model,
+                model_version=self._model.version,
+                open_of=self._data.candle_open,
+            )
+            for record in written:
+                self._log.info(
+                    "bot_slippage_recorded",
+                    order_id=str(record.order_id),
+                    signal_id=None if record.signal_id is None else str(record.signal_id),
+                    kind=record.kind.value,
+                    slippage_atr=str(record.slippage_atr),
+                    expected_slippage_atr=str(record.expected_atr),
+                )
+            if not written:
+                return
+            alerts = await check_series(
+                self._sessions, self._slippage_watch, bot_id=self._bot_id, kinds=[record.kind for record in written]
+            )
+            for alert in alerts:
+                self._log.warning(
+                    "slippage_exceeds_cost_model",
+                    kind=alert.kind.value,
+                    mean_slippage_atr=str(alert.mean_slippage_atr),
+                    mean_expected_atr=str(alert.mean_expected_atr),
+                    rows=alert.rows,
+                    model_version=self._model.version,
+                    hint="фактичний slippage систематично гірший за модель витрат — перекалібрувати (ТЗ §5.2.2, T5.8)",
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — журнал не зупиняє бота; error і повтор на наступній свічці
+            self._log.error("bot_slippage_failed", error_type=type(exc).__name__, error=str(exc)[:200])
 
     async def _time_stop_hook(self, decision_ms: int) -> None:
         """Time-stop (b2 §5 крок 2, розділ 6; T5.3 2/3): на кожній свічці, за будь-якого статусу, крім `STOPPED`, і

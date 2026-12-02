@@ -334,6 +334,9 @@ class Fill(_Model):
     is_maker: bool
     exec_type: ExecType
     ts_ms: TimestampMs
+    # Тип умовного ордера, що виконався (`stopOrderType` виконання Bybit): `STOP_LOSS` / `TAKE_PROFIT` — спрацювання
+    # SL/TP позиції; `None` — звичайний ордер. За ним цикл бота відрізняє SL від TP і від ручного закриття (T5.3 3/3).
+    stop_order_type: StopOrderType | None = None
 
 
 class TransactionKind(StrEnum):

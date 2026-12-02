@@ -47,6 +47,7 @@ from app.exchange.types import (
     PositionUpdate,
     PrivateStreamEvent,
     Side,
+    StopOrderType,
     StreamConnected,
 )
 from tests.exchange.factories import FAKE_NOW_MS, VALID_CLIENT_ORDER_ID
@@ -723,3 +724,15 @@ async def test_a_dead_watchdog_closes_the_stream(fake_clock: FakeClock) -> None:
             await _next(gen)
     assert socket.closed
     assert [e["log_level"] for e in logs if e["event"] == "private_stream_watchdog_failed"] == ["critical"]
+
+
+@pytest.mark.asyncio
+async def test_execution_frame_keeps_the_stop_order_type(fake_clock: FakeClock) -> None:
+    """WS і REST розбирають виконання однаково: `stopOrderType` SL позиції доходить до `Fill` (T5.3 3/3)."""
+    stop = _exec_row(execId="e-sl", orderLinkId="", stopOrderType="StopLoss")
+    events = await _events_from(fake_clock, _topic("execution.linear", stop, _exec_row(execId="e-2")))
+    fills = [event.fill for event in events if isinstance(event, FillUpdate)]
+    assert [(fill.exec_id, fill.stop_order_type) for fill in fills] == [
+        ("e-sl", StopOrderType.STOP_LOSS),
+        ("e-2", None),
+    ]
