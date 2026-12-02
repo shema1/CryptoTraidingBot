@@ -49,7 +49,7 @@
    `periodic_time_stop_rejected`, повтор наступним проходом; невизначеність — ордер `SUBMISSION_UNKNOWN`, далі крок 4.
    Збій задачі: передбачений — `warning`, повтор; непередбачений — CRITICAL і боти акаунта `ERROR`. Крок не впливає
    на підтвердження проходу: закриття — захисна дія, а не умова звірки. Поле `positions.max_hold_bars` заповнює
-   вхід бота (T5.3); до того крок нічого не закриває.
+   `protection.positions._create` із сигналу входу бота (T5.3, рішення 0046); позицію без нього крок не закриває.
 9. **Підтвердження** — лише без аномалій: `check_drift()`, `ClockGuard.confirm_reconciled(ticket)`,
    `AccountStream.confirm_reconciled(token)`, `system_state.last_reconcile_at_ms`.
 10. **Вихід** зі `RECONCILING` (і зі `STARTING`, якщо крок 1 пройшов) за умовами Б1 §4 (`_resume`, з перевіркою

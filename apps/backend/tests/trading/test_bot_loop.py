@@ -29,7 +29,7 @@ from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Candle, OrderAck, OrderType, PlaceOrderRequest, PositionSide, Side, Timeframe
 from app.ml.artifacts import ArtifactError
 from app.ml.features import FEATURE_LOOKBACK_BARS, FeatureBuffer, FeatureRows, feature_schema_hash
-from app.ml.trade_sim import SimCandle
+from app.ml.trade_sim import SimCandle, atr_before_entry
 from app.reconcile.orders import apply_exchange_order
 from app.trading.bot_data import WindowCheck
 from app.trading.bot_loop import BotContext, BotLoop, Verdict, run_bot
@@ -103,6 +103,7 @@ class StubModel:
         self.decisions = 0
         self.warmups = 0
         self.seen: list[tuple[SimCandle, ...]] = []
+        self.horizon = 24
 
     @property
     def version(self) -> str:
@@ -111,6 +112,10 @@ class StubModel:
     @property
     def sources(self) -> frozenset[str]:
         return frozenset()
+
+    @property
+    def horizon_bars(self) -> int:
+        return self.horizon
 
     def primary(self, series: Sequence[SimCandle]) -> PositionSide | None:
         self.seen.append(tuple(series))
@@ -374,6 +379,70 @@ async def test_same_candle_twice_gives_one_signal_and_one_entry(harness: Harness
     assert len(await harness.entries()) == 1
     assert harness.model.decisions == 1  # другий екземпляр бачить рядок сигналу і не рахує вдруге
     assert harness.calls.count("place_order") == 1
+
+
+async def _entry_numbers(harness: Harness) -> list[tuple[str, int | None, Decimal | None, Decimal | None]]:
+    async with harness.world.sessions() as session:
+        rows = (
+            await session.execute(
+                select(Signal.decision, Signal.max_hold_bars, Signal.reference_price, Signal.entry_atr).where(
+                    Signal.bot_id == harness.world.bot
+                )
+            )
+        ).all()
+    return [(row.decision, row.max_hold_bars, row.reference_price, row.entry_atr) for row in rows]
+
+
+# --- time-stop: числа входу на сигналі (T5.3 1/3, b2 §6) ---
+
+
+@pytest.mark.asyncio
+async def test_enter_signal_records_max_hold_bars_open_and_atr(harness: Harness) -> None:
+    """`max_hold_bars` = `horizon_bars` моделі (бот не скоротив), `open[t]` і ATR(t-1) — ті, що пішли в gate."""
+    await harness.loop().on_candle(_candle())
+    atr = atr_before_entry(_series(T, PRICE), FEATURE_LOOKBACK_BARS + 1)
+    assert await _entry_numbers(harness) == [("ENTER", 24, PRICE, atr)]
+    [entry] = await harness.entries()
+    assert entry.state == "OPEN"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("configured", "expected"), [(6, 6), (24, 24), (100, 24)], ids=["shorter", "equal", "longer"])
+async def test_bot_may_only_shorten_the_hold(harness: Harness, configured: int, expected: int) -> None:
+    await harness.set_bot(config={"max_hold_bars": configured})
+    with capture_logs() as logs:
+        await harness.loop().on_candle(_candle())
+    [(decision, bars, _, _)] = await _entry_numbers(harness)
+    assert (decision, bars) == ("ENTER", expected)
+    clamped = [log for log in logs if log["event"] == "bot_max_hold_bars_clamped"]
+    assert len(clamped) == (1 if configured > expected else 0)
+    assert len(await harness.entries()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured", ["6", 0, True, 2.5], ids=repr)
+async def test_broken_max_hold_bars_setting_refuses_the_entry(harness: Harness, configured: object) -> None:
+    """Невідомо, скільки тримати позицію, — входу немає (fail-closed): сигнал `EXPIRED_UNEXECUTED`, без gate."""
+    await harness.set_bot(config={"max_hold_bars": configured})
+    with capture_logs() as logs:
+        await harness.loop().on_candle(_candle())
+    [signal] = await harness.signals()
+    assert signal.status == "EXPIRED_UNEXECUTED"
+    assert await harness.journal() == [
+        ("SIGNAL", "ENTER", None),
+        ("SIGNAL", "EXPIRED_UNEXECUTED", "MAX_HOLD_BARS_INVALID"),
+    ]
+    assert await harness.entries() == []
+    assert "place_order" not in harness.calls
+    assert [log["log_level"] for log in logs if log["event"] == "bot_max_hold_bars_invalid"] == ["error"]
+
+
+@pytest.mark.asyncio
+async def test_skip_signal_keeps_open_and_atr_without_hold(harness: Harness) -> None:
+    harness.model.verdict = Verdict("SKIP", "NONE", D("0.31"), D("-0.1"), "CONFIDENCE_BELOW_MIN")
+    await harness.loop().on_candle(_candle())
+    atr = atr_before_entry(_series(T, PRICE), FEATURE_LOOKBACK_BARS + 1)
+    assert await _entry_numbers(harness) == [("SKIP", None, PRICE, atr)]
 
 
 @pytest.mark.asyncio

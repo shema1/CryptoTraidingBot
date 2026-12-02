@@ -123,6 +123,17 @@ RISK_STATUS_0010_TRIGGERS = [
 BOT_START_SCOPE_SQL = (
     "SELECT position('bot_start' in prosrc) > 0 FROM pg_proc WHERE proname = 'ctb_require_confirmed_audit'"
 )
+# 0013 (T5.3): числа входу на сигналі, ознака time-stop-виходу, один рядок slippage на ордер.
+TIME_STOP_0013_SQL = (
+    "SELECT table_name || '.' || column_name FROM information_schema.columns"
+    " WHERE (table_name, column_name) IN (('signals', 'max_hold_bars'), ('signals', 'reference_price'),"
+    " ('signals', 'entry_atr'), ('orders', 'exit_reason')) ORDER BY 1"
+)
+TIME_STOP_0013_COLUMNS = ["orders.exit_reason", "signals.entry_atr", "signals.max_hold_bars", "signals.reference_price"]
+TIME_STOP_0013_INDEXES_SQL = (
+    "SELECT indexname FROM pg_indexes WHERE indexname IN"
+    " ('uq_orders_time_stop_position_active', 'uq_decision_log_order_id_slippage') ORDER BY 1"
+)
 GUARD_0011_SQL = (
     "SELECT position('frozen while HALTED' in prosrc) > 0 FROM pg_proc WHERE proname = 'ctb_system_state_guard'"
 )
@@ -165,6 +176,18 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0013 (T5.3): відкат прибирає колонки, індекси і тригер незмінності ознаки виходу.
+    assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS
+    assert await _scalars(migrated_db, TIME_STOP_0013_INDEXES_SQL) == [
+        "uq_decision_log_order_id_slippage",
+        "uq_orders_time_stop_position_active",
+    ]
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0012"]
+    assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == []
+    assert await _scalars(migrated_db, TIME_STOP_0013_INDEXES_SQL) == []
+    assert "ctb_orders_exit_reason_guard" not in await _functions(migrated_db)
 
     # 0012 (T5.1): старти ботів. Відкат прибирає таблицю і ціль 'bot_start' у перевірці підтвердження.
     assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [True]
@@ -292,7 +315,9 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
 
     await run_alembic(migrated_db, "upgrade", "head")
     assert await _public_tables(migrated_db) == expected | {"bot_starts"}
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0012"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0013"]
+    assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS
+    assert "ctb_orders_exit_reason_guard" in await _functions(migrated_db)
     assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [True]
     assert await _scalars(migrated_db, GUARD_0011_SQL) == [True]
     assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS

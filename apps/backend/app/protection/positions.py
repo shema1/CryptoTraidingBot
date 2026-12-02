@@ -11,6 +11,13 @@
 не `EXCHANGE`). Ордер біржі (`EXCHANGE`: TP/SL позиції, ліквідація, ручна угода без `orderLinkId`) позиції не
 відкриває — він лише прив'язується до відкритої позиції символу; без неї це невідома експозиція для звірки.
 
+Time-stop (ТЗ §6.6, T5.3, `docs/architecture/b2-bot.md` §6): `_create` — єдине місце, де народжується позиція, тож
+`max_hold_bars` і ATR входу (`entry_atr`) вона бере тут, із сигналу входу **за будь-якого його статусу** (сигнал
+частково виконаного входу міг стати `EXPIRED_UNEXECUTED` раніше, ніж дійшли fills). Сигнал без числа (до міграції
+0013) — `horizon_bars` моделі сигналу. Збій читання моделі вставку не зриває: поле порожнє, CRITICAL
+`position_max_hold_bars_unknown`, захист іде далі (позиція лише під біржовим SL). Вхід без сигналу (`MANUAL_TEST`) —
+без time-stop.
+
 Транзакції: `apply_fill`/`refresh_position` пишуть у сесію викликача (коміт — за ним) і не чіпають рядок `bots`
 (Б1 §6.2, T0.4). Порядок блокувань: рядок позиції (`FOR UPDATE`) → рядок ордера (`link_position`). `positions.version`
 росте на кожному записі (OCC зі звіркою, Б1 §8).
@@ -30,6 +37,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import now_ms
 from app.core.logging import get_logger
+from app.ml.artifacts import target_params_of
+from app.ml.models import ModelArtifact
 from app.risk.models import LedgerEntry
 from app.risk.numbers import fixed_context
 from app.trading.models import Fill, Order, Position, Signal
@@ -469,10 +478,22 @@ async def _create(session: AsyncSession, order: Row[Any]) -> PositionChange:
     ).one()
     if first_ts is None:
         raise LookupError(f"у входу {order_id} немає fills")
-    model_version = None
+    model_version: str | None = None
+    max_hold_bars: int | None = None
+    entry_atr: Decimal | None = None
+    horizon_error: str | None = None
     signal_id = order.signal_id
     if signal_id is not None:
-        model_version = (await session.execute(select(Signal.model_version).where(Signal.id == signal_id))).scalar()
+        # Статус сигналу не фільтрується (рев'ю T5.2): позиція є — її time-stop береться з сигналу входу.
+        signal = (
+            await session.execute(
+                select(Signal.model_version, Signal.max_hold_bars, Signal.entry_atr).where(Signal.id == signal_id)
+            )
+        ).one_or_none()
+        if signal is not None:
+            model_version, max_hold_bars, entry_atr = signal.model_version, signal.max_hold_bars, signal.entry_atr
+            if max_hold_bars is None:
+                max_hold_bars, horizon_error = await _model_horizon(session, model_version)
     now = now_ms()
     position_id: uuid.UUID = (
         await session.execute(
@@ -490,6 +511,8 @@ async def _create(session: AsyncSession, order: Row[Any]) -> PositionChange:
                 unprotected_since_ms=first_ts,
                 signal_id=signal_id,
                 model_version=model_version,
+                max_hold_bars=max_hold_bars,
+                entry_atr=entry_atr,
                 opened_at_ms=first_ts,
                 updated_at_ms=now,
             )
@@ -507,8 +530,34 @@ async def _create(session: AsyncSession, order: Row[Any]) -> PositionChange:
         side=position.side,
         unprotected_since_ms=first_ts,
     )
+    if horizon_error is not None:
+        _LOG.critical(
+            "position_max_hold_bars_unknown",
+            position_id=str(position_id),
+            account_id=str(position.account_id),
+            bot_id=str(position.bot_id),
+            symbol=position.symbol,
+            model_version=model_version,
+            error=horizon_error,
+            hint="горизонт моделі сигналу не прочитано: time-stop не діє, позиція лише під біржовим SL",
+        )
     change = await refresh_position(session, position)
     return dataclasses.replace(change, created=True)
+
+
+async def _model_horizon(session: AsyncSession, model_version: str) -> tuple[int | None, str | None]:
+    """`horizon_bars` моделі сигналу (`target_params`) — `max_hold_bars` сигналу без числа. Будь-який збій — `(None,
+    причина)`: читання в savepoint, тож зламаний рядок моделі не зриває транзакцію вставки позиції."""
+    try:
+        async with session.begin_nested():
+            metadata = (
+                await session.execute(
+                    select(ModelArtifact.metadata_json).where(ModelArtifact.model_version == model_version)
+                )
+            ).scalar_one()
+        return target_params_of(metadata).horizon_bars, None
+    except Exception as exc:  # noqa: BLE001 — b2 §6: збій читання моделі не має права зірвати вставку позиції
+        return None, f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
 async def _first_entry_fill_ms(session: AsyncSession, position_id: uuid.UUID) -> int | None:

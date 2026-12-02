@@ -272,6 +272,29 @@ def check_time_stop(
     return TimeStopDecision(close=False, reason=None)
 
 
+class MaxHoldBars(FrozenModel):
+    """`max_hold_bars` входу. `clamped` — налаштування бота було довшим за горизонт моделі й обрізане до нього."""
+
+    bars: int
+    clamped: bool
+
+
+def bot_max_hold_bars(configured: object, *, horizon_bars: int) -> MaxHoldBars:
+    """Time-stop входу (ТЗ §6.6): `max_hold_bars = horizon_bars`, бот може лише скоротити, але не збільшити.
+
+    `configured` — налаштування бота (`bots.config["max_hold_bars"]`, рішення власника 2026-12-02), `None` — не
+    задане. Довше за горизонт — горизонт (`clamped`). Не `int ≥ 1` (рядок, bool, float, 0) — `ValueError`: скільки
+    тримати позицію, невідомо, тож викликач не входить (fail-closed), а не підставляє горизонт.
+    """
+    horizon = _require_count("horizon_bars", horizon_bars, minimum=1)
+    if configured is None:
+        return MaxHoldBars(bars=horizon, clamped=False)
+    bars = _require_count("max_hold_bars", configured, minimum=1)
+    if bars > horizon:
+        return MaxHoldBars(bars=horizon, clamped=True)
+    return MaxHoldBars(bars=bars, clamped=False)
+
+
 @fixed_context
 def check_entry_slippage(*, reference: Decimal, actual: Decimal, max_slippage_bps: Decimal) -> LimitDecision:
     """Відхилення фактичної ціни від опорної. Блок, коли bps строго більші за ліміт (ТЗ §6.6: «при перевищенні»).

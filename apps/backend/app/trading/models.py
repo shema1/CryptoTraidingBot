@@ -89,6 +89,8 @@ ORDER_STATES: tuple[str, ...] = (
     "SUBMISSION_UNKNOWN",
 )
 ORDER_TERMINAL_STATES: tuple[str, ...] = ("FILLED", "CANCELED", "REJECTED", "EXPIRED")
+# Ознака виходу, для якої БД тримає «один нетермінальний на позицію» (T5.3, b2 §6).
+ORDER_EXIT_REASONS: tuple[str, ...] = ("TIME_STOP",)
 ORDER_SIDES: tuple[str, ...] = ("BUY", "SELL")
 ORDER_TYPES: tuple[str, ...] = ("MARKET", "LIMIT")
 EVENT_SOURCES: tuple[str, ...] = ("WS", "REST", "LOCAL")
@@ -200,6 +202,9 @@ class Signal(Base):
             f"computed_at_ms >= entry_candle_open_time_ms - {CLOCK_TOLERANCE_MS}", name="computed_after_entry_open"
         ),
         CheckConstraint("probability IS NULL OR (probability >= 0 AND probability <= 1)", name="probability_range"),
+        CheckConstraint("max_hold_bars IS NULL OR max_hold_bars > 0", name="max_hold_bars_positive"),
+        CheckConstraint("reference_price IS NULL OR reference_price > 0", name="reference_price_positive"),
+        CheckConstraint("entry_atr IS NULL OR entry_atr > 0", name="entry_atr_positive"),
         UniqueConstraint("bot_id", "entry_candle_open_time_ms"),
         # Ціль FK ордерів/позицій: сигнал належить тому самому боту.
         UniqueConstraint("id", "bot_id"),
@@ -221,6 +226,12 @@ class Signal(Base):
     expected_edge_atr: Mapped[Decimal | None]
     decision: Mapped[str] = mapped_column(Text)
     status: Mapped[str] = mapped_column(Text, default="NEW", server_default=text("'NEW'"))
+    # Числа входу (T5.3, міграція 0013): `max_hold_bars` — лише на `ENTER` (min(налаштування бота, `horizon_bars`),
+    # `risk.limits.bot_max_hold_bars`), його копіює позиція входу; `reference_price` — `open[t]`, `entry_atr` —
+    # ATR(t-1), ті самі, що пішли в gate. Порожні — сигнали до міграції.
+    max_hold_bars: Mapped[int | None]
+    reference_price: Mapped[Decimal | None]
+    entry_atr: Mapped[Decimal | None]
     created_at_ms: Mapped[CreatedMs]
     updated_at_ms: Mapped[CreatedMs]
 
@@ -333,6 +344,12 @@ class Order(Base):
             name="imported_not_submittable",
         ),
         CheckConstraint("version >= 1", name="version_positive"),
+        # Ознака виходу за часом (T5.3): лише вихід `reduceOnly` своєї позиції; незмінна (тригер міграції 0013).
+        CheckConstraint(
+            f"exit_reason IS NULL OR (exit_reason IN {sql_list(ORDER_EXIT_REASONS)}"
+            " AND reduce_only AND position_id IS NOT NULL)",
+            name="exit_reason",
+        ),
         ForeignKeyConstraint(["account_id", "mode"], ["exchange_accounts.id", "exchange_accounts.mode"]),
         ForeignKeyConstraint(["bot_id", "account_id", "mode"], ["bots.id", "bots.account_id", "bots.mode"]),
         ForeignKeyConstraint(["signal_id", "bot_id"], ["signals.id", "signals.bot_id"]),
@@ -349,6 +366,14 @@ class Order(Base):
             "ix_orders_bot_id_active",
             "bot_id",
             postgresql_where=text(f"state NOT IN {sql_list(ORDER_TERMINAL_STATES)}"),
+        ),
+        # Один нетермінальний time-stop-вихід на позицію (інваріант 11, b2 §6). Виходи PPM і Emergency Stop без
+        # ознаки сюди не потрапляють: ширший індекс на всі `reduce_only` заборонений (b2 §6).
+        Index(
+            "uq_orders_time_stop_position_active",
+            "position_id",
+            unique=True,
+            postgresql_where=text(f"exit_reason = 'TIME_STOP' AND state NOT IN {sql_list(ORDER_TERMINAL_STATES)}"),
         ),
     )
 
@@ -376,6 +401,7 @@ class Order(Base):
     filled_qty: Mapped[Decimal] = mapped_column(default=Decimal(0), server_default=text("0"))
     reject_code: Mapped[str | None] = mapped_column(Text)
     reject_reason: Mapped[str | None] = mapped_column(Text)
+    exit_reason: Mapped[str | None] = mapped_column(Text)
     version: Mapped[int] = mapped_column(default=1, server_default=text("1"))
     created_at_ms: Mapped[CreatedMs]
     updated_at_ms: Mapped[CreatedMs]
@@ -454,6 +480,13 @@ class DecisionLog(Base):
         # Ордер рішення належить тому самому боту.
         ForeignKeyConstraint(["order_id", "bot_id"], ["orders.id", "orders.bot_id"]),
         Index("ix_decision_log_bot_id_ts_ms", "bot_id", "ts_ms"),
+        # Один рядок slippage на ордер (інваріант 11, T5.3): повтор свічки не дублює рядок і не спотворює середні T5.8.
+        Index(
+            "uq_decision_log_order_id_slippage",
+            "order_id",
+            unique=True,
+            postgresql_where=text("slippage_atr IS NOT NULL"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)

@@ -858,7 +858,7 @@ qty        = floor_to_lot( min(qty_risk, qty_lev, qty_expo, qty_symbol_cap) )
 | Таблиця | Призначення та ключові обмеження |
 | --- | --- |
 | `exchange_accounts` | біржа, режим (`demo`/`testnet`/`live`), посилання на набір змінних `.env` (без самих ключів; строго `BYBIT_<MODE>` режиму), `allowed_host_id`, результат (`key_check_result`: `OK` / `WITHDRAW_ENABLED` / `KEY_MISSING` / `UNVERIFIABLE` / `KEY_INVALID` / `READ_ONLY` / `CHECK_FAILED`), час і деталі перевірки дозволів (білий список полів відповіді й відбиток ключа, без ключа) (`docs/decisions/0032-key-permission-check.md`) |
-| `bots` | конфіг, статус, `pause_reasons`, `model_version`, `pending_model_version`, `mode`, `version` (OCC); `UNIQUE(account_id, symbol)` для активних; акаунт, режим і символ незмінні; `STOPPED` неможливий, поки в бота є відкрита позиція або незавершені ордери |
+| `bots` | конфіг (зокрема `max_hold_bars` — лише скоротити горизонт моделі, розділ 6.6), статус, `pause_reasons`, `model_version`, `pending_model_version`, `mode`, `version` (OCC); `UNIQUE(account_id, symbol)` для активних; акаунт, режим і символ незмінні; `STOPPED` неможливий, поки в бота є відкрита позиція або незавершені ордери |
 | `candles` | hypertable свічок; PK `(exchange, symbol, timeframe, open_time_ms)` |
 | `data_gaps`, `funding_rates` | прогалини з полем `source` (`candles`, `open_interest`, `premium_index`, `mark_candles`, `index_candles`, `long_short`, `liquidations`; mark- і index-ряди мають окремі прогалини — `docs/decisions/0005-schema-t0-4.md`); історія funding |
 | `open_interest`, `premium_index`, `mark_index_candles`, `long_short_ratio`, `liquidations_hourly` | дані деривативів (розділ 4.4); hypertables з PK `(exchange, symbol, interval, ts_ms)`; у `mark_index_candles` — `(exchange, symbol, price_type, interval, ts_ms)`, `price_type` = `mark` / `index` (`docs/decisions/0005-schema-t0-4.md`) |
@@ -866,13 +866,13 @@ qty        = floor_to_lot( min(qty_risk, qty_lev, qty_expo, qty_symbol_cap) )
 | `experiments`, `experiment_trials` | журнал досліджень: символи, первинна стратегія, параметри, OOS-результати кожної спроби, загальна кількість спроб, DSR, PBO, відкриття hold-out (розділи 5.2.5, 5А.10) |
 | `holdout_openings` | кожне відкриття hold-out (лінія, відрізок, номер відкриття, експеримент, модель, результат); `opening_no ∈ {1, 2}` + `UNIQUE` на відрізок — третє відкриття відхиляє БД (розділ 5А.10, `docs/decisions/0005-schema-t0-4.md`) |
 | `jobs` | Optuna/backfill/навчання, статус, прогрес |
-| `signals` | сигнал первинної стратегії, `probability`, `expected_edge_atr`, `decision`, статус `NEW/EXECUTING/DONE/EXPIRED_UNEXECUTED`; `UNIQUE(bot_id, entry_candle_open_time_ms)` |
-| `orders` | стан, `client_order_id UNIQUE`, `mode`, `reduce_only`, `version`, `origin` (`BOT` / `MANUAL_TEST` / `ORPHAN` / `EXCHANGE`); у ордерів, створених біржею (спрацювання TP/SL позиції, ліквідація), `client_order_id` порожній, але їхні fills записуються; з термінального стану переходів немає (тригер БД) |
+| `signals` | сигнал первинної стратегії, `probability`, `expected_edge_atr`, `decision`, статус `NEW/EXECUTING/DONE/EXPIRED_UNEXECUTED`; числа входу: `reference_price` (`open[t]`), `entry_atr` (ATR(t-1)), `max_hold_bars` (для `ENTER`; його копіює позиція входу); `UNIQUE(bot_id, entry_candle_open_time_ms)` (`docs/decisions/0046-time-stop-schema.md`) |
+| `orders` | стан, `client_order_id UNIQUE`, `mode`, `reduce_only`, `version`, `origin` (`BOT` / `MANUAL_TEST` / `ORPHAN` / `EXCHANGE`); у ордерів, створених біржею (спрацювання TP/SL позиції, ліквідація), `client_order_id` порожній, але їхні fills записуються; з термінального стану переходів немає (тригер БД); `exit_reason = TIME_STOP` — вихід за time-stop (лише `reduce_only` з позицією, незмінна), один нетермінальний такий вихід на позицію (частковий `UNIQUE`; виходи захисту й Emergency Stop його не зачіпають, `docs/decisions/0046-time-stop-schema.md`) |
 | `order_events` | append-only журнал переходів |
 | `fills` | `exec_id UNIQUE`, ціна, кількість, комісія |
-| `positions` | поточні та закриті позиції, SL/TP, `protection_status` |
+| `positions` | поточні та закриті позиції, SL/TP, `protection_status`, `max_hold_bars` і `entry_atr` (із сигналу входу) |
 | `risk_config`, `risk_events` | версії лімітів і відмови/спрацювання — окремо для кожного акаунта (`account_id`) |
-| `decision_log` | сигнал → ризик-рішення → ордер → результат |
+| `decision_log` | сигнал → ризик-рішення → ордер → результат; фактичний slippage (`slippage_atr`) — один рядок на ордер (частковий `UNIQUE`) |
 | `system_state`, `emergency_runs`, `emergency_steps` | статус Risk Engine і Emergency Stop для кожного акаунта (`account_id`; для «Зупинити все» — по запису на кожен акаунт); протокол екстреної зупинки |
 | `bot_starts` | append-only журнал стартів бота `STOPPED → STARTING`: бот, акаунт, режим, `model_version`, час; Live — лише з `confirmed_audit_id` (дія `bot.start.live` цього бота й моделі, не старша 10 хв, `UNIQUE`: один запис — один старт) (`docs/decisions/0045-bot-starts.md`) |
 | `audit_log` | дії користувача |

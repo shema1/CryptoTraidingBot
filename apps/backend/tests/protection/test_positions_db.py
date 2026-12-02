@@ -8,14 +8,16 @@ from __future__ import annotations
 import uuid
 from collections.abc import AsyncIterator
 from decimal import Decimal
+from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
+from app.ml.models import ModelArtifact
 from app.protection.positions import (
     PROTECTED,
     UNPROTECTED,
@@ -27,11 +29,21 @@ from app.protection.positions import (
     mark_protected,
 )
 from app.risk.models import LedgerEntry
-from app.trading.models import Order
-from app.trading.order_state import InvariantViolation, link_position
+from app.trading.models import Bot, Order, Position, Signal
+from app.trading.order_state import (
+    InvariantViolation,
+    NewOrder,
+    OrderRef,
+    begin_submission,
+    create_order,
+    link_position,
+    transition_order,
+)
 from tests.db.dbutil import make_engine
-from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL
-from tests.protection.world import World, exchange_fill, make_world, open_order, positions, record
+from tests.db.factories import signal_values
+from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL
+from tests.permits import permit_for
+from tests.protection.world import HOST, World, exchange_fill, make_world, open_order, positions, record
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -372,3 +384,107 @@ async def test_close_externally_of_a_short_position(world: World) -> None:
     assert (row.status, row.side, row.qty) == ("CLOSED_EXTERNALLY", "SHORT", D("0.010"))
     # (60000 − 59000) × 0.005 = 5; − комісії 0.43
     assert row.realized_pnl == D("4.57")
+
+
+# --- time-stop: `max_hold_bars` і ATR входу з сигналу (T5.3 1/3, b2 §6) ---
+
+
+async def _bot_entry(world: World, **signal: Any) -> tuple[OrderRef, uuid.UUID]:
+    """Вхід бота (`origin = BOT`) з сигналом `signal` (поверх `signal_values`), прийнятий біржею (`OPEN`)."""
+    async with world.engine.begin() as conn:
+        model = (await conn.execute(select(Bot.model_version).where(Bot.id == world.bot))).scalar_one()
+        assert model is not None
+        values = signal_values(world.bot, model, entry_ms=FAKE_NOW_MS - 3_600_000, status="EXECUTING")
+        values.update(signal)
+        signal_id = (await conn.execute(insert(Signal).values(values).returning(Signal.id))).scalar_one()
+    order = NewOrder(
+        account_id=world.account,
+        mode=world.mode,
+        bot_id=world.bot,
+        origin="BOT",
+        symbol=SYMBOL,
+        side="BUY",
+        order_type="MARKET",
+        reduce_only=False,
+        qty=D("0.010"),
+        signal_id=signal_id,
+        sl_price=D("59000"),
+        tp_price=D("62000"),
+    )
+    permit = permit_for(order)
+    async with world.sessions() as session:
+        ref = await create_order(session, order, host_id=HOST, permit=permit)
+        await session.commit()
+    ref = await begin_submission(world.sessions, ref, permit=permit)
+    async with world.sessions() as session:
+        ref = await transition_order(session, ref, "OPEN", source="REST", exchange_order_id=f"ex-{ref.id.hex}")
+        await session.commit()
+    return ref, signal_id
+
+
+async def _fill_entry(world: World, entry: OrderRef) -> Position:
+    result = await record(world, exchange_fill(entry, side="BUY", qty="0.010", price="60000", ts=FAKE_NOW_MS - 1_000))
+    change = await _apply(world, result.order_id)
+    assert change is not None
+    assert change.created
+    [row] = await positions(world)
+    return row
+
+
+async def _set_model_metadata(world: World, metadata: dict[str, Any]) -> None:
+    async with world.engine.begin() as conn:
+        model = (await conn.execute(select(Bot.model_version).where(Bot.id == world.bot))).scalar_one()
+        await conn.execute(
+            update(ModelArtifact).where(ModelArtifact.model_version == model).values(metadata_json=metadata)
+        )
+
+
+async def test_bot_entry_position_takes_max_hold_bars_and_atr_from_the_signal(world: World) -> None:
+    entry, _ = await _bot_entry(world, max_hold_bars=12, entry_atr=D("612.5"), reference_price=D("60010"))
+    row = await _fill_entry(world, entry)
+    assert (row.max_hold_bars, row.entry_atr) == (12, D("612.5"))
+
+
+async def test_position_reads_the_entry_signal_whatever_its_status(world: World) -> None:
+    """Рев'ю T5.2: сигнал частково виконаного входу міг стати `EXPIRED_UNEXECUTED` раніше, ніж дійшли fills."""
+    entry, signal_id = await _bot_entry(world, max_hold_bars=7, entry_atr=D("600"))
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Signal).where(Signal.id == signal_id).values(status="EXPIRED_UNEXECUTED"))
+    row = await _fill_entry(world, entry)
+    assert (row.max_hold_bars, row.entry_atr) == (7, D("600"))
+
+
+async def test_signal_without_max_hold_bars_falls_back_to_the_model_horizon(world: World) -> None:
+    """Сигнал до міграції 0013: число — `horizon_bars` моделі сигналу (не довше за ТЗ §6.6)."""
+    await _set_model_metadata(world, {"target_params": {"tp_atr_mult": "2", "sl_atr_mult": "1", "horizon_bars": 24}})
+    entry, _ = await _bot_entry(world)
+    row = await _fill_entry(world, entry)
+    assert (row.max_hold_bars, row.entry_atr) == (24, None)
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {"target_params": {"tp_atr_mult": "2", "sl_atr_mult": "1", "horizon_bars": 0}}, {"target_params": "x"}],
+    ids=["no_target", "zero_horizon", "broken"],
+)
+async def test_unknown_horizon_never_blocks_the_position(world: World, metadata: dict[str, Any]) -> None:
+    """Збій читання моделі не зриває вставку позиції: поле порожнє, CRITICAL, захист іде далі (b2 §6)."""
+    await _set_model_metadata(world, metadata)
+    entry, _ = await _bot_entry(world)
+    with capture_logs() as logs:
+        row = await _fill_entry(world, entry)
+    assert row.status == "OPEN"
+    assert row.max_hold_bars is None
+    [critical] = [log for log in logs if log["event"] == "position_max_hold_bars_unknown"]
+    assert critical["log_level"] == "critical"
+    assert critical["position_id"] == str(row.id)
+
+
+async def test_manual_entry_without_signal_has_no_time_stop(world: World) -> None:
+    entry = await open_order(world, side="BUY", qty="0.010", sl="59000", tp="62000")
+    with capture_logs() as logs:
+        result = await record(world, exchange_fill(entry, side="BUY", qty="0.010", price="60000"))
+        await _apply(world, result.order_id)
+    [row] = await positions(world)
+    assert (row.max_hold_bars, row.entry_atr) == (None, None)
+    assert not [log for log in logs if log["event"] == "position_max_hold_bars_unknown"]

@@ -15,6 +15,7 @@ from app.risk.limits import (
     RiskLimits,
     adjust_equity_anchors,
     apply_cashflows,
+    bot_max_hold_bars,
     check_cooldown,
     check_daily_loss,
     check_drawdown,
@@ -229,6 +230,31 @@ def test_time_stop_closes_on_the_horizon_bar_and_not_before() -> None:
     assert due.reason is RiskReason.TIME_STOP
     with pytest.raises(ValueError, match="раніше"):
         check_time_stop(opened_at_ms=opened, now_ms=opened - 1, max_hold_bars=horizon, bar_ms=bar)
+
+
+def test_bot_max_hold_bars_defaults_to_the_model_horizon() -> None:
+    """ТЗ §6.6: `max_hold_bars = horizon_bars`, якщо бот його не скоротив (T5.3)."""
+    result = bot_max_hold_bars(None, horizon_bars=24)
+    assert (result.bars, result.clamped) == (24, False)
+
+
+def test_bot_max_hold_bars_may_only_shorten_the_horizon() -> None:
+    assert bot_max_hold_bars(6, horizon_bars=24).bars == 6
+    assert bot_max_hold_bars(24, horizon_bars=24).bars == 24
+    longer = bot_max_hold_bars(100, horizon_bars=24)
+    assert (longer.bars, longer.clamped) == (24, True)  # більше за горизонт бот не тримає
+
+
+@pytest.mark.parametrize("value", [0, -1, True, False, 1.5, "6", 6.0], ids=repr)
+def test_bot_max_hold_bars_refuses_a_broken_setting(value: object) -> None:
+    with pytest.raises(ValueError, match="max_hold_bars"):
+        bot_max_hold_bars(value, horizon_bars=24)
+
+
+@pytest.mark.parametrize("horizon", [0, -3, True, 2.0], ids=repr)
+def test_bot_max_hold_bars_refuses_a_broken_horizon(horizon: object) -> None:
+    with pytest.raises(ValueError, match="horizon_bars"):
+        bot_max_hold_bars(None, horizon_bars=horizon)  # type: ignore[arg-type]
 
 
 def test_slippage_cap_allows_the_exact_limit() -> None:

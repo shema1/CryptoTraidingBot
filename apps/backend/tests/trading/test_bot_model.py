@@ -100,6 +100,8 @@ def test_meta_decision_is_infer_entry_with_the_artifact_costs_and_target(tmp_pat
     assert verdict.reason == expected.reason
     assert verdict.prediction == ("LONG" if expected.decision == "ENTER" else "NONE")
     assert DecisionRule().metadata() == loaded.metadata["decision_rule"]
+    # Горизонт time-stop — з `target_params` артефакту (ТЗ §6.6, T5.3).
+    assert model.horizon_bars == int(loaded.metadata["target_params"]["horizon_bars"]) == 24
 
 
 def test_rule_is_the_artifact_primary_strategy(tmp_path: Path) -> None:

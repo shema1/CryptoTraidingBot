@@ -28,9 +28,11 @@
    `accept_primary`. Будь-який виняток — error `bot_inference_failed`, свічка вже позначена обробленою, сигналу немає;
 9. сигнал однією транзакцією разом із `decision_log` (`SIGNAL`): `SKIP` — одразу `EXPIRED_UNEXECUTED` з причиною
    правила; `ENTER` з відкритою позицією бота чи живим вхідним ордером (`POSITION_OPEN`), stale (`SIGNAL_STALE`),
-   бот не `RUNNING` (`BOT_NOT_RUNNING`), годинник (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`) — одразу
-   `EXPIRED_UNEXECUTED` з другим рядком журналу; інакше `NEW`. `UNIQUE (bot_id, entry_candle_open_time_ms)`:
-   рядок уже є — новий не вставляється, входу немає;
+   бот не `RUNNING` (`BOT_NOT_RUNNING`), годинник (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`), зламане
+   налаштування `bots.config["max_hold_bars"]` (`MAX_HOLD_BARS_INVALID`) — одразу `EXPIRED_UNEXECUTED` з другим
+   рядком журналу; інакше `NEW`. Сигнал несе `open[t]` (`reference_price`) і ATR(t-1) (`entry_atr`), `ENTER` — ще й
+   `max_hold_bars` (`risk.limits.bot_max_hold_bars`: горизонт моделі, бот може лише скоротити; T5.3), який копіює
+   позиція входу. `UNIQUE (bot_id, entry_candle_open_time_ms)`: рядок уже є — новий не вставляється, входу немає;
 10. вхід (`_enter`): `ensure_held()` (виняток летить далі: lock втрачено) → `gate.admit` (відмова — сигнал
     `EXPIRED_UNEXECUTED`, журнал пише gate) → `set_leverage(permit.leverage)` з межею в залишок допуску (збій —
     `LEVERAGE_FAILED`) → `stream.entries_confirmed` ще раз під локом входів (`ENTRIES_NOT_CONFIRMED`) →
@@ -82,6 +84,7 @@ from app.ml.strategy import primary_side
 from app.ml.trade_sim import SimCandle, atr_before_entry
 from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
 from app.risk.gate import EntryRejection, EntryRequest, ProcessLock, RiskGate
+from app.risk.limits import bot_max_hold_bars
 from app.risk.permit import EntryPermit, PermitError
 from app.trading.bot_data import BotDataSource, BotMarketData, WindowCheck, model_data_sources
 from app.trading.candle_feed import CandleFeed, ClosedCandle, KlineSource
@@ -140,6 +143,9 @@ class TradingModel(Protocol):
     @property
     def sources(self) -> frozenset[str]: ...
 
+    @property
+    def horizon_bars(self) -> int: ...
+
     def primary(self, series: Sequence[SimCandle]) -> PositionSide | None: ...
 
     def decide(self, row: FeatureRows, side: PositionSide, *, entry: Decimal, atr: Decimal) -> Verdict: ...
@@ -181,6 +187,11 @@ class LoadedBotModel:
     @property
     def label_type(self) -> str:
         return self._label_type
+
+    @property
+    def horizon_bars(self) -> int:
+        """Горизонт `target_params` моделі — найдовший time-stop входу (ТЗ §6.6)."""
+        return self._params.horizon_bars
 
     def primary(self, series: Sequence[SimCandle]) -> PositionSide | None:
         """`primary_side` правила моделі на свічці входу — останній у ряді (b2 §5 крок 7)."""
@@ -278,6 +289,16 @@ class _OpenSignal:
     order_id: uuid.UUID | None
     order_state: str | None
     filled_qty: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class _EntryNumbers:
+    """Числа входу на рядку сигналу (T5.3): `max_hold_bars` — лише `ENTER` без відмови; `open[t]` і ATR(t-1) —
+    завжди."""
+
+    max_hold_bars: int | None
+    reference_price: Decimal
+    entry_atr: Decimal
 
 
 class BotLoop:
@@ -484,10 +505,19 @@ class BotLoop:
             return
         computed = now_ms()
         refusal: tuple[str, dict[str, Any]] | None = None
+        max_hold: int | None = None
         if verdict.decision == ENTER:
             refusal = await self._refusal(decision_ms, computed)
+            if refusal is None:
+                max_hold, refusal = await self._max_hold_bars()
         signal_id = await self._insert_signal(
-            decision_ms, row=row, side=side, verdict=verdict, computed_at_ms=computed, refusal=refusal
+            decision_ms,
+            row=row,
+            side=side,
+            verdict=verdict,
+            computed_at_ms=computed,
+            refusal=refusal,
+            numbers=_EntryNumbers(max_hold_bars=max_hold, reference_price=open_price, entry_atr=atr),
         )
         self._log.info(
             "bot_signal",
@@ -552,6 +582,28 @@ class BotLoop:
                 return "INSTRUMENT_BLOCKED", {"block": str(block)}
         return None
 
+    async def _max_hold_bars(self) -> tuple[int | None, tuple[str, dict[str, Any]] | None]:
+        """`max_hold_bars` входу: `bots.config["max_hold_bars"]`, не довше за горизонт моделі (ТЗ §6.6, T5.3).
+        Зламане налаштування — відмова `MAX_HOLD_BARS_INVALID` (скільки тримати позицію, невідомо: не входити)."""
+        async with self._sessions() as session:
+            config = await session.scalar(select(Bot.config).where(Bot.id == self._bot_id))
+        configured = config.get("max_hold_bars") if isinstance(config, Mapping) else config
+        try:
+            if not isinstance(config, Mapping):
+                raise ValueError("bots.config має бути об'єктом")
+            result = bot_max_hold_bars(configured, horizon_bars=self._model.horizon_bars)
+        except ValueError as exc:
+            self._log.error("bot_max_hold_bars_invalid", configured=repr(configured)[:100], error=str(exc)[:200])
+            return None, ("MAX_HOLD_BARS_INVALID", {"configured": repr(configured)[:100], "error": str(exc)[:200]})
+        if result.clamped:
+            self._log.warning(
+                "bot_max_hold_bars_clamped",
+                configured=configured,
+                horizon_bars=self._model.horizon_bars,
+                hint="бот не тримає позицію довше за горизонт моделі (ТЗ §6.6)",
+            )
+        return result.bars, None
+
     async def _insert_signal(
         self,
         decision_ms: int,
@@ -561,6 +613,7 @@ class BotLoop:
         verdict: Verdict,
         computed_at_ms: int,
         refusal: tuple[str, dict[str, Any]] | None,
+        numbers: _EntryNumbers,
     ) -> uuid.UUID | None:
         """Сигнал і журнал однією транзакцією. Уже є рядок цієї свічки — `None` (нового не вставляти)."""
         final = verdict.decision == ENTER and refusal is None
@@ -582,6 +635,9 @@ class BotLoop:
                         expected_edge_atr=verdict.expected_edge_atr,
                         decision=verdict.decision,
                         status=status,
+                        max_hold_bars=numbers.max_hold_bars,
+                        reference_price=numbers.reference_price,
+                        entry_atr=numbers.entry_atr,
                         created_at_ms=computed_at_ms,
                         updated_at_ms=computed_at_ms,
                     )
