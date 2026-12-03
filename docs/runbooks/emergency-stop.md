@@ -9,8 +9,10 @@ Emergency Stop акаунта закриває все на символах йо
 монітору лімітів, PPM і періодичній звірці. Задача, що впала, — CRITICAL `runtime_task_died` (`task=emergency`), входи
 акаунта заблоковано до перезапуску й нової звірки (`docs/runbooks/periodic-reconcile.md`, «Задача акаунта впала»).
 
-> Заплановано: T5.6 — сповіщення й команда в Telegram (зараз — лише лог `logs/backend/`,
-> рівень `critical`); T6.2 — кнопки «Emergency Stop», «Зупинити все» і «Вийти з Emergency Stop» в API/UI.
+Події протоколу (лог `logs/backend/`, рівень `critical`) надходять і в Telegram, якщо задано `TELEGRAM_*`: запуск,
+нагадування, повернення на крок 2, ескалація, звіт про завершення (`apps/backend/app/notify/README.md`).
+
+> Заплановано: T5.6 (3/3) — команда «Зупинити все» в Telegram; T6.2 — кнопки «Emergency Stop», «Зупинити все» і «Вийти з Emergency Stop» в API/UI.
 
 ## Що запускає
 
@@ -19,7 +21,7 @@ Emergency Stop акаунта закриває все на символах йо
 | `RISK_HALTED` | просадка досягла `max_drawdown_pct` (монітор лімітів, узгоджений знімок) | `risk_status_changed … HALTED`, `emergency_stop_started` |
 | `CRITICAL_ERROR` | PPM не зміг закрити позицію без SL після повторів | `protection_force_close_failed`, `emergency_stop_started` |
 | `UI` / «Зупинити все» | людина (T6.2) — по запуску на кожен акаунт цього комп'ютера зі спільним `group_id` | `emergency_stop_started`; збій одного акаунта — `emergency_stop_all_account_failed` |
-| `TELEGRAM` | команда з підтвердженням (T5.6) | `emergency_stop_started` |
+| `TELEGRAM` | команда з підтвердженням (T5.6 3/3, ще немає) | `emergency_stop_started` |
 
 Новий тригер при вже активному запуску не створює другого — той самий запуск продовжується (якщо він уже
 `COMPLETED` — повертається на крок 2, `emergency_stop_reopened`).

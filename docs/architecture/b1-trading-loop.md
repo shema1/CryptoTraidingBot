@@ -499,7 +499,7 @@
   позиція, і `COMPLETED` на застарілому REST позицій (рев'ю T4.6, Д4).
 - Успіх → вихід із `RECONCILING`.
 - Невдача лишає `RECONCILING` (рішення 0031 п. 7): входи заблоковані, захист працює. Серія невдалих проходів довше
-  `reconcile_escalation_s` — CRITICAL `reconcile_escalated` раз на серію (успіх серію скидає); Telegram — T5.6.
+  `reconcile_escalation_s` — CRITICAL `reconcile_escalated` раз на серію (успіх серію скидає); у Telegram — `app/notify/`.
 - **Передбачений збій** — `ExchangeError` і його підкласи, `OrderConflict`, `40P01`, таймаут: це `RECONCILING` і
   повтор. **Непередбачений** — будь-який інший виняток, зокрема збій БД поза повтором і `InvariantViolation`: CRITICAL і
   боти акаунта `ERROR` (як `submission`, рішення 0031 п. 7).
@@ -512,7 +512,8 @@
 > «Зупинити все» (`request_emergency_stop_all`). Частина 3/3: повернення `COMPLETED` → крок 2 у періодичній звірці
 > (`reopen_completed_run`, розділ 6.3), ручний вихід (`release_emergency_stop`, `stop_released_bots`), runbook
 > `docs/runbooks/emergency-stop.md`. Запуск задачі в процесі й передача її монітору лімітів, PPM і
-> періодичній звірці — T5.1 (є; смерть задачі — хук `on_task_died`, перезапуск нагляду). Заплановано: T6.2 — API виходу з підтвердженням; T5.6 — Telegram.
+> періодичній звірці — T5.1 (є; смерть задачі — хук `on_task_died`, перезапуск нагляду). Сповіщення в Telegram — `app/notify/` (T5.6 2/3). Заплановано: T6.2 — API виходу з підтвердженням; T5.6 (3/3) — команда
+> «Зупинити все» з Telegram.
 
 - **Запуск і тригери.** Запуск `emergency_runs` — на акаунт; «Зупинити все» — по запуску на кожен, зі спільним
   `group_id`.
@@ -551,7 +552,7 @@
   6. **лише коли** на акаунті немає вхідних ордерів у `CREATED` / `SUBMITTING` / `SUBMISSION_UNKNOWN` / `OPEN` /
      `PARTIALLY_FILLED` / `PENDING_CANCEL`, усі не-`STOPPED` боти в `EMERGENCY_STOP` і повторна верифікація (після
      відкладених дозавантажень fills і паузи) дає 0/0 — дозавантаження fills (`RECONCILE`), звіт
-     (`emergency_runs.report`) і CRITICAL-сповіщення (Telegram — T5.6), `COMPLETED` разом зі спробою кроку однією
+     (`emergency_runs.report`) і CRITICAL-сповіщення (той самий звіт у Telegram, `app/notify/`), `COMPLETED` разом зі спробою кроку однією
      транзакцією. Інакше — пауза (1 → 10 с) і новий прохід: крок 1 (боти, ідемпотентно), далі 2–6.
 - **Пізній вхід.** Вхід, що застряг після write-ahead (черга лімітера, вікно `recv_window`), не може «вистрілити» після
   `COMPLETED`:

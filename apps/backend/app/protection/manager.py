@@ -566,7 +566,7 @@ class ProtectionManager:
         current = await self._load_open(symbol)
         if current is None:
             if adopted:
-                self._degraded.discard(symbol)
+                self._recovered(symbol)
                 self._healthy(symbol)
             return
         if current.protection_status == UNPROTECTED:
@@ -1021,7 +1021,7 @@ class ProtectionManager:
         state.pending_sl = None
         state.mismatches = 0
         self._close_failed.discard(change.position_id)
-        self._degraded.discard(symbol)
+        self._recovered(symbol)
         self._healthy(symbol)
         if self._equity is not None:
             self._equity.request()
@@ -1252,7 +1252,7 @@ class ProtectionManager:
             lambda s: mark_protected(s, position_id=current.id, stop_loss=stop_loss, take_profit=exchange.take_profit)
         )
         if self._symbols.setdefault(symbol, _Symbol()).pending_sl is None:
-            self._degraded.discard(symbol)
+            self._recovered(symbol)
         return True
 
     async def _load(self, position_id: uuid.UUID) -> Position:
@@ -1293,6 +1293,12 @@ class ProtectionManager:
             reason=reason,
             status_before=None if change is None else change.status_before,
         )
+
+    def _recovered(self, symbol: str) -> None:
+        """Єдиний вихід символу з деградації. Подія знімає сповіщення `protection_degraded` (T5.6)."""
+        if symbol in self._degraded:
+            self._degraded.discard(symbol)
+            _LOG.info("protection_recovered", account_id=str(self._account_id), symbol=symbol)
 
     def _degrade(self, symbol: str, reason: str) -> None:
         if symbol not in self._degraded:

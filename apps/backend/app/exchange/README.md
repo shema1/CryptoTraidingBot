@@ -579,7 +579,7 @@ lock раніше за запис. Знімок, що почав читання 
 `HOST_ID`, ботів чужого акаунта не чіпає, T5.1): `RUNNING` стає `PAUSED`, інші статуси не змінюються. Коли інструмент знову
 торгується, знімається лише ця причина; `PAUSED` без причин, що лишились, повертається в `RUNNING`. SL не знімається.
 Запис — OCC за `bots.version` (дві спроби, далі `InstrumentPauseConflict` відкочує транзакцію знімка). Лог
-`instrument_not_trading` / `instrument_trading_resumed`. Telegram — T5.6.
+`instrument_not_trading` / `instrument_trading_resumed`. У Telegram — WARNING (`app/notify/`).
 
 `entry_block` для нового входу: немає рядка — `INSTRUMENT_UNKNOWN`; не `Trading` — `INSTRUMENT_NOT_TRADING`;
 `Trading` старший за 24 год або з майбутньою міткою — `INSTRUMENT_RULES_STALE`. Застарілість вхід блокує, але
@@ -601,8 +601,7 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
 > виходить у `RUNNING`, поки стоїть `INSTRUMENT_NOT_TRADING`). `refresh_if_due` за розкладом — задача `market_data` торгового процесу, до backfill (T5.2 3/5, `app/trading/runtime.py`). Заплановано: T3.2 — після відхилення ордера викликати `refresh_after_rejection`; `entry_block` перед входом уже
 > читають `RiskGate` (T4.1) і цикл бота (T5.2); T3.2/T4.4 — виставляти і звіряти `PositionSize.leverage`
 > (`app/risk/sizing.py`): воно може бути нижче за менше з конфігу та `max_leverage` кешу, бо відстань
-> до ліквідації має лишитись не меншою за `min_liq_distance_sl_multiple` відстаней до стопа; T5.6 — Telegram
-> для `instrument_not_trading`.
+> до ліквідації має лишитись не меншою за `min_liq_distance_sl_multiple` відстаней до стопа.
 
 ## Ключі й акаунти (`key_check.py`, `accounts.py`, T3.6, ТЗ §6.4, §14, рішення 0002, 0032)
 

@@ -365,7 +365,7 @@ class AccountReconcile:
             return
         if client_order_id is None or origin is ClientOrderIdOrigin.NOT_BOT:
             run.manual.append(order.exchange_order_id)
-            # ТЗ §11.4 рядок 3: не чіпати, сповіщення (Telegram — T5.6).
+            # ТЗ §11.4 рядок 3: не чіпати, сповіщення (CRITICAL іде в Telegram, `app/notify/`).
             _LOG.warning(self._ev("manual_order"), bot_symbol=order.symbol in bot_symbols, **log)
             return
         if origin is ClientOrderIdOrigin.BOT_PREFIX_MALFORMED or client_order_host_id(client_order_id) != run.host_id:

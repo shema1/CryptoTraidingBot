@@ -62,7 +62,7 @@
   лишаються, причина лише дописується. Повернення в `Trading` знімає лише цю причину; `PAUSED` без причин, що
   лишились, стає `RUNNING`. SL не знімається. Звірка (T4.4/T4.5) не виходить у `RUNNING`, поки причина стоїть
   (CHECK `running_has_no_reason`), а стартовий `refresh` має йти лише після переведення ботів у `STARTING`:
-  інакше модуль поверне `PAUSED` лише з цією причиною в `RUNNING` до стартової звірки (ТЗ §11.1). Лог `instrument_not_trading` / `instrument_trading_resumed`; Telegram — T5.6.
+  інакше модуль поверне `PAUSED` лише з цією причиною в `RUNNING` до стартової звірки (ТЗ §11.1). Лог `instrument_not_trading` / `instrument_trading_resumed`; у Telegram — WARNING (`app/notify/`).
 - `bot_starts` (міграція 0012, T5.1, рішення 0045) — append-only журнал стартів `STOPPED → STARTING`: бот, акаунт,
   режим (складений FK на `bots (id, account_id, mode)`), `model_version`, `confirmed_audit_id` (**`UNIQUE`**),
   `started_at_ms`. CHECK `live_requires_confirmation`: Live — лише з підтвердженням. Тригер

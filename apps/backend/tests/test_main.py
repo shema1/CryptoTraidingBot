@@ -59,6 +59,11 @@ def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LOCK_WAIT_S", "7")
     monkeypatch.setenv("API_TOKEN", secrets.token_urlsafe(32))
     monkeypatch.setenv("HOST_ID", "zq")
+    # Заглушки перекривають `.env` розробника: тест не має ні писати в його Telegram, ні залежати від того, чи там
+    # заповнено обидві змінні. Самі сповіщення вимкнені; тести, яким вони потрібні, підставляють свої.
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "100000:" + "placeholder-token-for-tests-000000")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
+    monkeypatch.setattr(backend.Notifications, "from_settings", lambda settings, **kwargs: None)
 
 
 class FakeLock:
@@ -358,6 +363,101 @@ def test_trading_runtime_failure_stops_the_process_and_the_api(
 
 
 # --- підтвердження --force-takeover ---
+
+
+class FakeNotifications:
+    """`Notifications` без мережі: фіксує порядок відносно runtime і звільнення lock."""
+
+    instances: ClassVar[list[FakeNotifications]] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.started = False
+        # Закрито, коли торговий процес уже зупинений, а lock ще не звільнений.
+        self.closed_after_runtime_before_release: bool | None = None
+
+    def start(self) -> None:
+        self.started = True
+
+    async def aclose(self, *, deadline_mono: int | None = None) -> None:
+        self.deadline_mono = deadline_mono
+        self.closed_after_runtime_before_release = (
+            FakeRuntime.instances[0].cancelled and not FakeLock.instances[0].released
+        )
+
+
+def test_notifications_start_with_the_runtime_and_stop_after_it(
+    fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    FakeNotifications.instances = []
+
+    def from_settings(settings: Settings, **kwargs: Any) -> FakeNotifications:
+        value = FakeNotifications(**kwargs)
+        FakeNotifications.instances.append(value)
+        return value
+
+    async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
+        await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(backend.Notifications, "from_settings", from_settings)
+    monkeypatch.setattr(backend, "serve_api", fake_serve_api)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
+    assert backend.main([]) == backend.EXIT_OK
+    (notifications,) = FakeNotifications.instances
+    assert notifications.started
+    assert notifications.closed_after_runtime_before_release is True
+    assert notifications.kwargs["started_at_ms"] == FAKE_NOW_MS
+
+
+def test_notifications_stop_in_parallel_with_a_slow_api(
+    fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Повільна зупинка API не додається до зупинки сповіщень (інакше разом — понад `BODY_STOP_TIMEOUT_MS`)."""
+    order: list[str] = []
+
+    class Closing(FakeNotifications):
+        async def aclose(self, *, deadline_mono: int | None = None) -> None:
+            assert deadline_mono is not None
+            assert FakeRuntime.instances[0].cancelled
+            order.append("notifications_closed")
+
+    async def slow_api(settings: Settings, lock: object, **kwargs: object) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            order.append("api_stopped")
+            raise
+
+    async def cancel_soon(lock: object, body: Callable[[], Coroutine[Any, Any, None]], **kwargs: object) -> None:
+        task = asyncio.create_task(body())
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    monkeypatch.setattr(backend.Notifications, "from_settings", lambda settings, **kwargs: Closing(**kwargs))
+    monkeypatch.setattr(backend, "serve_api", slow_api)
+    monkeypatch.setattr(backend, "run_exclusive", cancel_soon)
+    assert backend.main([]) == backend.EXIT_OK
+    assert order == ["notifications_closed", "api_stopped"]
+
+
+def test_broken_notifications_setup_does_not_stop_trading(
+    fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def from_settings(settings: Settings, **kwargs: Any) -> None:
+        raise RuntimeError("bug in notifications setup")
+
+    async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
+        await asyncio.sleep(0.01)
+
+    monkeypatch.setattr(backend.Notifications, "from_settings", from_settings)
+    monkeypatch.setattr(backend, "serve_api", fake_serve_api)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
+    assert backend.main([]) == backend.EXIT_OK
+    (runtime,) = fake_runtime.instances
+    assert runtime.cancelled is True
 
 
 def _reader(answer: str | BaseException) -> Callable[[], Coroutine[Any, Any, str]]:

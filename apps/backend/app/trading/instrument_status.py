@@ -10,7 +10,7 @@
 лише з цією причиною став би `RUNNING` до стартової звірки (ТЗ §11.1).
 Лог пише `log_instrument_pauses` після коміту знімка: відкат не лишає запису про паузу, якої в БД немає.
 
-Telegram для `instrument_not_trading` — T5.6. Зараз попередження пишеться в лог.
+Попередження пишеться в лог; у Telegram його передає `app/notify/` (WARNING).
 """
 
 from __future__ import annotations

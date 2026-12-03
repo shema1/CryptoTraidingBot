@@ -576,3 +576,29 @@ async def test_run_survives_a_sender_that_always_fails(fake_clock: FakeClock) ->
         runner.cancel()
         with pytest.raises(asyncio.CancelledError):
             await runner
+
+
+@pytest.mark.asyncio
+async def test_a_new_critical_goes_before_overdue_repeats(fake_clock: FakeClock) -> None:
+    sender = FakeSender()
+    center = _center(sender)
+    for index in range(3):
+        center.publish(critical(f"old-{index}", f"старе {index}"))
+    await drain(center, fake_clock)
+    fake_clock.advance(REPEAT_MS)  # усі три старі прострочені для повтору
+    center.publish(critical("new", "нова тривога"))
+    await center.step()
+    assert "нова тривога" in sender.sent[-1]
+
+
+@pytest.mark.asyncio
+async def test_failing_reflects_the_last_attempt(fake_clock: FakeClock) -> None:
+    sender = FakeSender(TelegramUnavailable("down"))
+    center = _center(sender)
+    center.publish(critical())
+    assert not center.failing
+    await center.step()
+    assert center.failing
+    fake_clock.advance(120_000)
+    await center.step()
+    assert not center.failing

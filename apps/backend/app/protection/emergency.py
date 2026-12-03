@@ -1117,6 +1117,7 @@ class EmergencyStop:
             run_id=str(drive.run.id),
             closed=len(drive.closed),
             errors=len(drive.errors),
+            report=report,  # звіт для сповіщення (ТЗ §10.3 п. 6, T5.6); той самий, що в `emergency_runs.report`
         )
         return _Outcome(ok=True, next_step=None)
 

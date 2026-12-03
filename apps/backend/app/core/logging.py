@@ -18,6 +18,10 @@ JSON і ще раз у готовому рядку. Форматер ренде�
 Fail-closed: збій маскування → `log_masking_failed`, збій форматування → `log_format_failed`, збій хендлера
 (диск, права) → `log_handler_failed` у stderr; у жодній заглушці немає вихідного тексту запису.
 
+Перехоплення (`LogTap`, лише торговий процес — сповіщення, T5.6) стоїть **перед** фільтром рівня й маскує запис
+сам: від `LOG_LEVEL` сповіщення не залежать, а перехоплювач бачить лише замасковане. Його збій — рядок
+`log_tap_failed` у stderr; запис логу й викликач не страждають.
+
 `configure_logging()` — перше, що робить кожен процес: він забирає root-логер (знімає чужі хендлери) і ставить
 хуки неперехоплених винятків. До цього виклику логування не маскується.
 """
@@ -36,7 +40,7 @@ from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from enum import Enum
 from types import TracebackType
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Protocol
 
 import structlog
 from pydantic import SecretBytes, SecretStr
@@ -66,6 +70,8 @@ _MAX_DEPTH: Final = 20
 _HANDLER_MARK: Final = "_ctb_handler"
 _FORMATTED_ATTR: Final = "_ctb_formatted"
 _LEVELS: Final = frozenset({"debug", "info", "warning", "error", "critical", "exception"})
+# Назва методу логера → рівень для перехоплення.
+_TAP_LEVELS: Final = {"exception": "error", "warn": "warning", "fatal": "critical"}
 
 # Назва поля чутлива, якщо злита назва в нижньому регістрі (`X-BAPI-API-KEY` → `xbapiapikey`, `DBPassword` →
 # `dbpassword`) містить одне з цих слів. `sign` — окремо: лише як ціле слово або в кінці (`x_bapi_sign`), бо
@@ -318,6 +324,44 @@ def _add_ts_ms(logger: WrappedLogger, method_name: str, event_dict: EventDict) -
     return event_dict
 
 
+class LogTap(Protocol):
+    """Споживач structlog-записів процесу (напр. маршрутизатор сповіщень). Обидва методи — синхронні й миттєві."""
+
+    def wants(self, level: str, event: str) -> bool:
+        """Дешева перевірка до маскування."""
+        ...
+
+    def emit(self, level: str, fields: Mapping[str, Any]) -> None:
+        """Замасковані поля запису (з contextvars і `ts_ms`, без `exc_info`)."""
+        ...
+
+
+def _tap_processor(tap: LogTap, masker: SecretMasker) -> Processor:
+    def process(logger: WrappedLogger, method_name: str, event_dict: EventDict) -> EventDict:
+        try:
+            level = _TAP_LEVELS.get(method_name, method_name)
+            event = event_dict.get("event")
+            if isinstance(event, str) and tap.wants(level, event):
+                fields: EventDict = {**structlog.contextvars.get_contextvars(), **event_dict}
+                fields.pop("exc_info", None)
+                fields.pop("stack_info", None)
+                fields["ts_ms"] = clock.now_ms()
+                tap.emit(level, masker(logger, method_name, fields))
+        except Exception as exc:  # noqa: BLE001 — перехоплення не повинно ламати лог і торговий код
+            _report_tap_error(exc)
+        return event_dict
+
+    return process
+
+
+def _report_tap_error(exc: Exception) -> None:
+    try:
+        sys.stderr.write(json.dumps({"event": "log_tap_failed", "error_type": type(exc).__name__}) + "\n")
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001, S110 — stderr недоступний; іншого каналу немає, процес працює далі
+        pass
+
+
 def _mark(handler: logging.Handler) -> logging.Handler:
     setattr(handler, _HANDLER_MARK, True)
     return handler
@@ -382,13 +426,17 @@ def _restore_globals() -> None:
     logging.captureWarnings(False)
 
 
-def configure_logging(settings: Settings, *, process: Process, extra_secrets: Iterable[str] = ()) -> None:
+def configure_logging(
+    settings: Settings, *, process: Process, extra_secrets: Iterable[str] = (), tap: LogTap | None = None
+) -> None:
     """Налаштувати логування процесу. Ідемпотентно: повторний виклик замінює попередні хендлери.
 
     `extra_secrets` — значення, яких немає в `Settings` (напр. отримані під час роботи), але які теж треба маскувати.
     Root-логер переходить під повний контроль: чужі хендлери на ньому знімаються. Логери з власними хендлерами і
     `propagate=False` (напр. стандартний log_config uvicorn) обходять ці хендлери — їх треба вимикати (T0.7:
     `log_config=None`).
+
+    `tap` отримує замасковані structlog-записи (не записи сторонніх бібліотек) незалежно від `LOG_LEVEL`.
     """
     masker = SecretMasker([*settings.secret_values(), *_as_secret_list(extra_secrets)])
     shutdown_logging()
@@ -442,6 +490,8 @@ def configure_logging(settings: Settings, *, process: Process, extra_secrets: It
 
     structlog.configure(
         processors=[
+            # Перед фільтром рівня: `LOG_LEVEL` не повинен приховувати сповіщення й події, що знімають стан.
+            *([] if tap is None else [_tap_processor(tap, masker)]),
             structlog.stdlib.filter_by_level,
             *shared,
             structlog.processors.StackInfoRenderer(),

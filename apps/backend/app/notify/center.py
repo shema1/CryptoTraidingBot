@@ -195,6 +195,11 @@ class AlertCenter:
         """Скільки INFO / WARNING відкинуто з початку процесу."""
         return self._dropped
 
+    @property
+    def failing(self) -> bool:
+        """Остання спроба доставки не вдалася (і ще не було успішної)."""
+        return self._failures > 0
+
     # ------------------------------------------------------------------ доставка
 
     async def run(self) -> None:
@@ -223,7 +228,8 @@ class AlertCenter:
         if now >= self._blocked_until_mono:
             due = [e for e in self._critical.values() if not e.acknowledged and e.due_mono <= now]
             if due:
-                await self._deliver_critical(min(due, key=lambda e: e.due_mono))
+                # Ще жодного разу не доставлене — раніше за повтори: нова тривога не стоїть за старими.
+                await self._deliver_critical(min(due, key=lambda e: (e.deliveries > 0, e.due_mono)))
             elif self._queue:
                 await self._deliver_notice(self._queue[0])
         return self._next_delay(monotonic_ms())

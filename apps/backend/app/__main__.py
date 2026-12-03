@@ -5,7 +5,8 @@ single-instance lock (`app/core/instance_lock.py`) → робота під lock 
 звільнення lock.
 «Робота» — локальний API (`app/api/server.py`, T0.7) на `127.0.0.1:API_PORT` і, паралельно з ним, торговий процес
 (`app/trading/runtime.py`, T5.1): перевірка дозволів ключів (ТЗ §14, T3.6), акаунти цього комп'ютера з потоком,
-захистом, Emergency Stop і звірками; цикли ботів — T5.2. Лімітер REST торгового процесу (`RateLimiter`, роль `trading`)
+захистом, Emergency Stop і звірками; цикли ботів — T5.2. Сповіщення в Telegram (`app/notify/service.py`, T5.6) —
+якщо задано `TELEGRAM_*`: їхній збій торгівлю не зупиняє. Лімітер REST торгового процесу (`RateLimiter`, роль `trading`)
 — один на всю роботу; черга UID — на акаунт (T3.8).
 
 `--force-takeover` — лише людиною з інтерактивного терміналу після перевірки, що старий процес не працює:
@@ -26,8 +27,10 @@ from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final, TextIO
 
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
 from app.api.server import ApiBindError, serve_api
-from app.core.clock import now_ms
+from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
 from app.core.instance_lock import (
@@ -43,6 +46,8 @@ from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.core.tty import interactive_terminal as _interactive_terminal
 from app.core.tty import read_stdin_line as _read_stdin_line
 from app.exchange.rate_limit import ProcessRole, RateLimiter
+from app.notify.router import LogRouter
+from app.notify.service import STOP_BUDGET_MS, Notifications
 from app.trading.runtime import TradingRuntime
 
 EXIT_OK: Final = 0  # завершення за сигналом
@@ -65,7 +70,9 @@ _log = get_logger("app.main")
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
     settings = Settings()
-    configure_logging(settings, process="backend")
+    # Маршрутизатор сповіщень: мовчить, доки `_work` не підключить його до центру (немає `TELEGRAM_*` — ніколи).
+    router = LogRouter()
+    configure_logging(settings, process="backend", tap=router)
     try:
         if settings.api_token is None:
             # Без токена API був би відкритий будь-якій сторінці браузера (ТЗ §14): не стартуємо взагалі.
@@ -79,7 +86,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.force_takeover and not _interactive_terminal():
             _log.error("force_takeover_requires_tty")
             return EXIT_TAKEOVER_REFUSED
-        code = asyncio.run(_run(settings, force_takeover=args.force_takeover))
+        code = asyncio.run(_run(settings, force_takeover=args.force_takeover, router=router))
         _log.info("backend_exit", exit_code=code)
         return code
     except (SystemExit, KeyboardInterrupt):
@@ -119,7 +126,7 @@ def _exit_stuck(reason: str) -> None:
     os._exit(code)
 
 
-async def _run(settings: Settings, *, force_takeover: bool) -> int:
+async def _run(settings: Settings, *, force_takeover: bool, router: LogRouter) -> int:
     loop = asyncio.get_running_loop()
     main_task = asyncio.current_task()
     if main_task is None:
@@ -142,7 +149,7 @@ async def _run(settings: Settings, *, force_takeover: bool) -> int:
             wait_ms=settings.lock_wait_s * 1000,
             takeover=confirm_takeover_on_tty if force_takeover else None,
         )
-        await run_exclusive(lock, lambda: _work(settings, lock), on_stuck=_exit_stuck)
+        await run_exclusive(lock, lambda: _work(settings, lock, router), on_stuck=_exit_stuck)
         return EXIT_OK
     except asyncio.CancelledError:
         if not stopping:
@@ -171,13 +178,15 @@ async def _run(settings: Settings, *, force_takeover: bool) -> int:
             loop.remove_signal_handler(sig)
 
 
-async def _work(settings: Settings, lock: InstanceLock) -> None:
+async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> None:
     """Робота під lock: API і, паралельно, торговий процес (`TradingRuntime`, T5.1): перевірка ключів, акаунти цього
     `HOST_ID`, супервізори Б1 і звірки (`docs/architecture/b2-bot.md`, розділ 4).
 
     Смерть API зупиняє процес цілком (рішення 0007). Збій збирання торгового процесу — теж: виняток летить назовні
     (`uncaught_exception`, код 1), новий старт іде через звірку (рішення власника 2026-11-27). Коли API завершується,
     торговий процес скасовують і дочікуються його зупинки — він не переживає роботу.
+
+    Сповіщення стартують до торгового процесу (щоб не загубити його перші CRITICAL) і зупиняються після нього.
     """
     # Межа «перевірено цим процесом»: і для `GET /system/keys`, і для допуску ботів (`account_trading_block`), і час
     # старту процесу для звірок (`process_started_at_ms`).
@@ -187,11 +196,14 @@ async def _work(settings: Settings, lock: InstanceLock) -> None:
     limiter = RateLimiter.from_settings(settings, role=ProcessRole.TRADING)
     tasks: list[asyncio.Task[None]] = []
     engine = None
+    notifications = None
     try:
         engine = create_engine(settings.database_url())
+        sessions = session_factory(engine)
+        notifications = _start_notifications(settings, sessions, router, work_started_ms)
         runtime = TradingRuntime(
             settings,
-            sessions=session_factory(engine),
+            sessions=sessions,
             limiter=limiter,
             instance_lock=lock,
             process_started_at_ms=work_started_ms,
@@ -210,7 +222,7 @@ async def _work(settings: Settings, lock: InstanceLock) -> None:
         # упав винятком або скасування прийшло вже тут: інакше ES, PPM і звірки жили б після звільнення lock
         # (`run_exclusive`: body володіє своїми задачами; завислу зупинку обриває його `on_stuck`). Скасування
         # самої роботи перекидається після зупинки.
-        cancelled = await _stop_tasks(tasks)
+        cancelled = await _stop_tasks(tasks, notifications)
         try:
             await limiter.aclose()
         finally:
@@ -220,23 +232,56 @@ async def _work(settings: Settings, lock: InstanceLock) -> None:
             raise asyncio.CancelledError
 
 
-async def _stop_tasks(tasks: Sequence[asyncio.Task[None]]) -> bool:
+def _start_notifications(
+    settings: Settings, sessions: async_sessionmaker[AsyncSession], router: LogRouter, started_at_ms: int
+) -> Notifications | None:
+    """Сповіщення не є умовою торгівлі: збій їх підключення — лог `error`, процес працює без них."""
+    try:
+        notifications = Notifications.from_settings(
+            settings, sessions=sessions, router=router, started_at_ms=started_at_ms
+        )
+        if notifications is not None:
+            notifications.start()
+        return notifications
+    except Exception as exc:  # noqa: BLE001 — fail-open лише для сповіщень: захист і торгівля важливіші
+        router.detach()
+        _log.error("telegram_start_failed", error_type=type(exc).__name__)
+        return None
+
+
+async def _stop_tasks(tasks: Sequence[asyncio.Task[None]], notifications: Notifications | None) -> bool:
     """Скасувати й дочекатися задач роботи. `True` — під час очікування скасували саму роботу (перекинути після).
 
     Виняток торгового процесу, якого ніхто не прочитав (API впав першим, збій зупинки), — у лог CRITICAL.
+    Сповіщення зупиняються після торгового процесу (його CRITICAL зупинки ще доставляються), але паралельно з API:
+    послідовно найгірша зупинка API разом із ними не вклалася б у `BODY_STOP_TIMEOUT_MS`.
     """
+    deadline_mono = monotonic_ms() + STOP_BUDGET_MS
     for task in tasks:
         task.cancel()
+    trading = [task for task in tasks if task.get_name() == "trading_runtime"]
+    cancelled = await _wait_all(trading)
+    for task in trading:
+        if not task.cancelled() and task.exception() is not None:
+            _log.critical("trading_runtime_failed", error_type=type(task.exception()).__name__)
+    closing: list[asyncio.Task[None]] = []
+    if notifications is not None:
+        closing.append(asyncio.create_task(notifications.aclose(deadline_mono=deadline_mono), name="telegram_close"))
+    cancelled = await _wait_all([*tasks, *closing]) or cancelled
+    for task in closing:
+        if not task.cancelled() and task.exception() is not None:
+            _log.error("telegram_close_failed", error_type=type(task.exception()).__name__)
+    return cancelled
+
+
+async def _wait_all(tasks: Sequence[asyncio.Task[None]]) -> bool:
+    """Дочекатися задач попри скасування самого очікування. `True` — скасування було."""
     cancelled = False
     while not all(task.done() for task in tasks):
         try:
             await asyncio.wait(tasks)
         except asyncio.CancelledError:
             cancelled = True
-    for task in tasks:
-        if task.get_name() == "trading_runtime" and not task.cancelled() and task.exception() is not None:
-            error = task.exception()
-            _log.critical("trading_runtime_failed", error_type=type(error).__name__)
     return cancelled
 
 

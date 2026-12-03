@@ -82,6 +82,14 @@ class Backend:
         return next((e for e in self.events if e.get("event") == event), None)
 
 
+# Те саме, що `python -m app`, але без сповіщень: тест не ходить у мережу (ні з токеном розробника, ні з заглушкою).
+_BACKEND = (
+    "import runpy; from app.notify.service import Notifications; "
+    "Notifications.from_settings = classmethod(lambda cls, *args, **kwargs: None); "
+    "runpy.run_module('app', run_name='__main__', alter_sys=True)"
+)
+
+
 @pytest_asyncio.fixture
 async def start_backend(migrated_db: URL, tmp_path: Path) -> AsyncIterator[Any]:
     # БД на `head`: процес зі старту читає `exchange_accounts` (T5.1). Під xdist БД воркера створюється порожньою, і
@@ -110,12 +118,15 @@ async def start_backend(migrated_db: URL, tmp_path: Path) -> AsyncIterator[Any]:
                     for mode in ("DEMO", "TESTNET", "LIVE")
                     for part in ("KEY", "SECRET")
                 },
+                # T5.6: так само заглушки (щоб неповна пара в `.env` не зірвала старт); сповіщення вимикає `_BACKEND`.
+                "TELEGRAM_BOT_TOKEN": "100000:placeholder-token-for-tests-000000",
+                "TELEGRAM_CHAT_ID": "1",
             }
         )
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
-            "-m",
-            "app",
+            "-c",
+            _BACKEND,
             cwd=BACKEND_DIR,
             env=env,
             stdin=asyncio.subprocess.DEVNULL,

@@ -284,7 +284,8 @@ T3.2); правило біржі `server_time − recv_window ≤ timestamp < se
 > Заплановано: T4.4 — перевірка часу і квиток у стартовій звірці; T4.5 — квиток у періодичній звірці після
 > стрибка; T4.1/T5.2 — `state(scope).entries_allowed` перед входом, причина в `decision_log`; T3.2 —
 > `options.recvWindow` CCXT з `Settings.recv_window_ms`, retCode `10002` → `request_recheck`; T3.5 — реконект WS →
-> `request_recheck`; T5.6 — Telegram для `clock_drift_exceeded`, `clock_jump_detected`, `clock_recheck_requested`.
+> `request_recheck`. `clock_drift_exceeded`, `clock_jump_detected`, `clock_recheck_requested` — WARNING у Telegram
+> (`app/notify/`).
 
 ## Таблиці БД
 

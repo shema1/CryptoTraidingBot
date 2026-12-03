@@ -365,6 +365,28 @@ async def test_failed_restore_degrades_and_retries(h: Harness) -> None:
     assert exchange.stop_loss == D("59000")
 
 
+async def test_leaving_the_degraded_state_is_logged_once(h: Harness) -> None:
+    """`protection_recovered` знімає сповіщення `protection_degraded` (T5.6): рівно раз і лише після деградації."""
+    with capture_logs() as logs:
+        await h.entry(native=True, sl="59000")
+        await h.settle()
+    assert [e for e in logs if e["event"] == "protection_recovered"] == []
+
+    with capture_logs() as logs:
+        h.fake.fail_next("set_position_protection", Fault.timeout(), times=1)
+        assert await h.ppm.tighten_stop_loss(SYMBOL, D("59500")) is False
+
+        async def confirmed() -> bool:
+            return not h.ppm.degraded(h.world.account)
+
+        await _until(confirmed)
+        await h.settle()
+    events = [e["event"] for e in logs if e["event"] in ("protection_degraded", "protection_recovered")]
+    assert events == ["protection_degraded", "protection_recovered"]
+    [recovered] = [e for e in logs if e["event"] == "protection_recovered"]
+    assert (recovered["account_id"], recovered["symbol"]) == (str(h.world.account), SYMBOL)
+
+
 async def test_tighten_moves_stop_only_towards_less_risk(h: Harness) -> None:
     await h.entry(native=True, sl="59000")
     await h.settle()

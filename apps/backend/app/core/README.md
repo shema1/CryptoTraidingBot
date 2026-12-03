@@ -37,7 +37,8 @@
 | `CLOCK_DRIFT_LIMIT_MS` | `clock.py` | 1000 мс — допуск розбіжності з часом біржі (ТЗ §4.3); одне джерело для контролю часу (`app/data/time_sync.py`), запасу детектора прогалин, допуску `signals` і нижньої межі `RECV_WINDOW_MS` |
 | `Clock`, `SystemClock`, `FakeClock` | `clock.py` | протокол годинника, реальний і фейковий; `FakeClock.advance(ms)` рухає обидва, `jump_wall(delta_ms)` / `set_now(ms)` — лише системний (імітація стрибка) |
 | `get_clock()`, `use_clock(clock)` | `clock.py` | поточний годинник і context manager підміни (відновлює попередній і при винятку) |
-| `configure_logging(settings, *, process, extra_secrets=())` | `logging.py` | налаштувати логування процесу (`backend` / `worker` / `collector` / `enqueue` / `research` / `keys`); ідемпотентно |
+| `configure_logging(settings, *, process, extra_secrets=(), tap=None)` | `logging.py` | налаштувати логування процесу (`backend` / `worker` / `collector` / `enqueue` / `research` / `keys`); ідемпотентно |
+| `LogTap` | `logging.py` | протокол перехоплення structlog-записів (`wants`, `emit`): стоїть перед фільтром `LOG_LEVEL`, отримує замасковані поля без `exc_info`; збій — `log_tap_failed` у stderr, запис логу не страждає. Використовує торговий процес для сповіщень (`app/notify/router.py`, T5.6) |
 | `TelegramClient(token=, chat_id=, transport=None, timeout_s=10)` | `telegram.py` | Telegram Bot API (ТЗ §12, T5.6): `send_message(text)` → `message_id` (без `parse_mode`, обрізання до 4096 одиниць UTF-16, без редиректів), `aclose()`. Без повторів — їх веде `app/notify/` |
 | `TelegramError`, `TelegramUnavailable`, `TelegramRetryAfter`, `TelegramRejected` | `telegram.py` | недоставлено: мережа / тайм-аут / 5xx; 429 (`retry_after_s`); інший 4xx (`status`, `description`). Жоден не несе URL чи токен |
 | `TelegramTransport`, `AiohttpTelegramTransport`, `HttpReply`, `truncate_text` | `telegram.py` | HTTP-межа клієнта (тести підставляють свою) і обрізання тексту |
@@ -86,7 +87,7 @@
 | `protection_timeout_s` | `PROTECTION_TIMEOUT_S` | `5` | найдовше життя позиції без підтвердженого біржового SL від першого fill (ТЗ §9.2, Б1 §6.2, T4.3): далі — примусове закриття `reduceOnly` market не пізніше цього моменту, бот `ERROR`; 3 … 30 (`PROTECTION_TIMEOUT_MIN_S` / `_MAX_S`) |
 | `protection_retry_s` | `PROTECTION_RETRY_S` | `5` | пауза між повторами захисту поза вікном `protection_timeout_s` (ТЗ §9.4, T4.3): відновлення/рух SL до підтвердження, повтор примусового закриття; 1 … 60 (`PROTECTION_RETRY_MIN_S` / `_MAX_S`) |
 | `emergency_max_attempts` | `EMERGENCY_MAX_ATTEMPTS` | `5` | Emergency Stop (ТЗ §10.3 п. 4, T4.6): скільки market-закриттів поспіль (крок 3), поки верифікація бачить ненульовий розмір; далі — агресивний limit IOC і CRITICAL, цикл триває; 1 … 20 (`EMERGENCY_MAX_ATTEMPTS_MIN` / `_MAX`) |
-| `emergency_alert_interval_s` | `EMERGENCY_ALERT_INTERVAL_S` | `300` | як часто нагадувати CRITICAL, поки Emergency Stop не досяг цілі (ТЗ §10.4, T4.6; Telegram — T5.6); 60 … 3600 (`EMERGENCY_ALERT_INTERVAL_MIN_S` / `_MAX_S`) |
+| `emergency_alert_interval_s` | `EMERGENCY_ALERT_INTERVAL_S` | `300` | як часто нагадувати CRITICAL, поки Emergency Stop не досяг цілі (ТЗ §10.4, T4.6; у Telegram — `app/notify/`); 60 … 3600 (`EMERGENCY_ALERT_INTERVAL_MIN_S` / `_MAX_S`) |
 | `emergency_ioc_slippage_pct` | `EMERGENCY_IOC_SLIPPAGE_PCT` | `1` | ціна limit IOC Emergency Stop, % гірше за найкращу протилежну ціну (лонг — bid × (1 − X/100), шорт — ask × (1 + X/100), до `tickSize`; рішення власника 2026-11-26, T4.6); `Decimal` 0,5 … 5 (`EMERGENCY_IOC_SLIPPAGE_MIN_PCT` / `_MAX_PCT`) |
 | `reconcile_interval_s` | `RECONCILE_INTERVAL_S` | `20` | інтервал періодичної REST-звірки акаунта (ТЗ §11.2, Б1 §6.3, T4.5); тригер (розрив WS, `SUBMISSION_UNKNOWN`, аномалія) запускає звірку одразу; 15 … 30 (`RECONCILE_INTERVAL_MIN_S` / `_MAX_S`). Періодична звірка — T4.5 (частина 2/3) |
 | `reconcile_escalation_s` | `RECONCILE_ESCALATION_S` | `60` | скільки секунд звірка акаунта може не вдаватися до CRITICAL (ТЗ §11.2 п. 5, T4.5); межі — власник, 2026-11-25; 30 … 600 (`RECONCILE_ESCALATION_MIN_S` / `_MAX_S`) |
@@ -257,4 +258,4 @@
 | T0.4 | `[x]` | `POSTGRES_HOST` (лише loopback), `POSTGRES_PORT`, `database_url()`; `db.py` — `Base`, naming convention, типи колонок, engine/сесії |
 | T0.6 | `[x]` | `instance_lock.py` — advisory lock торгового процесу (окрема сесія з серверними keepalive, повтори `LOCK_WAIT_S`, власник у лог, watchdog втрати, ручне перехоплення з аудитом); `LOCK_WAIT_S` |
 | T1.6 | `[x]` | `CLOCK_DRIFT_LIMIT_MS` перенесено сюди з `app/data/gaps.py` (одне джерело); `RECV_WINDOW_MS` |
-| T5.6 | `[~]` | Telegram: поля `telegram_*`, `critical_repeat_s`, клієнт `telegram.py` (1/3); центр сповіщень — `app/notify/`; підключення подій — 2/3, команди — 3/3 |
+| T5.6 | `[~]` | Telegram: поля `telegram_*`, `critical_repeat_s`, клієнт `telegram.py` (1/3); центр сповіщень — `app/notify/`; `LogTap` і запуск у торговому процесі (2/3); команди — 3/3 |
