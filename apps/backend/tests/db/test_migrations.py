@@ -141,6 +141,8 @@ MODEL_SWAP_0014_SQL = (
     "SELECT table_name || '.' || column_name FROM information_schema.columns"
     " WHERE (table_name, column_name) IN (('bots', 'previous_model_version')) ORDER BY 1"
 )
+# 0015 (T5.4 3/3): у зупиненого бота немає pending-моделі.
+STOPPED_PENDING_0015_SQL = "SELECT conname FROM pg_constraint WHERE conname = 'ck_bots_stopped_has_no_pending'"
 GUARD_0011_SQL = (
     "SELECT position('frozen while HALTED' in prosrc) > 0 FROM pg_proc WHERE proname = 'ctb_system_state_guard'"
 )
@@ -183,6 +185,12 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0015 (T5.4 3/3): відкат прибирає лише CHECK «у зупиненого бота немає pending».
+    assert await _scalars(migrated_db, STOPPED_PENDING_0015_SQL) == ["ck_bots_stopped_has_no_pending"]
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0014"]
+    assert await _scalars(migrated_db, STOPPED_PENDING_0015_SQL) == []
 
     # 0014 (T5.4): відкат прибирає гард моделі бота, журнал запитів і колонку попередньої моделі.
     assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
@@ -331,7 +339,8 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
 
     await run_alembic(migrated_db, "upgrade", "head")
     assert await _public_tables(migrated_db) == expected | {"bot_starts", "bot_model_swaps"}
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0014"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0015"]
+    assert await _scalars(migrated_db, STOPPED_PENDING_0015_SQL) == ["ck_bots_stopped_has_no_pending"]
     assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
     assert "ctb_bot_model_guard" in await _functions(migrated_db)
     assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS

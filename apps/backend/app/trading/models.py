@@ -133,6 +133,9 @@ class Bot(Base):
             "previous_model_version IS NULL OR previous_model_version IS DISTINCT FROM model_version",
             name="previous_model_differs",
         ),
+        # Pending не живе в `STOPPED`: інакше переживе новий старт і виконається за старим підтвердженням Live
+        # (рішення 0047, доповнення 2026-12-03; міграція 0015).
+        CheckConstraint("status <> 'STOPPED' OR pending_model_version IS NULL", name="stopped_has_no_pending"),
         CheckConstraint("version >= 1", name="version_positive"),
         ForeignKeyConstraint(["account_id", "mode"], ["exchange_accounts.id", "exchange_accounts.mode"]),
         UniqueConstraint("id", "account_id", "mode"),

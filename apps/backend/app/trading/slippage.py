@@ -20,11 +20,15 @@ NULL` (міграція 0013) і `ON CONFLICT DO NOTHING` — повтор св�
 
 Без рядка: виходи PPM і Emergency Stop (`BOT`, `reduce_only`, без ознаки time-stop), ручні закриття з біржі (ордер
 `EXCHANGE` без типу умовного ордера), ліквідація й ADL (`EXCHANGE`, `reduce_only`), ордери без опорної ціни чи ATR
-(напр. сигнали до міграції 0013). Кандидати — ордери, створені не раніше за `SLIPPAGE_LOOKBACK_MS`: ордер, якому
-рядок не написати ніколи, не перечитується вічно.
+(напр. сигнали до міграції 0013), ордери без сигналу (немає моделі, що відкрила угоду). Кандидати — ордери, створені
+не раніше за `SLIPPAGE_LOOKBACK_MS`: ордер, якому рядок не написати ніколи, не перечитується вічно.
 
-**Очікуване моделлю** — `CostModel` артефакту бота (`expected_slippage_atr`), нога як у симуляторі (`trade_sim`):
-вхід і time-stop — `ENTRY`, SL — `STOP`, TP — `TARGET`; пишеться в `details` разом із цінами й версією моделі.
+**Очікуване моделлю** — `CostModel` моделі, що відкрила угоду (`expected_slippage_atr`): версія — `model_version`
+сигналу входу (вхід) або сигналу позиції (виходи), модель витрат — `models.metadata_json.cost_model` (те саме джерело,
+з яким gate рахував розмір входу; `CostModels` — кеш за версією). Не модель циклу: після `MODEL_SWAP` рядки ордерів
+старої моделі інакше отримали б чужу модель витрат (рев'ю T5.3, T5.4 3/3). Нога — як у симуляторі (`trade_sim`):
+вхід і time-stop — `ENTRY`, SL — `STOP`, TP — `TARGET`; пишеться в `details` разом із цінами й версією моделі ордера.
+Модель витрат, що не читається, — error `slippage_row_failed` лише для рядків цієї моделі.
 **Систематичне перевищення** — середнє останніх `SLIPPAGE_SERIES` рядків одного типу бота понад середнє
 очікуване: warning раз на серію (`SlippageWatch`), доки середнє не повернеться в межу моделі. Перекалібрування
 моделі витрат — T5.8, поза цим модулем.
@@ -47,6 +51,8 @@ from sqlalchemy.orm import aliased
 
 from app.core.logging import get_logger
 from app.exchange.types import StopOrderType, Timeframe
+from app.ml.artifacts import cost_model_of
+from app.ml.models import ModelArtifact
 from app.risk.costs import CostModel, SlippageLeg
 from app.risk.numbers import require_decimal
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Fill, Order, OrderEvent, Position, Signal
@@ -57,6 +63,7 @@ __all__ = [
     "SLIPPAGE_LOOKBACK_MS",
     "SLIPPAGE_SERIES",
     "SLIPPAGE_STAGE",
+    "CostModels",
     "SlippageAlert",
     "SlippageKind",
     "SlippageRecord",
@@ -164,6 +171,28 @@ class SlippageWatch:
 # --- БД ---
 
 
+class CostModels:
+    """Модель витрат за версією моделі — `cost_model` рядка `models` (`metadata_json`, те саме джерело, що gate).
+    Кеш у пам'яті циклу бота: рецепт зареєстрованої моделі не змінюється (`load_registered_model` звіряє файли з
+    ним). Збій читання не кешується — наступна свічка спробує знову."""
+
+    def __init__(self) -> None:
+        self._cache: dict[str, CostModel] = {}
+
+    async def get(self, session: AsyncSession, model_version: str) -> CostModel:
+        cached = self._cache.get(model_version)
+        if cached is not None:
+            return cached
+        metadata = await session.scalar(
+            select(ModelArtifact.metadata_json).where(ModelArtifact.model_version == model_version)
+        )
+        if not isinstance(metadata, Mapping):
+            raise LookupError(f"моделі {model_version} немає в реєстрі")
+        costs = cost_model_of(metadata)
+        self._cache[model_version] = costs
+        return costs
+
+
 @dataclass(frozen=True, slots=True)
 class SlippageRecord:
     """Записаний рядок slippage."""
@@ -176,6 +205,7 @@ class SlippageRecord:
     reference_price: Decimal
     average_price: Decimal
     atr: Decimal
+    model_version: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +226,7 @@ class _Candidate:
     kind: SlippageKind
     reference: Decimal
     atr: Decimal
+    model_version: str  # модель, що відкрила угоду: сигнал входу або сигнал позиції
     reference_ms: int | None  # відкриття опорної свічки (вхід — `t`, time-stop — межа); SL/TP — немає
 
 
@@ -204,8 +235,7 @@ async def record_slippage(
     *,
     bot_id: uuid.UUID,
     now: int,
-    costs: CostModel,
-    model_version: str,
+    cost_models: CostModels,
     open_of: Callable[[int], Decimal | None],
 ) -> list[SlippageRecord]:
     """Дописати рядки slippage термінальних ордерів бота з виконанням (див. docstring модуля). Повертає лише щойно
@@ -223,21 +253,15 @@ async def record_slippage(
             try:
                 # Рядок одного ордера не зриває решту (рев'ю T5.3): збій — error, savepoint, наступний кандидат.
                 async with session.begin_nested():
-                    record = await _insert(
-                        session,
-                        candidate,
-                        execution,
-                        bot_id=bot_id,
-                        now=now,
-                        costs=costs,
-                        model_version=model_version,
-                    )
+                    costs = await cost_models.get(session, candidate.model_version)
+                    record = await _insert(session, candidate, execution, bot_id=bot_id, now=now, costs=costs)
             except Exception as exc:  # noqa: BLE001 — журнал: рядок цього ордера пропущено, наступна свічка спробує
                 _LOG.error(
                     "slippage_row_failed",
                     bot_id=str(bot_id),
                     order_id=str(candidate.order_id),
                     kind=candidate.kind.value,
+                    model_version=candidate.model_version,
                     error_type=type(exc).__name__,
                     error=str(exc)[:200],
                 )
@@ -317,7 +341,6 @@ async def _insert(
     bot_id: uuid.UUID,
     now: int,
     costs: CostModel,
-    model_version: str,
 ) -> SlippageRecord | None:
     record = SlippageRecord(
         order_id=candidate.order_id,
@@ -332,8 +355,9 @@ async def _insert(
         reference_price=candidate.reference,
         average_price=execution.average,
         atr=candidate.atr,
+        model_version=candidate.model_version,
     )
-    details = _details(record, model_version=model_version)
+    details = _details(record)
     # Затримка виконання від опорної свічки: пізній вихід (повтори, розбіжність розміру, простій) видно в рядку,
     # а не лише як великий slippage (рев'ю T5.3; відсікати такі рядки з серії — рішення T5.8).
     details["first_fill_ms"] = execution.first_fill_ms
@@ -363,14 +387,14 @@ async def _insert(
     return None if inserted is None else record
 
 
-def _details(record: SlippageRecord, *, model_version: str) -> dict[str, Any]:
+def _details(record: SlippageRecord) -> dict[str, Any]:
     return {
         "kind": record.kind.value,
         "reference_price": format(record.reference_price, "f"),
         "average_price": format(record.average_price, "f"),
         "atr": format(record.atr, "f"),
         "expected_slippage_atr": format(record.expected_atr, "f"),
-        "model_version": model_version,
+        "model_version": record.model_version,
     }
 
 
@@ -398,6 +422,7 @@ async def _candidates(
                 entry_signal.reference_price.label("entry_reference"),
                 entry_signal.entry_atr.label("entry_signal_atr"),
                 entry_signal.entry_candle_open_time_ms.label("entry_ms"),
+                entry_signal.model_version.label("entry_model"),
                 Position.status.label("position_status"),
                 Position.signal_id.label("position_signal_id"),
                 Position.sl_price,
@@ -407,6 +432,7 @@ async def _candidates(
                 Position.opened_at_ms,
                 position_signal.entry_candle_open_time_ms.label("position_entry_ms"),
                 position_signal.entry_atr.label("position_signal_atr"),
+                position_signal.model_version.label("position_model"),
                 Bot.timeframe,
                 import_payload.label("import_payload"),
             )
@@ -441,7 +467,13 @@ def _classify(row: Any, *, open_of: Callable[[int], Decimal | None]) -> _Candida
     """Тип і опорна ціна ордера-кандидата; `None` — рядка немає (поки або взагалі)."""
     if row.origin == "BOT" and row.exit_reason is None and row.signal_id is not None:
         return _candidate(
-            row, SlippageKind.ENTRY, row.entry_reference, row.entry_signal_atr, row.signal_id, reference_ms=row.entry_ms
+            row,
+            SlippageKind.ENTRY,
+            row.entry_reference,
+            row.entry_signal_atr,
+            row.signal_id,
+            model_version=row.entry_model,
+            reference_ms=row.entry_ms,
         )
     exit_atr = row.position_atr if row.position_atr is not None else row.position_signal_atr
     if row.exit_reason == TIME_STOP_EXIT_REASON:
@@ -451,7 +483,13 @@ def _classify(row: Any, *, open_of: Callable[[int], Decimal | None]) -> _Candida
         start = time_stop_start_ms(entry_open_ms=row.position_entry_ms, opened_at_ms=row.opened_at_ms, bar_ms=bar_ms)
         boundary = start + row.max_hold_bars * bar_ms
         return _candidate(
-            row, SlippageKind.TIME_STOP, open_of(boundary), exit_atr, row.position_signal_id, reference_ms=boundary
+            row,
+            SlippageKind.TIME_STOP,
+            open_of(boundary),
+            exit_atr,
+            row.position_signal_id,
+            model_version=row.position_model,
+            reference_ms=boundary,
         )
     if row.origin == "EXCHANGE":
         payload = row.import_payload
@@ -460,7 +498,7 @@ def _classify(row: Any, *, open_of: Callable[[int], Decimal | None]) -> _Candida
         if kind is None or row.position_status in (None, "OPEN"):
             return None
         reference = row.sl_price if kind is SlippageKind.STOP_LOSS else row.tp_price
-        return _candidate(row, kind, reference, exit_atr, row.position_signal_id)
+        return _candidate(row, kind, reference, exit_atr, row.position_signal_id, model_version=row.position_model)
     return None
 
 
@@ -471,9 +509,10 @@ def _candidate(
     atr: Decimal | None,
     signal_id: uuid.UUID | None,
     *,
+    model_version: str | None,
     reference_ms: int | None = None,
 ) -> _Candidate | None:
-    if reference is None or atr is None or reference <= 0 or atr <= 0:
+    if reference is None or atr is None or reference <= 0 or atr <= 0 or model_version is None:
         return None
     return _Candidate(
         order_id=row.id,
@@ -482,6 +521,7 @@ def _candidate(
         kind=kind,
         reference=reference,
         atr=atr,
+        model_version=model_version,
         reference_ms=reference_ms,
     )
 

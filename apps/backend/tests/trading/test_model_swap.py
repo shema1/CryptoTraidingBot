@@ -8,25 +8,28 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 from structlog.testing import capture_logs
 
 from app.exchange.fake import Fault
 from app.exchange.rate_limit import RequestPriority
-from app.exchange.types import PositionSide, Side
+from app.exchange.types import PositionSide, Side, StopOrderType
 from app.ml.artifacts import ArtifactError, InferenceBlocked
 from app.ml.models import ModelArtifact
 from app.reconcile.orders import apply_exchange_order
 from app.trading import bot_control
 from app.trading.bot_loop import BotLoop
 from app.trading.bot_status import write_model_swap
-from app.trading.model_swap import ModelSwapInconsistent, SwapOutcome
-from app.trading.models import Bot, Signal
+from app.trading.model_swap import MODEL_SWAP_STUCK_DEFERRALS, ModelSwap, ModelSwapInconsistent, SwapOutcome
+from app.trading.models import Bot, Order, Position, Signal
+from app.trading.models import Fill as Fill_
+from tests.db.factories import fill_values, order_values, position_values, signal_values
 from tests.exchange.factories import SYMBOL
 from tests.risk.gate_world import PRICE, insert_model
 from tests.trading.test_bot_control_db import _model_stub
@@ -38,10 +41,13 @@ from tests.trading.test_bot_loop import (
     Verdict,
     _bot_position,
     _candle,
+    _close_position,
     _entry_order,
+    _exchange_close,
     _exchange_fact,
     _order,
     _resting_entry,
+    _slippage_rows,
     gate_engine,
     harness,
     migrated_db,
@@ -582,3 +588,345 @@ async def test_swap_write_needs_the_swap_pause_and_an_active_bot(
     bot = await _bot(harness)
     expected = (new, None, old) if written else (old, new, None)
     assert (bot.model_version, bot.pending_model_version, bot.previous_model_version) == expected
+
+
+# --- slippage після перемикання (T5.4 3/3, «Передано» з рев'ю T5.3) ---
+
+
+async def _set_costs(harness: Harness, model_version: str, **costs: str) -> None:
+    """Модель витрат моделі в рядку БД (`metadata_json.cost_model` — те саме джерело, що бере gate для розміру)."""
+    async with harness.world.engine.begin() as conn:
+        metadata = (
+            await conn.execute(select(ModelArtifact.metadata_json).where(ModelArtifact.model_version == model_version))
+        ).scalar_one()
+        metadata = {**metadata, "cost_model": {**metadata["cost_model"], **costs}}
+        await conn.execute(
+            update(ModelArtifact).where(ModelArtifact.model_version == model_version).values(metadata_json=metadata)
+        )
+
+
+async def _filled_entry_of(
+    harness: Harness, model_version: str, *, entry_ms: int, price: Decimal, closed_position: bool = False
+) -> uuid.UUID:
+    """Виконаний вхід бота за сигналом моделі `model_version` (опорна `open[t]` = `PRICE`, ATR 600). З
+    `closed_position` — вхід прив'язаний до вже закритої позиції цього сигналу (інакше позиції ще немає)."""
+    async with harness.world.engine.begin() as conn:
+        signal_id = (
+            await conn.execute(
+                insert(Signal)
+                .values(
+                    signal_values(
+                        harness.world.bot,
+                        model_version,
+                        entry_ms,
+                        status="DONE",
+                        reference_price=PRICE,
+                        entry_atr=D("600"),
+                    )
+                )
+                .returning(Signal.id)
+            )
+        ).scalar_one()
+        position_id = None
+        if closed_position:
+            position_id = (
+                await conn.execute(
+                    insert(Position)
+                    .values(
+                        position_values(
+                            harness.world.bot,
+                            harness.world.account,
+                            mode=harness.world.mode,
+                            status="CLOSED",
+                            signal_id=signal_id,
+                            entry_atr=D("600"),
+                            opened_at_ms=entry_ms + 500,
+                            closed_at_ms=entry_ms + HOUR,
+                        )
+                    )
+                    .returning(Position.id)
+                )
+            ).scalar_one()
+        order_id: uuid.UUID = (
+            await conn.execute(
+                insert(Order)
+                .values(
+                    order_values(
+                        harness.world.account,
+                        harness.world.mode,
+                        harness.world.bot,
+                        signal_id=signal_id,
+                        position_id=position_id,
+                        state="FILLED",
+                        filled_qty=D("0.010"),
+                        exchange_order_id=f"ex-entry-{uuid.uuid4().hex}",
+                    )
+                )
+                .returning(Order.id)
+            )
+        ).scalar_one()
+        fill = fill_values(order_id, harness.world.account, harness.world.mode, f"e-{uuid.uuid4().hex}")
+        fill.update(side="BUY", qty=D("0.010"), price=price)
+        await conn.execute(insert(Fill_).values(fill))
+    return order_id
+
+
+@pytest.mark.asyncio
+async def test_slippage_after_a_swap_uses_the_cost_model_of_the_order_model(harness: Harness) -> None:
+    """Рев'ю T5.3 → T5.4: очікуваний slippage рядка — з `cost_model` моделі, що відкрила угоду (`model_version`
+    сигналу входу / сигналу позиції), а не моделі циклу. Перемикання і рядки — на одній свічці: SL позиції старої
+    моделі закрився перед межею, а вхід нової моделі вже виконаний."""
+    old = harness.world.model
+    _signal_id, position_id = await _bot_position(harness)
+    sl_order = await _exchange_close(harness, price=D("59370"), stop=StopOrderType.STOP_LOSS)
+    await _close_position(harness, position_id)
+    new = await _pending(harness)
+    await _set_costs(harness, new, slippage_entry_atr="0.3")  # SL нової — 2× вхід = 0.6
+    harness.models[new] = StubModel(new)
+    harness.models[new].side = None  # без входу на межі: лише перемикання і журнал
+    new_entry = await _filled_entry_of(harness, new, entry_ms=T - 2 * HOUR, price=D("60030"), closed_position=True)
+    harness.model.side = None
+    loop = harness.loop()
+    await _candle_at(harness, loop, T)
+    assert loop.model_version == new
+    rows = {row.order_id: row for row in await _slippage_rows(harness)}
+    assert set(rows) == {sl_order, new_entry}
+    # SL угоди старої моделі: 2 × 0.05 її моделі витрат, не 0.6 нової моделі циклу.
+    assert (rows[sl_order].reason_code, rows[sl_order].slippage_atr) == ("STOP_LOSS", D("0.05"))
+    assert D(rows[sl_order].details["expected_slippage_atr"]) == D("0.1")
+    assert rows[sl_order].details["model_version"] == old
+    # Вхід нової моделі — її модель витрат.
+    assert (rows[new_entry].reason_code, rows[new_entry].slippage_atr) == ("ENTRY", D("0.05"))
+    assert D(rows[new_entry].details["expected_slippage_atr"]) == D("0.3")
+    assert rows[new_entry].details["model_version"] == new
+
+
+@pytest.mark.asyncio
+async def test_slippage_of_an_old_model_order_without_a_swap_uses_its_own_cost_model(harness: Harness) -> None:
+    """Те саме без перемикання в цьому циклі (рестарт після нього): модель циклу інша, ніж модель ордера, — рядок
+    бере модель витрат ордера; модель, що не читається, — error `slippage_row_failed` лише для свого рядка."""
+    old = harness.world.model
+    new = await _new_model(harness)
+    await _set_costs(harness, new, slippage_entry_atr="0.3")
+    broken = await _new_model(harness)
+    await _set_costs(harness, broken, slippage_entry_atr="-1")  # `CostModel` відмовляє: ставка < 0
+    old_entry = await _filled_entry_of(harness, old, entry_ms=T - 3 * HOUR, price=D("60030"))
+    new_entry = await _filled_entry_of(harness, new, entry_ms=T - 2 * HOUR, price=D("60060"))
+    await _filled_entry_of(harness, broken, entry_ms=T - HOUR, price=D("60030"))
+    harness.model.side = None
+    with capture_logs() as logs:
+        await _candle_at(harness, harness.loop(), T)
+    rows = {row.order_id: row for row in await _slippage_rows(harness)}
+    assert set(rows) == {old_entry, new_entry}
+    assert (D(rows[old_entry].details["expected_slippage_atr"]), rows[old_entry].details["model_version"]) == (
+        D("0.05"),
+        old,
+    )
+    assert (rows[new_entry].slippage_atr, D(rows[new_entry].details["expected_slippage_atr"])) == (D("0.1"), D("0.3"))
+    assert rows[new_entry].details["model_version"] == new
+    assert [entry["log_level"] for entry in _events(logs, "slippage_row_failed")] == ["error"]
+
+
+# --- рев'ю T5.4 (3/3) ---
+
+
+class _Sessions:
+    """Фабрика сесій із збоями на межі БД: `broken` — нова сесія не відкривається; `fail_update_bots` — `UPDATE bots`
+    запису моделі кроку 4 падає (з'єднання обірвалось у тілі транзакції) і ламає фабрику; `commit` — явний
+    `commit()` кроку 4: `"after"` — коміт пройшов, але відповідь загубилась; `"before"` — коміт не дійшов до сервера."""
+
+    def __init__(self, harness: Harness) -> None:
+        self._inner = harness.world.sessions
+        self.broken = False
+        self.fail_update_bots = False
+        self.commit: str | None = None
+
+    def __call__(self) -> Any:
+        if self.broken:
+            raise ConnectionError("БД недоступна")
+        session = self._inner()
+        outer = self
+
+        if self.fail_update_bots:
+            execute = session.execute
+
+            async def failing_execute(statement: Any, *args: Any, **kwargs: Any) -> Any:
+                sql = str(statement).lstrip()
+                if sql.startswith("UPDATE bots") and "previous_model_version" in sql:
+                    outer.broken = True
+                    raise ConnectionError("з'єднання обірвалось")
+                return await execute(statement, *args, **kwargs)
+
+            session.execute = failing_execute  # type: ignore[method-assign]
+        if self.commit is not None:
+            commit = session.commit
+            mode = self.commit
+
+            async def failing_commit() -> None:
+                if mode == "after":
+                    await commit()
+                raise ConnectionError("відповідь на COMMIT загубилась")
+
+            session.commit = failing_commit  # type: ignore[method-assign]
+        return session
+
+
+def _swap_with(harness: Harness, sessions: _Sessions) -> ModelSwap[Any, Any]:
+    return ModelSwap(
+        sessions,  # type: ignore[arg-type]
+        harness.world.fake,
+        bot_id=harness.world.bot,
+        account_id=harness.world.account,
+        symbol=SYMBOL,
+        mode=harness.world.mode,
+        load_model=harness.load_model,
+        build_data=harness.build_data,
+        reconcile=harness.stream.trigger,
+    )
+
+
+@pytest.mark.asyncio
+async def test_entry_filled_without_a_position_yet_defers_the_swap(harness: Harness) -> None:
+    """Рев'ю T5.4 п. 4: вхід уже `FILLED` (термінальний), а позицію PPM ще не створив (`position_id IS NULL`), біржа ж
+    віддає позицію із запізненням — перемикання відкладається, а не проходить під позицією (ТЗ §5.4.1)."""
+    await _filled_entry_of(harness, harness.world.model, entry_ms=T - HOUR, price=D("60030"))
+    new = await _pending(harness)
+    with capture_logs() as logs:
+        result = await harness.model_swap().run(current=harness.model, data=harness.data, decision_ms=T)
+    assert (result.outcome, result.reason) == (SwapOutcome.DEFERRED, "entry_without_position")
+    assert [e["stage"] for e in _events(logs, "model_swap_deferred")] == ["precondition"]
+    bot = await _bot(harness)
+    assert (bot.status, bot.pause_reasons, bot.model_version, bot.pending_model_version) == (
+        "RUNNING",
+        [],
+        harness.world.model,
+        new,
+    )
+
+
+@pytest.mark.asyncio
+async def test_db_failure_before_the_pause_is_a_temporary_failure(harness: Harness) -> None:
+    """Рев'ю T5.4 п. 6: збій БД у знятті застарілої причини чи в передумові — `FAILED` (CRITICAL раз на серію), а не
+    смерть задачі бота: паузи ще немає, стара модель лишається, наступна межа повторить."""
+    sessions = _Sessions(harness)
+    swap = _swap_with(harness, sessions)
+    new = await _pending(harness)
+    sessions.broken = True
+    with capture_logs() as logs:
+        first = await swap.run(current=harness.model, data=harness.data, decision_ms=T)
+        second = await swap.run(current=harness.model, data=harness.data, decision_ms=T + HOUR)
+    assert (first.outcome, second.outcome) == (SwapOutcome.FAILED, SwapOutcome.FAILED)
+    assert [e["stage"] for e in _events(logs, "model_swap_failed")] == ["precondition"]
+    assert [e["stage"] for e in _events(logs, "model_swap_failed_again")] == ["precondition"]
+    sessions.broken = False
+    done = await swap.run(current=harness.model, data=harness.data, decision_ms=T + 2 * HOUR)
+    assert (done.outcome, done.target) == (SwapOutcome.DONE, new)
+
+
+@pytest.mark.asyncio
+async def test_lost_reply_to_a_committed_step_4_is_a_done_swap(harness: Harness) -> None:
+    """Рев'ю T5.4 п. 3: коміт кроку 4 пройшов, відповідь загубилась — статус транзакції (`pg_xact_status`) каже
+    `committed`, результат `DONE`, у пам'яті нова модель (як у БД)."""
+    sessions = _Sessions(harness)
+    sessions.commit = "after"
+    old = harness.world.model
+    new = await _pending(harness)
+    with capture_logs() as logs:
+        result = await _swap_with(harness, sessions).run(current=harness.model, data=harness.data, decision_ms=T)
+    assert (result.outcome, result.target) == (SwapOutcome.DONE, new)
+    assert result.model is harness.models[new]
+    assert _events(logs, "model_swap_commit_uncertain_but_written")
+    bot = await _bot(harness)
+    assert (bot.status, bot.pause_reasons) == ("RUNNING", [])
+    assert (bot.model_version, bot.pending_model_version, bot.previous_model_version) == (new, None, old)
+
+
+@pytest.mark.asyncio
+async def test_commit_of_step_4_that_never_reached_the_server_is_a_temporary_failure(harness: Harness) -> None:
+    """Рев'ю T5.4 п. 3: коміт кроку 4 не дійшов (транзакція відкочена) — `aborted`, `FAILED`, pending лишається, стара
+    модель чинна; наступна межа перемикає."""
+    sessions = _Sessions(harness)
+    sessions.commit = "before"
+    new = await _pending(harness)
+    swap = _swap_with(harness, sessions)
+    with capture_logs() as logs:
+        result = await swap.run(current=harness.model, data=harness.data, decision_ms=T)
+    assert result.outcome is SwapOutcome.FAILED
+    assert [e["stage"] for e in _events(logs, "model_swap_failed")] == ["write"]
+    bot = await _bot(harness)
+    assert (bot.status, bot.pause_reasons, bot.model_version, bot.pending_model_version) == (
+        "RUNNING",
+        [],
+        harness.world.model,
+        new,
+    )
+    sessions.commit = None
+    done = await swap.run(current=harness.model, data=harness.data, decision_ms=T + HOUR)
+    assert (done.outcome, done.target) == (SwapOutcome.DONE, new)
+
+
+@pytest.mark.asyncio
+async def test_failure_inside_step_4_before_commit_is_not_an_unknown_model(harness: Harness) -> None:
+    """Рев'ю T5.4 п. 3(b): збій у тілі транзакції кроку 4 (до `COMMIT`) — запису точно немає: `FAILED`, навіть якщо
+    БД потім не відповідає зовсім (раніше перечитування падало і бот ставав `ERROR`)."""
+    sessions = _Sessions(harness)
+    sessions.fail_update_bots = True
+    new = await _pending(harness)
+    with capture_logs() as logs:
+        result = await _swap_with(harness, sessions).run(current=harness.model, data=harness.data, decision_ms=T)
+    assert result.outcome is SwapOutcome.FAILED
+    assert [e["stage"] for e in _events(logs, "model_swap_failed")] == ["write"]
+    assert not _events(logs, "model_swap_commit_unknown")
+    sessions.broken = False
+    sessions.fail_update_bots = False
+    bot = await _bot(harness)
+    assert (bot.model_version, bot.pending_model_version) == (harness.world.model, new)
+    # Крок 5 не записався (БД лежала) — застарілу причину знімає наступний прохід.
+    assert bot.pause_reasons == ["MODEL_SWAP"]
+    done = await harness.model_swap().run(current=harness.model, data=harness.data, decision_ms=T + HOUR)
+    assert done.outcome is SwapOutcome.DONE
+
+
+@pytest.mark.asyncio
+async def test_swap_stuck_on_the_exchange_alerts_once_per_series(harness: Harness) -> None:
+    """Рев'ю T5.4 п. 7: ручний чи чужий ордер на символі відкладає перемикання на кожній межі. Після
+    `MODEL_SWAP_STUCK_DEFERRALS` поспіль — CRITICAL `model_swap_stuck` один раз на серію (людина інакше думала б, що
+    модель уже перемкнулась); новий pending починає серію заново."""
+    harness.world.fake.place_external_order(symbol=SYMBOL, side=Side.BUY, qty=D("0.010"), price=PRICE - D("5000"))
+    await _pending(harness)
+    swap = harness.model_swap()
+    with capture_logs() as logs:
+        for bar in range(MODEL_SWAP_STUCK_DEFERRALS + 2):
+            result = await swap.run(current=harness.model, data=harness.data, decision_ms=T + bar * HOUR)
+            assert result.outcome is SwapOutcome.DEFERRED
+    stuck = _events(logs, "model_swap_stuck")
+    assert len(stuck) == 1
+    assert (stuck[0]["log_level"], stuck[0]["deferrals"], stuck[0]["reason"]) == (
+        "critical",
+        MODEL_SWAP_STUCK_DEFERRALS,
+        "exchange_orders_open",
+    )
+    other = await _pending(harness)
+    with capture_logs() as logs:
+        for bar in range(MODEL_SWAP_STUCK_DEFERRALS):
+            await swap.run(current=harness.model, data=harness.data, decision_ms=T + (30 + bar) * HOUR)
+    assert [e["pending_model_version"] for e in _events(logs, "model_swap_stuck")] == [other]
+
+
+@pytest.mark.asyncio
+async def test_deferral_in_the_precondition_breaks_the_stuck_series(harness: Harness) -> None:
+    """Рев'ю T5.4 (safety-check): серія «застрягло» — лише відкладання після паузи поспіль. Відкладання в передумові
+    (позиція бота) серію обриває: 10 + 14 відкладань на біржі з позицією між ними — не 24 поспіль, CRITICAL немає."""
+    harness.world.fake.place_external_order(symbol=SYMBOL, side=Side.BUY, qty=D("0.010"), price=PRICE - D("5000"))
+    await _pending(harness)
+    swap = harness.model_swap()
+    with capture_logs() as logs:
+        for bar in range(10):
+            await swap.run(current=harness.model, data=harness.data, decision_ms=T + bar * HOUR)
+        _signal_id, position_id = await _bot_position(harness)
+        deferred = await swap.run(current=harness.model, data=harness.data, decision_ms=T + 10 * HOUR)
+        assert (deferred.outcome, deferred.reason) == (SwapOutcome.DEFERRED, "position_open")
+        await _close_position(harness, position_id)
+        for bar in range(MODEL_SWAP_STUCK_DEFERRALS - 10):
+            await swap.run(current=harness.model, data=harness.data, decision_ms=T + (11 + bar) * HOUR)
+    assert _events(logs, "model_swap_stuck") == []

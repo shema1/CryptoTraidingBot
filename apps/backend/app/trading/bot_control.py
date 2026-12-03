@@ -35,7 +35,10 @@
 **Pending-модель** (T5.4 1/3, ТЗ §5.4.1, рішення 0047) — `set_pending_model`, `rollback_model` (pending ←
 `previous_model_version`), `clear_pending_model`. Модель бота змінює лише процедура `MODEL_SWAP` на межі свічки без
 позиції (T5.4 2/3). Live — одноразове свіже підтвердження `bot.model.swap.live` цього бота й нової моделі
-(`bot_model_swaps`); БД — другий рубіж (`ctb_bot_model_guard`, міграція 0014).
+(`bot_model_swaps`); БД — другий рубіж (`ctb_bot_model_guard`, міграція 0014). Зупиненому боту pending не
+призначається (`stopped`), а зупинка (`stop_bot`, як і будь-який перехід у `STOPPED`) його очищає: pending не
+переживає новий старт (рішення власника 2026-12-03, доповнення 0047; CHECK `ck_bots_stopped_has_no_pending`, міграція
+0015).
 
 Лог — після коміту (відкат не лишає запису про статус, якого в БД немає).
 """
@@ -574,6 +577,7 @@ def _log_change(command: str, change: BotStatusChange | None) -> None:
         status_before=change.status_before,
         status_after=change.status_after,
         pause_reasons=list(change.reasons_after),
+        pending_model_cleared=change.pending_cleared,
     )
 
 
@@ -581,6 +585,10 @@ def _log_change(command: str, change: BotStatusChange | None) -> None:
 
 # Статуси, з яких бот перемикання не дочекається: вихід лише в `STOPPED` людиною (ТЗ §6.1). Pending їм не призначається.
 _NO_SWAP_STATUSES: Final = frozenset({"ERROR", "EMERGENCY_STOP"})
+# Зупиненому боту pending теж не призначається (рішення власника 2026-12-03, доповнення 0047; CHECK
+# `ck_bots_stopped_has_no_pending`, міграція 0015): інакше pending пережив би новий старт і виконався б за старим
+# підтвердженням Live. Модель, з якою бот стартує, підтверджує старт.
+_NO_PENDING_STATUSES: Final = _NO_SWAP_STATUSES | {"STOPPED"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -645,7 +653,8 @@ async def set_pending_model(
     """Призначити pending-модель бота (ТЗ §5.4.1). Модель бота не змінюється: її змінює процедура `MODEL_SWAP` на
     межі свічки, коли позиції немає (T5.4 2/3). Попередній pending замінюється.
 
-    Умови, інакше `BotControlRefused` і pending не змінено: бот є і не `ERROR`/`EMERGENCY_STOP` (`not_active`), у
+    Умови, інакше `BotControlRefused` і pending не змінено: бот є, не `STOPPED` (`stopped`, доповнення 0047) і не
+    `ERROR`/`EMERGENCY_STOP` (`not_active`), у
     бота є модель (`no_model`), нова модель — інша (`same_model`), торгує в режимі бота й файли збігаються з БД
     (`model_not_tradable`, як на старті), її дані є на ринку режиму (`liquidations_unavailable_for_mode`); Live —
     `confirm_audit_id`: підтверджений `audit_log` `bot.model.swap.live` цього бота, акаунта й нової моделі, не старший
@@ -745,6 +754,8 @@ async def _request_swap(
         if row is None:
             raise _refuse(command, bot_id, "bot_not_found")
         bot = row.bot
+        if bot.status == "STOPPED":
+            raise _refuse(command, bot_id, "stopped", status=bot.status)
         if bot.status in _NO_SWAP_STATUSES:
             raise _refuse(command, bot_id, "not_active", status=bot.status)
         from_model = bot.model_version
@@ -843,7 +854,7 @@ async def _write_swap(
                 target,
                 expect_model=from_model,
                 expect_previous=target if kind == "ROLLBACK" else None,
-                excluded_statuses=_NO_SWAP_STATUSES,
+                excluded_statuses=_NO_PENDING_STATUSES,
                 now_ms_value=current_ms,
             )
             if version is None:

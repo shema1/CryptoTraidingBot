@@ -142,9 +142,24 @@ async def test_pending_model_must_differ(conn: AsyncConnection) -> None:
     account = await make_account(conn)
     model = await make_model(conn)
     stmt = insert(Bot).values(
-        account_id=account, mode="demo", symbol=SYMBOL, timeframe="1h", model_version=model, pending_model_version=model
+        account_id=account,
+        mode="demo",
+        symbol=SYMBOL,
+        timeframe="1h",
+        status="RUNNING",  # не `STOPPED`: інакше ще й `ck_bots_stopped_has_no_pending` (міграція 0015)
+        model_version=model,
+        pending_model_version=model,
     )
     await expect_violation(conn, stmt, "ck_bots_pending_model_differs")
+
+
+async def test_stopped_bot_has_no_pending_model(conn: AsyncConnection) -> None:
+    account = await make_account(conn)
+    model, other = await make_model(conn), await make_model(conn)
+    stmt = insert(Bot).values(
+        account_id=account, mode="demo", symbol=SYMBOL, timeframe="1h", model_version=model, pending_model_version=other
+    )
+    await expect_violation(conn, stmt, "ck_bots_stopped_has_no_pending")
 
 
 # ---------------------------------------------------------------- акаунти

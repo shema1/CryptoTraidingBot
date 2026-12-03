@@ -36,11 +36,14 @@ from app.trading.bot_control import (
     clear_pending_model,
     rollback_model,
     set_pending_model,
+    stop_bot,
 )
+from app.trading.bot_status import mark_emergency_released, mark_error, mark_reconciling
 from app.trading.models import Bot, BotModelSwap
 from tests.db.dbutil import make_engine
 from tests.risk.gate_world import insert_model
-from tests.trading.test_bot_control_db import World, _model_stub, _refused, _world
+from tests.trading.test_bot_control_db import World, _model_stub, _refused
+from tests.trading.test_bot_control_db import _world as _control_world
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -59,6 +62,13 @@ async def engine(migrated_db: URL) -> AsyncIterator[AsyncEngine]:
         yield eng
     finally:
         await eng.dispose()
+
+
+async def _world(engine: AsyncEngine, **kw: Any) -> World:
+    """Бот для операцій pending — за замовчуванням `RUNNING`: зупиненому боту pending не призначається (рішення
+    власника 2026-12-03, доповнення 0047, CHECK `ck_bots_stopped_has_no_pending`). `STOPPED` — лише явно."""
+    kw.setdefault("status", "RUNNING")
+    return await _control_world(engine, **kw)
 
 
 async def _loaded(session: AsyncSession, model_version: str) -> object:
@@ -144,7 +154,9 @@ async def _assert_unchanged(world: World, before: Any) -> None:
 # --- призначення pending: щасливий шлях ---
 
 
-@pytest.mark.parametrize("status", ["STOPPED", "STARTING", "RUNNING", "PAUSED", "RECONCILING"])
+# `STOPPED` прибрано свідомо (рішення власника 2026-12-03, доповнення 0047): pending зупиненому боту пережив би новий
+# старт і виконався б за старим підтвердженням Live — тепер відмова `stopped` (тест нижче).
+@pytest.mark.parametrize("status", ["STARTING", "RUNNING", "PAUSED", "RECONCILING"])
 async def test_set_pending_records_the_request_and_leaves_the_model(engine: AsyncEngine, status: str) -> None:
     world = await _world(engine, status=status)
     new = await _model(world)
@@ -284,18 +296,79 @@ async def test_set_pending_rechecks_the_model_status_under_the_lock(engine: Asyn
 
 
 async def test_set_pending_is_refused_when_the_bot_changed_after_the_checks(engine: AsyncEngine) -> None:
+    """Бот змінився між перевірками й записом. Раніше — модель зупиненого бота (сирий SQL); зупиненому боту pending
+    більше не призначається (доповнення 0047), а модель активного бота змінює лише перемикання, тож зміна тут —
+    зупинка посеред операції: `STOPPED` pending не отримує. Запису немає, рядка журналу теж."""
     world = await _world(engine)
-    new, other = await _model(world), await _model(world)
+    new = await _model(world)
 
-    async def change_then_load(session: AsyncSession, model_version: str) -> object:
-        await world.sql(update(Bot).where(Bot.id == world.bot).values(model_version=other))
+    async def stop_then_load(session: AsyncSession, model_version: str) -> object:
+        await world.sql(update(Bot).where(Bot.id == world.bot).values(status="STOPPED"))
         return _model_stub()
 
-    refused = await _refused(_set(world, new, model_loader=change_then_load))
+    refused = await _refused(_set(world, new, model_loader=stop_then_load))
     assert refused.reason == "bot_changed"
     after = await _bot(world)
-    assert (after.pending_model_version, after.model_version) == (None, other)
+    assert (after.status, after.model_version, after.pending_model_version) == ("STOPPED", world.model, None)
     assert await _swaps(world) == []
+
+
+async def test_set_pending_is_refused_when_a_swap_changed_the_model_after_the_checks(engine: AsyncEngine) -> None:
+    """Рев'ю T5.4 (`/safety-check`): людина ставить pending B, бачачи модель M, а процедура тим часом перемикає M → A
+    (запис кроку 4 — сирим SQL, як його пропускає гард 0014). Запис pending — лише на ту модель, яку бачив запит
+    (`expect_model`): `bot_changed`, pending B не ляже на модель A, рядка журналу з хибною `from_model_version`
+    немає."""
+    world = await _world(engine)
+    new, swapped = await _model(world), await _model(world)
+
+    async def swap_then_load(session: AsyncSession, model_version: str) -> object:
+        await world.sql(update(Bot).where(Bot.id == world.bot).values(pending_model_version=swapped))
+        await world.sql(
+            update(Bot)
+            .where(Bot.id == world.bot)
+            .values(model_version=swapped, pending_model_version=None, previous_model_version=world.model)
+        )
+        return _model_stub()
+
+    refused = await _refused(_set(world, new, model_loader=swap_then_load))
+    assert refused.reason == "bot_changed"
+    after = await _bot(world)
+    assert (after.model_version, after.pending_model_version, after.previous_model_version) == (
+        swapped,
+        None,
+        world.model,
+    )
+    assert await _swaps(world) == []
+
+
+async def test_set_pending_and_rollback_are_refused_for_a_stopped_bot(engine: AsyncEngine) -> None:
+    """Рішення власника 2026-12-03 (доповнення 0047, рев'ю T5.4 `/safety-check`): зупиненому боту pending не
+    призначається — інакше Live-бот, стартований з підтвердженням поточної моделі, на першій пласкій межі перемкнувся
+    б за підтвердженням pending, якому можуть бути дні. Відмова `stopped`, без запису й без рядка журналу."""
+    world = await _world(engine, mode="live", status="STOPPED")
+    new = await _model(world)
+    refused = await _refused(_set(world, new, confirm_audit_id=await _swap_audit(world, new)))
+    assert refused.reason == "stopped"
+    # Попередня модель зупиненого бота (модель `STOPPED`-бота гард не тримає) — відкат так само відмовляє.
+    await world.sql(update(Bot).where(Bot.id == world.bot).values(previous_model_version=new))
+    refused = await _refused(_rollback(world, confirm_audit_id=await _swap_audit(world, new)))
+    assert refused.reason == "stopped"
+    bot = await _bot(world)
+    assert (bot.status, bot.pending_model_version) == ("STOPPED", None)
+    assert await _swaps(world) == []
+
+
+async def test_db_refuses_a_pending_model_on_a_stopped_bot(engine: AsyncEngine) -> None:
+    """Другий рубіж (міграція 0015, CHECK `ck_bots_stopped_has_no_pending`): ні pending зупиненому боту, ні зупинка з
+    pending повз `bot_status` (сирий SQL)."""
+    world = await _world(engine, status="STOPPED")
+    other = await _model(world)
+    with pytest.raises(DBAPIError, match="ck_bots_stopped_has_no_pending"):
+        await world.sql(update(Bot).where(Bot.id == world.bot).values(pending_model_version=other))
+    running = await _world(engine)
+    await _set(running, await _model(running))
+    with pytest.raises(DBAPIError, match="ck_bots_stopped_has_no_pending"):
+        await running.sql(update(Bot).where(Bot.id == running.bot).values(status="STOPPED"))
 
 
 # --- Live: підтвердження людини, прив'язане й одноразове ---
@@ -582,14 +655,14 @@ async def test_db_active_bot_previous_model_changes_only_with_a_swap(engine: Asy
 
 async def test_db_stopped_bot_model_changes_freely(engine: AsyncEngine) -> None:
     """`STOPPED`-бот не торгує: модель, з якою він стартує, підтверджує старт (`bot.start.live` для Live)."""
-    world = await _world(engine, mode="live")
+    world = await _world(engine, mode="live", status="STOPPED")
     other = await _model(world)
     await world.sql(update(Bot).where(Bot.id == world.bot).values(model_version=other))
     assert (await _bot(world)).model_version == other
 
 
 async def test_db_previous_model_differs_from_the_current_one(engine: AsyncEngine) -> None:
-    world = await _world(engine)
+    world = await _world(engine, status="STOPPED")
     with pytest.raises(DBAPIError, match="ck_bots_previous_model_differs"):
         await world.sql(update(Bot).where(Bot.id == world.bot).values(previous_model_version=world.model))
 
@@ -632,3 +705,69 @@ async def test_db_bot_model_swap_mode_must_match_the_bot(engine: AsyncEngine) ->
     new = await _model(world)
     with pytest.raises(DBAPIError):
         await _insert_swap(world, new, mode="testnet")
+
+
+# --- pending не переживає `STOPPED` (рішення власника 2026-12-03, рев'ю T5.4 3/3) ---
+
+
+async def _pending_for(world: World) -> str:
+    new = await _model(world)
+    kw: dict[str, Any] = {}
+    if world.mode == "live":
+        kw["confirm_audit_id"] = await _swap_audit(world, new)
+    await _set(world, new, **kw)
+    assert (await _bot(world)).pending_model_version == new
+    return new
+
+
+@pytest.mark.parametrize("mode", ["demo", "live"])
+@pytest.mark.parametrize("status", ["RUNNING", "PAUSED", "ERROR"])
+async def test_stop_clears_the_pending_model(engine: AsyncEngine, mode: str, status: str) -> None:
+    """Зупинка (і вихід з `ERROR`, що теж іде через `STOPPED`) очищає pending: підтвердження Live не переживає
+    зупинку, після нового старту pending призначається заново з новим підтвердженням. Модель бота не змінюється."""
+    world = await _world(engine, mode=mode, status="RUNNING")
+    await _pending_for(world)
+    if status != "RUNNING":
+        reasons = ["MANUAL"] if status == "PAUSED" else []
+        await world.sql(update(Bot).where(Bot.id == world.bot).values(status=status, pause_reasons=reasons))
+    change = await stop_bot(world.sessions, world.bot)
+    assert change is not None
+    assert change.pending_cleared is True
+    bot = await _bot(world)
+    assert (bot.status, bot.model_version, bot.pending_model_version) == ("STOPPED", world.model, None)
+    # Журнал запитів людини лишається (append-only), але pending за ним уже не виконається.
+    assert len(await _swaps(world)) == 1
+
+
+@pytest.mark.parametrize("mode", ["demo", "live"])
+async def test_release_from_emergency_stop_clears_the_pending_model(engine: AsyncEngine, mode: str) -> None:
+    """Вихід з `EMERGENCY_STOP` у `STOPPED` (`mark_emergency_released`) очищає pending так само, як зупинка."""
+    world = await _world(engine, mode=mode, status="RUNNING")
+    await _pending_for(world)
+    await world.sql(update(Bot).where(Bot.id == world.bot).values(status="EMERGENCY_STOP"))
+    async with world.sessions() as session, session.begin():
+        change = await mark_emergency_released(session, world.bot)
+    assert change is not None
+    assert (change.status_after, change.pending_cleared) == ("STOPPED", True)
+    bot = await _bot(world)
+    assert (bot.status, bot.model_version, bot.pending_model_version) == ("STOPPED", world.model, None)
+
+
+async def test_stop_without_pending_reports_nothing_cleared(engine: AsyncEngine) -> None:
+    world = await _world(engine, status="RUNNING")
+    change = await stop_bot(world.sessions, world.bot)
+    assert change is not None
+    assert (change.status_after, change.pending_cleared) == ("STOPPED", False)
+
+
+async def test_status_change_other_than_stop_keeps_the_pending_model(engine: AsyncEngine) -> None:
+    """Звірка і `ERROR` pending не чіпають (як і решта переходів, крім `STOPPED`): перемикання чекає виходу в
+    `RUNNING`/`PAUSED`."""
+    world = await _world(engine, status="RUNNING")
+    new = await _pending_for(world)
+    async with world.sessions() as session, session.begin():
+        for mark in (mark_reconciling, mark_error):
+            change = await mark(session, world.bot)
+            assert change is not None
+            assert change.pending_cleared is False
+    assert (await _bot(world)).pending_model_version == new

@@ -42,7 +42,6 @@ from app.ml.artifacts import ArtifactError
 from app.ml.features import FEATURE_LOOKBACK_BARS, FeatureBuffer, FeatureRows, feature_schema_hash
 from app.ml.trade_sim import SimCandle, atr_before_entry
 from app.reconcile.orders import apply_exchange_order
-from app.risk.costs import CostModel
 from app.trading.bot_data import WindowCheck
 from app.trading.bot_loop import BotContext, BotLoop, Verdict, run_bot
 from app.trading.candle_feed import CandleSource, ClosedCandle
@@ -120,7 +119,6 @@ class StubModel:
         self.warmups = 0
         self.seen: list[tuple[SimCandle, ...]] = []
         self.horizon = 24
-        self.costs = CostModel()
         self.source_set: frozenset[str] = frozenset()
         self.warm_error: Exception | None = None
         self.warm_rows: list[FeatureRows] = []
@@ -128,10 +126,6 @@ class StubModel:
     @property
     def version(self) -> str:
         return self._version
-
-    @property
-    def cost_model(self) -> CostModel:
-        return self.costs
 
     @property
     def sources(self) -> frozenset[str]:

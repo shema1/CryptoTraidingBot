@@ -46,7 +46,8 @@
     Після будь-якої відмови сигнал не лишається в `NEW`.
 11. slippage (`app/trading/slippage.py`, T5.3 3/3) — після кроків 1–10, за будь-якого статусу, крім `STOPPED`:
     термінальні ордери бота з виконанням (вхід, time-stop, спрацювання SL/TP біржі після закриття позиції) — по
-    рядку `decision_log` (`RESULT`, `SLIPPAGE`) на ордер, `ON CONFLICT DO NOTHING`; середнє останніх 20 рядків типу
+    рядку `decision_log` (`RESULT`, `SLIPPAGE`) на ордер, `ON CONFLICT DO NOTHING`; очікуване — модель витрат моделі,
+    що відкрила угоду (сигнал входу / позиції, T5.4 3/3), а не моделі циклу; середнє останніх 20 рядків типу
     понад модель витрат — warning `slippage_exceeds_cost_model` раз на серію. Збій — error, бот працює далі.
 
 Журнал: `stage = SIGNAL` — рішення моделі й відмови до gate, `RISK` — gate, `ORDER` — плече, звірка, блок входу,
@@ -92,7 +93,7 @@ from app.ml.decision import ENTER
 from app.ml.features import FeatureBuffer, FeatureRows
 from app.ml.strategy import primary_side
 from app.ml.trade_sim import SimCandle, atr_before_entry
-from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, CostModel, entry_is_stale
+from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
 from app.risk.gate import EntryRejection, EntryRequest, ProcessLock, RiskGate
 from app.risk.limits import bot_max_hold_bars
 from app.risk.permit import EntryPermit, PermitError
@@ -102,7 +103,7 @@ from app.trading.entry_timeout import EntryTimeouts
 from app.trading.model_swap import ModelSwap, SwapOutcome
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, Position, Signal
 from app.trading.order_state import NewOrder, SubmissionBlocked, check_entry_allowed, create_order
-from app.trading.slippage import SlippageWatch, check_series, record_slippage
+from app.trading.slippage import CostModels, SlippageWatch, check_series, record_slippage
 from app.trading.submission import SubmissionPolicy, SubmitOutcome, submit_order
 from app.trading.time_stop import TimeStopWaker
 
@@ -159,9 +160,6 @@ class TradingModel(Protocol):
     @property
     def horizon_bars(self) -> int: ...
 
-    @property
-    def cost_model(self) -> CostModel: ...
-
     def primary(self, series: Sequence[SimCandle]) -> PositionSide | None: ...
 
     def decide(self, row: FeatureRows, side: PositionSide, *, entry: Decimal, atr: Decimal) -> Verdict: ...
@@ -208,11 +206,6 @@ class LoadedBotModel:
     def horizon_bars(self) -> int:
         """Горизонт `target_params` моделі — найдовший time-stop входу (ТЗ §6.6)."""
         return self._params.horizon_bars
-
-    @property
-    def cost_model(self) -> CostModel:
-        """Модель витрат артефакту — очікуваний slippage для порівняння з фактичним (ТЗ §5.2.2, T5.3 3/3)."""
-        return self._costs
 
     def primary(self, series: Sequence[SimCandle]) -> PositionSide | None:
         """`primary_side` правила моделі на свічці входу — останній у ряді (b2 §5 крок 7)."""
@@ -381,6 +374,7 @@ class BotLoop:
         self._max_age_ms = max_signal_age_ms
         self._processed: set[int] = set()
         self._slippage_watch = SlippageWatch()
+        self._cost_models = CostModels()
         self._log = _LOG.bind(bot_id=str(bot_id), account_id=str(account_id), symbol=symbol, mode=mode)
 
     @property
@@ -519,8 +513,7 @@ class BotLoop:
                 self._sessions,
                 bot_id=self._bot_id,
                 now=now_ms(),
-                costs=self._model.cost_model,
-                model_version=self._model.version,
+                cost_models=self._cost_models,
                 open_of=self._data.candle_open,
             )
             for record in written:
@@ -531,6 +524,7 @@ class BotLoop:
                     kind=record.kind.value,
                     slippage_atr=str(record.slippage_atr),
                     expected_slippage_atr=str(record.expected_atr),
+                    model_version=record.model_version,
                 )
             if not written:
                 return
@@ -544,7 +538,7 @@ class BotLoop:
                     mean_slippage_atr=str(alert.mean_slippage_atr),
                     mean_expected_atr=str(alert.mean_expected_atr),
                     rows=alert.rows,
-                    model_version=self._model.version,
+                    current_model_version=self._model.version,  # рядки серії можуть бути й попередніх моделей
                     hint="фактичний slippage систематично гірший за модель витрат — перекалібрувати (ТЗ §5.2.2, T5.8)",
                 )
         except asyncio.CancelledError:

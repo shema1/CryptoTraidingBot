@@ -2061,6 +2061,8 @@ async def stop_released_bots(
             continue
         if change is not None:
             stopped.append(bot_id)
+            if change.pending_cleared:
+                _LOG.warning("emergency_release_pending_model_cleared", account_id=str(account_id), bot_id=str(bot_id))
     if stopped:
         _LOG.warning("emergency_release_bots_stopped", account_id=str(account_id), bots=[str(b) for b in stopped])
     return tuple(stopped), tuple(left)

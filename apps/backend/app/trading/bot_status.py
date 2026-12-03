@@ -35,8 +35,9 @@ version` (OCC). Програна гонка — перечитати рядок 
 - ручна пауза (`manual_pause` / `mark_manual_pause`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING` + `MANUAL`;
 - зняття `MANUAL` (`manual_resume` / `mark_manual_resume`): лише ця причина; `PAUSED` без інших причин → `RUNNING`;
 - зупинка (`bot_stop` / `mark_bot_stop`): `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING`/`ERROR` → `STOPPED`, причини
-  лишаються; з `EMERGENCY_STOP` — відмова (лише `mark_emergency_released`). Відкрита позиція чи нетермінальний ордер
-  — `IntegrityError` від `ctb_bots_guard`.
+  лишаються; з `EMERGENCY_STOP` — відмова (лише `mark_emergency_released`). Будь-який перехід у `STOPPED` тим самим
+  записом очищає `pending_model_version` (`BotStatusChange.pending_cleared`; рішення власника 2026-12-03, T5.4 3/3).
+  Відкрита позиція чи нетермінальний ордер — `IntegrityError` від `ctb_bots_guard`.
 
 Pending-модель (T5.4, рішення 0047) — той самий рядок і той самий OCC `version`, тому теж тут: `write_pending_model`
 (призначити pending, лише якщо модель і статус бота ті самі, що перевірив викликач; умови й підтвердження —
@@ -55,7 +56,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -343,6 +344,8 @@ class BotStatusChange:
     reasons_before: tuple[str, ...]
     reasons_after: tuple[str, ...]
     version_after: int
+    # Перехід у `STOPPED` очистив pending-модель (рішення власника 2026-12-03, T5.4 3/3).
+    pending_cleared: bool = False
 
 
 def _now(now_ms_value: int | None) -> int:
@@ -377,17 +380,20 @@ async def _change(
         if after == before:
             return None
         check_status_transition(before.status, after.status)
+        values: dict[str, Any] = {
+            "status": after.status,
+            "pause_reasons": list(after.pause_reasons),
+            "version": bot.version + 1,
+            "updated_at_ms": current,
+        }
+        # Pending не переживає `STOPPED` (зупинка, вихід з `ERROR` і з `EMERGENCY_STOP`): підтвердження Live
+        # прив'язане до того запуску, після нового старту pending призначається заново (рішення власника 2026-12-03).
+        clears_pending = after.status == "STOPPED" and before.status != "STOPPED" and bot.pending_model_version
+        if clears_pending:
+            values["pending_model_version"] = None
         updated = (
             await session.execute(
-                update(Bot)
-                .where(Bot.id == bot.id, Bot.version == bot.version)
-                .values(
-                    status=after.status,
-                    pause_reasons=list(after.pause_reasons),
-                    version=bot.version + 1,
-                    updated_at_ms=current,
-                )
-                .returning(Bot.version)
+                update(Bot).where(Bot.id == bot.id, Bot.version == bot.version).values(**values).returning(Bot.version)
             )
         ).scalar_one_or_none()
         if updated is not None:
@@ -400,6 +406,7 @@ async def _change(
                 reasons_before=before.pause_reasons,
                 reasons_after=after.pause_reasons,
                 version_after=updated,
+                pending_cleared=bool(clears_pending),
             )
     raise BotStatusConflict(bot_id)
 
