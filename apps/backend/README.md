@@ -15,6 +15,7 @@ Python 3.11+ (керується `uv`). Три процеси з одного к
 | [`protection`](app/protection/README.md) | Position Protection Manager |
 | [`reconcile`](app/reconcile/README.md) | стартова й періодична звірка |
 | [`jobs`](app/jobs/README.md) | воркер задач |
+| [`notify`](app/notify/README.md) | сповіщення оператора (Telegram): центр, дедуплікація, повтори |
 | [`core`](app/core/README.md) | конфіг, логування, годинник, основа БД, Telegram |
 
 ## Команди (з `apps/backend`)
@@ -38,7 +39,7 @@ uv run alembic upgrade head                       # міграції основ�
 uv run alembic revision --autogenerate --rev-id 0002 -m "коротко"   # нова міграція (TimescaleDB/тригери — дописати вручну)
 uv run alembic check                              # моделі й міграції не розходяться
 uv run ruff check . && uv run ruff format --check .
-uv run mypy                                       # app/, tests/, migrations/env.py; strict для api/ exchange/ trading/ risk/ protection/ reconcile/ core/ і ml/artifacts, ml/decision
+uv run mypy                                       # app/, tests/, migrations/env.py; strict для api/ exchange/ trading/ risk/ protection/ reconcile/ core/ notify/ і ml/artifacts, ml/decision
 ```
 
 ## Інструменти якості (`pyproject.toml`)

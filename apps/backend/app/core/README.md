@@ -38,6 +38,9 @@
 | `Clock`, `SystemClock`, `FakeClock` | `clock.py` | протокол годинника, реальний і фейковий; `FakeClock.advance(ms)` рухає обидва, `jump_wall(delta_ms)` / `set_now(ms)` — лише системний (імітація стрибка) |
 | `get_clock()`, `use_clock(clock)` | `clock.py` | поточний годинник і context manager підміни (відновлює попередній і при винятку) |
 | `configure_logging(settings, *, process, extra_secrets=())` | `logging.py` | налаштувати логування процесу (`backend` / `worker` / `collector` / `enqueue` / `research` / `keys`); ідемпотентно |
+| `TelegramClient(token=, chat_id=, transport=None, timeout_s=10)` | `telegram.py` | Telegram Bot API (ТЗ §12, T5.6): `send_message(text)` → `message_id` (без `parse_mode`, обрізання до 4096 одиниць UTF-16, без редиректів), `aclose()`. Без повторів — їх веде `app/notify/` |
+| `TelegramError`, `TelegramUnavailable`, `TelegramRetryAfter`, `TelegramRejected` | `telegram.py` | недоставлено: мережа / тайм-аут / 5xx; 429 (`retry_after_s`); інший 4xx (`status`, `description`). Жоден не несе URL чи токен |
+| `TelegramTransport`, `AiohttpTelegramTransport`, `HttpReply`, `truncate_text` | `telegram.py` | HTTP-межа клієнта (тести підставляють свою) і обрізання тексту |
 | `interactive_terminal()`, `read_stdin_line()` | `tty.py` | ручні підтвердження людиною: stdin і stderr — TTY; рядок зі stdin у потоці-демоні (Ctrl-C і тайм-аут не блокують вихід). Спільні для перехоплення lock (`app/__main__.py`) і `python -m app.keys confirm` (T3.6) |
 | `shutdown_logging()` | `logging.py` | зняти й закрити хендлери (завершення процесу, тести) |
 | `get_logger(name=APP, **initial)` | `logging.py` | structlog-логер; канали `APP`, `TRADING`, `ORDERS` або `app.<модуль>` |
@@ -89,6 +92,9 @@
 | `reconcile_escalation_s` | `RECONCILE_ESCALATION_S` | `60` | скільки секунд звірка акаунта може не вдаватися до CRITICAL (ТЗ §11.2 п. 5, T4.5); межі — власник, 2026-11-25; 30 … 600 (`RECONCILE_ESCALATION_MIN_S` / `_MAX_S`) |
 | `max_reconcile_age_s` | `MAX_RECONCILE_AGE_S` | `60` | найстаріша успішна звірка акаунта, з якою `RiskGate` ще пускає новий вхід (ТЗ §8.4 п. 6, Б1 §5, T4.1); старша — `RISK_RECONCILE_STALE`; 40 … 600 (`MAX_RECONCILE_AGE_MIN_S` / `_MAX_S`); валідатор `Settings`: не менше `2 × reconcile_interval_s` (Б1 §9: один пропущений прохід не блокує входи) |
 | `equity_snapshot_max_age_s` | `EQUITY_SNAPSHOT_MAX_AGE_S` | `180` | найстаріший знімок `equity_snapshots`, з якого `RiskGate` бере пік і початок дня (T3.4, T4.1); старший — `RISK_EQUITY_STALE`; 120 … 900 (`EQUITY_SNAPSHOT_MAX_AGE_MIN_S` / `_MAX_S`) |
+| `telegram_bot_token` | `TELEGRAM_BOT_TOKEN` | — | `SecretStr`; токен бота BotFather `<id>:<ключ>` (входить у шлях URL Bot API, тому зайві символи відхиляються); маскується в логах за значенням. Задається лише разом із `telegram_chat_id` |
+| `telegram_chat_id` | `TELEGRAM_CHAT_ID` | — | числовий id чату сповіщень (ТЗ §12, T5.6); у груп — з мінусом |
+| `critical_repeat_s` | `CRITICAL_REPEAT_S` | `300` | як часто повторювати непідтверджене CRITICAL-сповіщення, доки стан триває (ТЗ §12, `app/notify/`); 60 … 3600 (`CRITICAL_REPEAT_MIN_S` / `_MAX_S`) |
 | `host_id` | `HOST_ID` | — | `HOST_ID` комп'ютера (ТЗ §6.4): рівно 2 символи `[a-z0-9]` (`HOST_ID_RE`, той самий формат, що CHECK `allowed_host_id_format`). Входить у кожен `clientOrderId`; без нього торговий процес не стартує (код 15, `app/__main__.py`); акаунт з іншим `allowed_host_id` цей комп'ютер не торгує (`app/exchange/accounts.py`, T3.6) |
 | `bybit_demo_api_key` / `bybit_demo_api_secret` | `BYBIT_DEMO_API_KEY` / `_SECRET` | — | `SecretStr`; ключ Bybit Demo Trading (набір `BYBIT_DEMO` акаунта в режимі `demo`). Маскується в логах за значенням |
 | `bybit_testnet_api_key` / `bybit_testnet_api_secret` | `BYBIT_TESTNET_API_KEY` / `_SECRET` | — | `SecretStr`; ключ Bybit Testnet (набір `BYBIT_TESTNET`); його ж читає contract-набір `-m testnet` (`tests/exchange/test_bybit_testnet_contract.py`) |
@@ -251,4 +257,4 @@
 | T0.4 | `[x]` | `POSTGRES_HOST` (лише loopback), `POSTGRES_PORT`, `database_url()`; `db.py` — `Base`, naming convention, типи колонок, engine/сесії |
 | T0.6 | `[x]` | `instance_lock.py` — advisory lock торгового процесу (окрема сесія з серверними keepalive, повтори `LOCK_WAIT_S`, власник у лог, watchdog втрати, ручне перехоплення з аудитом); `LOCK_WAIT_S` |
 | T1.6 | `[x]` | `CLOCK_DRIFT_LIMIT_MS` перенесено сюди з `app/data/gaps.py` (одне джерело); `RECV_WINDOW_MS` |
-| T5.6 | `[ ]` | Telegram-сповіщення |
+| T5.6 | `[~]` | Telegram: поля `telegram_*`, `critical_repeat_s`, клієнт `telegram.py` (1/3); центр сповіщень — `app/notify/`; підключення подій — 2/3, команди — 3/3 |

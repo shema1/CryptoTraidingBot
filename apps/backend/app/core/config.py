@@ -149,6 +149,15 @@ EMERGENCY_ALERT_INTERVAL_MAX_S: Final = 3600
 DEFAULT_EMERGENCY_IOC_SLIPPAGE_PCT: Final = Decimal("1")
 EMERGENCY_IOC_SLIPPAGE_MIN_PCT: Final = Decimal("0.5")
 EMERGENCY_IOC_SLIPPAGE_MAX_PCT: Final = Decimal("5")
+# Telegram-сповіщення (ТЗ §12, T5.6). `critical_repeat_s` — як часто повторюється CRITICAL, доки стан триває і доки не
+# натиснуто «Підтвердити» (300 с — ТЗ §12). Межі (агент, затверджено з планом T5.6 2026-12-03): 60 … 3600 с — частіше
+# заглушує інші сповіщення, рідше година без нагадування. Токен BotFather — `<id бота>:<ключ>` і входить у шлях URL
+# Bot API, тому зайві символи не проходять. `chat_id` — лише числовий: за ним приймаються вхідні команди (T5.6 3/3).
+DEFAULT_CRITICAL_REPEAT_S: Final = 300
+CRITICAL_REPEAT_MIN_S: Final = 60
+CRITICAL_REPEAT_MAX_S: Final = 3600
+_TELEGRAM_TOKEN_RE: Final = re.compile(r"[0-9]{5,20}:[A-Za-z0-9_-]{30,100}")
+_TELEGRAM_CHAT_ID_RE: Final = re.compile(r"-?[1-9][0-9]{0,19}")
 _SYMBOL: Final = re.compile(SYMBOL_RE)
 # HOST_ID комп'ютера (ТЗ §6.4): той самий формат, що CHECK `allowed_host_id_format` у `exchange_accounts`.
 HOST_ID_RE: Final = re.compile(r"[a-z0-9]{2}")
@@ -295,6 +304,16 @@ class Settings(BaseSettings):
         Field(ge=EMERGENCY_IOC_SLIPPAGE_MIN_PCT, le=EMERGENCY_IOC_SLIPPAGE_MAX_PCT, allow_inf_nan=False),
     ] = DEFAULT_EMERGENCY_IOC_SLIPPAGE_PCT
 
+    # --- Telegram-сповіщення (ТЗ §12, T5.6) ---
+    # Токен бота від BotFather і числовий id вашого чату; задаються лише разом. Без них сповіщення не надсилаються
+    # (торгівля, захист і логи працюють як є).
+    telegram_bot_token: SecretStr | None = None
+    telegram_chat_id: str | None = None
+    # Як часто, секунди, повторювати непідтверджене CRITICAL-сповіщення, доки стан триває (60 … 3600).
+    critical_repeat_s: Annotated[int, Field(ge=CRITICAL_REPEAT_MIN_S, le=CRITICAL_REPEAT_MAX_S)] = (
+        DEFAULT_CRITICAL_REPEAT_S
+    )
+
     # --- Комп'ютер (ТЗ §6.4, T3.6) ---
     # HOST_ID: 2 символи [a-z0-9], унікальний для кожного комп'ютера; входить у кожен clientOrderId. Без нього
     # торговий процес не стартує; акаунт з іншим `allowed_host_id` цей комп'ютер не торгує.
@@ -340,6 +359,20 @@ class Settings(BaseSettings):
                 f"API_TOKEN: щонайменше {API_TOKEN_MIN_LEN} символів [A-Za-z0-9._~+/-] (token68), "
                 f"з них ≥ {API_TOKEN_MIN_DISTINCT} різних — згенеруйте: secrets.token_urlsafe(32)"
             )
+        return value
+
+    @field_validator("telegram_bot_token")
+    @classmethod
+    def _telegram_token_format(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and _TELEGRAM_TOKEN_RE.fullmatch(value.get_secret_value()) is None:
+            raise ValueError("TELEGRAM_BOT_TOKEN: очікується токен BotFather вигляду <id>:<ключ>")
+        return value
+
+    @field_validator("telegram_chat_id")
+    @classmethod
+    def _telegram_chat_id_format(cls, value: str | None) -> str | None:
+        if value is not None and _TELEGRAM_CHAT_ID_RE.fullmatch(value) is None:
+            raise ValueError("TELEGRAM_CHAT_ID: очікується числовий id чату (у груп — з мінусом)")
         return value
 
     @field_validator("api_allowed_origins", mode="before")
@@ -405,6 +438,12 @@ class Settings(BaseSettings):
         if value % H1_MS != 0:
             raise ValueError("BACKFILL_START_MS має бути вирівняний за 1h (кратний 3600000)")
         return value
+
+    @model_validator(mode="after")
+    def _telegram_settings_come_together(self) -> Settings:
+        if (self.telegram_bot_token is None) != (self.telegram_chat_id is None):
+            raise ValueError("TELEGRAM_BOT_TOKEN і TELEGRAM_CHAT_ID задаються разом (або жодного)")
+        return self
 
     @model_validator(mode="after")
     def _rate_limit_shares_cover_the_ip(self) -> Settings:

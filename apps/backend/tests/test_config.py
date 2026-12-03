@@ -755,3 +755,78 @@ def test_keys_of_every_mode_are_secrets(monkeypatch: pytest.MonkeyPatch, mode: s
     for text in (repr(settings), str(settings), settings.model_dump_json()):
         assert key not in text
         assert secret not in text
+
+
+# --- Telegram-сповіщення (ТЗ §12, T5.6) ---
+
+TELEGRAM_TOKEN = "123456789:AAExampleExampleExampleExample_-1234"
+
+
+def test_telegram_is_off_by_default() -> None:
+    settings = _settings()
+    assert settings.telegram_bot_token is None
+    assert settings.telegram_chat_id is None
+    assert settings.critical_repeat_s == 300
+
+
+def test_telegram_token_is_a_secret_known_to_the_masker() -> None:
+    settings = _settings(telegram_bot_token=TELEGRAM_TOKEN, telegram_chat_id="-1001234567890")
+    assert isinstance(settings.telegram_bot_token, SecretStr)
+    assert TELEGRAM_TOKEN in settings.secret_values()
+    assert TELEGRAM_TOKEN not in repr(settings)
+
+
+@pytest.mark.parametrize("value", [60, 3600])
+def test_critical_repeat_bounds_are_accepted(value: int) -> None:
+    assert _settings(critical_repeat_s=value).critical_repeat_s == value
+
+
+@pytest.mark.parametrize("value", [0, 59, 3601])
+def test_critical_repeat_out_of_range_is_rejected(value: int) -> None:
+    with pytest.raises(ValidationError):
+        _settings(critical_repeat_s=value)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        "abc",
+        "123456789",
+        "123456789:",
+        ":AAExampleExampleExampleExample",
+        "123456789:short",
+        "123456789:AAExampleExample/../getMe_xxxxxxxxxx",
+        "123456789:AAExample ExampleExampleExample",
+        "123456789:AAExampleExampleExampleExample?x=1",
+        "123456789:AAExampleExampleExampleExample#frag",
+    ],
+    ids=["no-colon", "digits", "empty-key", "empty-id", "short", "path", "space", "query", "fragment"],
+)
+def test_malformed_telegram_token_is_rejected_without_echo(token: str) -> None:
+    # Токен входить у шлях URL Bot API: зайві символи не повинні пройти.
+    with pytest.raises(ValidationError) as caught:
+        _settings(telegram_bot_token=token, telegram_chat_id="1")
+    assert token not in str(caught.value)
+
+
+@pytest.mark.parametrize("chat_id", ["1", "123456789", "-1001234567890"])
+def test_numeric_telegram_chat_id_is_accepted(chat_id: str) -> None:
+    settings = _settings(telegram_bot_token=TELEGRAM_TOKEN, telegram_chat_id=chat_id)
+    assert settings.telegram_chat_id == chat_id
+
+
+@pytest.mark.parametrize("chat_id", ["@channel", "1.5", "- 1", "chat", "1,2"])
+def test_non_numeric_telegram_chat_id_is_rejected(chat_id: str) -> None:
+    with pytest.raises(ValidationError):
+        _settings(telegram_bot_token=TELEGRAM_TOKEN, telegram_chat_id=chat_id)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"telegram_bot_token": TELEGRAM_TOKEN}, {"telegram_chat_id": "1"}],
+    ids=["token-only", "chat-only"],
+)
+def test_telegram_token_and_chat_id_come_together(kwargs: dict[str, str]) -> None:
+    # Половина налаштування — мовчазна відсутність сповіщень: помилка при старті, а не тиша під час збою.
+    with pytest.raises(ValidationError, match="TELEGRAM_CHAT_ID"):
+        _settings(**kwargs)

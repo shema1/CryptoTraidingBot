@@ -12,8 +12,20 @@ from app.core.config import REPO_ROOT
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
 
-# Пакети з ТЗ §3.
-EXPECTED_PACKAGES = {"api", "exchange", "data", "ml", "trading", "risk", "protection", "reconcile", "jobs", "core"}
+# Пакети з ТЗ §3 і `notify` (сповіщення, docs/decisions/0048-notify-module.md).
+EXPECTED_PACKAGES = {
+    "api",
+    "exchange",
+    "data",
+    "ml",
+    "trading",
+    "risk",
+    "protection",
+    "reconcile",
+    "jobs",
+    "core",
+    "notify",
+}
 
 
 def _packages() -> list[Path]:
