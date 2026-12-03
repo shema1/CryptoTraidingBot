@@ -40,8 +40,11 @@ version` (OCC). Програна гонка — перечитати рядок 
 
 Pending-модель (T5.4, рішення 0047) — той самий рядок і той самий OCC `version`, тому теж тут: `write_pending_model`
 (призначити pending, лише якщо модель і статус бота ті самі, що перевірив викликач; умови й підтвердження —
-`app/trading/bot_control.set_pending_model` / `rollback_model`) і `clear_pending_model_row`. Статус і причини вони не
-чіпають. Модель активного бота змінюється лише на pending (гард `ctb_bot_model_guard`, міграція 0014).
+`app/trading/bot_control.set_pending_model` / `rollback_model`), `clear_pending_model_row` (за будь-якого статусу; з
+`expect_pending` — лише той pending, який бачив викликач) і `write_model_swap` (крок 4 процедури `MODEL_SWAP`,
+`app/trading/model_swap.py`: `model_version` ← pending, pending ← NULL, `previous_model_version` ← стара модель одним
+записом). Статус і причини вони не чіпають. Модель активного бота змінюється лише на pending (гард
+`ctb_bot_model_guard`, міграція 0014).
 
 Модуль не комітить і не логує: транзакція й лог — за викликачем (лог — після коміту, щоб відкат не лишав запису
 про статус, якого в БД немає).
@@ -64,6 +67,7 @@ __all__ = [
     "ALLOWED_STATUS_TRANSITIONS",
     "AUTO_EXIT_REASONS",
     "BOT_STATUS_STRENGTH",
+    "MODEL_SWAP_REASON",
     "STATUS_WRITE_ATTEMPTS",
     "BotCommandRefused",
     "BotState",
@@ -99,6 +103,7 @@ __all__ = [
     "stopped_bot_has_position",
     "with_pause_reason",
     "without_pause_reason",
+    "write_model_swap",
     "write_pending_model",
 ]
 
@@ -609,14 +614,67 @@ async def write_pending_model(
 
 
 async def clear_pending_model_row(
-    session: AsyncSession, bot_id: uuid.UUID, *, now_ms_value: int | None = None
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    *,
+    expect_pending: str | None = None,
+    now_ms_value: int | None = None,
 ) -> int | None:
-    """Скасувати pending за будь-якого статусу. Pending немає — `None`; інакше новий `version`."""
+    """Скасувати pending за будь-якого статусу. Pending немає (або з `expect_pending` — він уже інший: людина
+    призначила новий після перевірки викликача) — `None`; інакше новий `version`."""
+    conditions = [Bot.id == bot_id, Bot.pending_model_version.is_not(None)]
+    if expect_pending is not None:
+        conditions.append(Bot.pending_model_version == expect_pending)
     version = (
         await session.execute(
             update(Bot)
-            .where(Bot.id == bot_id, Bot.pending_model_version.is_not(None))
+            .where(*conditions)
             .values(pending_model_version=None, version=Bot.version + 1, updated_at_ms=_now(now_ms_value))
+            .returning(Bot.version)
+        )
+    ).scalar_one_or_none()
+    return None if version is None else int(version)
+
+
+# Причина паузи процедури перемикання моделі (ТЗ §6.1, §5.4.1).
+MODEL_SWAP_REASON: Final = "MODEL_SWAP"
+# Статуси, у яких запис кроку 4 `MODEL_SWAP` не робиться: бот зупинений, або вихід з цього статусу — лише людина.
+_NO_SWAP_WRITE: Final = ("STOPPED", "ERROR", "EMERGENCY_STOP")
+
+
+async def write_model_swap(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    *,
+    from_model: str,
+    to_model: str,
+    now_ms_value: int | None = None,
+) -> int | None:
+    """Крок 4 `MODEL_SWAP` (ТЗ §5.4.1, b2 §7): `model_version` ← `to_model`, pending ← NULL, `previous_model_version`
+    ← `from_model`, `version + 1` — одним записом (інакше гард `ctb_bot_model_guard` відмовить).
+
+    Лише якщо модель бота — досі `from_model`, pending — досі `to_model`, бот у паузі `MODEL_SWAP` (її ставить крок 1)
+    і не `STOPPED` / `ERROR` / `EMERGENCY_STOP`. Інакше рядок не змінено й повертається `None` (бота змінили після
+    перевірки: людина, Emergency Stop, ескалація). Статус і причини не чіпає: `MODEL_SWAP` знімає крок 5."""
+    if from_model == to_model:
+        raise ValueError("перемикання на ту саму модель")
+    version = (
+        await session.execute(
+            update(Bot)
+            .where(
+                Bot.id == bot_id,
+                Bot.model_version == from_model,
+                Bot.pending_model_version == to_model,
+                Bot.status.not_in(_NO_SWAP_WRITE),
+                Bot.pause_reasons.contains([MODEL_SWAP_REASON]),
+            )
+            .values(
+                model_version=to_model,
+                pending_model_version=None,
+                previous_model_version=from_model,
+                version=Bot.version + 1,
+                updated_at_ms=_now(now_ms_value),
+            )
             .returning(Bot.version)
         )
     ).scalar_one_or_none()

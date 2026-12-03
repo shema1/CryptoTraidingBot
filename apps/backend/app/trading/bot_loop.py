@@ -9,14 +9,17 @@
 вхідного ордера після рестарту, до моделі й даних) → модель (`require_model_for_start` + `load_registered_model`,
 файли — у потоці) → `BotMarketData.restore()` → `CandleFeed(after_open_ms=)` і таймер `EntryTimeouts.run()` у фонових
 задачах (падіння будь-якої — смерть задачі бота) → прогрів інференсу на рядку буфера (без сигналу й ордера) →
-відновлення своїх `NEW`/`EXECUTING` (таблиця b2 §5) → свічки.
+застаріла `MODEL_SWAP` (перервана процедура) знімається → відновлення своїх `NEW`/`EXECUTING` (таблиця b2 §5) →
+свічки.
 
 **Одна закрита свічка `t-1`** (`on_candle`, під `asyncio.Lock` бота; `T` — відкриття `t`):
 1. бот `STOPPED` (або рядка немає) — задача завершується без помилки; інакше свічка обробляється за будь-якого
    статусу (b2 §5): `BotMarketData.on_closed` — буфер, запис (Demo/Live), цілісність вікна, `DATA_GAP`;
 2. time-stop: синхронне пробудження виконавця акаунта (`TimeStopWaker.wake("candle")`, T5.3 2/3; закриття веде
-   виконавець `app/trading/time_stop.py`, лок бота на час відправки не тримається); місце виклику `MODEL_SWAP`
-   (T5.4) — без логіки;
+   виконавець `app/trading/time_stop.py`, лок бота на час відправки не тримається); далі `MODEL_SWAP`
+   (`app/trading/model_swap.py`, T5.4 2/3): застаріла причина знімається, є pending і бот без позиції — процедура з
+   5 кроків. `DONE` — модель (і буфер, якщо джерела інші) підміняються в пам'яті вже після коміту, вікно нового
+   буфера перевіряється заново, і та сама свічка йде далі новою моделлю; інакше — старою;
 3. свої сигнали `NEW`/`EXECUTING`: вхідний ордер термінальний з виконанням — `DONE`, без виконання —
    `EXPIRED_UNEXECUTED` + `decision_log`; ордера немає і сигнал stale — `EXPIRED_UNEXECUTED`; живий ордер — далі за
    його станом;
@@ -47,8 +50,8 @@
     понад модель витрат — warning `slippage_exceeds_cost_model` раз на серію. Збій — error, бот працює далі.
 
 Журнал: `stage = SIGNAL` — рішення моделі й відмови до gate, `RISK` — gate, `ORDER` — плече, звірка, блок входу,
-ордер, `RESULT` — фактичний slippage (крок 11). Статус бота цикл не пише (крім `DATA_GAP` через `BotMarketData`):
-`ERROR` після смерті задачі ставить нагляд.
+ордер, `RESULT` — фактичний slippage (крок 11). Статус бота цикл не пише (крім `DATA_GAP` через `BotMarketData` і
+`MODEL_SWAP` через `ModelSwap` — обидва модулем статусів): `ERROR` після смерті задачі ставить нагляд.
 """
 
 from __future__ import annotations
@@ -96,6 +99,7 @@ from app.risk.permit import EntryPermit, PermitError
 from app.trading.bot_data import BotDataSource, BotMarketData, WindowCheck, model_data_sources
 from app.trading.candle_feed import CandleFeed, ClosedCandle, KlineSource
 from app.trading.entry_timeout import EntryTimeouts
+from app.trading.model_swap import ModelSwap, SwapOutcome
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, Position, Signal
 from app.trading.order_state import NewOrder, SubmissionBlocked, check_entry_allowed, create_order
 from app.trading.slippage import SlippageWatch, check_series, record_slippage
@@ -264,6 +268,8 @@ class MarketData(Protocol):
 
     async def on_closed(self, candle: Any) -> WindowCheck: ...
 
+    async def check(self, decision_ms: int) -> WindowCheck: ...
+
     def entry_series(self, decision_ms: int, entry_open: Decimal) -> tuple[SimCandle, ...]: ...
 
     def candle_open(self, open_time_ms: int) -> Decimal | None: ...
@@ -345,6 +351,7 @@ class BotLoop:
         sleeper: Callable[[int], Awaitable[None]],
         entry_timeouts: EntryTimeouts,
         time_stop: TimeStopWaker,
+        model_swap: ModelSwap[TradingModel, MarketData],
         max_signal_age_ms: int = DEFAULT_MAX_SIGNAL_AGE_MS,
     ) -> None:
         if gate.account_id != account_id:
@@ -370,10 +377,16 @@ class BotLoop:
         self._sleeper = sleeper
         self._entry_timeouts = entry_timeouts
         self._time_stop = time_stop
+        self._swap = model_swap
         self._max_age_ms = max_signal_age_ms
         self._processed: set[int] = set()
         self._slippage_watch = SlippageWatch()
         self._log = _LOG.bind(bot_id=str(bot_id), account_id=str(account_id), symbol=symbol, mode=mode)
+
+    @property
+    def model_version(self) -> str:
+        """Версія моделі, якою цикл торгує зараз (після `MODEL_SWAP` — нова)."""
+        return self._model.version
 
     # --- задача ---
 
@@ -432,6 +445,8 @@ class BotLoop:
         """Свої `NEW`/`EXECUTING` після рестарту (b2 §5 «Відновлення»): термінальні ордери закрити, stale — протух,
         свіжий сигнал `ENTER` без ордера — один вхід через gate (як крок 14), якщо він ще можливий."""
         async with self._bot_lock:
+            # Причина `MODEL_SWAP` без процедури (лок бота наш) — від перерваної процедури (b2 §7).
+            await self._swap.clear_stale()
             fresh = await self._settle_signals()
             for signal in fresh:
                 await self._resume(signal)
@@ -473,7 +488,7 @@ class BotLoop:
         check = await self._data.on_closed(closed.candle)
         decision_ms = check.decision_ms
         await self._time_stop_hook(decision_ms)
-        await self._model_swap_hook(decision_ms)
+        check = await self._model_swap_hook(check)
         fresh = await self._settle_signals()
         if decision_ms in self._processed:
             self._log.info("bot_candle_already_processed", decision_ms=decision_ms)
@@ -543,9 +558,24 @@ class BotLoop:
         лок бота на час відправки не тримається (b2 §11)."""
         self._time_stop.wake("candle")
 
-    async def _model_swap_hook(self, decision_ms: int) -> None:
-        """Місце виклику `MODEL_SWAP` на межі свічки (b2 §7): T5.4. Зараз — нічого."""
-        return None
+    async def _model_swap_hook(self, check: WindowCheck) -> WindowCheck:
+        """`MODEL_SWAP` на межі свічки (b2 §7, T5.4 2/3; процедура — `app/trading/model_swap.py`). Під локом бота, за
+        будь-якого статусу, крім `STOPPED`. Повертає перевірку вікна, з якою свічка йде далі.
+
+        Модель і буфер підміняються лише після коміту кроку 4 (`DONE`); інакше цикл торгує старими. Новий буфер (інші
+        джерела моделі) перевіряється заново на цій самій межі: рядок старого буфера має чужу схему. Старий буфер
+        закривається (дочікуються його записи свічок)."""
+        result = await self._swap.run(current=self._model, data=self._data, decision_ms=check.decision_ms)
+        if result.outcome is not SwapOutcome.DONE or result.model is None:
+            return check
+        previous = self._model.version
+        self._model = result.model
+        self._log.info("bot_model_swapped", previous_model_version=previous, model_version=self._model.version)
+        if result.data is None:
+            return check
+        stale, self._data = self._data, result.data
+        await stale.aclose()
+        return await self._data.check(check.decision_ms)
 
     def _remember(self, decision_ms: int) -> None:
         self._processed.add(decision_ms)
@@ -1023,6 +1053,7 @@ async def run_bot(context: BotContext) -> None:
         raise LookupError(f"бота {context.bot_id} немає")
     if bot.account_id != context.account_id or bot.mode != context.mode.value:
         raise ValueError("бот не цього акаунта або режиму")
+    mode = context.mode
     entry_timeouts = EntryTimeouts(
         context.sessions,
         context.adapter,
@@ -1053,6 +1084,39 @@ async def run_bot(context: BotContext) -> None:
     except BaseException:
         await data.aclose()
         raise
+
+    async def build_data(sources: frozenset[str]) -> BotMarketData:
+        """Новий буфер для моделі з іншими джерелами (`MODEL_SWAP`, b2 §7 крок 4)."""
+        fresh = BotMarketData(
+            context.sessions,
+            context.market,
+            bot_id=context.bot_id,
+            symbol=bot.symbol,
+            mode=mode,
+            timeframe=timeframe,
+            sources=sources,
+        )
+        try:
+            await fresh.restore()
+        except BaseException:
+            await fresh.aclose()
+            raise
+        return fresh
+
+    async def load_model(model_version: str) -> LoadedBotModel:
+        return await load_bot_model(context.sessions, model_version=model_version, mode=bot.mode)
+
+    swap: ModelSwap[TradingModel, MarketData] = ModelSwap(
+        context.sessions,
+        context.adapter,
+        bot_id=context.bot_id,
+        account_id=context.account_id,
+        symbol=bot.symbol,
+        mode=bot.mode,
+        load_model=load_model,
+        build_data=build_data,
+        reconcile=context.stream.trigger,
+    )
     feed = CandleFeed(
         context.market,
         symbol=bot.symbol,
@@ -1081,6 +1145,7 @@ async def run_bot(context: BotContext) -> None:
         sleeper=context.sleeper,
         entry_timeouts=entry_timeouts,
         time_stop=context.time_stop,
+        model_swap=swap,
     )
     _LOG.info(
         "bot_loop_started",

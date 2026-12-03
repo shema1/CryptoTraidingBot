@@ -48,6 +48,7 @@ from app.trading.bot_loop import BotContext, BotLoop, Verdict, run_bot
 from app.trading.candle_feed import CandleSource, ClosedCandle
 from app.trading.entry_timeout import EntryTimeouts
 from app.trading.fills import backfill_fills, ingest_fill
+from app.trading.model_swap import ModelSwap
 from app.trading.models import DecisionLog, Order, OrderEvent, Position, Signal
 from app.trading.models import Fill as Fill_
 from app.trading.slippage import SLIPPAGE_SERIES, slippage_atr
@@ -120,6 +121,9 @@ class StubModel:
         self.seen: list[tuple[SimCandle, ...]] = []
         self.horizon = 24
         self.costs = CostModel()
+        self.source_set: frozenset[str] = frozenset()
+        self.warm_error: Exception | None = None
+        self.warm_rows: list[FeatureRows] = []
 
     @property
     def version(self) -> str:
@@ -131,7 +135,7 @@ class StubModel:
 
     @property
     def sources(self) -> frozenset[str]:
-        return frozenset()
+        return self.source_set
 
     @property
     def horizon_bars(self) -> int:
@@ -149,23 +153,33 @@ class StubModel:
 
     def warm_up(self, row: FeatureRows) -> None:
         self.warmups += 1
+        self.warm_rows.append(row)
+        if self.warm_error is not None:
+            raise self.warm_error
 
 
 class StubData:
     """Дані бота: вікно ціле (або ні), ряд правила — синтетичний."""
 
-    def __init__(self) -> None:
+    def __init__(self, sources: frozenset[str] = frozenset()) -> None:
         self.buffer = FeatureBuffer(SYMBOL, enabled_sources=())
+        self.sources = sources
         self.whole = True
         self.closed: list[int] = []
         self.closed_calls = 0
+        self.checks: list[int] = []
         self.opens: dict[int, Decimal] = {}
         self.open_error: Exception | None = None
+        self.aclosed = 0
 
     async def on_closed(self, candle: Any) -> WindowCheck:
         self.closed_calls += 1
         decision_ms = int(candle.open_time_ms) + HOUR
         self.closed.append(decision_ms)
+        return WindowCheck(decision_ms, (), _row(decision_ms) if self.whole else None)
+
+    async def check(self, decision_ms: int) -> WindowCheck:
+        self.checks.append(decision_ms)
         return WindowCheck(decision_ms, (), _row(decision_ms) if self.whole else None)
 
     def entry_series(self, decision_ms: int, entry_open: Decimal) -> tuple[SimCandle, ...]:
@@ -177,7 +191,7 @@ class StubData:
         return self.opens.get(open_time_ms)
 
     async def aclose(self) -> None:
-        self.closed_calls += 0
+        self.aclosed += 1
 
 
 class StubFeed:
@@ -283,6 +297,36 @@ class Harness:
         world.fake.cancel_order = cancel  # type: ignore[method-assign]
         self.timeouts = self.entry_timeouts()
         self.time_stop = StubTimeStop(self.bot_lock)
+        # `MODEL_SWAP`: моделі за версією (файли — межа процесу) і буфери, які будує процедура для нових джерел.
+        self.models: dict[str, StubModel] = {world.model: self.model}
+        self.load_error: Exception | None = None
+        self.build_error: Exception | None = None
+        self.built: list[StubData] = []
+
+    async def load_model(self, model_version: str) -> StubModel:
+        if self.load_error is not None:
+            raise self.load_error
+        return self.models.setdefault(model_version, StubModel(model_version))
+
+    async def build_data(self, sources: frozenset[str]) -> StubData:
+        if self.build_error is not None:
+            raise self.build_error
+        data = StubData(sources)
+        self.built.append(data)
+        return data
+
+    def model_swap(self) -> ModelSwap[Any, Any]:
+        return ModelSwap(
+            self.world.sessions,
+            self.world.fake,
+            bot_id=self.world.bot,
+            account_id=self.world.account,
+            symbol=SYMBOL,
+            mode=self.world.mode,
+            load_model=self.load_model,
+            build_data=self.build_data,
+            reconcile=self.stream.trigger,
+        )
 
     def entry_timeouts(self) -> EntryTimeouts:
         return EntryTimeouts(
@@ -317,6 +361,7 @@ class Harness:
             sleeper=_sleep,
             entry_timeouts=self.timeouts,
             time_stop=self.time_stop,
+            model_swap=self.model_swap(),
         )
 
     async def signals(self) -> list[Any]:
