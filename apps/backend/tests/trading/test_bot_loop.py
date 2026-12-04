@@ -334,7 +334,7 @@ class Harness:
             jitter=lambda ms: ms,  # без jitter: межі повтору в тестах точні
         )
 
-    def loop(self) -> BotLoop:
+    def loop(self, **overrides: Any) -> BotLoop:
         return BotLoop(
             self.world.sessions,
             bot_id=self.world.bot,
@@ -356,6 +356,7 @@ class Harness:
             entry_timeouts=self.timeouts,
             time_stop=self.time_stop,
             model_swap=self.model_swap(),
+            **overrides,
         )
 
     async def signals(self) -> list[Any]:
@@ -907,6 +908,39 @@ async def test_run_bot_without_model_files_dies_before_any_data(harness: Harness
         await run_bot(_context(harness))
     assert harness.world.fake.calls_to("fetch_candles") == []
     assert await harness.signals() == []
+
+
+@pytest.mark.asyncio
+async def test_progress_is_reported_after_recovery_and_after_each_candle(harness: Harness) -> None:
+    # Dead-man's switch (T5.7): поступ — відновлення й кожна оброблена свічка, а не саме існування задачі.
+    marks: asyncio.Queue[None] = asyncio.Queue()
+    loop = harness.loop(on_progress=lambda: marks.put_nowait(None))
+    candles: asyncio.Queue[Any] = asyncio.Queue()
+    loop._feed = _QueueFeed(candles)
+    task = asyncio.create_task(loop.run())
+    try:
+        await asyncio.wait_for(marks.get(), 10)  # відновлення
+        assert marks.empty()
+        candles.put_nowait(_candle())
+        await asyncio.wait_for(marks.get(), 10)  # свічка
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+class _QueueFeed:
+    def __init__(self, candles: asyncio.Queue[Any]) -> None:
+        self._candles = candles
+
+    async def run(self) -> None:
+        await asyncio.Event().wait()
+
+    async def next_closed(self) -> Any:
+        return await self._candles.get()
+
+    async def open_price(self, open_time_ms: int, *, deadline_ms: int) -> None:
+        return None
 
 
 # --- тайм-аут входу `entry_timeout_s` (T5.2 5/5; b2 §6; рішення 0027) ---

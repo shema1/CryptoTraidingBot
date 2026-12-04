@@ -46,7 +46,7 @@
   `bot_data_gap`), розриви потоків (`private_stream_lost`, `kline_stream_lost`). Drift моделі — T5.8.
 - `key` — назва події й ідентифікатори стану, без часу й лічильників. `SUBMISSION_UNKNOWN` — за `order_id`,
   `emergency_stop_requested` — за запуском, стартова звірка — за акаунтом.
-- `RESOLVERS` — які події знімають стан (напр. `submission_unknown_resolved`, `emergency_stop_completed` /
+- `RESOLVERS` — які події знімають стан (напр. `heartbeat_restored` (dead-man's switch, `app/core/heartbeat.py`), `submission_unknown_resolved`, `emergency_stop_completed` /
   `emergency_stop_released`, `risk_status_changed` → `NORMAL`, `startup_reconcile_done`, `position_protected` /
   `protection_recovered` / `position_closed`, `private_stream_connected`). `protection_degraded` знімають лише
   `protection_recovered` і `position_closed`: підтверджений SL ще не означає, що символ вийшов із деградації.

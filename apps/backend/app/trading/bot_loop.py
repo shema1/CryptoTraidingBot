@@ -58,6 +58,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -346,6 +347,7 @@ class BotLoop:
         time_stop: TimeStopWaker,
         model_swap: ModelSwap[TradingModel, MarketData],
         max_signal_age_ms: int = DEFAULT_MAX_SIGNAL_AGE_MS,
+        on_progress: Callable[[], None] | None = None,
     ) -> None:
         if gate.account_id != account_id:
             raise ValueError("gate іншого акаунта")
@@ -372,6 +374,7 @@ class BotLoop:
         self._time_stop = time_stop
         self._swap = model_swap
         self._max_age_ms = max_signal_age_ms
+        self._on_progress = on_progress
         self._processed: set[int] = set()
         self._slippage_watch = SlippageWatch()
         self._cost_models = CostModels()
@@ -396,16 +399,23 @@ class BotLoop:
         try:
             self.warm_up()
             await self.recover()
+            self._progressed()
             while True:
                 closed = await self._next_closed(background)
                 if not await self.on_candle(closed):
                     self._log.info("bot_loop_finished", reason="bot_stopped")
                     return
+                self._progressed()
         finally:
             for task in background:
                 task.cancel()
             await asyncio.gather(*background, return_exceptions=True)
             await self._data.aclose()
+
+    def _progressed(self) -> None:
+        """Відновлення чи свічку оброблено — ознака живості для dead-man's switch (T5.7)."""
+        if self._on_progress is not None:
+            self._on_progress()
 
     async def _next_closed(self, background: Sequence[asyncio.Task[None]]) -> ClosedCandle:
         getter = asyncio.ensure_future(self._feed.next_closed())
@@ -1031,6 +1041,8 @@ class BotContext:
     entry_timeout_s: int
     # Виконавець time-stop **цього** акаунта (T5.3 2/3): свічка бота його будить.
     time_stop: TimeStopWaker
+    # Поступ задачі (T5.7): таймфрейм бота, мс, — після відновлення й кожної обробленої свічки.
+    progress: Callable[[int], None] | None = None
 
 
 async def run_bot(context: BotContext) -> None:
@@ -1119,6 +1131,7 @@ async def run_bot(context: BotContext) -> None:
         sleep=context.sleeper,
         bot_id=str(context.bot_id),
     )
+    progress = context.progress
     loop = BotLoop(
         context.sessions,
         bot_id=context.bot_id,
@@ -1140,6 +1153,7 @@ async def run_bot(context: BotContext) -> None:
         entry_timeouts=entry_timeouts,
         time_stop=context.time_stop,
         model_swap=swap,
+        on_progress=None if progress is None else functools.partial(progress, timeframe.duration_ms),
     )
     _LOG.info(
         "bot_loop_started",

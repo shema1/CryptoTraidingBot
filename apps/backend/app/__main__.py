@@ -6,7 +6,8 @@ single-instance lock (`app/core/instance_lock.py`) → робота під lock 
 «Робота» — локальний API (`app/api/server.py`, T0.7) на `127.0.0.1:API_PORT` і, паралельно з ним, торговий процес
 (`app/trading/runtime.py`, T5.1): перевірка дозволів ключів (ТЗ §14, T3.6), акаунти цього комп'ютера з потоком,
 захистом, Emergency Stop і звірками; цикли ботів — T5.2. Сповіщення й команди Telegram (`app/notify/service.py`,
-T5.6) — якщо задано `TELEGRAM_*`: їхній збій торгівлю не зупиняє. Лімітер REST торгового процесу (`RateLimiter`,
+T5.6) — якщо задано `TELEGRAM_*`: їхній збій торгівлю не зупиняє. Dead-man's switch (`app/core/heartbeat.py`, T5.7) —
+якщо задано `HEARTBEAT_URL`: ping лише поки торговий цикл живий. Лімітер REST торгового процесу (`RateLimiter`,
 роль `trading`) — один на всю роботу; черга UID — на акаунт (T3.8).
 
 `--force-takeover` — лише людиною з інтерактивного терміналу після перевірки, що старий процес не працює:
@@ -34,6 +35,8 @@ from app.api.server import ApiBindError, serve_api
 from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
+from app.core.healthchecks import HeartbeatClient
+from app.core.heartbeat import Heartbeat
 from app.core.instance_lock import (
     InstanceLock,
     InstanceLockHeld,
@@ -219,7 +222,10 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
         trading = asyncio.create_task(runtime.run(), name="trading_runtime")
         api = asyncio.create_task(serve_api(settings, lock, keys_checked_since_ms=work_started_ms), name="api")
         tasks += (api, trading)
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        heartbeat = _start_heartbeat(settings, runtime)
+        if heartbeat is not None:
+            tasks.append(heartbeat)  # зупиняється разом із роботою; її кінець роботу не завершує
+        await asyncio.wait((api, trading), return_when=asyncio.FIRST_COMPLETED)
         if api.done():
             api.result()
             return
@@ -259,6 +265,34 @@ def _start_notifications(
         router.detach()
         _log.error("telegram_start_failed", error_type=type(exc).__name__)
         return None
+
+
+def _start_heartbeat(settings: Settings, runtime: TradingRuntime) -> asyncio.Task[None] | None:
+    """Dead-man's switch (T5.7): без `HEARTBEAT_URL` — не запускається. Не умова торгівлі: збій запуску чи смерть
+    задачі лише в лозі (сервіс без ping-ів сам підніме тривогу)."""
+    url = settings.heartbeat_url
+    if url is None:
+        _log.info("heartbeat_disabled", hint="задайте HEARTBEAT_URL, щоб увімкнути dead-man's switch")
+        return None
+    try:
+        beat = Heartbeat(HeartbeatClient(url=url), runtime.liveness_problems)
+        task = asyncio.create_task(beat.run(), name="heartbeat")
+        task.add_done_callback(_heartbeat_done)
+        return task
+    except Exception as exc:  # noqa: BLE001 — fail-open лише для heartbeat: захист і торгівля важливіші
+        _log.critical("heartbeat_start_failed", error_type=type(exc).__name__)
+        return None
+
+
+def _heartbeat_done(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    error = task.exception()
+    _log.critical(
+        "heartbeat_task_died",
+        error_type=None if error is None else type(error).__name__,
+        hint="dead-man's switch не працює до перезапуску процесу; торгівля й захист не зачеплені",
+    )
 
 
 async def _stop_tasks(tasks: Sequence[asyncio.Task[None]], notifications: Notifications | None) -> bool:

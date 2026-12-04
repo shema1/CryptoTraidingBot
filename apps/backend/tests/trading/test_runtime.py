@@ -41,6 +41,7 @@ from app.risk.config import save_risk_limits
 from app.trading.bot_control import BotControlRefused, start_bot
 from app.trading.bot_loop import BotContext
 from app.trading.instrument_status import INSTRUMENT_NOT_TRADING
+from app.trading.liveness import BOT_START_LIMIT_MS
 from app.trading.models import Bot
 from app.trading.runtime import (
     BOT_SCAN_MS,
@@ -1151,3 +1152,41 @@ async def test_stopping_the_runtime_cancels_bot_tasks_without_marking_errors(wor
         assert task.cancelled()
     assert _events(logs, "bot_task_died") == 0
     assert (await world.status(bot_id))[0] != "ERROR"
+
+
+# --- dead-man's switch: живість торгового процесу (T5.7) ---
+
+
+async def test_liveness_needs_progress_of_every_account_loop_and_bot(world: World) -> None:
+    account, bot_id = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    assert runtime.liveness_problems() == ("runtime_not_assembled",)
+    # Паузу звірки й виконавця time-stop тест не тримає: фейковий сон 5 мс, проходи йдуть самі.
+    async with _running(runtime):
+        await _until(lambda: runtime.liveness_problems() == (), "живий торговий цикл")
+        await _until(lambda: bot_id in runtime.accounts[account].bots, "задача бота")
+        # Бот ще не повідомив про поступ: після межі старту — завислий.
+        world.clock.advance(BOT_START_LIMIT_MS + 1)
+        assert f"bot_stalled:{bot_id}" in runtime.liveness_problems()
+        context = world.bot_contexts[-1]
+        assert context.progress is not None
+        context.progress(3_600_000)
+        assert f"bot_stalled:{bot_id}" not in runtime.liveness_problems()
+    assert runtime.liveness_problems() == ("runtime_not_assembled",)
+
+
+async def test_liveness_reports_a_dead_account_task_and_a_missing_account(world: World) -> None:
+    account, _ = await _own_account(world, "demo")
+    broken, _ = await _own_account(world, "testnet")
+    world.broken.add(broken)
+    # Пауза перезапуску тримається: померла задача лишається мертвою.
+    world.held_sleeps[TASK_RESTART_BASE_MS] = asyncio.Event()
+    runtime = world.runtime(_settings("demo", "testnet"))
+    async with _running(runtime):
+        missing = f"account_not_assembled:{broken}"
+        await _until(lambda: runtime.liveness_problems() == (missing,), "живий акаунт і незібраний")
+        runtime.accounts[account].tasks["stream"].cancel()
+        await _until(lambda: f"task_down:stream:{account}" in runtime.liveness_problems(), "мертва задача")
+        # Компонент Б1, що тримає задачі сам (Emergency Stop), чекає перезапуску — теж не живий.
+        runtime._emergency_died(account)
+        assert f"task_down:emergency:{account}" in runtime.liveness_problems()

@@ -124,6 +124,10 @@
 сповіщенням лише пошук задачі Emergency Stop зібраного акаунта (`runtime.accounts[...].emergency`), решта — крок 1
 протоколу в БД (`app/notify/stop_all.py`).
 
+Dead-man's switch (T5.7, `app/core/heartbeat.py`) — теж не частина runtime: `_work` запускає задачу поруч із ним
+(лише коли задано `HEARTBEAT_URL`) і зупиняє разом із роботою; її кінець чи збій роботу не завершує. Задача лише читає
+`runtime.liveness_problems()` — знімок поступу задач §4 (правила — `app/trading/liveness.py`).
+
 `account_trading_block(...)` на кожному `STOPPED → STARTING` і перед виходом зі `STARTING`. Будь-який не-`None` —
 бот не стає `RUNNING` (лишається `STOPPED` або `STARTING`), причина в лог. Зібрати захист акаунта це не скасовує
 (нижче, «Два різні допуски»). `create_order` і так відмовляє при `HOST_ID ≠ allowed_host_id`. Старт бота акаунта, який цей процес не

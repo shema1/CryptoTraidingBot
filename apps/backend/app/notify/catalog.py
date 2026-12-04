@@ -55,6 +55,9 @@ _ORDER: Final = ("order_id",)
 _POSITION_SYMBOL: Final = ("account_id", "symbol")
 
 RULES: Final[Mapping[str, EventRule]] = {
+    # --- dead-man's switch (ТЗ §12, T5.7) ---
+    "heartbeat_not_sent": EventRule("Торговий цикл не живий: heartbeat не надсилається"),
+    "heartbeat_unreachable": EventRule("Heartbeat не доходить до зовнішнього сервісу"),
     # --- відправка ордера (ТЗ §7.2, T3.3) ---
     "submission_unknown_escalated": EventRule("Стан ордера невідомий (SUBMISSION_UNKNOWN)", _ORDER),
     "submission_record_failed": EventRule("Результат відправки ордера не записано в БД", _ORDER),
@@ -158,6 +161,7 @@ _PROTECTION_TARGETS: Final = (
 )
 
 RESOLVERS: Final[Mapping[str, Resolver]] = {
+    "heartbeat_restored": Resolver(("heartbeat_not_sent", "heartbeat_unreachable")),
     "submission_unknown_resolved": Resolver(_SUBMISSION_TARGETS),
     "emergency_stop_completed": Resolver(_EMERGENCY_TARGETS),
     "emergency_stop_released": Resolver(_EMERGENCY_TARGETS),

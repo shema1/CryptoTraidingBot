@@ -4,7 +4,7 @@
 
 Спільна інфраструктура всіх трьох процесів (торговий, воркер, колектор): конфігурація з `.env`,
 структуроване логування з маскуванням секретів, єдиний годинник `clock`, основа БД (`db.py`), single-instance lock
-торгового процесу (`instance_lock.py`), Telegram-сповіщення.
+торгового процесу (`instance_lock.py`), Telegram-сповіщення, dead-man's switch.
 
 ## Розділи ТЗ
 
@@ -43,6 +43,8 @@
 | `Button(text, callback_data)` | `telegram.py` | inline-кнопка |
 | `TelegramError`, `TelegramUnavailable`, `TelegramRetryAfter`, `TelegramRejected` | `telegram.py` | недоставлено: мережа / тайм-аут / 5xx; 429 (`retry_after_s`); інший 4xx (`status`, `description`). Жоден не несе URL чи токен |
 | `TelegramTransport`, `AiohttpTelegramTransport`, `HttpReply`, `truncate_text` | `telegram.py` | HTTP-межа клієнта (тести підставляють свою) і обрізання тексту |
+| `HeartbeatClient(url=, transport=None, timeout_s=10)`, `HeartbeatError`, `HeartbeatTransport`, `AiohttpHeartbeatTransport`, `HEARTBEAT_TIMEOUT_S` | `healthchecks.py` | ping зовнішнього сервісу (ТЗ §12, T5.7): `ping()` повертається лише після 2xx, без редиректів і повторів; помилка несе тільки тип винятку чи код відповіді — URL є секретом |
+| `Heartbeat(client, probe, sleep=)`, `Pinger`, `HEARTBEAT_INTERVAL_MS`, `HEARTBEAT_ESCALATION_MS`, `HEARTBEAT_CLOSE_TIMEOUT_S` | `heartbeat.py` | dead-man's switch (T5.7): раз на 60 с ping, лише якщо `probe()` не повернув причин (виняток проби — теж причина, fail-closed). Пропуск — `heartbeat_withheld` (`problems`), невдала доставка — `heartbeat_send_failed` (`error`), warning — коли причина змінилась; тиша понад 5 хв від останнього доставленого ping — CRITICAL `heartbeat_not_sent` / `heartbeat_unreachable` (за чинною причиною) раз на тишу, відновлення — `heartbeat_restored`. Прощального запиту й `/fail` немає: тривогу піднімає сервіс. `probe` у торговому процесі — `TradingRuntime.liveness_problems` (`app/trading/liveness.py`); без `HEARTBEAT_URL` задача не запускається (`heartbeat_disabled`), її смерть (`heartbeat_task_died`) торгівлю не зупиняє |
 | `interactive_terminal()`, `read_stdin_line()` | `tty.py` | ручні підтвердження людиною: stdin і stderr — TTY; рядок зі stdin у потоці-демоні (Ctrl-C і тайм-аут не блокують вихід). Спільні для перехоплення lock (`app/__main__.py`) і `python -m app.keys confirm` (T3.6) |
 | `shutdown_logging()` | `logging.py` | зняти й закрити хендлери (завершення процесу, тести) |
 | `get_logger(name=APP, **initial)` | `logging.py` | structlog-логер; канали `APP`, `TRADING`, `ORDERS` або `app.<модуль>` |
@@ -89,6 +91,7 @@
 | `protection_retry_s` | `PROTECTION_RETRY_S` | `5` | пауза між повторами захисту поза вікном `protection_timeout_s` (ТЗ §9.4, T4.3): відновлення/рух SL до підтвердження, повтор примусового закриття; 1 … 60 (`PROTECTION_RETRY_MIN_S` / `_MAX_S`) |
 | `emergency_max_attempts` | `EMERGENCY_MAX_ATTEMPTS` | `5` | Emergency Stop (ТЗ §10.3 п. 4, T4.6): скільки market-закриттів поспіль (крок 3), поки верифікація бачить ненульовий розмір; далі — агресивний limit IOC і CRITICAL, цикл триває; 1 … 20 (`EMERGENCY_MAX_ATTEMPTS_MIN` / `_MAX`) |
 | `emergency_alert_interval_s` | `EMERGENCY_ALERT_INTERVAL_S` | `300` | як часто нагадувати CRITICAL, поки Emergency Stop не досяг цілі (ТЗ §10.4, T4.6; у Telegram — `app/notify/`); 60 … 3600 (`EMERGENCY_ALERT_INTERVAL_MIN_S` / `_MAX_S`) |
+| `heartbeat_url` | `HEARTBEAT_URL` | — | секрет (`SecretStr`): https ping URL dead-man's switch (T5.7) без логіна, пробілів і `#`, до 500 символів; порожньо — heartbeat вимкнено |
 | `emergency_ioc_slippage_pct` | `EMERGENCY_IOC_SLIPPAGE_PCT` | `1` | ціна limit IOC Emergency Stop, % гірше за найкращу протилежну ціну (лонг — bid × (1 − X/100), шорт — ask × (1 + X/100), до `tickSize`; рішення власника 2026-11-26, T4.6); `Decimal` 0,5 … 5 (`EMERGENCY_IOC_SLIPPAGE_MIN_PCT` / `_MAX_PCT`) |
 | `reconcile_interval_s` | `RECONCILE_INTERVAL_S` | `20` | інтервал періодичної REST-звірки акаунта (ТЗ §11.2, Б1 §6.3, T4.5); тригер (розрив WS, `SUBMISSION_UNKNOWN`, аномалія) запускає звірку одразу; 15 … 30 (`RECONCILE_INTERVAL_MIN_S` / `_MAX_S`). Періодична звірка — T4.5 (частина 2/3) |
 | `reconcile_escalation_s` | `RECONCILE_ESCALATION_S` | `60` | скільки секунд звірка акаунта може не вдаватися до CRITICAL (ТЗ §11.2 п. 5, T4.5); межі — власник, 2026-11-25; 30 … 600 (`RECONCILE_ESCALATION_MIN_S` / `_MAX_S`) |
@@ -260,3 +263,4 @@
 | T0.6 | `[x]` | `instance_lock.py` — advisory lock торгового процесу (окрема сесія з серверними keepalive, повтори `LOCK_WAIT_S`, власник у лог, watchdog втрати, ручне перехоплення з аудитом); `LOCK_WAIT_S` |
 | T1.6 | `[x]` | `CLOCK_DRIFT_LIMIT_MS` перенесено сюди з `app/data/gaps.py` (одне джерело); `RECV_WINDOW_MS` |
 | T5.6 | `[x]` | Telegram: поля `telegram_*`, `critical_repeat_s`, клієнт `telegram.py` (1/3); центр сповіщень — `app/notify/`; `LogTap` і запуск у торговому процесі (2/3); кнопки, `getUpdates`, «Підтвердити» і «Зупинити все» (3/3) |
+| T5.7 | `[~]` | dead-man's switch: поле `heartbeat_url`, транспорт `healthchecks.py`, цикл `heartbeat.py`, критерії живості — `app/trading/liveness.py`; лишилась ручна перевірка тривоги власником |

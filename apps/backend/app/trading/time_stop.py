@@ -67,7 +67,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.clock import now_ms
+from app.core.clock import monotonic_ms, now_ms
 from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.rate_limit import RequestPriority
@@ -285,6 +285,8 @@ class TimeStopExecutor:
         self._stale_reported: set[uuid.UUID] = set()
         # Непередбачений збій задачі позиції: `run()` кидає його далі (нагляд перезапускає виконавця).
         self._failure: BaseException | None = None
+        # Монотонний час кінця останнього проходу `run()` — ознака живості для dead-man's switch (T5.7).
+        self.last_pass_mono_ms: int | None = None
         self._log = _LOG.bind(account_id=str(account_id))
 
     @property
@@ -311,6 +313,7 @@ class TimeStopExecutor:
             while True:
                 self._event.clear()
                 await self.run_pass()
+                self.last_pass_mono_ms = monotonic_ms()
                 await self._raise_failure()
                 await self._waiter(self._event, self._tick_ms)
                 await self._raise_failure()

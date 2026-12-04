@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Final, Literal
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, SecretBytes, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -159,8 +160,23 @@ CRITICAL_REPEAT_MAX_S: Final = 3600
 _TELEGRAM_TOKEN_RE: Final = re.compile(r"[0-9]{5,20}:[A-Za-z0-9_-]{30,100}")
 _TELEGRAM_CHAT_ID_RE: Final = re.compile(r"-?[1-9][0-9]{0,19}")
 _SYMBOL: Final = re.compile(SYMBOL_RE)
+# URL dead-man's switch (T5.7) іде в зовнішній сервіс і є секретом: лише https, без логіна в URL.
+_HEARTBEAT_URL_MAX_LEN: Final = 500
 # HOST_ID комп'ютера (ТЗ §6.4): той самий формат, що CHECK `allowed_host_id_format` у `exchange_accounts`.
 HOST_ID_RE: Final = re.compile(r"[a-z0-9]{2}")
+
+
+def _is_heartbeat_url(url: str) -> bool:
+    if len(url) > _HEARTBEAT_URL_MAX_LEN or any(ch.isspace() or not ch.isprintable() for ch in url):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port  # `ValueError` — порт поза 0 … 65535 чи не число
+    except ValueError:
+        return False
+    if parts.scheme != "https" or not parts.hostname or parts.fragment or port == 0:
+        return False
+    return parts.username is None and parts.password is None
 
 
 class Settings(BaseSettings):
@@ -314,6 +330,11 @@ class Settings(BaseSettings):
         DEFAULT_CRITICAL_REPEAT_S
     )
 
+    # --- Dead-man's switch (ТЗ §12, T5.7) ---
+    # https-URL перевірки на зовнішньому сервісі (напр. ping URL Healthchecks.io) — секрет. Порожньо — heartbeat не
+    # надсилається (торгівля, захист і сповіщення працюють як є).
+    heartbeat_url: SecretStr | None = None
+
     # --- Комп'ютер (ТЗ §6.4, T3.6) ---
     # HOST_ID: 2 символи [a-z0-9], унікальний для кожного комп'ютера; входить у кожен clientOrderId. Без нього
     # торговий процес не стартує; акаунт з іншим `allowed_host_id` цей комп'ютер не торгує.
@@ -373,6 +394,13 @@ class Settings(BaseSettings):
     def _telegram_chat_id_format(cls, value: str | None) -> str | None:
         if value is not None and _TELEGRAM_CHAT_ID_RE.fullmatch(value) is None:
             raise ValueError("TELEGRAM_CHAT_ID: очікується числовий id чату (у груп — з мінусом)")
+        return value
+
+    @field_validator("heartbeat_url")
+    @classmethod
+    def _heartbeat_url_format(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and not _is_heartbeat_url(value.get_secret_value()):
+            raise ValueError("HEARTBEAT_URL: очікується https-URL без логіна, пробілів і #, до 500 символів")
         return value
 
     @field_validator("api_allowed_origins", mode="before")

@@ -82,10 +82,13 @@ class Backend:
         return next((e for e in self.events if e.get("event") == event), None)
 
 
-# Те саме, що `python -m app`, але без сповіщень: тест не ходить у мережу (ні з токеном розробника, ні з заглушкою).
+# Те саме, що `python -m app`, але без сповіщень і ping-ів heartbeat: тест не ходить у мережу (ні з секретами
+# розробника, ні з заглушками).
 _BACKEND = (
     "import runpy; from app.notify.service import Notifications; "
     "Notifications.from_settings = classmethod(lambda cls, *args, **kwargs: None); "
+    "from app.core.healthchecks import HeartbeatClient; "
+    "HeartbeatClient.ping = lambda self: __import__('asyncio').sleep(0); "
     "runpy.run_module('app', run_name='__main__', alter_sys=True)"
 )
 
@@ -121,6 +124,8 @@ async def start_backend(migrated_db: URL, tmp_path: Path) -> AsyncIterator[Any]:
                 # T5.6: так само заглушки (щоб неповна пара в `.env` не зірвала старт); сповіщення вимикає `_BACKEND`.
                 "TELEGRAM_BOT_TOKEN": "100000:placeholder-token-for-tests-000000",
                 "TELEGRAM_CHAT_ID": "1",
+                # T5.7: заглушка замість URL з `.env`, щоб тестовий процес не «оживляв» справжню перевірку.
+                "HEARTBEAT_URL": "https://hc.example.invalid/ping/test-only",
             }
         )
         proc = await asyncio.create_subprocess_exec(

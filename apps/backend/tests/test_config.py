@@ -830,3 +830,37 @@ def test_telegram_token_and_chat_id_come_together(kwargs: dict[str, str]) -> Non
     # Половина налаштування — мовчазна відсутність сповіщень: помилка при старті, а не тиша під час збою.
     with pytest.raises(ValidationError, match="TELEGRAM_CHAT_ID"):
         _settings(**kwargs)
+
+
+# --- dead-man's switch (T5.7) ---
+
+HEARTBEAT = "https://hc.example.invalid/ping/00000000-test-only"
+
+
+def test_heartbeat_url_is_optional_and_secret() -> None:
+    assert _settings().heartbeat_url is None
+    settings = _settings(heartbeat_url=HEARTBEAT)
+    assert settings.heartbeat_url is not None
+    assert settings.heartbeat_url.get_secret_value() == HEARTBEAT
+    assert HEARTBEAT not in repr(settings)
+    assert HEARTBEAT in settings.secret_values()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://hc.example.invalid/ping/x",
+        "hc.example.invalid/ping/x",
+        "https:///ping/x",
+        "https://user:pass@hc.example.invalid/ping/x",
+        "https://hc.example.invalid/ping/x y",
+        "https://hc.example.invalid/ping/x#frag",
+        "https://hc.example.invalid:99999/ping/x",
+        "https://hc.example.invalid/" + "x" * 500,
+    ],
+    ids=["http", "no-scheme", "no-host", "userinfo", "space", "fragment", "port", "too-long"],
+)
+def test_malformed_heartbeat_url_is_rejected_without_echo(url: str) -> None:
+    with pytest.raises(ValidationError) as caught:
+        _settings(heartbeat_url=url)
+    assert url not in str(caught.value)

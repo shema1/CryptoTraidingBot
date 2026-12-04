@@ -120,6 +120,7 @@ from app.risk.monitor import RiskMonitor
 from app.trading.bot_data import stores_candles
 from app.trading.bot_loop import ACTIVE_BOT_STATUSES, BotContext, MarketSource, run_bot
 from app.trading.bot_status import mark_error, mark_process_start
+from app.trading.liveness import AccountPulse, BotPulse, liveness_problems
 from app.trading.models import Bot
 from app.trading.submission import SubmissionPolicy
 from app.trading.time_stop import TimeStopExecutor
@@ -162,6 +163,10 @@ TASK_RESTART_CAP_MS: Final = 60_000
 TASK_HEALTHY_MS: Final = 60_000
 # Стартовий знімок правил інструментів (крок 11); далі — `refresh_if_due` циклу (T5.2).
 INSTRUMENT_REFRESH_ATTEMPTS: Final = 3
+# Задачі акаунта під наглядом (`_spawn_supervised`): мертва хоч одна — торговий цикл не живий (T5.7).
+_SUPERVISED_TASKS: Final = ("stream", "reconcile", "time_stop", "bots")
+# Нескінченні задачі процесу: мертва — так само (перезапуску вони не мають).
+_PROCESS_LOOPS: Final = ("guard_clock", "market_data")
 _INSTRUMENT_RETRY_MS: Final = 5_000
 # Як часто задача даних ринку питає розклад (`refresh_if_due`, `run_if_due` самі вирішують, чи пора). Сам інтервал
 # backfill — `BACKFILL_INTERVAL_S`, свіжість інструментів — `INSTRUMENT_MAX_AGE_MS`.
@@ -315,6 +320,9 @@ class AccountRuntime:
     deaths: dict[str, int] = field(default_factory=dict)
     started_mono_ms: dict[str, int] = field(default_factory=dict)
     startup_report: StartupReport | None = None
+    # Dead-man's switch (T5.7): кінець останньої спроби стартової звірки й поступ задач ботів (монотонний час).
+    startup_pass_mono_ms: int | None = None
+    bot_pulses: dict[uuid.UUID, BotPulse] = field(default_factory=dict)
     # Стартова звірка дійшла до кінця (крок 8): перезапуск задачі звірок іде одразу в періодичну.
     startup_settled: bool = False
 
@@ -418,6 +426,19 @@ class TradingRuntime:
     def adapter(self, account_id: uuid.UUID) -> AccountAdapter:
         """Адаптер зібраного акаунта. Не зібраний — `KeyError` (адаптера іншого акаунта чи режиму не підставляємо)."""
         return self._accounts[account_id].adapter
+
+    def liveness_problems(self) -> tuple[str, ...]:
+        """Чому торговий цикл не вважається живим (dead-man's switch, T5.7); порожньо — живий. Правила —
+        `app/trading/liveness.py`. Мертвий бот (`ERROR`) задачі не має й не враховується: про нього є CRITICAL."""
+        return liveness_problems(
+            now_mono_ms=monotonic_ms(),
+            assembled=self._assembled.is_set() and not self._stopping,
+            own_accounts=tuple(self._own),
+            accounts=[_account_pulse(runtime) for runtime in self._accounts.values()],
+            down_process_tasks=[
+                name for name in _PROCESS_LOOPS if (task := self._process_tasks.get(name)) is not None and task.done()
+            ],
+        )
 
     async def wait_assembled(self) -> None:
         """Дочекатися кінця збирання (кроки 1–7 запущені; звірки й перевірка ключів ідуть далі задачами)."""
@@ -927,6 +948,7 @@ class TradingRuntime:
         while True:
             report = await runtime.startup.run()
             runtime.startup_report = report
+            runtime.startup_pass_mono_ms = monotonic_ms()
             if _startup_settled(report):
                 break
             # Серія невдач довше `reconcile_escalation_s` — CRITICAL раз на серію (ТЗ §11.2 п. 5): боти стоять у
@@ -1016,12 +1038,17 @@ class TradingRuntime:
             sleeper=self._sleep,
             entry_timeout_s=self._settings.entry_timeout_s,
             time_stop=runtime.time_stop,
+            progress=functools.partial(self._bot_progress, runtime, bot_id),
         )
+        runtime.bot_pulses[bot_id] = BotPulse(bot_id, monotonic_ms(), None)
         task = asyncio.ensure_future(self._bot_runner(context))
         task.set_name(f"runtime-bot-{bot_id}")
         runtime.bots[bot_id] = task
         task.add_done_callback(functools.partial(self._bot_done, runtime, bot_id))
         _LOG.info("bot_task_started", bot_id=str(bot_id), account_id=str(runtime.account_id))
+
+    def _bot_progress(self, runtime: AccountRuntime, bot_id: uuid.UUID, timeframe_ms: int) -> None:
+        runtime.bot_pulses[bot_id] = BotPulse(bot_id, monotonic_ms(), timeframe_ms)
 
     def _bot_done(self, runtime: AccountRuntime, bot_id: uuid.UUID, task: asyncio.Task[None]) -> None:
         """Кінець задачі бота. Бот `STOPPED` — нормальне завершення. Виняток чи скасування ззовні (не зупинка процесу)
@@ -1036,6 +1063,7 @@ class TradingRuntime:
             runtime.dead_bots.add(bot_id)
         if runtime.bots.get(bot_id) is task:
             del runtime.bots[bot_id]
+            runtime.bot_pulses.pop(bot_id, None)
         if error is None and not task.cancelled():
             _LOG.info("bot_task_finished", bot_id=str(bot_id), account_id=str(runtime.account_id))
             return
@@ -1231,6 +1259,20 @@ def _supervisor_tasks(accounts: Iterable[AccountRuntime], name: str) -> list[asy
             if task is not None:
                 found.append(task)
     return found
+
+
+def _account_pulse(runtime: AccountRuntime) -> AccountPulse:
+    marks = [mark for mark in (runtime.periodic.last_pass_mono_ms, runtime.startup_pass_mono_ms) if mark is not None]
+    down = [name for name in _SUPERVISED_TASKS if (task := runtime.tasks.get(name)) is None or task.done()]
+    # Перезапуски, що чекають: задача Emergency Stop чи воркер PPM символу зараз мертві.
+    down += [name for name, task in runtime.restarts.items() if not task.done()]
+    return AccountPulse(
+        account_id=runtime.account_id,
+        reconcile_mono_ms=max(marks, default=None),
+        time_stop_mono_ms=runtime.time_stop.last_pass_mono_ms,
+        down_tasks=tuple(down),
+        bots=tuple(pulse for bot_id in runtime.bots if (pulse := runtime.bot_pulses.get(bot_id)) is not None),
+    )
 
 
 def _startup_settled(report: StartupReport) -> bool:

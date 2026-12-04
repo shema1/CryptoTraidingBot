@@ -55,6 +55,11 @@ HOLDER = LockHolder(
 )
 
 
+HEARTBEAT_PLACEHOLDER = "https://hc.example.invalid/ping/test-only"
+# Справжня функція (фікстура `_env` підміняє її для решти тестів).
+_REAL_START_HEARTBEAT = backend._start_heartbeat
+
+
 @pytest.fixture(autouse=True)
 def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
@@ -68,6 +73,9 @@ def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "100000:" + "placeholder-token-for-tests-000000")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
     monkeypatch.setattr(backend.Notifications, "from_settings", lambda settings, **kwargs: None)
+    # Так само heartbeat (T5.7): справжній URL з `.env` не має отримувати ping-и тестового процесу.
+    monkeypatch.setenv("HEARTBEAT_URL", HEARTBEAT_PLACEHOLDER)
+    monkeypatch.setattr(backend, "_start_heartbeat", lambda settings, runtime: None)
 
 
 class FakeLock:
@@ -469,6 +477,69 @@ def test_broken_notifications_setup_does_not_stop_trading(
     assert backend.main([]) == backend.EXIT_OK
     (runtime,) = fake_runtime.instances
     assert runtime.cancelled is True
+
+
+class FakeHeartbeat:
+    instances: ClassVar[list[FakeHeartbeat]] = []
+    error: ClassVar[BaseException | None] = None
+
+    def __init__(self, client: object, probe: Callable[[], object]) -> None:
+        self.probe = probe
+        self.running = False
+        self.stopped_before_release: bool | None = None
+        FakeHeartbeat.instances.append(self)
+
+    async def run(self) -> None:
+        self.running = True
+        if FakeHeartbeat.error is not None:
+            raise FakeHeartbeat.error
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.stopped_before_release = not FakeLock.instances[0].released
+
+
+@pytest.mark.parametrize("error", [None, RuntimeError("bug in heartbeat")], ids=["works", "dies"])
+def test_heartbeat_runs_beside_the_trading_runtime_and_never_stops_it(
+    fake_lock: type[FakeLock],
+    fake_runtime: type[FakeRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+    error: BaseException | None,
+) -> None:
+    FakeHeartbeat.instances = []
+    FakeHeartbeat.error = error
+    alive_after: list[bool] = []
+
+    async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
+        await asyncio.sleep(0.02)
+        alive_after.append(not FakeRuntime.instances[0].cancelled)
+
+    def liveness_problems(self: FakeRuntime) -> tuple[str, ...]:
+        return ()
+
+    died: list[str] = []
+    monkeypatch.setattr(backend._log, "critical", lambda event, **fields: died.append(event))
+    monkeypatch.setattr(FakeRuntime, "liveness_problems", liveness_problems, raising=False)
+    monkeypatch.setattr(backend, "_start_heartbeat", _REAL_START_HEARTBEAT)
+    monkeypatch.setattr(backend, "Heartbeat", FakeHeartbeat)
+    monkeypatch.setattr(backend, "serve_api", fake_serve_api)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
+    assert backend.main([]) == backend.EXIT_OK
+    (beat,) = FakeHeartbeat.instances
+    assert beat.running
+    # Проба — живість саме цього торгового процесу.
+    assert beat.probe == FakeRuntime.instances[0].liveness_problems  # type: ignore[attr-defined]
+    # Смерть heartbeat не зупинила ні API, ні торговий процес.
+    assert alive_after == [True]
+    assert died == ([] if error is None else ["heartbeat_task_died"])
+    if error is None:
+        assert beat.stopped_before_release is True
+
+
+def test_heartbeat_is_off_without_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HEARTBEAT_URL")
+    settings = Settings(_env_file=None)  # type: ignore[call-arg]
+    assert _REAL_START_HEARTBEAT(settings, None) is None  # type: ignore[arg-type]
 
 
 def _reader(answer: str | BaseException) -> Callable[[], Coroutine[Any, Any, str]]:

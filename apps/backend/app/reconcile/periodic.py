@@ -261,6 +261,8 @@ class PeriodicReconcile(AccountReconcile):
         # Фонові розв'язання `SUBMISSION_UNKNOWN`: одна задача на ордер.
         self._resolving: dict[uuid.UUID, asyncio.Task[None]] = {}
         self._stuck_reported: set[uuid.UUID] = set()
+        # Монотонний час кінця останнього проходу `run()` — ознака живості для dead-man's switch (T5.7).
+        self.last_pass_mono_ms: int | None = None
         # Серія невдалих проходів (монотонний час першого) і чи вже було CRITICAL ескалації.
         self._failing_since_mono: int | None = None
         self._escalated = False
@@ -280,6 +282,7 @@ class PeriodicReconcile(AccountReconcile):
         try:
             while True:
                 await self.run_pass()
+                self.last_pass_mono_ms = monotonic_ms()
                 await self._waiter(self._periodic_stream.reconcile_requested, self._interval_ms)
         finally:
             await self.close()
