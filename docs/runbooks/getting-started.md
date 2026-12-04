@@ -292,6 +292,20 @@ cd apps/backend && uv run python -m app.jobs.worker
 порушення PSI поспіль ставить ботам моделі паузу `DRIFT`, сповіщення приходить у Telegram з торгового процесу. Нових
 змінних `.env` немає; без працюючого воркера перевірка не йде.
 
+Калібрування slippage (T5.8): коли боти Demo чи Live набрали виконані ордери, звіт фактичного slippage проти моделі
+витрат і рекомендований `cost_model` для наступного навчання показує окрема команда (лише читання БД, затверджена
+модель не змінюється; потрібна лише БД з кроку 4):
+
+```bash
+cd apps/backend && uv run python -m app.ml.slippage_calibration
+```
+
+`--model-version <версія>` — одна модель, `--json` — машинний формат. Рядків ще немає — «Рядків slippage немає»
+(код 0); невідома модель чи модель без `cost_model` — код 13 (`slippage_calibration_model_refused`, звіти інших
+моделей однаково друкуються); БД недоступна — код 11; немає `POSTGRES_PASSWORD` — код 15. Рекомендацію
+рахують лише рядки Demo і Live (Testnet показано окремо), лише щонайменше з 20 вчасних рядків на ногу і лише в бік
+більших витрат. Логи — `logs/slippage_calibration/`.
+
 Колектор ліквідацій — теж окремий процес. `API_TOKEN` і ключі біржі йому не потрібні: лише БД з кроку 4.
 Він відкриває публічний WebSocket Bybit (mainnet) для `RESEARCH_SYMBOLS` і пише години в `liquidations_hourly`.
 Ще він раз на 10 хв питає час біржі (публічний REST `fetch_time`, mainnet, без ключів) і раз на
@@ -519,7 +533,7 @@ cd apps/web && npm run dev    # http://127.0.0.1:5173
 | лог `runtime_task_died` (CRITICAL), боти акаунта в `RECONCILING` | задача акаунта (потік, звірки, Emergency Stop, захист символу) впала; процес перезапускає її з паузою 1 с … 60 с, входи акаунта закриті до нової звірки, захист працює | нічого негайно; часті повтори — дефект: `docs/runbooks/periodic-reconcile.md`, «Задача акаунта впала» |
 | бот у `EMERGENCY_STOP`, лог `emergency_stop_*` / `emergency_*` (CRITICAL) | Emergency Stop акаунта (просадка `HALTED`, PPM не зміг закрити позицію, кнопка): нові входи заблоковано, позиції закриваються; вихід — лише вручну | `docs/runbooks/emergency-stop.md` — кроки, сповіщення, умови виходу |
 | лог `time_stop_rejected` (CRITICAL) або бот `PAUSED` з `COOLDOWN` після `CLOSED_EXTERNALLY` | біржа відхилила закриття позиції за time-stop (повтор наступним проходом виконавця) / позиція, закрита поза ботом, рахується збитком у серії (рішення 0040) | `docs/runbooks/periodic-reconcile.md`, розділ «Time-stop» |
-| лог `slippage_exceeds_cost_model` (warning) | середній фактичний slippage останніх 20 входів (або SL, TP, time-stop) бота гірший за модель витрат моделі, що відкрила угоду (`details.model_version` рядка): бектест оптимістичніший за реальність | торгівлю не зупиняє; порівняти `slippage_atr` і `details.expected_slippage_atr` у `decision_log` (`decision = 'SLIPPAGE'`), перекалібрувати модель витрат і перенавчити модель (T5.8) |
+| лог `slippage_exceeds_cost_model` (warning) | середній фактичний slippage останніх 20 входів (або SL, TP, time-stop) бота гірший за модель витрат моделі, що відкрила угоду (`details.model_version` рядка): бектест оптимістичніший за реальність | торгівлю не зупиняє; порівняти `slippage_atr` і `details.expected_slippage_atr` у `decision_log` (`decision = 'SLIPPAGE'`), звіт і рекомендований `cost_model` — `python -m app.ml.slippage_calibration` (розділ 5), далі перенавчання з ним — рішення людини |
 | лог `bot_slippage_failed` або `slippage_row_failed` (error) | не вдалося записати slippage (БД, буфер бота) або рядок одного ордера (`order_id` і `model_version` у лозі; модель витрат цієї моделі не читається) | бот працює далі, рядок допише наступна свічка; повторюється щогодини — дивитись `error` у лозі |
 | бот `PAUSED` з `MODEL_UNDERPERFORMS`, лог `model_underperforms` (CRITICAL) | Demo/Live: сумарний R угод моделі нижче коридору бектесту (`models.live_corridor.p5_cum_r`) або серія збитків понад 1.5× `max_loss_streak` (ТЗ §5.7, рішення 0049); оцінки — у `bot_trade_results` | розібрати угоди й модель; відновлення лише вручну (T6.2), автоматично причина не знімається |
 | лог `corridor_trade_unmeasurable` (CRITICAL), бот `PAUSED` з `MODEL_UNDERPERFORMS` | закриту угоду не виміряти в R: немає `loss_per_unit` у журналі `RISK`/`APPROVE` (вхід до T5.8), виконаної кількості чи PnL позиції | перевірити позицію й вхідний ордер; відновлення лише вручну |

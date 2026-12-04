@@ -94,6 +94,7 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `assert_runtime`, `predict_probability`, `infer_entry`, `accept_primary`, `warm_up_model` | `artifacts.py` | блок інференсу; live-вхід meta — `decide_entry`; `warm_up_model` — прогрів бота на старті (T5.2 4/5): статус торгує в режимі, `assert_runtime`, для meta — один прохід бустера на рядку буфера, результат не повертається |
 | `population_stability_index`, `quantile_edges`, `bin_shares`, `psi_decimal`, `feature_gains`, `key_features`, `measure_drift`, `DriftMeasurement`, `FeatureDrift`, `unmeasurable`, `current_window`, `recipe_window`, `recipe_columns`, `preprocessing_matches`, `load_drift_data` | `drift.py` | drift фіч (T5.8 2/3, ТЗ §5.7, рішення 0049 п. 8): 5 фіч з найбільшим gain бустера (у meta без `side_long`, нульовий gain — ні), 10 квантильних кошиків еталона (`method="lower"`, кошики `(e_i, e_{i+1}]`, повтори меж зливаються, частка ≥ `1e-4`), PSI до 6 знаків, порушення — `> 0.25`. Еталон — усі валідні годинні рядки `compute_features()` торгового символу з входом у `train_range_ms`, поточна вибірка — входи в `[day_ms − 30 діб, day_ms)`; `load_drift_data` читає свічки й деривативи не пізніше кінця вікна (дані від `day_ms` не потрапляють). Схема фіч чи `preprocessing_version` не збігаються, немає gain, еталон < 720 чи вікно < 360 рядків — `UNMEASURABLE` з причиною. Запис і паузу робить `app/jobs/drift.py` |
 | `DriftCheck`, `DRIFT_CHECK_OUTCOMES`, `DRIFT_CHECK_REASONS` | `models.py` | таблиця `drift_checks` |
+| `calibrate`, `leg_stats`, `calibrate_model`, `calibrate_models`, `load_observations`, `calibration_model_versions`, `render_markdown`, `SlippageCalibration`, `LegCalibration`, `LegStats`, `SlippageObservation`, `CalibrationStatus`, `CalibrationError`, `CALIBRATION_MODES`, `CALIBRATION_MAX_DELAY_MS`, `CALIBRATION_MIN_ROWS` | `slippage_calibration.py` | калібрування slippage за фактичними fills (T5.8 3/4, ТЗ §5.2.2, рішення 0049 п. 9): звіт за ногами й рекомендація `cost_model` для наступного навчання; лише читання БД, затверджена модель не змінюється. CLI `python -m app.ml.slippage_calibration` |
 
 ## Фічі (T2.1, ТЗ §5.1, §5.5, §5А.4)
 
@@ -300,6 +301,35 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 
 Зроблено (T2.11-розширення, рішення 0022): реєстрація, допуск hold-out, перенавчання і статуси `direct`. Не зроблено: live-інференс `direct` (T5.x) — `predict_probability` і `infer_entry` приймають лише `meta`. Рев'ю `ml-leakage-auditor` виконано (2026-11-04, «чисто»).
 
+## Калібрування slippage (T5.8 3/4, ТЗ §5.2.2, рішення 0049 п. 9)
+
+`slippage_calibration.py` читає рядки `decision_log` `RESULT`/`SLIPPAGE`, які пише цикл бота (`app/trading/slippage.py`):
+фактичний `slippage_atr` і `details.expected_slippage_atr` моделі, що відкрила угоду (`details.model_version`); режим —
+з бота. Ноги — як у `trade_sim`: `ENTRY` (вхід і time-stop), `STOP`, `TARGET`. По нозі: кількість рядків, пізні,
+середнє фактичне й очікуване, медіана й p90 (найближчий ранг), частка рядків понад модель, середнє разом із пізніми.
+
+Рішення власника (2026-12-04):
+
+- рекомендація — лише з рядків `CALIBRATION_MODES` (`demo`, `live`); статистика кожного режиму — ще й окремою
+  таблицею (`by_mode`: Live видно окремо від Demo; Testnet — без рекомендації, ТЗ §5.7: ціни нереалістичні);
+- вхід і time-stop із `delay_ms` > `CALIBRATION_MAX_DELAY_MS` (60 с), від'ємним (аномалія годинника) або без
+  `delay_ms` — пізні, у рекомендацію не йдуть; SL/TP затримки не мають;
+- менше `CALIBRATION_MIN_ROWS` (20, як `SLIPPAGE_SERIES`) вчасних рядків — `INSUFFICIENT_DATA`, параметр лишається;
+- каліброване = поточна частка ATR ноги + (середнє фактичне − середнє очікуване); bps не змінюються (очікуване рядка
+  вже їх містить); рекомендоване = `max(поточне, каліброване)`, округлення вгору до `1e-4` — лише підвищення
+  (`RAISE`), нижчий фактичний — `KEEP` і число в звіті;
+- SL без явного значення (2× входу) лишається неявним, якщо 2× рекомендованого входу покриває серію SL, інакше стає
+  явним; явний SL не менший за рекомендований вхід; SL, піднятий слідом за входом, має статус `RAISE`;
+- нога `STOP` міряється від рівня SL, тож геп через стоп у Live потрапляє в неї, а симулятор моделює геп окремо:
+  рекомендація SL з гепами консервативна.
+
+Ключі `details` писач і читач беруть зі спільних констант `app/trading/slippage.py` (`DETAIL_EXPECTED`,
+`DETAIL_MODEL_VERSION`, `DETAIL_DELAY_MS`). Рядок, який не прочитати, рахується в `malformed_rows`. Модель, яку не
+відкалібрувати (`CalibrationError`), не зриває звіти інших (`calibrate_models`, код CLI 13).
+
+Результат — Markdown або `--json` (модель витрат у форматі `model_metadata.cost_model`). `research` поки бере
+`CostModel()` за замовчуванням, тож рекомендацію в навчання переносить людина.
+
 ## Таблиці БД
 
 - `models` — PK `model_version`; поля з `model_metadata.json` (ТЗ §5.4) + повний JSON у `metadata_json`;
@@ -341,4 +371,5 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 | T2.13 | `[x]` | пряме 3-класове прогнозування: LightGBM multiclass, argmax-сторона, правило входу й оцінка минулими фолдами, як у meta, спроба `label_type=direct` зі стресом у журналі, G1 без умови фільтра, гейт після невдалої ітерації 1 (рішення 0021); допуск і перенавчання — T2.11-розширення (0022); live-інференс — T5.x |
 | T2.14 | `[~]` | `python -m app.ml.research iteration-one`, `load_research_inputs` (розбивка за `PRIMARY_CANDIDATES`), звіт у `docs/research/` |
 | T2.15 | `[x]` | правило входу G1 лише з минулих фолдів для meta і direct, 2 прогрівні фолди, ≥ 4 оцінених фолди (рішення 0024) |
+| T5.8 3/4 | `[~]` | калібрування slippage: `slippage_calibration.py`, CLI `python -m app.ml.slippage_calibration`. Тести: `tests/ml/test_slippage_calibration.py` (ноги, пізні рядки, мінімум, лише підвищення — hypothesis, Testnet окремо, рядки з БД) |
 | T5.8 2/3 | `[~]` | drift фіч: PSI топ-5 за gain на квантильних кошиках еталона `train_range_ms`, таблиця `drift_checks`; рахує задача воркера `drift_check` (`app/jobs/drift.py`). Тести: `tests/ml/test_drift.py` (PSI, кошики, gain, синтетичний зсув і той самий режим, look-ahead), `tests/jobs/test_drift_db.py` |

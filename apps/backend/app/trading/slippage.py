@@ -31,7 +31,7 @@ NULL` (міграція 0013) і `ON CONFLICT DO NOTHING` — повтор св�
 Модель витрат, що не читається, — error `slippage_row_failed` лише для рядків цієї моделі.
 **Систематичне перевищення** — середнє останніх `SLIPPAGE_SERIES` рядків одного типу бота понад середнє
 очікуване: warning раз на серію (`SlippageWatch`), доки середнє не повернеться в межу моделі. Перекалібрування
-моделі витрат — T5.8, поза цим модулем.
+моделі витрат — звіт `app/ml/slippage_calibration.py` (T5.8 3/4), поза цим модулем.
 """
 
 from __future__ import annotations
@@ -59,6 +59,9 @@ from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Fill, Or
 from app.trading.time_stop import TIME_STOP_EXIT_REASON, time_stop_start_ms
 
 __all__ = [
+    "DETAIL_DELAY_MS",
+    "DETAIL_EXPECTED",
+    "DETAIL_MODEL_VERSION",
     "SLIPPAGE_DECISION",
     "SLIPPAGE_LOOKBACK_MS",
     "SLIPPAGE_SERIES",
@@ -83,6 +86,11 @@ SLIPPAGE_LOOKBACK_MS: Final = 7 * 24 * 3_600_000
 # Скільки останніх рядків одного типу усереднює попередження про перевищення моделі витрат (рішення власника).
 SLIPPAGE_SERIES: Final = 20
 SLIPPAGE_STAGE: Final = "RESULT"
+# Ключі `details` рядка, які читає калібрування (`app/ml/slippage_calibration.py`, T5.8): одна назва для писача
+# й читача.
+DETAIL_EXPECTED: Final = "expected_slippage_atr"
+DETAIL_MODEL_VERSION: Final = "model_version"
+DETAIL_DELAY_MS: Final = "delay_ms"
 SLIPPAGE_DECISION: Final = "SLIPPAGE"
 _QUANTUM: Final = Decimal("1e-10")
 _SIDES: Final = ("BUY", "SELL")
@@ -292,7 +300,7 @@ async def slippage_series(
     ).all()
     series: list[tuple[Decimal, Decimal]] = []
     for actual, details in rows:
-        expected = details.get("expected_slippage_atr") if isinstance(details, Mapping) else None
+        expected = details.get(DETAIL_EXPECTED) if isinstance(details, Mapping) else None
         if actual is None or not isinstance(expected, str):
             continue
         series.append((actual, Decimal(expected)))
@@ -359,11 +367,12 @@ async def _insert(
     )
     details = _details(record)
     # Затримка виконання від опорної свічки: пізній вихід (повтори, розбіжність розміру, простій) видно в рядку,
-    # а не лише як великий slippage (рев'ю T5.3; відсікати такі рядки з серії — рішення T5.8).
+    # а не лише як великий slippage (рев'ю T5.3; калібрування T5.8 відсікає рядки з `delay_ms` > 60 с, від'ємним
+    # чи без нього).
     details["first_fill_ms"] = execution.first_fill_ms
     if candidate.reference_ms is not None:
         details["reference_ms"] = candidate.reference_ms
-        details["delay_ms"] = execution.first_fill_ms - candidate.reference_ms
+        details[DETAIL_DELAY_MS] = execution.first_fill_ms - candidate.reference_ms
     inserted = (
         await session.execute(
             pg_insert(DecisionLog)
@@ -393,8 +402,8 @@ def _details(record: SlippageRecord) -> dict[str, Any]:
         "reference_price": format(record.reference_price, "f"),
         "average_price": format(record.average_price, "f"),
         "atr": format(record.atr, "f"),
-        "expected_slippage_atr": format(record.expected_atr, "f"),
-        "model_version": record.model_version,
+        DETAIL_EXPECTED: format(record.expected_atr, "f"),
+        DETAIL_MODEL_VERSION: record.model_version,
     }
 
 

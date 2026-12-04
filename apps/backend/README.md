@@ -161,9 +161,10 @@ uv run python -m app.data.collector               # публічний WS лік
   запас 1 с на межах години, довіра до годинника і стрибок, відхилений символ, таймаут підписки, stale, реконект з
   backoff, БД недоступна чи зависла, зупинка за `stop` у тихому потоці й під час з'єднання, прогалини на тестовій БД).
 
-## Команди `python -m app.jobs.enqueue` і `python -m app.ml.research`
+## Команди `python -m app.jobs.enqueue`, `python -m app.ml.research` і `python -m app.ml.slippage_calibration`
 
-Короткі команди без lock процесу; логи — `logs/enqueue/` і `logs/research/` (окремі `process`, бо ротація не для кількох процесів).
+Короткі команди без lock процесу; логи — `logs/enqueue/`, `logs/research/` і `logs/slippage_calibration/` (окремі
+`process`, бо ротація не для кількох процесів).
 
 - `python -m app.jobs.enqueue market-data` (T1.11, рішення 0023) — лише БД: ставить `refresh_instruments`,
   `backfill_candles` і `backfill_derivatives` (повтор повертає активні задачі або докачує нове). Коди: 0 — у черзі;
@@ -192,6 +193,13 @@ uv run python -m app.data.collector               # публічний WS лік
   підтверджено або вже було; 1; 2 — аргументи; 15 — конфіг / немає `HOST_ID`; 20 — стан не дозволяє (не
   `UNVERIFIABLE`, чужий комп'ютер, інший ключ у `.env`, стан змінився під час відповіді, акаунта немає); 21 — людина
   не підтвердила; 22 — немає TTY. Агентам запуск заборонено hook-ом (`.claude/hooks/guard.py`).
+- `python -m app.ml.slippage_calibration [--model-version V ...] [--json]` (T5.8 3/4, рішення 0049 п. 9) — лише
+  читання БД: звіт фактичного slippage (`decision_log` `SLIPPAGE`) за ногами проти `cost_model` моделі й рекомендація
+  `cost_model` для наступного навчання (лише з Demo і Live, лише в бік більших витрат); затверджена модель не
+  змінюється. Без `--model-version` — усі моделі з рядками. Коди: 0 — звіти надруковано (або рядків немає); 1 —
+  необроблений виняток; 2 — аргументи; 11 — БД недоступна; 13 — хоча б одну модель не відкалібрувати (немає моделі
+  чи `cost_model` не читається; звіти решти надруковано, причина — у лозі `slippage_calibration_model_refused`);
+  15 — немає `POSTGRES_PASSWORD`.
 - launchd-агенти колектора й воркера на macOS — `scripts/macos/launch_agents.sh install|uninstall|status`
   (T1.12, ТЗ §12.1.1): `caffeinate -i -s`, перезапуск лише після ненульового коду, без перехоплення lock.
 
