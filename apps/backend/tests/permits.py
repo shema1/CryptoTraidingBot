@@ -33,6 +33,7 @@ def permit_for(order: NewOrder) -> EntryPermit:
         leverage=Decimal(1),
         liq_price=Decimal(1),
         risk_usd=Decimal(1),
+        loss_per_unit=Decimal(1),
         risk_config_version=1,
         decided_at_ms=now_ms(),
         release=lambda: None,

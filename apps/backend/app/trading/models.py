@@ -311,6 +311,8 @@ class Position(Base):
         ForeignKeyConstraint(["bot_id", "account_id", "mode"], ["bots.id", "bots.account_id", "bots.mode"]),
         ForeignKeyConstraint(["signal_id", "bot_id"], ["signals.id", "signals.bot_id"]),
         UniqueConstraint("id", "account_id", "mode"),
+        # Закриті угоди бота без оцінки коридору (T5.8) — на кожному вході.
+        Index("ix_positions_bot_id", "bot_id"),
         Index(
             "uq_positions_account_id_symbol_open",
             "account_id",
@@ -526,6 +528,8 @@ class DecisionLog(Base):
         # Ордер рішення належить тому самому боту.
         ForeignKeyConstraint(["order_id", "bot_id"], ["orders.id", "orders.bot_id"]),
         Index("ix_decision_log_bot_id_ts_ms", "bot_id", "ts_ms"),
+        # Рядок RISK/APPROVE вхідного ордера — знаменник R коридору (T5.8).
+        Index("ix_decision_log_order_id", "order_id"),
         # Один рядок slippage на ордер (інваріант 11, T5.3): повтор свічки не дублює рядок і не спотворює середні T5.8.
         Index(
             "uq_decision_log_order_id_slippage",
@@ -548,3 +552,74 @@ class DecisionLog(Base):
     slippage_atr: Mapped[Decimal | None]
     details: Mapped[dict[str, Any] | None]
     ts_ms: Mapped[CreatedMs]
+
+
+# --- Коридор результатів (ТЗ §5.7, T5.8, рішення 0049) ---
+TRADE_RESULT_OUTCOMES: tuple[str, ...] = ("MEASURED", "UNMEASURABLE")
+
+
+class BotTradeResultRow(Base):
+    """Оцінка закритої угоди бота за коридором моделі (`app/trading/corridor.py`). Append-only (тригер міграції 0016).
+
+    Один рядок на позицію (PK) і один виміряний рядок на крок серії `(bot_id, model_version, n_trades)`: повтор свічки
+    чи другий екземпляр циклу не дублює оцінку і не роздвоює серію (інваріант 11). Поля серії — стан після цієї угоди;
+    `UNMEASURABLE` (немає `loss_per_unit`, виконаної кількості чи PnL) серію не змінює — поля серії порожні.
+    """
+
+    __tablename__ = "bot_trade_results"
+    __table_args__ = (
+        enum_check("mode", MODES),
+        enum_check("outcome", TRADE_RESULT_OUTCOMES),
+        CheckConstraint(
+            "(outcome = 'MEASURED') = (r_multiple IS NOT NULL AND n_trades IS NOT NULL AND cum_r IS NOT NULL"
+            " AND loss_streak IS NOT NULL AND threshold_cum_r IS NOT NULL)",
+            name="measured_has_series",
+        ),
+        CheckConstraint(
+            "outcome = 'MEASURED' OR (r_multiple IS NULL AND n_trades IS NULL AND cum_r IS NULL"
+            " AND loss_streak IS NULL AND threshold_cum_r IS NULL)",
+            name="unmeasurable_has_no_series",
+        ),
+        CheckConstraint("n_trades IS NULL OR n_trades > 0", name="n_trades_positive"),
+        CheckConstraint("loss_streak IS NULL OR loss_streak >= 0", name="loss_streak_non_negative"),
+        CheckConstraint("max_loss_streak >= 0", name="max_loss_streak_non_negative"),
+        CheckConstraint("NOT paused OR mode IN ('demo', 'live')", name="paused_only_demo_live"),
+        # Бот і позиція — того самого акаунта й режиму.
+        ForeignKeyConstraint(["bot_id", "account_id", "mode"], ["bots.id", "bots.account_id", "bots.mode"]),
+        ForeignKeyConstraint(
+            ["position_id", "account_id", "mode"], ["positions.id", "positions.account_id", "positions.mode"]
+        ),
+        Index(
+            "uq_bot_trade_results_series_step",
+            "bot_id",
+            "model_version",
+            "n_trades",
+            unique=True,
+            postgresql_where=text("outcome = 'MEASURED'"),
+        ),
+    )
+
+    position_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    # Порядок оцінки (для читання серії й UI); серія ведеться за `n_trades`.
+    id: Mapped[int] = mapped_column(Identity(always=True), unique=True)
+    bot_id: Mapped[uuid.UUID]
+    account_id: Mapped[uuid.UUID]
+    mode: Mapped[str] = mapped_column(Text)
+    model_version: Mapped[str] = mapped_column(Text, ForeignKey("models.model_version"))
+    outcome: Mapped[str] = mapped_column(Text)
+    # R угоди: чистий PnL / (`loss_per_unit` × виконана кількість входу) — знаменник бектесту; для
+    # `CLOSED_EXTERNALLY` — `min(R, −1)` (рішення 0049 п. 2), R з PnL — у `details.r_from_pnl`.
+    r_multiple: Mapped[Decimal | None]
+    n_trades: Mapped[int | None]
+    cum_r: Mapped[Decimal | None]
+    loss_streak: Mapped[int | None]
+    # Поріг кроку: `p5_cum_r[N]`, після кінця коридору — останній.
+    threshold_cum_r: Mapped[Decimal | None]
+    max_loss_streak: Mapped[int]
+    below_corridor: Mapped[bool]
+    streak_exceeded: Mapped[bool]
+    # Оцінка вимагала паузи `MODEL_UNDERPERFORMS` (порушення в Demo чи Live); причина могла вже стояти —
+    # `add_pause_reason` у тій самій транзакції її не дублює.
+    paused: Mapped[bool]
+    details: Mapped[dict[str, Any] | None]
+    evaluated_at_ms: Mapped[TimeMs]

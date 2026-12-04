@@ -96,6 +96,10 @@ def instrument_upsert(mode: str, *, status: str, updated_at_ms: int, symbol: str
     )
 
 
+# Коридор, який угоди тестів не перетинають (T5.8): оцінка закритих угод не паузить бота й не блокує входи.
+WIDE_CORRIDOR: dict[str, Any] = {"n_trades": [1], "p5_cum_r": ["-1000000"], "max_loss_streak": 1_000_000}
+
+
 async def insert_model(
     conn: AsyncConnection, *, symbol: str = SYMBOL, status: str = "CANDIDATE", label_type: str = "meta"
 ) -> str:
@@ -106,7 +110,7 @@ async def insert_model(
         "trade_symbol": symbol,
         "feature_schema_hash": feature_schema_hash(COLUMNS),
         "metadata_json": model_metadata(status=status, label_type=label_type),
-        "live_corridor": {},
+        "live_corridor": WIDE_CORRIDOR,
     }
     if label_type == "rule_only":
         overrides["artifact_path"] = None

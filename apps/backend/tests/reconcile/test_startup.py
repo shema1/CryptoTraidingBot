@@ -1219,6 +1219,7 @@ def _permit(order: NewOrder, leverage: Decimal) -> EntryPermit:
         leverage=leverage,
         liq_price=D(1),
         risk_usd=D(1),
+        loss_per_unit=D(1),
         risk_config_version=1,
         decided_at_ms=FAKE_NOW_MS,
         release=lambda: None,

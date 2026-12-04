@@ -16,6 +16,8 @@
   `place_order`; вихід з `RiskGate.admit` без використання звільняє його теж.
 
 Поля — те, що gate дозволив: акаунт, бот, сигнал, символ, бік, кількість, SL/TP, плече, версія `risk_config`.
+`loss_per_unit` — бюджет стопа на одиницю з `PositionSize` (знаменник R, як у бектесті): `create_order` пише його в
+журнал рішень, з нього коридор результатів рахує R закритої угоди (ТЗ §5.7, T5.8, рішення 0049).
 `create_order` звіряє з ними ордер дослівно. `signal_id = None` — допуск `MANUAL_TEST`-входу (без сигналу, T6.2);
 допуск входу бота завжди має сигнал, бота й стоп.
 """
@@ -56,6 +58,7 @@ class EntryPermit:
         "entry_price",
         "leverage",
         "liq_price",
+        "loss_per_unit",
         "qty",
         "risk_config_version",
         "risk_usd",
@@ -82,6 +85,7 @@ class EntryPermit:
         leverage: Decimal,
         liq_price: Decimal,
         risk_usd: Decimal,
+        loss_per_unit: Decimal,
         risk_config_version: int,
         decided_at_ms: int,
         release: Callable[[], None],
@@ -96,6 +100,7 @@ class EntryPermit:
             ("leverage", leverage),
             ("liq_price", liq_price),
             ("risk_usd", risk_usd),
+            ("loss_per_unit", loss_per_unit),
             ("stop_price", stop_price),
             ("take_profit_price", take_profit_price),
         ):
@@ -118,6 +123,7 @@ class EntryPermit:
         self.leverage = leverage
         self.liq_price = liq_price
         self.risk_usd = risk_usd
+        self.loss_per_unit = loss_per_unit
         self.risk_config_version = risk_config_version
         self.decided_at_ms = decided_at_ms
         self._expires_mono_ms = monotonic_ms() + RISK_PERMIT_TTL_MS
@@ -214,6 +220,7 @@ def issue_entry_permit(
     leverage: Decimal,
     liq_price: Decimal,
     risk_usd: Decimal,
+    loss_per_unit: Decimal,
     risk_config_version: int,
     decided_at_ms: int,
     release: Callable[[], None],
@@ -233,6 +240,7 @@ def issue_entry_permit(
         leverage=leverage,
         liq_price=liq_price,
         risk_usd=risk_usd,
+        loss_per_unit=loss_per_unit,
         risk_config_version=risk_config_version,
         decided_at_ms=decided_at_ms,
         release=release,

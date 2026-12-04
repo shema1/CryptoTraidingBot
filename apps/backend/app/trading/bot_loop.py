@@ -19,7 +19,10 @@
    виконавець `app/trading/time_stop.py`, лок бота на час відправки не тримається); далі `MODEL_SWAP`
    (`app/trading/model_swap.py`, T5.4 2/3): застаріла причина знімається, є pending і бот без позиції — процедура з
    5 кроків. `DONE` — модель (і буфер, якщо джерела інші) підміняються в пам'яті вже після коміту, вікно нового
-   буфера перевіряється заново, і та сама свічка йде далі новою моделлю; інакше — старою;
+   буфера перевіряється заново, і та сама свічка йде далі новою моделлю; інакше — старою; далі коридор результатів
+   (`app/trading/corridor.py`, T5.8 1/3, ТЗ §5.7): закриті угоди бота без оцінки — у `bot_trade_results`, порушення
+   в Demo/Live — `MODEL_UNDERPERFORMS` (до кандидата: вхід цієї свічки вже бачить паузу). Збій — CRITICAL
+   `corridor_evaluation_failed`, свічка йде далі, а вхід блокує відмова `CORRIDOR_PENDING` (крок 9);
 3. свої сигнали `NEW`/`EXECUTING`: вхідний ордер термінальний з виконанням — `DONE`, без виконання —
    `EXPIRED_UNEXECUTED` + `decision_log`; ордера немає і сигнал stale — `EXPIRED_UNEXECUTED`; живий ордер — далі за
    його станом;
@@ -33,9 +36,10 @@
    `accept_primary`. Будь-який виняток — error `bot_inference_failed`, свічка вже позначена обробленою, сигналу немає;
 9. сигнал однією транзакцією разом із `decision_log` (`SIGNAL`): `SKIP` — одразу `EXPIRED_UNEXECUTED` з причиною
    правила; `ENTER` з відкритою позицією бота чи живим вхідним ордером (`POSITION_OPEN`), stale (`SIGNAL_STALE`),
-   бот не `RUNNING` (`BOT_NOT_RUNNING`), годинник (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`), зламане
-   налаштування `bots.config["max_hold_bars"]` (`MAX_HOLD_BARS_INVALID`) — одразу `EXPIRED_UNEXECUTED` з другим
-   рядком журналу; інакше `NEW`. Сигнал несе `open[t]` (`reference_price`) і ATR(t-1) (`entry_atr`), `ENTER` — ще й
+   бот не `RUNNING` (`BOT_NOT_RUNNING`), закрита угода без оцінки коридору (`CORRIDOR_PENDING`), годинник
+   (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`), зламане налаштування `bots.config["max_hold_bars"]`
+   (`MAX_HOLD_BARS_INVALID`) — одразу `EXPIRED_UNEXECUTED` з другим рядком журналу; інакше `NEW`.
+   Сигнал несе `open[t]` (`reference_price`) і ATR(t-1) (`entry_atr`), `ENTER` — ще й
    `max_hold_bars` (`risk.limits.bot_max_hold_bars`: горизонт моделі, бот може лише скоротити; T5.3), який копіює
    позиція входу. `UNIQUE (bot_id, entry_candle_open_time_ms)`: рядок уже є — новий не вставляється, входу немає;
 10. вхід (`_enter`): `ensure_held()` (виняток летить далі: lock втрачено) → `gate.admit` (відмова — сигнал
@@ -100,6 +104,7 @@ from app.risk.limits import bot_max_hold_bars
 from app.risk.permit import EntryPermit, PermitError
 from app.trading.bot_data import BotDataSource, BotMarketData, WindowCheck, model_data_sources
 from app.trading.candle_feed import CandleFeed, ClosedCandle, KlineSource
+from app.trading.corridor import CORRIDOR_PENDING, evaluate_closed_trades, has_unevaluated_trades
 from app.trading.entry_timeout import EntryTimeouts
 from app.trading.model_swap import ModelSwap, SwapOutcome
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, Position, Signal
@@ -377,6 +382,7 @@ class BotLoop:
         self._on_progress = on_progress
         self._processed: set[int] = set()
         self._slippage_watch = SlippageWatch()
+        self._corridor_failed = False
         self._cost_models = CostModels()
         self._log = _LOG.bind(bot_id=str(bot_id), account_id=str(account_id), symbol=symbol, mode=mode)
 
@@ -451,6 +457,9 @@ class BotLoop:
         async with self._bot_lock:
             # Причина `MODEL_SWAP` без процедури (лок бота наш) — від перерваної процедури (b2 §7).
             await self._swap.clear_stale()
+            # Угода могла закритися, поки процес лежав: оцінка до відновлення, інакше свіжий сигнал протух би з
+            # `CORRIDOR_PENDING` (рев'ю T5.8).
+            await self._evaluate_corridor()
             fresh = await self._settle_signals()
             for signal in fresh:
                 await self._resume(signal)
@@ -493,6 +502,7 @@ class BotLoop:
         decision_ms = check.decision_ms
         await self._time_stop_hook(decision_ms)
         check = await self._model_swap_hook(check)
+        await self._evaluate_corridor()
         fresh = await self._settle_signals()
         if decision_ms in self._processed:
             self._log.info("bot_candle_already_processed", decision_ms=decision_ms)
@@ -510,6 +520,38 @@ class BotLoop:
             self._log.info("bot_signal_exists", decision_ms=decision_ms)
             return
         await self._candidate(closed, check.row, decision_ms)
+
+    async def _evaluate_corridor(self) -> None:
+        """Коридор результатів (крок 2, ТЗ §5.7, T5.8 1/3, рішення 0049): оцінити закриті угоди бота без оцінки.
+
+        Збій — CRITICAL `corridor_evaluation_failed` (Telegram, ключ `bot_id`) і наступна свічка; задачу бота не
+        вбиває (смерть дала б `ERROR`). Вхід при цьому не проходить: неоцінена угода — відмова `CORRIDOR_PENDING` у
+        `_refusal` (fail-closed). Без сповіщення бот у `RUNNING` мовчки не торгував би (рев'ю T5.8): перша вдала
+        оцінка після збою — info `corridor_evaluation_restored`, що знімає стан сповіщення."""
+        try:
+            await evaluate_closed_trades(
+                self._sessions,
+                bot_id=self._bot_id,
+                account_id=self._account_id,
+                symbol=self._symbol,
+                mode=self._mode,
+                now_ms_value=now_ms(),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — оцінка не захист; вхід блокує CORRIDOR_PENDING, повтор — свічка
+            self._corridor_failed = True
+            self._log.critical(
+                "corridor_evaluation_failed",
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+                hint="закриту угоду не оцінено за коридором моделі — нові входи бота заблоковано (CORRIDOR_PENDING); "
+                "виправити причину (напр. live_corridor моделі), оцінка повториться на наступній свічці",
+            )
+            return
+        if self._corridor_failed:
+            self._corridor_failed = False
+            self._log.info("corridor_evaluation_restored")
 
     async def _record_slippage(self) -> None:
         """Крок 11: slippage термінальних ордерів бота з виконанням у `decision_log` і попередження про систематичне
@@ -646,7 +688,8 @@ class BotLoop:
 
     async def _refusal(self, decision_ms: int, computed_at_ms: int) -> tuple[str, dict[str, Any]] | None:
         """Умови до gate (b2 §5 кроки 11, 13 і stale): відкрита позиція бота або живий вхідний ордер, вік сигналу,
-        статус `RUNNING`, годинник, інструмент. Перша відмова — `(причина, деталі)`."""
+        статус `RUNNING`, неоцінена закрита угода (коридор, T5.8), годинник, інструмент. Перша відмова —
+        `(причина, деталі)`."""
         current = now_ms()
         async with self._sessions() as session:
             position = await session.scalar(
@@ -677,6 +720,9 @@ class BotLoop:
             status = await session.scalar(select(Bot.status).where(Bot.id == self._bot_id))
             if status != "RUNNING":
                 return "BOT_NOT_RUNNING", {"status": status}
+            if await has_unevaluated_trades(session, self._bot_id):
+                # Правило зупинки невідоме, доки закриту угоду не оцінено (рішення 0049): не входити.
+                return CORRIDOR_PENDING, {}
             clock = self._clock.state(str(self._account_id))
             if not clock.entries_allowed:
                 reasons = getattr(clock, "block_reasons", ())  # `ClockState` знає причини, протокол gate — ні

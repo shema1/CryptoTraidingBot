@@ -94,7 +94,8 @@
 | `INSTRUMENT_NOT_TRADING` | `instrument_status` | `instrument_status`, коли інструмент знову торгується |
 | `MODEL_SWAP` | T5.4 | T5.4 після процедури або коли крок не вийшов і перемикання відкладене |
 | `LEVERAGE_MISMATCH` | звірка | звірка після виправлення |
-| `DRIFT`, `MODEL_UNDERPERFORMS` | поза блоком (T5.8) | лише людина (T6.2) |
+| `MODEL_UNDERPERFORMS` | коридор результатів `app/trading/corridor.py` (T5.8 1/3, Demo/Live) | лише людина (T6.2) |
+| `DRIFT` | поза блоком (T5.8 2/3) | лише людина (T6.2) |
 | `UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS` | звірка | лише людина (T6.2) |
 | `MANUAL` | T5.1 | T5.1 |
 
@@ -343,7 +344,9 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
 1. Запис свічки в БД ідемпотентно (`ON CONFLICT DO NOTHING`), не чекаючи інференсу. Лише Demo/Live (mainnet).
    Testnet у таблицю не пише (абзац «Чиї ціни»).
 2. Цей крок не пропускається ніколи, навіть без кандидата входу і навіть у `PAUSED`. Time-stop відкритої позиції
-   (розділ 6) і `MODEL_SWAP`, якщо він назрів (розділ 7).
+   (розділ 6) і `MODEL_SWAP`, якщо він назрів (розділ 7). Далі — оцінка закритих угод бота за коридором результатів
+   (`app/trading/corridor.py`, T5.8 1/3, ТЗ §5.7, рішення 0049): до кандидата, тож вхід цієї свічки вже бачить
+   `MODEL_UNDERPERFORMS`; те саме — на початку відновлення після рестарту, до своїх `NEW`/`EXECUTING`.
 3. Цілісність вікна перевіряється **і коли вхід заборонений статусом**, інакше `PAUSED` з `DATA_GAP` ніколи не
    дійде до докачування і причина залишиться назавжди. Для Demo/Live — обидві умови, інакше не торгувати:
    `has_open_gap` на вікні фіч **і** вікно в БД доходить до `t-2` (остання свічка, записана до цієї події). Свічку
@@ -489,7 +492,9 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
   до gate вставляються вже `EXPIRED_UNEXECUTED` у тій самій транзакції, що журнал. `NEW` живе лише на шляху до gate.
   Журнал `SIGNAL`: перший рядок — рішення моделі (`ENTER`/`SKIP`, `p`, край, причина правила, `latency_ms`), другий —
   відмова: `POSITION_OPEN` (відкрита позиція бота **або** живий вхідний ордер — він ще може дати позицію),
-  `SIGNAL_STALE`, `BOT_NOT_RUNNING`, `CLOCK_BLOCKED`, `INSTRUMENT_BLOCKED`.
+  `SIGNAL_STALE`, `BOT_NOT_RUNNING`, `CORRIDOR_PENDING` (закрита угода бота без оцінки коридору, T5.8, рішення 0049),
+  `CLOCK_BLOCKED`, `INSTRUMENT_BLOCKED`. Оцінка закритих угод за коридором (`evaluate_closed_trades`) — на кожній
+  свічці після `MODEL_SWAP`, до кандидата; збій — CRITICAL `corridor_evaluation_failed`, вхід блокує `CORRIDOR_PENDING`.
 - **Крок 14.** Коди відмов після допуску, `stage = ORDER`: `LEVERAGE_FAILED` (мережа, 5xx, відмова біржі або межа
   `EntryPermit.remaining_ms`), `ENTRIES_NOT_CONFIRMED` (повторна перевірка потоку під локом входів), `ENTRY_BLOCKED`
   (`check_entry_allowed`), `PERMIT_EXPIRED` (`create_order`). `NEW → EXECUTING` і `create_order` — одна транзакція.
@@ -854,6 +859,7 @@ time-stop-виходу — `IntegrityError`; time-stop у дорозі не за
 | `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» | входів акаунта немає (gate п. 3). Цикл SL не ставить |
 | `SUBMITTING` / `SUBMISSION_UNKNOWN` | нових входів немає ні в бота (`check_entry_allowed`), ні в акаунта (gate п. 5, суворіше за «лише цей бот») |
 | Годинник не `entries_allowed` | входу немає, захист і time-stop ідуть |
+| Закрита угода бота без оцінки коридору (T5.8) | входу немає (`CORRIDOR_PENDING`, перевірка циклу `_refusal`, не gate: інших шляхів входу бота немає; ручні входи T6.2 без сигналу — не угоди моделі). Захист і time-stop ідуть |
 
 Emergency Stop цикл не блокує і не чекає його завершення, щоб скасувати свій вхід: скасування входу під час запуску
 робить протокол. Перед `place_order` вхід і так перечитує `emergency_run_id`.
@@ -896,6 +902,7 @@ Emergency Stop цикл не блокує і не чекає його завер
 | `set_leverage` не вдалося | ордера немає, сигнал протух | цей вхід | захист |
 | Падіння між сигналом і ордером | розділ 5, таблиця відновлення | повтор, якщо stale або gate відмовив | захист уже відкритого |
 | `entry_timeout_s` | скасування через `PENDING_CANCEL` | новий вхід, поки ордер живий | SL виконаного шматка |
+| Оцінка коридору не вдалася (зламаний `live_corridor`, БД, конфлікт кроку серії) — T5.8 | CRITICAL `corridor_evaluation_failed`, повтор на наступній свічці | новий вхід цього бота (`CORRIDOR_PENDING`) | захист, time-stop, закриття |
 | Time-stop `REJECTED` | наступний прохід виконавця (свічка, крок 7а, ≤ 15 с), новий `clientOrderId` | — | біржовий SL на час повтору |
 | `MODEL_SWAP` не вийшов | стара модель і буфер, пауза swap знята; несумісне — pending очищено (CRITICAL), тимчасове (зокрема БД у передумові, коміт `aborted`) — pending лишається (CRITICAL раз на серію); 24 відкладання після паузи поспіль — CRITICAL `model_swap_stuck` | вхід лише на час самої процедури | виходи |
 | Модель циклу ≠ модель рядка бота; статус коміту кроку 4 `in progress` чи невідомий | `ModelSwapInconsistent`, смерть задачі, бот `ERROR` | входи бота | захист акаунта |

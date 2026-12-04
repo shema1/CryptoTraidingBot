@@ -123,6 +123,10 @@ RULES: Final[Mapping[str, EventRule]] = {
     "instrument_not_trading": EventRule("Інструмент не торгується", ("mode", "symbol"), warning=True),
     "data_gap": EventRule("Прогалина в даних", ("source", "exchange", "symbol", "timeframe"), warning=True),
     "bot_data_gap": EventRule("Боту бракує даних (DATA_GAP)", ("bot_id",), warning=True),
+    # --- моніторинг моделі (ТЗ §5.7, T5.8): стан триває до ручного відновлення бота ---
+    "model_underperforms": EventRule("Модель нижче коридору: бот на паузі (MODEL_UNDERPERFORMS)", ("bot_id",)),
+    "corridor_trade_unmeasurable": EventRule("Угоду не виміряти для коридору моделі", ("position_id",)),
+    "corridor_evaluation_failed": EventRule("Коридор моделі не оцінено: входи бота заблоковано", ("bot_id",)),
 }
 
 _SUBMISSION_TARGETS: Final = (
@@ -162,6 +166,7 @@ _PROTECTION_TARGETS: Final = (
 
 RESOLVERS: Final[Mapping[str, Resolver]] = {
     "heartbeat_restored": Resolver(("heartbeat_not_sent", "heartbeat_unreachable")),
+    "corridor_evaluation_restored": Resolver(("corridor_evaluation_failed",)),
     "submission_unknown_resolved": Resolver(_SUBMISSION_TARGETS),
     "emergency_stop_completed": Resolver(_EMERGENCY_TARGETS),
     "emergency_stop_released": Resolver(_EMERGENCY_TARGETS),

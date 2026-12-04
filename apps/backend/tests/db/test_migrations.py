@@ -33,6 +33,7 @@ APPEND_ONLY = {
     "trial_invalidations",
     "bot_starts",
     "bot_model_swaps",
+    "bot_trade_results",
 }
 FUNCTIONS = {
     "ctb_unix_now_ms",
@@ -141,6 +142,15 @@ MODEL_SWAP_0014_SQL = (
     "SELECT table_name || '.' || column_name FROM information_schema.columns"
     " WHERE (table_name, column_name) IN (('bots', 'previous_model_version')) ORDER BY 1"
 )
+# 0016 (T5.8 1/3): журнал оцінок угод за коридором і індекси під його запити.
+TRADE_RESULTS_0016_SQL = (
+    "SELECT tgname FROM pg_trigger WHERE tgrelid = 'bot_trade_results'::regclass AND NOT tgisinternal ORDER BY tgname"
+)
+TRADE_RESULTS_TABLE_SQL = "SELECT to_regclass('public.bot_trade_results')::text"
+CORRIDOR_INDEXES_0016_SQL = (
+    "SELECT indexname FROM pg_indexes WHERE indexname IN ('ix_decision_log_order_id', 'ix_positions_bot_id') ORDER BY 1"
+)
+CORRIDOR_INDEXES_0016 = ["ix_decision_log_order_id", "ix_positions_bot_id"]
 # 0015 (T5.4 3/3): у зупиненого бота немає pending-моделі.
 STOPPED_PENDING_0015_SQL = "SELECT conname FROM pg_constraint WHERE conname = 'ck_bots_stopped_has_no_pending'"
 GUARD_0011_SQL = (
@@ -185,6 +195,18 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0016 (T5.8 1/3): відкат прибирає журнал оцінок угод за коридором разом із тригерами append-only та індекси.
+    assert await _scalars(migrated_db, TRADE_RESULTS_0016_SQL) == [
+        "trg_bot_trade_results_append_only",
+        "trg_bot_trade_results_no_truncate",
+    ]
+    assert await _scalars(migrated_db, CORRIDOR_INDEXES_0016_SQL) == CORRIDOR_INDEXES_0016
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0015"]
+    assert await _scalars(migrated_db, TRADE_RESULTS_TABLE_SQL) == [None]
+    assert await _scalars(migrated_db, CORRIDOR_INDEXES_0016_SQL) == []
+    expected -= {"bot_trade_results"}
 
     # 0015 (T5.4 3/3): відкат прибирає лише CHECK «у зупиненого бота немає pending».
     assert await _scalars(migrated_db, STOPPED_PENDING_0015_SQL) == ["ck_bots_stopped_has_no_pending"]
@@ -338,8 +360,13 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert FUNCTIONS.isdisjoint(await _functions(migrated_db))
 
     await run_alembic(migrated_db, "upgrade", "head")
-    assert await _public_tables(migrated_db) == expected | {"bot_starts", "bot_model_swaps"}
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0015"]
+    assert await _public_tables(migrated_db) == expected | {"bot_starts", "bot_model_swaps", "bot_trade_results"}
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0016"]
+    assert await _scalars(migrated_db, TRADE_RESULTS_0016_SQL) == [
+        "trg_bot_trade_results_append_only",
+        "trg_bot_trade_results_no_truncate",
+    ]
+    assert await _scalars(migrated_db, CORRIDOR_INDEXES_0016_SQL) == CORRIDOR_INDEXES_0016
     assert await _scalars(migrated_db, STOPPED_PENDING_0015_SQL) == ["ck_bots_stopped_has_no_pending"]
     assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
     assert "ctb_bot_model_guard" in await _functions(migrated_db)

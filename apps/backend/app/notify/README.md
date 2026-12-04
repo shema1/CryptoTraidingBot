@@ -43,7 +43,9 @@
   `account_id` / `bot_id` / `order_id` / `position_id` / `symbol` / `task`).
 - WARNING — лише події каталогу з `warning=True`: статус `RESTRICTED`, годинник (`clock_drift_exceeded`,
   `clock_jump_detected`, `clock_recheck_requested`), `instrument_not_trading`, прогалини (`data_gap`,
-  `bot_data_gap`), розриви потоків (`private_stream_lost`, `kline_stream_lost`). Drift моделі — T5.8.
+  `bot_data_gap`), розриви потоків (`private_stream_lost`, `kline_stream_lost`). Коридор моделі (T5.8 1/3): CRITICAL
+  `model_underperforms` (ключ `bot_id`), `corridor_trade_unmeasurable` (ключ `position_id`) і
+  `corridor_evaluation_failed` (ключ `bot_id`, знімає `corridor_evaluation_restored`); drift — T5.8 2/3.
 - `key` — назва події й ідентифікатори стану, без часу й лічильників. `SUBMISSION_UNKNOWN` — за `order_id`,
   `emergency_stop_requested` — за запуском, стартова звірка — за акаунтом.
 - `RESOLVERS` — які події знімають стан (напр. `heartbeat_restored` (dead-man's switch, `app/core/heartbeat.py`), `submission_unknown_resolved`, `emergency_stop_completed` /

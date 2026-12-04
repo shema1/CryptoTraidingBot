@@ -472,6 +472,8 @@ async def _insert_approval(
                 else format(permit.take_profit_price, "f"),
                 "leverage": format(permit.leverage, "f"),
                 "risk_usd": format(permit.risk_usd, "f"),
+                # Знаменник R закритої угоди для коридору результатів (ТЗ §5.7, T5.8, рішення 0049).
+                "loss_per_unit": format(permit.loss_per_unit, "f"),
                 "risk_config_version": permit.risk_config_version,
                 "decided_at_ms": permit.decided_at_ms,
             },

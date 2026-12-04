@@ -46,6 +46,10 @@ HANDED_OVER_CRITICAL = (
     "emergency_release_bot_not_stopped",
     "periodic_emergency_check_failed",
     "startup_reconcile_blocked",
+    # ТЗ §5.7 (T5.8): правило зупинки моделі.
+    "model_underperforms",
+    "corridor_trade_unmeasurable",
+    "corridor_evaluation_failed",
 )
 HANDED_OVER_WARNING = (
     "clock_drift_exceeded",

@@ -512,6 +512,7 @@ class RiskGate:
             "leverage": size.leverage,
             "liq_price": size.liq_price,
             "risk_usd": size.risk_usd,
+            "loss_per_unit": size.loss_per_unit,
             "risk_config_version": config.version,
         }
 

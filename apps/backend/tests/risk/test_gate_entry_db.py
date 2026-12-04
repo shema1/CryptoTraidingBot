@@ -118,6 +118,9 @@ async def test_gate_permit_is_the_way_to_send_an_entry(world: World) -> None:
     assert approval[:3] == ("RISK", "APPROVE", ref.id)
     assert approval[3]["risk_config_version"] == 1
     assert approval[3]["qty"] == format(permit.qty, "f")
+    # Знаменник R угоди для коридору (T5.8, рішення 0049): бюджет стопа на одиницю, той самий, що в бектесті.
+    assert approval[3]["loss_per_unit"] == format(permit.loss_per_unit, "f")
+    assert 0 < permit.loss_per_unit * permit.qty <= permit.risk_usd
 
 
 @pytest.mark.asyncio

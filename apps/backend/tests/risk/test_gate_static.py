@@ -51,6 +51,7 @@ def test_permit_cannot_be_constructed_without_the_issuer() -> None:
             leverage=Decimal(3),
             liq_price=Decimal("40000"),
             risk_usd=Decimal("50"),
+            loss_per_unit=Decimal("650"),
             risk_config_version=1,
             decided_at_ms=0,
             release=lambda: None,

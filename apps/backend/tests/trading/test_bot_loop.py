@@ -647,6 +647,140 @@ async def test_refusals_before_the_gate_expire_the_signal(harness: Harness, case
     assert harness.calls == []
 
 
+async def _closed_trade(harness: Harness, *, r: str, corridor: Any) -> uuid.UUID:
+    """Закрита угода бота з результатом `r` R (бюджет стопа 100 × 0.010 = 1 USDT) і коридор моделі `corridor`."""
+    from app.ml.models import ModelArtifact
+
+    world = harness.world
+    previous = await world.signal(entry_ms=T - 10 * HOUR, status="DONE")
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(ModelArtifact).where(ModelArtifact.model_version == world.model).values(live_corridor=corridor)
+        )
+        order = (
+            await conn.execute(
+                insert(Order)
+                .values(
+                    order_values(
+                        world.account,
+                        world.mode,
+                        world.bot,
+                        signal_id=previous,
+                        state="FILLED",
+                        filled_qty=D("0.010"),
+                    )
+                )
+                .returning(Order.id)
+            )
+        ).scalar_one()
+        await conn.execute(
+            insert(DecisionLog).values(
+                bot_id=world.bot,
+                signal_id=previous,
+                order_id=order,
+                stage="RISK",
+                decision="APPROVE",
+                details={"loss_per_unit": "100"},
+                ts_ms=T - 10 * HOUR,
+            )
+        )
+        position: uuid.UUID = (
+            await conn.execute(
+                insert(Position)
+                .values(
+                    position_values(
+                        world.bot,
+                        world.account,
+                        mode=world.mode,
+                        status="CLOSED",
+                        qty=D(0),
+                        signal_id=previous,
+                        model_version=world.model,
+                        realized_pnl=D(r),
+                        opened_at_ms=T - 10 * HOUR,
+                        closed_at_ms=T - 5 * HOUR,
+                    )
+                )
+                .returning(Position.id)
+            )
+        ).scalar_one()
+        # Виконаний вхід прив'язаний до своєї позиції — інакше гейт бачить fill без позиції (`RISK_UNPROTECTED`).
+        await conn.execute(update(Order).where(Order.id == order).values(position_id=position))
+    return position
+
+
+@pytest.mark.asyncio
+async def test_trade_below_the_corridor_pauses_the_bot_before_the_next_entry(harness: Harness) -> None:
+    from app.trading.models import Bot
+
+    # ТЗ §5.7: оцінка закритої угоди — на свічці до кандидата, тож вхід цієї свічки вже бачить паузу.
+    await _closed_trade(harness, r="-1", corridor={"n_trades": [1], "p5_cum_r": ["-0.5"], "max_loss_streak": 5})
+    with capture_logs() as logs:
+        await harness.loop().on_candle(_candle())
+    async with harness.world.sessions() as session:
+        row = (await session.execute(select(Bot.status, Bot.pause_reasons).where(Bot.id == harness.world.bot))).one()
+    assert (row.status, list(row.pause_reasons)) == ("PAUSED", ["MODEL_UNDERPERFORMS"])
+    assert ("SIGNAL", "EXPIRED_UNEXECUTED", "BOT_NOT_RUNNING") in await harness.journal()
+    assert harness.calls == []
+    assert [entry["log_level"] for entry in logs if entry["event"] == "model_underperforms"] == ["critical"]
+
+
+@pytest.mark.asyncio
+async def test_trade_inside_the_corridor_is_evaluated_and_the_entry_goes_through(harness: Harness) -> None:
+    from app.trading.models import Bot, BotTradeResultRow
+
+    # Позитивний шлях: угода в межах коридору оцінюється на тій самій свічці, і вхід не блокується.
+    position = await _closed_trade(
+        harness, r="-0.2", corridor={"n_trades": [1], "p5_cum_r": ["-0.5"], "max_loss_streak": 5}
+    )
+    await harness.loop().on_candle(_candle())
+    async with harness.world.sessions() as session:
+        result = (
+            await session.execute(
+                select(BotTradeResultRow.outcome, BotTradeResultRow.r_multiple, BotTradeResultRow.paused).where(
+                    BotTradeResultRow.position_id == position
+                )
+            )
+        ).one()
+        status = await session.scalar(select(Bot.status).where(Bot.id == harness.world.bot))
+    assert (result.outcome, result.r_multiple, result.paused) == ("MEASURED", D("-0.2"), False)
+    assert status == "RUNNING"
+    assert harness.calls.count("place_order") == 1
+    signals = {row.entry_candle_open_time_ms: row.status for row in await harness.signals()}
+    assert signals[T] == "EXECUTING"
+    assert not [row for row in await harness.journal() if row[2] == "CORRIDOR_PENDING"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_evaluates_closed_trades_before_settling_signals(harness: Harness) -> None:
+    from app.trading.models import Bot
+
+    # Після рестарту оцінка йде до відновлення сигналів (рев'ю T5.8): свіжий сигнал без ордера не входить, якщо
+    # угода, закрита до рестарту, вже порушила коридор.
+    await _closed_trade(harness, r="-1", corridor={"n_trades": [1], "p5_cum_r": ["-0.5"], "max_loss_streak": 5})
+    signal = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200)
+    await harness.loop().recover()
+    async with harness.world.sessions() as session:
+        row = (await session.execute(select(Bot.status, Bot.pause_reasons).where(Bot.id == harness.world.bot))).one()
+    assert (row.status, list(row.pause_reasons)) == ("PAUSED", ["MODEL_UNDERPERFORMS"])
+    assert await _status(harness, signal) == "EXPIRED_UNEXECUTED"
+    assert "place_order" not in harness.calls
+
+
+@pytest.mark.asyncio
+async def test_closed_trade_the_corridor_cannot_evaluate_blocks_entries(harness: Harness) -> None:
+    # Fail-closed (рішення 0049): збій оцінки не пропускає правило зупинки — вхід `CORRIDOR_PENDING`.
+    await _closed_trade(harness, r="-1", corridor={"broken": True})
+    with capture_logs() as logs:
+        await harness.loop().on_candle(_candle())
+    signals = {row.entry_candle_open_time_ms: row.status for row in await harness.signals()}
+    assert signals[T] == "EXPIRED_UNEXECUTED"
+    assert ("SIGNAL", "EXPIRED_UNEXECUTED", "CORRIDOR_PENDING") in await harness.journal()
+    assert harness.calls == []
+    # Стійкий збій не мовчить: бот у `RUNNING` не торгує, тож людина має знати (рев'ю T5.8).
+    assert [entry["log_level"] for entry in logs if entry["event"] == "corridor_evaluation_failed"] == ["critical"]
+
+
 @pytest.mark.asyncio
 async def test_gate_rejection_expires_the_signal_with_the_gate_journal_only(harness: Harness) -> None:
     harness.world.stream.confirmed = False
