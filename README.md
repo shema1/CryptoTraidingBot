@@ -41,6 +41,7 @@ uv run python -m app.keys confirm --account <назва> --reason "<що пер�
 uv run python -m app.ml.research iteration-one    # ітерація 1 на даних з БД → звіт у docs/research/ (пише спроби в журнал)
 uv run python -m app.ml.research iteration-two --variant B   # ітерація 2 (пряме прогнозування) на фолдах ітерації 1 варіанта
 uv run python -m app.ml.slippage_calibration      # звіт slippage за fills і рекомендація cost_model для наступного навчання (лише читання БД)
+uv run python -m app.jobs.backup dump|verify|status   # резервна копія БД, перевірка відновлення, стан копій (docs/runbooks/backup-restore.md)
 
 # веб (з apps/web)
 npm run typecheck

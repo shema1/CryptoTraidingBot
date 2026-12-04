@@ -6,7 +6,7 @@
 - `errors.log` — усі записи рівня ERROR і вище з будь-якого логера, зокрема сторонніх бібліотек.
 
 Файли: `<log_dir>/<process>/{app,trading,orders,errors}.log`. Кожен процес (торговий, воркер, колектор,
-команди `enqueue`, `research` і `slippage_calibration`) пише у власну підтеку, бо `RotatingFileHandler` не
+команди `enqueue`, `research`, `slippage_calibration` і `backup`) пише у власну підтеку, бо `RotatingFileHandler` не
 розрахований на кілька процесів в одному файлі.
 
 Маскування (`SecretMasker`) застосовується до **кожного** запису після рендера трасування винятку:
@@ -49,10 +49,11 @@ from structlog.typing import EventDict, Processor, WrappedLogger
 from app.core import clock
 from app.core.config import Settings
 
-# `enqueue`, `research` і `slippage_calibration` — команди `python -m app.jobs.enqueue`, `python -m app.ml.research` і
-# `python -m app.ml.slippage_calibration`: кожна у своїй підтеці,
-# бо `RotatingFileHandler` не розрахований на кілька процесів в одному файлі (прогін і постановка задач — паралельно).
-Process = Literal["backend", "worker", "collector", "enqueue", "research", "keys", "slippage_calibration"]
+# `enqueue`, `research`, `slippage_calibration` і `backup` — команди `python -m app.jobs.enqueue`,
+# `python -m app.ml.research`, `python -m app.ml.slippage_calibration` і `python -m app.jobs.backup`: кожна у своїй
+# підтеці, бо `RotatingFileHandler` не розрахований на кілька процесів в одному файлі (прогін і постановка задач —
+# паралельно).
+Process = Literal["backend", "worker", "collector", "enqueue", "research", "keys", "slippage_calibration", "backup"]
 
 APP: Final = "app"
 TRADING: Final = "trading"

@@ -335,6 +335,14 @@ class Settings(BaseSettings):
     # надсилається (торгівля, захист і сповіщення працюють як є).
     heartbeat_url: SecretStr | None = None
 
+    # --- Резервні копії БД (app/jobs/backup.py, ТЗ §12.2, T5.9) ---
+    # Абсолютний шлях до наявної теки на іншому диску, ніж БД (напр. /Volumes/Backup/ctb). Копії — у підтеці
+    # `<POSTGRES_DB>`. Порожньо — `python -m app.jobs.backup` відмовляє (торгівлю це не зачіпає).
+    backup_dir: Path | None = None
+    # Дозволити теку копій на тому самому диску, що репозиторій і домашня тека (ТЗ §12.2 вимагає іншого диска;
+    # тимчасовий виняток — рішення 0050). Від відмови диска такі копії не захищають.
+    backup_allow_same_disk: bool = False
+
     # --- Комп'ютер (ТЗ §6.4, T3.6) ---
     # HOST_ID: 2 символи [a-z0-9], унікальний для кожного комп'ютера; входить у кожен clientOrderId. Без нього
     # торговий процес не стартує; акаунт з іншим `allowed_host_id` цей комп'ютер не торгує.
@@ -356,6 +364,16 @@ class Settings(BaseSettings):
     def _resolve_log_dir(cls, value: Path) -> Path:
         value = value.expanduser()
         return value if value.is_absolute() else REPO_ROOT / value
+
+    @field_validator("backup_dir")
+    @classmethod
+    def _backup_dir_absolute(cls, value: Path | None) -> Path | None:
+        if value is None:
+            return None
+        value = value.expanduser()
+        if not value.is_absolute():
+            raise ValueError("BACKUP_DIR: потрібен абсолютний шлях (тека на іншому диску, ніж БД)")
+        return value
 
     @field_validator("postgres_host")
     @classmethod

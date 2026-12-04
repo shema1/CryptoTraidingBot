@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Шаблон launchd-агента резервних копій (T5.9, ТЗ §12.2). Заповнює scripts/macos/launch_agents.sh — вручну не редагувати.
+  Запуск за розкладом (StartCalendarInterval, місцевий час): `dump` щодня, `verify` першого числа місяця. Якщо Mac
+  спав, launchd запускає пропущене після пробудження (один раз); вимкнений Mac — пропуск, його видно з
+  `python -m app.jobs.backup status`. Без KeepAlive і RunAtLoad: збій не перезапускається в циклі, наступна спроба —
+  за розкладом, а про збій повідомляє сама команда (лог і Telegram).
+  caffeinate -i -s -w PID: Mac не засинає посеред копії. PATH містить теки Docker Desktop, Homebrew і OrbStack:
+  `docker compose exec` запускає pg_dump у контейнері.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>__LABEL__</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>/usr/bin/caffeinate -i -s -w $$ &amp; exec "__PYTHON__" -m app.jobs.backup __COMMAND__</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__BACKEND__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LOG_CONSOLE</key>
+    <string>false</string>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:__HOME__/.orbstack/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>__DAY__
+    <key>Hour</key>
+    <integer>__HOUR__</integer>
+    <key>Minute</key>
+    <integer>__MINUTE__</integer>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>__LOGS__/__NAME__.launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__LOGS__/__NAME__.launchd.log</string>
+</dict>
+</plist>

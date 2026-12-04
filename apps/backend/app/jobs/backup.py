@@ -1,0 +1,969 @@
+"""Резервні копії БД і перевірка відновлення (ТЗ §12.2, T5.9).
+
+`python -m app.jobs.backup dump | verify [--file ШЛЯХ] | status`:
+
+- `dump` — `pg_dump -Fc` робочої БД у `<BACKUP_DIR>/<POSTGRES_DB>/`. Поруч із дампом кладеться маніфест (`.json`):
+  sha256, розмір, версії PostgreSQL і TimescaleDB, ревізія Alembic і **точна** кількість рядків кожної таблиці. Точна —
+  бо рахується в тому самому знімку, з якого пише `pg_dump` (`pg_export_snapshot()` у транзакції REPEATABLE READ і
+  `pg_dump --snapshot`). Маніфест пишеться останнім і є ознакою завершеної копії; недописаний дамп лишається
+  `*.partial` і прибирається наступним запуском. Після вдалої копії — ротація: 7 щоденних (найновіша копія кожного з 7
+  останніх днів UTC) і 4 тижневі (найновіша копія кожного з 4 останніх тижнів ISO). Найновіша копія не видаляється
+  ніколи; після невдалої копії ротації немає.
+- `verify` — sha256 і версія TimescaleDB, далі відновлення копії (найновішої або `--file`) у тимчасову БД
+  `<POSTGRES_DB>_restore_check` (`timescaledb_pre_restore()` → `pg_restore` → `timescaledb_post_restore()`) і звірка
+  кількості рядків кожної таблиці з маніфестом. Тимчасова БД видаляється завжди, також після помилки: відновлена копія
+  з ботами того самого акаунта не має лишатися поруч із робочою (advisory lock діє в межах БД, T0.6).
+- `status` — скільки копій, вік найновішої, обсяг і вільне місце на диску копій.
+
+`pg_dump`/`pg_restore` запускаються в контейнері TimescaleDB (`docker compose exec`), тож їхня версія збігається з
+сервером. `BACKUP_DIR` має існувати (незмонтований зовнішній диск не підміняється текою на внутрішньому), бути поза
+репозиторієм і на іншому пристрої, ніж репозиторій і домашня тека (ТЗ §12.2: «на іншому диску»), — інакше лише з
+`BACKUP_ALLOW_SAME_DISK=true` (рішення 0050) і з попередженням у кожному запуску. Перевірка порівнює `st_dev`: окремий
+том APFS або розділ на тому самому фізичному диску вона не відрізнить.
+
+Невдалий `dump`/`verify`, зменшення кількості свічок чи ордерів порівняно з попередньою копією і вдала місячна
+перевірка надсилаються в Telegram одним повідомленням (якщо `TELEGRAM_*` задані). Повторів немає: наступний запуск
+планувальника — наступна спроба.
+
+Коди виходу: 0 — успіх; 1 — необроблений виняток; 2 — аргументи (argparse); 11 — БД недоступна; 15 — конфіг невалідний
+(немає `POSTGRES_PASSWORD` чи `BACKUP_DIR`); 20 — тека копій непридатна (немає, у репозиторії, той самий диск, мало
+місця, зайнята іншим запуском); 21 — копія не вдалася (`pg_dump`, Docker, тайм-аут); 22 — перевірка не пройшла;
+23 — немає копії для перевірки; 24 — `status`: найновіша копія старша за 26 год або копій немає.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import hashlib
+import json
+import os
+import re
+import shutil
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import IO, Any, Final, Protocol
+
+import asyncpg
+from pydantic import ValidationError
+
+from app.core.clock import monotonic_ms, now_ms
+from app.core.config import REPO_ROOT, TEST_DB_SUFFIX, Settings
+from app.core.logging import configure_logging, get_logger, shutdown_logging
+from app.core.telegram import TelegramClient, TelegramError
+
+EXIT_OK: Final = 0
+EXIT_UNCAUGHT: Final = 1
+EXIT_DB_UNAVAILABLE: Final = 11
+EXIT_CONFIG_INVALID: Final = 15
+EXIT_BACKUP_DIR: Final = 20
+EXIT_DUMP_FAILED: Final = 21
+EXIT_VERIFY_FAILED: Final = 22
+EXIT_NO_BACKUP: Final = 23
+EXIT_STALE: Final = 24
+
+COMMAND_DUMP: Final = "dump"
+COMMAND_VERIFY: Final = "verify"
+COMMAND_STATUS: Final = "status"
+
+# ТЗ §12.2: 7 щоденних і 4 тижневі копії. Числа з ТЗ, не налаштування.
+KEEP_DAILY: Final = 7
+KEEP_WEEKLY: Final = 4
+# Копія старша — `status` повертає 24: щоденний запуск пропущено (сон, вимкнений Mac, агент не встановлено).
+STALE_AFTER_MS: Final = 26 * 3_600_000
+# Після копії на диску має лишитися щонайменше стільки: повний диск зупиняє і БД, якщо вона на тому самому диску.
+MIN_FREE_AFTER_BYTES: Final = 5 * 1024**3
+DUMP_TIMEOUT_S: Final = 3600
+RESTORE_TIMEOUT_S: Final = 3600
+CONNECT_TIMEOUT_S: Final = 10
+# Скільки підрахунок рядків і `pg_dump` чекають блокування таблиці (напр. поки фонове стиснення TimescaleDB стискає
+# чанк), перш ніж копія вважається невдалою. Без межі дамп міг би висіти до `DUMP_TIMEOUT_S`.
+SNAPSHOT_LOCK_TIMEOUT_MS: Final = 300_000
+DUMP_LOCK_WAIT_TIMEOUT: Final = "300s"
+RESTORE_CHECK_SUFFIX: Final = "_restore_check"
+# Ці таблиці не мають зменшуватись між копіями (ТЗ §12.2 звіряє саме їх): зменшення — попередження.
+WATCHED_TABLES: Final = ("public.candles", "public.orders")
+MANIFEST_FORMAT: Final = 1
+# Скільки останніх символів stderr `pg_dump`/`pg_restore` іде в лог і повідомлення.
+_STDERR_TAIL: Final = 2000
+_COPY_CHUNK: Final = 1024 * 1024
+_STATUS_LIST_LIMIT: Final = 20
+
+COMPOSE_FILE: Final = REPO_ROOT / "docker-compose.yml"
+COMPOSE_SERVICE: Final = "timescaledb"
+
+# Ідентифікатор БД, який можна без ризику взяти в лапки в SQL і передати аргументом `pg_dump`.
+_DB_NAME_RE: Final = re.compile(r"[A-Za-z0-9_]{1,40}")
+_STAMP_FORMAT: Final = "%Y%m%dT%H%M%SZ"
+_STAMP_RE: Final = r"\d{8}T\d{6}Z"
+_SHA256_RE: Final = re.compile(r"[0-9a-f]{64}")
+# Формат id з `pg_export_snapshot()`: шістнадцяткові поля через дефіс (напр. `00000003-0000001B-1`).
+_SNAPSHOT_ID_RE: Final = re.compile(r"[0-9A-Fa-f]{1,16}(?:-[0-9A-Fa-f]{1,16}){1,3}")
+_LOCK_NAME: Final = ".lock"
+_PARTIAL_SUFFIX: Final = ".partial"
+
+_LOG = get_logger("app.jobs.backup")
+
+
+class BackupError(Exception):
+    """Збій із кодом причини (`reason`) — він іде в лог, Telegram і визначає код виходу."""
+
+    def __init__(self, reason: str, exit_code: int, detail: str = "") -> None:
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+        self.reason = reason
+        self.exit_code = exit_code
+        self.detail = detail
+
+
+# ---------------------------------------------------------------------------------------------------- маніфест
+
+
+@dataclass(frozen=True, slots=True)
+class Manifest:
+    """Опис завершеної копії. `row_counts` — ключі `схема.таблиця`, значення — точні кількості рядків у знімку."""
+
+    database: str
+    created_ms: int
+    dump_file: str
+    size_bytes: int
+    sha256: str
+    pg_version: str
+    timescaledb_version: str
+    alembic_revision: str | None
+    row_counts: Mapping[str, int]
+
+    def to_json(self) -> str:
+        payload = {
+            "format": MANIFEST_FORMAT,
+            "database": self.database,
+            "created_ms": self.created_ms,
+            "dump_file": self.dump_file,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "pg_version": self.pg_version,
+            "timescaledb_version": self.timescaledb_version,
+            "alembic_revision": self.alembic_revision,
+            "row_counts": dict(sorted(self.row_counts.items())),
+        }
+        return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> Manifest:
+        """Суворий розбір: будь-яке поле не того типу — `ValueError` (такий маніфест не вважається копією)."""
+        data = json.loads(text)
+        if not isinstance(data, dict) or data.get("format") != MANIFEST_FORMAT:
+            raise ValueError("невідомий формат маніфесту")
+        counts = data.get("row_counts")
+        if not isinstance(counts, dict) or not all(
+            isinstance(key, str) and type(value) is int and value >= 0 for key, value in counts.items()
+        ):
+            raise ValueError("row_counts: очікується {таблиця: ціле ≥ 0}")
+        revision = data.get("alembic_revision")
+        if revision is not None and not isinstance(revision, str):
+            raise ValueError("alembic_revision")
+        manifest = cls(
+            database=_req_str(data, "database"),
+            created_ms=_req_int(data, "created_ms"),
+            dump_file=_req_str(data, "dump_file"),
+            size_bytes=_req_int(data, "size_bytes"),
+            sha256=_req_str(data, "sha256"),
+            pg_version=_req_str(data, "pg_version"),
+            timescaledb_version=_req_str(data, "timescaledb_version"),
+            alembic_revision=revision,
+            row_counts=dict(counts),
+        )
+        if _SHA256_RE.fullmatch(manifest.sha256) is None or Path(manifest.dump_file).name != manifest.dump_file:
+            raise ValueError("sha256 чи dump_file")
+        return manifest
+
+
+def _req_str(data: Mapping[str, Any], key: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(key)
+    return value
+
+
+def _req_int(data: Mapping[str, Any], key: str) -> int:
+    value = data.get(key)
+    if type(value) is not int or value < 0:
+        raise ValueError(key)
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class BackupEntry:
+    manifest: Manifest
+    dump_path: Path
+    manifest_path: Path
+
+    @property
+    def created_ms(self) -> int:
+        return self.manifest.created_ms
+
+
+# ---------------------------------------------------------------------------------------------------- ротація
+
+
+def _utc(ms: int) -> datetime:
+    return datetime.fromtimestamp(ms / 1000, tz=UTC)
+
+
+def select_kept(created: Sequence[int], *, daily: int = KEEP_DAILY, weekly: int = KEEP_WEEKLY) -> set[int]:
+    """Які копії (за `created_ms`) лишити: найновішу кожного з `daily` останніх днів UTC і кожного з `weekly`
+    останніх тижнів ISO. Найновіша копія завжди серед них. Чиста функція — її перевіряють property-тести."""
+    days: dict[tuple[int, int, int], int] = {}
+    weeks: dict[tuple[int, int], int] = {}
+    for ms in sorted(set(created), reverse=True):
+        moment = _utc(ms)
+        day = (moment.year, moment.month, moment.day)
+        iso = moment.isocalendar()
+        week = (iso.year, iso.week)
+        if day not in days and len(days) < daily:
+            days[day] = ms
+        if week not in weeks and len(weeks) < weekly:
+            weeks[week] = ms
+    return set(days.values()) | set(weeks.values())
+
+
+# ---------------------------------------------------------------------------------------------------- тека копій
+
+
+@dataclass(frozen=True, slots=True)
+class BackupDir:
+    """Перевірена тека копій однієї БД: `<BACKUP_DIR>/<POSTGRES_DB>`."""
+
+    root: Path
+    path: Path
+    same_disk: bool
+
+
+def validate_db_name(name: str) -> str:
+    if _DB_NAME_RE.fullmatch(name) is None:
+        raise BackupError("database_name_unsupported", EXIT_CONFIG_INVALID, "лише [A-Za-z0-9_], до 40 символів")
+    return name
+
+
+def check_backup_dir(
+    root: Path | None,
+    database: str,
+    *,
+    allow_same_disk: bool,
+    reference_paths: Sequence[Path] = (REPO_ROOT, Path.home()),
+    repo_root: Path = REPO_ROOT,
+    create: bool = True,
+) -> BackupDir:
+    """Перевіряє `BACKUP_DIR` і створює підтеку БД (0700). Кидає `BackupError` (код 15 чи 20)."""
+    if root is None:
+        raise BackupError("backup_dir_not_set", EXIT_CONFIG_INVALID, "задайте BACKUP_DIR у .env")
+    validate_db_name(database)
+    if not root.is_absolute():
+        raise BackupError("backup_dir_not_absolute", EXIT_CONFIG_INVALID)
+    # Тека має вже існувати: незмонтований диск (/Volumes/…) не можна тихо підмінити текою на внутрішньому диску.
+    if not root.is_dir():
+        raise BackupError("backup_dir_missing", EXIT_BACKUP_DIR, str(root))
+    resolved = root.resolve()
+    repo = repo_root.resolve()
+    if resolved == repo or repo in resolved.parents:
+        raise BackupError("backup_dir_inside_repo", EXIT_BACKUP_DIR, "дампи не мають потрапити в git")
+    device = resolved.stat().st_dev
+    same_disk = any(path.exists() and path.resolve().stat().st_dev == device for path in reference_paths)
+    if same_disk and not allow_same_disk:
+        raise BackupError(
+            "backup_dir_same_disk",
+            EXIT_BACKUP_DIR,
+            "ТЗ §12.2: копії — на іншому диску, ніж БД; тимчасово — BACKUP_ALLOW_SAME_DISK=true (рішення 0050)",
+        )
+    path = resolved / database
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+        path.chmod(0o700)
+    return BackupDir(root=resolved, path=path, same_disk=same_disk)
+
+
+@contextlib.contextmanager
+def backup_lock(directory: Path) -> Iterator[None]:
+    """Один `dump`/`verify` на теку: ротація не має видалити файл, який зараз відновлюється."""
+    import fcntl
+
+    handle = os.fdopen(os.open(directory / _LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600), "r+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BackupError("backup_in_progress", EXIT_BACKUP_DIR, "тека зайнята іншим запуском") from None
+        yield
+    finally:
+        handle.close()
+
+
+def backup_stem(database: str, created_ms: int) -> str:
+    return f"{database}-{_utc(created_ms).strftime(_STAMP_FORMAT)}"
+
+
+def _manifest_re(database: str) -> re.Pattern[str]:
+    return re.compile(rf"{re.escape(database)}-{_STAMP_RE}\.json")
+
+
+def list_backups(directory: Path, database: str) -> list[BackupEntry]:
+    """Завершені копії БД, найновіша перша. Нерозбірливий маніфест чи дамп іншого розміру — пропуск з попередженням
+    (такий файл не видаляється й ротацією: вона чіпає лише те, що розуміє)."""
+    pattern = _manifest_re(database)
+    entries: list[BackupEntry] = []
+    for manifest_path in sorted(directory.iterdir()):
+        if pattern.fullmatch(manifest_path.name) is None:
+            continue
+        try:
+            manifest = Manifest.from_json(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            _LOG.warning("backup_manifest_unreadable", file=manifest_path.name, error_type=type(exc).__name__)
+            continue
+        dump_path = directory / manifest.dump_file
+        if manifest.database != database or manifest_path.stem != Path(manifest.dump_file).stem:
+            _LOG.warning("backup_manifest_mismatch", file=manifest_path.name)
+            continue
+        try:
+            size = dump_path.stat().st_size
+        except OSError:
+            _LOG.warning("backup_dump_missing", file=manifest.dump_file)
+            continue
+        if size != manifest.size_bytes:
+            _LOG.warning("backup_dump_size_mismatch", file=manifest.dump_file, size=size, expected=manifest.size_bytes)
+            continue
+        entries.append(BackupEntry(manifest=manifest, dump_path=dump_path, manifest_path=manifest_path))
+    entries.sort(key=lambda entry: entry.created_ms, reverse=True)
+    return entries
+
+
+def rotate(directory: Path, database: str) -> list[str]:
+    """Видаляє копії поза `select_kept`. Спершу маніфест (копія перестає вважатися завершеною), потім дамп."""
+    entries = list_backups(directory, database)
+    kept = select_kept([entry.created_ms for entry in entries])
+    removed: list[str] = []
+    for entry in entries:
+        if entry.created_ms in kept:
+            continue
+        entry.manifest_path.unlink(missing_ok=True)
+        entry.dump_path.unlink(missing_ok=True)
+        removed.append(entry.dump_path.name)
+    return removed
+
+
+def remove_partials(directory: Path) -> list[str]:
+    """Недописані дампи перерваних запусків (`*.partial`). Лише під `backup_lock`."""
+    removed: list[str] = []
+    for path in directory.glob(f"*{_PARTIAL_SUFFIX}"):
+        path.unlink(missing_ok=True)
+        removed.append(path.name)
+    return removed
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(_COPY_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Атомарний запис: тимчасовий файл 0600 → fsync → перейменування."""
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    tmp.replace(path)
+
+
+# ---------------------------------------------------------------------------------------------------- БД
+
+
+def quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def quote_table(qualified: str) -> str:
+    schema, _, table = qualified.partition(".")
+    return f"{quote_ident(schema)}.{quote_ident(table)}"
+
+
+# Таблиці користувача: без системних схем і внутрішніх схем TimescaleDB (чанки рахуються через саму hypertable).
+_TABLES_SQL: Final = r"""
+SELECT n.nspname || '.' || c.relname
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg\_temp%' AND n.nspname NOT LIKE 'pg\_toast%'
+  AND n.nspname NOT LIKE '\_timescaledb%' AND n.nspname NOT LIKE 'timescaledb\_%'
+ORDER BY 1
+"""
+
+
+async def connect(settings: Settings, database: str, *, lock_timeout_ms: int = 0) -> asyncpg.Connection:
+    """Окреме з'єднання asyncpg. Пароль — з `Settings` і не логується. `lock_timeout_ms` 0 — без обмеження."""
+    password = settings.postgres_password
+    if password is None:
+        raise BackupError("postgres_password_missing", EXIT_CONFIG_INVALID)
+    try:
+        return await asyncpg.connect(
+            host=settings.postgres_host,
+            port=settings.postgres_port,
+            user=settings.postgres_user,
+            password=password.get_secret_value(),
+            database=database,
+            timeout=CONNECT_TIMEOUT_S,
+            server_settings={"application_name": "ctb-backup", "lock_timeout": str(lock_timeout_ms)},
+        )
+    except (OSError, asyncpg.PostgresError, TimeoutError) as exc:
+        raise BackupError("db_unavailable", EXIT_DB_UNAVAILABLE, type(exc).__name__) from None
+
+
+async def row_counts(conn: asyncpg.Connection) -> dict[str, int]:
+    tables: list[str] = [row[0] for row in await conn.fetch(_TABLES_SQL)]
+    counts: dict[str, int] = {}
+    for table in tables:
+        # Ім'я таблиці — з каталогу самої БД, екрановане `quote_table`; параметром його не передати.
+        counts[table] = int(await conn.fetchval(f"SELECT count(*) FROM {quote_table(table)}"))  # noqa: S608
+    return counts
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotInfo:
+    """Знімок БД, з якого пише `pg_dump`: id знімка і все, що про нього кладеться в маніфест."""
+
+    snapshot_id: str
+    pg_version: str
+    timescaledb_version: str
+    alembic_revision: str | None
+    row_counts: Mapping[str, int]
+    database_size_bytes: int
+
+
+OpenSnapshot = Callable[[Settings], contextlib.AbstractAsyncContextManager[SnapshotInfo]]
+
+
+@contextlib.asynccontextmanager
+async def open_snapshot(settings: Settings) -> AsyncIterator[SnapshotInfo]:
+    """Експортований знімок, з якого пише `pg_dump`, і все про нього для маніфесту.
+
+    Два з'єднання. Перше лише експортує знімок (`pg_export_snapshot()` у REPEATABLE READ READ ONLY) і тримає його,
+    доки триває `pg_dump`; жодного блокування таблиць воно не бере. Друге імпортує той самий знімок, рахує рядки
+    й читає версії і **закривається до старту** `pg_dump`. Якби рахувало перше, його `AccessShareLock` на чанках
+    `candles` дожили б до кінця дампу: фонове стиснення TimescaleDB ставить у чергу `AccessExclusiveLock`, а
+    `LOCK TABLE` самого `pg_dump` стає за ним — цикл, який сервер не бачить (перевірено: дамп висів до тайм-ауту).
+    """
+    exporter = await connect(settings, settings.postgres_db)
+    try:
+        exported = exporter.transaction(isolation="repeatable_read", readonly=True)
+        await exported.start()
+        try:
+            snapshot_id = str(await exporter.fetchval("SELECT pg_export_snapshot()"))
+            if _SNAPSHOT_ID_RE.fullmatch(snapshot_id) is None:
+                raise BackupError("snapshot_failed", EXIT_DUMP_FAILED, "невідомий формат id знімка")
+            info = await _describe_snapshot(settings, snapshot_id)
+            yield info
+        finally:
+            await exported.rollback()
+    finally:
+        await exporter.close()
+
+
+async def _describe_snapshot(settings: Settings, snapshot_id: str) -> SnapshotInfo:
+    conn = await connect(settings, settings.postgres_db, lock_timeout_ms=SNAPSHOT_LOCK_TIMEOUT_MS)
+    try:
+        transaction = conn.transaction(isolation="repeatable_read", readonly=True)
+        await transaction.start()
+        try:
+            # Перша інструкція транзакції; id перевірено регулярним виразом (параметром його не передати).
+            await conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
+            timescaledb = await conn.fetchval("SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")
+            if timescaledb is None:
+                raise BackupError("timescaledb_missing", EXIT_DUMP_FAILED)
+            has_alembic = await conn.fetchval("SELECT to_regclass('public.alembic_version') IS NOT NULL")
+            revision = await conn.fetchval("SELECT version_num FROM alembic_version") if has_alembic else None
+            return SnapshotInfo(
+                snapshot_id=snapshot_id,
+                pg_version=str(await conn.fetchval("SHOW server_version")),
+                timescaledb_version=str(timescaledb),
+                alembic_revision=None if revision is None else str(revision),
+                row_counts=await row_counts(conn),
+                database_size_bytes=int(await conn.fetchval("SELECT pg_database_size(current_database())")),
+            )
+        except asyncpg.PostgresError as exc:
+            # Напр. `lock_timeout`: таблицю тримає довга операція — ця копія не вдалась, наступна спробує знову.
+            raise BackupError("snapshot_failed", EXIT_DUMP_FAILED, type(exc).__name__) from None
+        finally:
+            await transaction.rollback()
+    finally:
+        await conn.close()
+
+
+# ------------------------------------------------------------------------------------------------ pg_dump / pg_restore
+
+
+class PgTools(Protocol):
+    """Утиліти PostgreSQL тієї самої версії, що й сервер. Прод — у контейнері (`DockerPgTools`)."""
+
+    async def dump(self, *, database: str, user: str, snapshot_id: str, out: IO[bytes]) -> None: ...
+
+    async def restore(self, *, database: str, user: str, source: Path) -> None: ...
+
+
+class DockerPgTools:
+    """`docker compose exec -T timescaledb pg_dump|pg_restore`: дані йдуть через stdout/stdin, без файлів у контейнері.
+    Аргументи — списком, без оболонки; локальне з'єднання в контейнері — через сокет, без пароля."""
+
+    def __init__(
+        self,
+        *,
+        compose_file: Path = COMPOSE_FILE,
+        service: str = COMPOSE_SERVICE,
+        dump_timeout_s: float = DUMP_TIMEOUT_S,
+        restore_timeout_s: float = RESTORE_TIMEOUT_S,
+    ) -> None:
+        self._compose_file = compose_file
+        self._service = service
+        self._dump_timeout_s = dump_timeout_s
+        self._restore_timeout_s = restore_timeout_s
+
+    def _exec(self, *args: str) -> list[str]:
+        docker = shutil.which("docker")
+        if docker is None:
+            raise BackupError("docker_not_found", EXIT_DUMP_FAILED, "docker немає в PATH")
+        return [docker, "compose", "-f", str(self._compose_file), "exec", "-T", self._service, *args]
+
+    async def dump(self, *, database: str, user: str, snapshot_id: str, out: IO[bytes]) -> None:
+        argv = self._exec(
+            "pg_dump",
+            "--format=custom",
+            "--no-password",
+            f"--snapshot={snapshot_id}",
+            f"--lock-wait-timeout={DUMP_LOCK_WAIT_TIMEOUT}",
+            "-U",
+            user,
+            "-d",
+            database,
+        )
+        await _run(argv, stdin=None, stdout=out, timeout_s=self._dump_timeout_s, reason="pg_dump_failed")
+
+    async def restore(self, *, database: str, user: str, source: Path) -> None:
+        argv = self._exec("pg_restore", "--exit-on-error", "--no-password", "-U", user, "-d", database)
+        with source.open("rb") as handle:
+            await _run(argv, stdin=handle, stdout=None, timeout_s=self._restore_timeout_s, reason="pg_restore_failed")
+
+
+async def _run(
+    argv: Sequence[str], *, stdin: IO[bytes] | None, stdout: IO[bytes] | None, timeout_s: float, reason: str
+) -> None:
+    exit_code = EXIT_DUMP_FAILED if reason == "pg_dump_failed" else EXIT_VERIFY_FAILED
+    process = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=stdin if stdin is not None else asyncio.subprocess.DEVNULL,
+        stdout=stdout if stdout is not None else asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(timeout_s):
+            _, stderr = await process.communicate()
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+        raise BackupError(reason, exit_code, f"тайм-аут {timeout_s:.0f} с") from None
+    tail = stderr.decode("utf-8", errors="replace")[-_STDERR_TAIL:].strip()
+    if process.returncode != 0:
+        raise BackupError(reason, exit_code, f"код {process.returncode}: {tail}")
+    if tail:
+        # pg_dump TimescaleDB завжди попереджає про циклічні FK каталогу `continuous_agg` — це очікувано.
+        _LOG.info("backup_tool_stderr", tool=argv[7] if len(argv) > 7 else argv[0], stderr=tail)
+
+
+# ---------------------------------------------------------------------------------------------------- dump
+
+
+@dataclass(frozen=True, slots=True)
+class DumpResult:
+    entry: BackupEntry
+    removed: list[str]
+    same_disk: bool
+    shrunk: dict[str, tuple[int, int]] = field(default_factory=dict)
+
+
+DiskFree = Callable[[Path], int]
+
+
+def _disk_free(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
+async def run_dump(
+    settings: Settings,
+    tools: PgTools,
+    *,
+    snapshot: OpenSnapshot | None = None,
+    disk_free: DiskFree | None = None,
+) -> DumpResult:
+    database = validate_db_name(settings.postgres_db)
+    target = check_backup_dir(settings.backup_dir, database, allow_same_disk=settings.backup_allow_same_disk)
+    if target.same_disk:
+        _LOG.warning("backup_dir_same_disk", backup_dir=str(target.root), decision="0050")
+    with backup_lock(target.path):
+        stale = remove_partials(target.path)
+        if stale:
+            _LOG.warning("backup_partials_removed", files=stale)
+        previous = list_backups(target.path, database)
+        created_ms = now_ms()
+        stem = backup_stem(database, created_ms)
+        dump_path = target.path / f"{stem}.dump"
+        partial = target.path / f"{stem}.dump{_PARTIAL_SUFFIX}"
+        manifest_path = target.path / f"{stem}.json"
+        if dump_path.exists() or manifest_path.exists():
+            raise BackupError("backup_name_taken", EXIT_DUMP_FAILED, stem)
+        async with (snapshot or open_snapshot)(settings) as info:
+            estimate = previous[0].manifest.size_bytes if previous else info.database_size_bytes
+            free = (disk_free or _disk_free)(target.path)
+            if free - estimate < MIN_FREE_AFTER_BYTES:
+                raise BackupError("backup_disk_full", EXIT_BACKUP_DIR, f"вільно {free} Б, потрібно ще {estimate} Б")
+            try:
+                fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    await tools.dump(
+                        database=database, user=settings.postgres_user, snapshot_id=info.snapshot_id, out=out
+                    )
+                    out.flush()
+                    os.fsync(out.fileno())
+            except BaseException:
+                partial.unlink(missing_ok=True)
+                raise
+        size = partial.stat().st_size
+        if size == 0:
+            partial.unlink(missing_ok=True)
+            raise BackupError("pg_dump_failed", EXIT_DUMP_FAILED, "порожній дамп")
+        manifest = Manifest(
+            database=database,
+            created_ms=created_ms,
+            dump_file=dump_path.name,
+            size_bytes=size,
+            sha256=sha256_file(partial),
+            pg_version=info.pg_version,
+            timescaledb_version=info.timescaledb_version,
+            alembic_revision=info.alembic_revision,
+            row_counts=dict(info.row_counts),
+        )
+        partial.replace(dump_path)
+        _write_private(manifest_path, manifest.to_json())
+        _fsync_dir(target.path)
+        entry = BackupEntry(manifest=manifest, dump_path=dump_path, manifest_path=manifest_path)
+        shrunk = _shrunk(previous[0].manifest if previous else None, manifest)
+        removed = rotate(target.path, database)
+    _LOG.info(
+        "backup_created",
+        file=dump_path.name,
+        size_bytes=size,
+        tables=len(manifest.row_counts),
+        candles=manifest.row_counts.get("public.candles"),
+        orders=manifest.row_counts.get("public.orders"),
+        removed=removed,
+    )
+    if shrunk:
+        _LOG.warning("backup_rows_decreased", tables={k: {"before": a, "now": b} for k, (a, b) in shrunk.items()})
+    return DumpResult(entry=entry, removed=removed, same_disk=target.same_disk, shrunk=shrunk)
+
+
+def _shrunk(previous: Manifest | None, current: Manifest) -> dict[str, tuple[int, int]]:
+    if previous is None:
+        return {}
+    result: dict[str, tuple[int, int]] = {}
+    for table in WATCHED_TABLES:
+        before = previous.row_counts.get(table)
+        now = current.row_counts.get(table)
+        if before is not None and now is not None and now < before:
+            result[table] = (before, now)
+    return result
+
+
+# ---------------------------------------------------------------------------------------------------- verify
+
+
+@dataclass(frozen=True, slots=True)
+class VerifyResult:
+    entry: BackupEntry
+    restored_counts: Mapping[str, int]
+    duration_ms: int
+
+
+def restore_check_name(database: str) -> str:
+    """Тимчасова БД перевірки. Ніколи не збігається з робочою чи тестовою (`*_test*`)."""
+    name = validate_db_name(database) + RESTORE_CHECK_SUFFIX
+    if TEST_DB_SUFFIX in database:
+        raise BackupError("database_name_unsupported", EXIT_CONFIG_INVALID, "перевірка лише для робочої БД")
+    return name
+
+
+async def run_verify(
+    settings: Settings,
+    tools: PgTools,
+    *,
+    file: Path | None = None,
+    restore_name: str | None = None,
+) -> VerifyResult:
+    """`restore_name` — лише для тестів (тимчасова БД з іменем тестового прогону)."""
+    database = validate_db_name(settings.postgres_db)
+    target = check_backup_dir(
+        settings.backup_dir, database, allow_same_disk=settings.backup_allow_same_disk, create=False
+    )
+    if not target.path.is_dir():
+        raise BackupError("no_backup", EXIT_NO_BACKUP, str(target.path))
+    scratch = restore_name if restore_name is not None else restore_check_name(database)
+    validate_db_name(scratch)
+    if scratch == database:
+        raise BackupError("restore_target_is_live", EXIT_CONFIG_INVALID)
+    with backup_lock(target.path):
+        entry = _pick(target.path, database, file)
+        actual = await asyncio.to_thread(sha256_file, entry.dump_path)
+        if actual != entry.manifest.sha256:
+            raise BackupError("backup_checksum_mismatch", EXIT_VERIFY_FAILED, entry.dump_path.name)
+        started = monotonic_ms()
+        admin = await connect(settings, "postgres")
+        try:
+            await _drop(admin, scratch)
+            await admin.execute(f"CREATE DATABASE {quote_ident(scratch)}")
+            await admin.execute(f"REVOKE CONNECT ON DATABASE {quote_ident(scratch)} FROM PUBLIC")
+            try:
+                restored = await _restore_into(settings, tools, entry, scratch)
+            finally:
+                await _drop(admin, scratch)
+        finally:
+            await admin.close()
+    duration_ms = monotonic_ms() - started
+    expected = dict(entry.manifest.row_counts)
+    if restored != expected:
+        diff = {
+            table: {"backup": expected.get(table), "restored": restored.get(table)}
+            for table in sorted(set(expected) | set(restored))
+            if expected.get(table) != restored.get(table)
+        }
+        raise BackupError("row_count_mismatch", EXIT_VERIFY_FAILED, json.dumps(diff, ensure_ascii=False)[:1000])
+    _LOG.info(
+        "restore_verified",
+        file=entry.dump_path.name,
+        tables=len(restored),
+        candles=restored.get("public.candles"),
+        orders=restored.get("public.orders"),
+        duration_ms=duration_ms,
+    )
+    return VerifyResult(entry=entry, restored_counts=restored, duration_ms=duration_ms)
+
+
+def _pick(directory: Path, database: str, file: Path | None) -> BackupEntry:
+    entries = list_backups(directory, database)
+    if file is None:
+        if not entries:
+            raise BackupError("no_backup", EXIT_NO_BACKUP, str(directory))
+        return entries[0]
+    wanted = file.resolve()
+    for entry in entries:
+        if entry.dump_path.resolve() == wanted or entry.manifest_path.resolve() == wanted:
+            return entry
+    raise BackupError("no_backup", EXIT_NO_BACKUP, f"{file} — не завершена копія цієї БД")
+
+
+async def _drop(admin: asyncpg.Connection, name: str) -> None:
+    await admin.execute(f"DROP DATABASE IF EXISTS {quote_ident(name)} WITH (FORCE)")
+
+
+async def _restore_into(settings: Settings, tools: PgTools, entry: BackupEntry, scratch: str) -> dict[str, int]:
+    conn = await connect(settings, scratch)
+    try:
+        await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
+        installed = await conn.fetchval("SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")
+        if installed != entry.manifest.timescaledb_version:
+            raise BackupError(
+                "timescaledb_version_mismatch",
+                EXIT_VERIFY_FAILED,
+                f"копія {entry.manifest.timescaledb_version}, сервер {installed}",
+            )
+        await conn.execute("SELECT timescaledb_pre_restore()")
+    finally:
+        await conn.close()
+    await tools.restore(database=scratch, user=settings.postgres_user, source=entry.dump_path)
+    conn = await connect(settings, scratch)
+    try:
+        await conn.execute("SELECT timescaledb_post_restore()")
+        # Фонові завдання (стиснення) у тимчасовій БД не потрібні і не мають рахуватись паралельно зі звіркою.
+        await conn.execute(
+            "SELECT alter_job(job_id, scheduled => false) FROM timescaledb_information.jobs WHERE job_id >= 1000"
+        )
+        return await row_counts(conn)
+    finally:
+        await conn.close()
+
+
+# ---------------------------------------------------------------------------------------------------- status
+
+
+@dataclass(frozen=True, slots=True)
+class StatusResult:
+    count: int
+    newest_age_ms: int | None
+    total_bytes: int
+    free_bytes: int
+    stale: bool
+
+
+def run_status(settings: Settings, *, disk_free: DiskFree | None = None) -> StatusResult:
+    database = validate_db_name(settings.postgres_db)
+    target = check_backup_dir(
+        settings.backup_dir, database, allow_same_disk=settings.backup_allow_same_disk, create=False
+    )
+    entries = list_backups(target.path, database) if target.path.is_dir() else []
+    newest_age = now_ms() - entries[0].created_ms if entries else None
+    result = StatusResult(
+        count=len(entries),
+        newest_age_ms=newest_age,
+        total_bytes=sum(entry.manifest.size_bytes for entry in entries),
+        free_bytes=(disk_free or _disk_free)(target.root),
+        stale=newest_age is None or newest_age > STALE_AFTER_MS,
+    )
+    log = _LOG.warning if result.stale else _LOG.info
+    log(
+        "backup_status",
+        backup_dir=str(target.path),
+        same_disk=target.same_disk,
+        count=result.count,
+        newest=entries[0].dump_path.name if entries else None,
+        newest_age_h=None if newest_age is None else round(newest_age / 3_600_000, 1),
+        total_mb=round(result.total_bytes / 1024**2, 1),
+        free_gb=round(result.free_bytes / 1024**3, 1),
+        files=[entry.dump_path.name for entry in entries[:_STATUS_LIST_LIMIT]],
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------------------------------- Telegram
+
+
+class AlertClient(Protocol):
+    async def send_message(self, text: str) -> int: ...
+
+    async def aclose(self) -> None: ...
+
+
+AlertFactory = Callable[[Settings], AlertClient | None]
+
+
+def _telegram(settings: Settings) -> AlertClient | None:
+    if settings.telegram_bot_token is None or settings.telegram_chat_id is None:
+        return None
+    return TelegramClient(token=settings.telegram_bot_token, chat_id=settings.telegram_chat_id)
+
+
+async def send_alert(settings: Settings, text: str, *, factory: AlertFactory = _telegram) -> None:
+    """Одне повідомлення без повторів; збій доставки — лише лог (код виходу не змінює)."""
+    client = factory(settings)
+    if client is None:
+        _LOG.info("backup_alert_skipped", reason="telegram_not_configured")
+        return
+    try:
+        await client.send_message(text)
+    except TelegramError as exc:
+        _LOG.error("backup_alert_not_delivered", error_type=type(exc).__name__)
+    finally:
+        await client.aclose()
+
+
+def _failure_text(command: str, error: BackupError) -> str:
+    what = "Резервна копія БД не вдалась" if command == COMMAND_DUMP else "Перевірка відновлення БД не пройшла"
+    detail = f"\n{error.detail[:500]}" if error.detail else ""
+    return f"⚠️ {what}: {error.reason}{detail}\nЛоги: logs/backup/"
+
+
+# ---------------------------------------------------------------------------------------------------- CLI
+
+
+async def run(
+    settings: Settings,
+    command: str,
+    *,
+    file: Path | None = None,
+    tools: PgTools | None = None,
+    alerts: AlertFactory = _telegram,
+) -> int:
+    pg = tools if tools is not None else DockerPgTools()
+    try:
+        if command == COMMAND_DUMP:
+            dump = await run_dump(settings, pg)
+            if dump.shrunk:
+                lines = ", ".join(f"{table}: {a} → {b}" for table, (a, b) in dump.shrunk.items())
+                await send_alert(
+                    settings, f"⚠️ Резервна копія БД: менше рядків, ніж у попередній ({lines})", factory=alerts
+                )
+            return EXIT_OK
+        if command == COMMAND_VERIFY:
+            verified = await run_verify(settings, pg, file=file)
+            counts = verified.restored_counts
+            await send_alert(
+                settings,
+                f"✅ Перевірка відновлення БД пройшла: {verified.entry.dump_path.name}, "
+                f"свічок {counts.get('public.candles')}, ордерів {counts.get('public.orders')}",
+                factory=alerts,
+            )
+            return EXIT_OK
+        status = run_status(settings)
+        return EXIT_STALE if status.stale else EXIT_OK
+    except BackupError as exc:
+        _LOG.error("backup_failed", command=command, reason=exc.reason, detail=exc.detail[:_STDERR_TAIL])
+        if command in (COMMAND_DUMP, COMMAND_VERIFY):
+            await send_alert(settings, _failure_text(command, exc), factory=alerts)
+        return exc.exit_code
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Точка входу `python -m app.jobs.backup`."""
+    args = _parse_args(argv)
+    try:
+        settings = Settings()
+    except ValidationError:
+        return EXIT_CONFIG_INVALID
+    configure_logging(settings, process="backup")
+    try:
+        file = Path(args.file).expanduser() if getattr(args, "file", None) else None
+        return asyncio.run(run(settings, args.command, file=file))
+    except (SystemExit, KeyboardInterrupt):
+        raise
+    except BaseException:  # noqa: BLE001 — маскований лог і код 1
+        _LOG.critical("uncaught_exception", exc_info=True)
+        return EXIT_UNCAUGHT
+    finally:
+        shutdown_logging()
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="python -m app.jobs.backup",
+        description="Резервні копії БД (pg_dump) і перевірка відновлення (ТЗ §12.2).",
+        allow_abbrev=False,
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser(COMMAND_DUMP, help="зробити копію і ротацію (7 щоденних + 4 тижневі)")
+    verify = commands.add_parser(COMMAND_VERIFY, help="відновити копію в тимчасову БД і звірити кількості рядків")
+    verify.add_argument("--file", help="дамп або маніфест; за замовчуванням — найновіша копія")
+    commands.add_parser(COMMAND_STATUS, help="кількість і вік копій, місце на диску")
+    return parser.parse_args(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

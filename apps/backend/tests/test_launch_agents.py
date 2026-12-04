@@ -78,3 +78,42 @@ def test_trading_process_is_not_an_agent_yet() -> None:
 def test_script_and_template_exist() -> None:
     assert Path(SCRIPT).is_file()
     assert Path(TEMPLATE).is_file()
+
+
+# ---------------------------------------------------------------------------------------------------- копії БД (T5.9)
+
+BACKUP_TEMPLATE = REPO_ROOT / "infra" / "macos" / "backup-agent.plist.template"
+BACKUPS = {
+    "backup-dump": ("dump", {"Hour": 4, "Minute": 20}),
+    "backup-verify": ("verify", {"Day": 1, "Hour": 5, "Minute": 20}),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BACKUPS))
+def test_backup_agent_runs_on_schedule_not_in_a_loop(name: str) -> None:
+    command, calendar = BACKUPS[name]
+    plist = _render(name)
+    assert plist["Label"] == f"com.cryptotradingbot.{name}"
+    assert plist["StartCalendarInterval"] == calendar
+    # Збій не перезапускається в циклі: наступна спроба — за розкладом, про збій повідомляє сама команда.
+    assert "KeepAlive" not in plist
+    assert plist["RunAtLoad"] is False
+    shell, flag, line = plist["ProgramArguments"]
+    assert (shell, flag) == ("/bin/sh", "-c")
+    assert line.startswith("/usr/bin/caffeinate -i -s -w $$ & exec ")
+    assert line.endswith(f" -m app.jobs.backup {command}")
+    assert plist["WorkingDirectory"] == str(REPO_ROOT / "apps" / "backend")
+
+
+@pytest.mark.parametrize("name", sorted(BACKUPS))
+def test_backup_agent_finds_docker(name: str) -> None:
+    plist = _render(name)
+    path = plist["EnvironmentVariables"]["PATH"].split(":")
+    # Docker Desktop (/usr/local/bin), Homebrew і OrbStack: `docker compose exec` запускає pg_dump у контейнері.
+    assert {"/usr/local/bin", "/opt/homebrew/bin", str(Path.home() / ".orbstack" / "bin")} <= set(path)
+    assert plist["EnvironmentVariables"]["LOG_CONSOLE"] == "false"
+    assert plist["StandardErrorPath"] == str(REPO_ROOT / "logs" / "launchd" / f"{name}.launchd.log")
+
+
+def test_backup_template_exists() -> None:
+    assert BACKUP_TEMPLATE.is_file()

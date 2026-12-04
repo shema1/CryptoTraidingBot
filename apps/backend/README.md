@@ -31,6 +31,9 @@ uv run python -m app                              # торговий проце�
 uv run python -m app.jobs.worker                  # воркер задач (backfill, далі Optuna); без торгових ключів і без API_TOKEN
 uv run python -m app.data.collector               # колектор ліквідацій і деривативів; без торгових ключів і без API_TOKEN
 uv run python -m app.jobs.enqueue market-data     # поставити воркеру кеш інструментів і історію ринку (лише БД, без мережі)
+uv run python -m app.jobs.backup dump             # резервна копія БД у BACKUP_DIR (pg_dump у контейнері) + ротація 7+4
+uv run python -m app.jobs.backup verify           # відновити найновішу копію в тимчасову БД і звірити кількості рядків
+uv run python -m app.jobs.backup status           # кількість і вік копій, місце на диску (код 24 — копія старша 26 год)
 uv run python -m app.keys confirm --account <назва> --reason "<що перевірено>"   # підтвердити ключ UNVERIFIABLE (лише з терміналу)
 uv run pytest -q -m "testnet or demo" tests/exchange/test_key_check_network.py     # дозволи ключів Testnet і Demo (без ордерів)
 uv run python -m app.ml.research iteration-one    # дослідницький прогін ітерації 1 на даних з БД; пише спроби в журнал, hold-out не відкриває
@@ -202,6 +205,27 @@ uv run python -m app.data.collector               # публічний WS лік
   15 — немає `POSTGRES_PASSWORD`.
 - launchd-агенти колектора й воркера на macOS — `scripts/macos/launch_agents.sh install|uninstall|status`
   (T1.12, ТЗ §12.1.1): `caffeinate -i -s`, перезапуск лише після ненульового коду, без перехоплення lock.
+
+## Резервні копії БД (`python -m app.jobs.backup`)
+
+T5.9, ТЗ §12.2; модуль — `app/jobs/backup.py` (опис — [`app/jobs/README.md`](app/jobs/README.md)), процедури —
+[`docs/runbooks/backup-restore.md`](../../docs/runbooks/backup-restore.md). Без lock процесу; один запуск на теку
+копій (`flock` файла `.lock`). Логи — `logs/backup/`.
+
+- `dump` — `pg_dump --format=custom` у контейнері (`docker compose exec -T timescaledb`) зі знімка, експортованого
+  `pg_export_snapshot()`; маніфест з точними кількостями рядків того самого знімка; ротація 7 щоденних + 4 тижневі.
+- `verify [--file ШЛЯХ]` — sha256, версія TimescaleDB, відновлення в `<POSTGRES_DB>_restore_check`
+  (`timescaledb_pre_restore` → `pg_restore --exit-on-error` → `timescaledb_post_restore`), звірка кількостей рядків
+  кожної таблиці; тимчасова БД видаляється завжди.
+- `status` — копії, вік найновішої, місце на диску.
+- Невдалі `dump`/`verify`, зменшення свічок чи ордерів і вдалий `verify` — одне повідомлення в Telegram (якщо
+  `TELEGRAM_*` задані), без повторів.
+- Коди: 0 — успіх; 1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 15 — конфіг (немає
+  `POSTGRES_PASSWORD` чи `BACKUP_DIR`, непідтримувана назва БД); 20 — тека копій непридатна (немає, у репозиторії,
+  той самий диск без `BACKUP_ALLOW_SAME_DISK`, мало місця, зайнята іншим запуском); 21 — копія не вдалась;
+  22 — перевірка не пройшла; 23 — немає копії; 24 — `status`: копій немає або найновіша старша за 26 год.
+- Розклад на macOS — `scripts/macos/launch_agents.sh install-backup` (`dump` щодня о 04:20, `verify` 1-го числа
+  о 05:20, місцевий час); на Windows/WSL2 — T5.10.
 
 ## Конфігурація
 
