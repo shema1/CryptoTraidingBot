@@ -29,7 +29,9 @@
 | `run_worker` | `worker.py` | цикл: зняти прострочені `RUNNING`, взяти одну `QUEUED`, виконати. Порожня черга або збій БД — пауза `POLL_INTERVAL_MS`; збій БД, коли зупинку вже запитано, — вихід без повтору |
 | `claim_next` | `worker.py` | `FOR UPDATE SKIP LOCKED`. Повертає `(задача, False)`, `(None, False)` якщо черга порожня, `(None, True)` якщо рядок уже записаний `FAILED` (`BAD_PARAMS`) і треба брати наступний без паузи |
 | `fail_stale_jobs` | `worker.py` | `RUNNING`, чий `heartbeat_at_ms` старіший за `STALE_AFTER_MS`, → `FAILED` / `STALE_HEARTBEAT`. Вік рівно поріг ще живий |
-| `handle_instruments`, `handle_backfill`, `handle_derivatives`, `handle_optuna`, `default_handlers` | `worker.py` | `refresh_instruments`, `backfill_candles`, `backfill_derivatives`, `optuna_meta`. Словник `handlers=` у `serve` / `run_worker` замінює цей набір, а не доповнює |
+| `handle_instruments`, `handle_backfill`, `handle_derivatives`, `handle_optuna`, `handle_drift`, `default_handlers` | `worker.py` | `refresh_instruments`, `backfill_candles`, `backfill_derivatives`, `optuna_meta`, `drift_check`. Словник `handlers=` у `serve` / `run_worker` замінює цей набір, а не доповнює |
+| `default_schedule`, `Schedule`, `SCHEDULE_INTERVAL_MS` | `worker.py` | хук розкладу: `run_worker(schedule=…)` кличе його перед взяттям задачі не частіше, ніж раз на `SCHEDULE_INTERVAL_MS` (60 с, монотонний годинник); збій хука — лише лог `worker_schedule_failed`, черга працює далі. `main` передає `default_schedule()` (щоденний `drift_check`) |
+| `schedule_drift_job`, `drift_day`, `run_drift_checks`, `record_drift_check`, `measure_registered`, `models_to_check`, `DriftCheckResult`, `JOB_KIND_DRIFT` | `drift.py` | drift фіч моделей (T5.8 2/3, ТЗ §5.7, рішення 0049 п. 8): задача доби `D` (північ UTC) ставиться не раніше `D + 1 год`, одна на добу за будь-якого статусу (`dedup_key = drift_check:<day_ms>`, пріоритет 260); для кожної моделі ботів не в `STOPPED`, крім `rule_only` — PSI топ-5 фіч (`app/ml/drift.py`), рядок `drift_checks` і `DRIFT` активним ботам моделі (OCC `add_pause_reason`) однією транзакцією, коли серія порушень ≥ 3. Повтор доби не дублює рядок (UNIQUE) і не ставить паузу вдруге. Збій однієї моделі решту не зупиняє: після всіх моделей — `DriftChecksIncomplete`, задача `FAILED` (`HANDLER_ERROR`), повтор — наступної доби |
 | `enqueue_instruments_job`, `JOB_KIND_INSTRUMENTS`, `INSTRUMENTS_MODE` | `worker.py` | `refresh_instruments` (пріоритет 190, раніше за свічки): повний знімок правил інструментів режиму `RESEARCH_INSTRUMENTS_MODE` (`demo`) через `InstrumentCache.refresh(reason="research", apply_pauses=False)` — лише правила, **паузи ботів воркер не зводить ніколи** (з воркера це зняло б `PAUSED` до звірки, ТЗ §11.1); поки в `bots` є боти режиму `demo`, задача кеш не чіпає (`{"skipped": "bots_exist"}`, біржу не питає) — тоді його оновлює торговий процес |
 | `main`, `enqueue_market_data`, `MarketDataJobs` | `enqueue.py` | `python -m app.jobs.enqueue market-data` (T1.11, рішення 0023): лише БД, без мережі й ключів — ставить `refresh_instruments`, `backfill_candles` (торговий + `RESEARCH_SYMBOLS`) і `backfill_derivatives` (`RESEARCH_SYMBOLS`) від `BACKFILL_START_MS` в одній транзакції; активну задачу не дублює. Коди 0/1/2/11/15 |
 | `cancel_job` | `worker.py` | `QUEUED` або `RUNNING` → `CANCELED` (`error=CANCELED`). Фініш `DONE`/`FAILED` такий рядок уже не переписує |
@@ -66,6 +68,14 @@ Backfill ідемпотентний, тож повтор безпечний. Opt
 Якщо під час зупинки БД недоступна, процес однаково завершується з кодом 0 і БД більше не опитує; задача, яку не
 вдалося повернути в `QUEUED`, лишається `RUNNING` і так само стає `FAILED` за простроченим heartbeat.
 
+Розклад (`default_schedule`, T5.8 2/3): воркер сам ставить `drift_check` доби `D`, щойно `now ≥ D + 1 год`.
+Перевірка «задача доби вже є» дивиться рядок з тим самим `dedup_key` **за будь-якого статусу**: `FAILED` того дня
+не повторюється (сповіщення WARNING `drift_check_failed`, наступна спроба — наступної доби).
+Задача доби міряє лише дані до `D` (вікно `[D − 30 діб, D)`); модель, уже записана за цю добу, пропускається.
+`UNMEASURABLE` (`schema_mismatch`, `no_gain`, `reference_rows`, `current_rows`, `artifact_error`) — рядок без
+вердикту, серію порушень не обриває й не продовжує. Поки порушення тривають, кожна наступна перевірка знову ставить
+`DRIFT` (і після ручного зняття). Сповіщення пише торговий процес (`app/notify/drift.py`), не воркер.
+
 Коди `jobs.error` (текст винятку і DSN у рядок не пишуться):
 
 | Код | Коли |
@@ -93,7 +103,10 @@ Backfill ідемпотентний, тож повтор безпечний. Opt
 | 15 | `EXIT_CONFIG_INVALID` | немає `POSTGRES_PASSWORD` |
 
 Подія логів: `worker_starting`, `worker_ready` (`stale_failed`), `job_started`, `job_done`, `job_failed`,
-`job_requeued`, `job_stale`, `shutdown_signal`, `worker_stop_timeout`, `worker_exit`; події lock —
+`job_requeued`, `job_stale`, `shutdown_signal`, `worker_stop_timeout`, `worker_exit`, `worker_schedule_failed`;
+drift (`drift.py`) — `drift_check_scheduled`, `drift_check_recorded`, `drift_check_breach` (warning),
+`drift_check_paused` (critical), `drift_check_unmeasurable`, `drift_check_already_recorded`,
+`drift_check_rule_only_skipped`, `drift_check_model_failed` (error); події lock —
 `instance_lock_*` (`app/core/README.md`). Процес у `configure_logging` — `worker` (тека `logs/worker/`).
 
 ## Конфігурація
@@ -109,6 +122,7 @@ Backfill ідемпотентний, тож повтор безпечний. Opt
 - `tests/jobs/test_worker.py` — пріоритет ОС, ключ lock воркера і коди виходу, відсутність ключів у коді, публічний mainnet і роль `WORKER`; збій БД на першому проході, під час роботи (пауза й повтор) і під час зупинки (вихід без повтору).
 - `tests/jobs/test_worker_db.py` (`integration`) — два сеанси не беруть один рядок; прострочена `RUNNING`; backfill `DONE` / `BACKFILL_INCOMPLETE`; heartbeat і прогрес.
 - `tests/ml/test_optuna_job.py` (`integration`) — черга `optuna_meta`, `CANCELED`, продовження і `HANDLER_ERROR` без історії. Навчання і скасування посеред навчання — `tests/ml/test_optuna_study.py` (`slow`, потрібен libomp).
+- `tests/jobs/test_drift_db.py` (`integration`) — warning без паузи; три порушення поспіль ставлять `DRIFT` лише активним ботам моделі; PSI рівно 0.25 обриває серію; `UNMEASURABLE` серію не змінює; повторна пауза після ручного зняття; `rule_only` пропускається; повтор і гонка запису не дублюють паузу; збій паузи не лишає рядка; обмеження й append-only `drift_checks`; одна задача на добу; завантажувач не читає даних від `day_ms`; хук розкладу переживає збій; наскрізний `measure_registered` на свічках з БД і справжньому артефакті meta.
 - `tests/jobs/test_worker_process.py` (`integration` + `slow`) — другий воркер не стартує (код 10, задачу не бере); SIGTERM під час очікування lock — код 0; втрата lock — код 12, задача `RUNNING`; `kill -9` лишає `RUNNING`, наступний старт бере lock і ставить `FAILED`; SIGTERM повертає задачу в `QUEUED`.
 
 ## Стан реалізації
@@ -119,3 +133,4 @@ Backfill ідемпотентний, тож повтор безпечний. Opt
 | T1.8 | `[x]` | процес воркера (один на БД, lock `WORKER_LOCK_ID`), `backfill_candles`, прострочений heartbeat |
 | T1.9 | `[x]` | той самий процес виконує `backfill_derivatives` (пріоритет 210, після свічок) |
 | T2.10 | `[x]` | `optuna_meta` (пріоритет 300, після backfill), `cancel_job`, продовження тієї самої розбивки |
+| T5.8 2/3 | `[~]` | `drift_check` (пріоритет 260) і хук розкладу воркера: щодня PSI топ-5 фіч, таблиця `drift_checks` (міграція 0017), пауза `DRIFT` на третьому порушенні поспіль |

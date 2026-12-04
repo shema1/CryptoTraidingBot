@@ -30,7 +30,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.core.db import SYMBOL_RE, Base, CreatedMs, TimeMs, enum_check, symbol_check
+from app.core.db import SYMBOL_RE, Base, CreatedMs, TimeMs, enum_check, sql_list, symbol_check
 
 _SYMBOL_BODY = SYMBOL_RE.removeprefix("^").removesuffix("$")
 _SYMBOLS_LIST_RE = f"^{_SYMBOL_BODY}(,{_SYMBOL_BODY})*$"
@@ -215,3 +215,67 @@ class TrialInvalidation(Base):
     confirmed_audit_id: Mapped[int] = mapped_column(ForeignKey("audit_log.id"))
     reason: Mapped[str] = mapped_column(Text)
     created_at_ms: Mapped[CreatedMs]
+
+
+# Результат щоденної перевірки drift (`app/ml/drift.py`, T5.8 2/3, рішення 0049).
+DRIFT_MEASURED = "MEASURED"
+DRIFT_UNMEASURABLE = "UNMEASURABLE"
+DRIFT_CHECK_OUTCOMES: tuple[str, ...] = (DRIFT_MEASURED, DRIFT_UNMEASURABLE)
+# Причини `UNMEASURABLE`: схема фіч розійшлась, у моделі немає gain, замало рядків еталона чи поточного вікна,
+# артефакт не читається.
+DRIFT_CHECK_REASONS: tuple[str, ...] = (
+    "schema_mismatch",
+    "no_gain",
+    "reference_rows",
+    "current_rows",
+    "artifact_error",
+)
+
+
+class DriftCheck(Base):
+    """Щоденна перевірка drift ключових фіч моделі (ТЗ §5.7). Append-only (тригер міграції 0017).
+
+    Одна перевірка на модель і добу (`UNIQUE (model_version, day_ms)`): повтор задачі не дублює рядок і не рахує ту
+    саму добу двічі в серії (інваріант 11). `day_ms` — північ UTC; поточна вибірка — 30 діб до неї.
+    `MEASURED` — максимальний PSI ключових фіч, вердикт (`> 0.25`) і серія порушень поспіль після цієї перевірки;
+    `UNMEASURABLE` — причина, серію не змінює (поля серії порожні). `paused` — перевірка вимагала паузи `DRIFT`
+    активних ботів моделі (`details.paused_bots`); причина могла вже стояти.
+    """
+
+    __tablename__ = "drift_checks"
+    __table_args__ = (
+        UniqueConstraint("model_version", "day_ms"),
+        enum_check("outcome", DRIFT_CHECK_OUTCOMES),
+        CheckConstraint(
+            f"reason IS NULL OR reason IN {sql_list(DRIFT_CHECK_REASONS)}",
+            name="reason_known",
+        ),
+        CheckConstraint("day_ms > 0 AND day_ms % 86400000 = 0", name="day_ms_is_utc_midnight"),
+        CheckConstraint(
+            "(outcome = 'MEASURED') = (max_psi IS NOT NULL AND breach IS NOT NULL AND breach_streak IS NOT NULL"
+            " AND reason IS NULL)",
+            name="measured_has_verdict",
+        ),
+        CheckConstraint(
+            "outcome = 'MEASURED' OR (max_psi IS NULL AND breach IS NULL AND breach_streak IS NULL"
+            " AND reason IS NOT NULL)",
+            name="unmeasurable_has_reason_only",
+        ),
+        CheckConstraint("max_psi IS NULL OR max_psi >= 0", name="max_psi_non_negative"),
+        CheckConstraint("breach_streak IS NULL OR breach = (breach_streak > 0)", name="streak_matches_breach"),
+        CheckConstraint("NOT paused OR breach", name="paused_only_on_breach"),
+        Index("ix_drift_checks_checked_at_ms", "checked_at_ms"),
+    )
+
+    id: Mapped[int] = mapped_column(Identity(always=True), primary_key=True)
+    model_version: Mapped[str] = mapped_column(Text, ForeignKey("models.model_version"))
+    day_ms: Mapped[TimeMs]
+    outcome: Mapped[str] = mapped_column(Text)
+    reason: Mapped[str | None] = mapped_column(Text)
+    max_psi: Mapped[Decimal | None]
+    breach: Mapped[bool | None]
+    # Порушень поспіль серед виміряних перевірок моделі, включно з цією (`UNMEASURABLE` пропускаються).
+    breach_streak: Mapped[int | None] = mapped_column(BigInteger)
+    paused: Mapped[bool]
+    details: Mapped[dict[str, Any]]
+    checked_at_ms: Mapped[TimeMs]

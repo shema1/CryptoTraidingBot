@@ -92,6 +92,8 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `fit_frozen_meta`, `HoldoutGrant` | `meta_model.py` | один бустинг за фіксованими параметрами; hold-out лише з грантом того самого вікна |
 | `_holdout_rule_signals`, `_holdout_meta_signals`, `HoldoutMetaSignals` | `meta_model.py` | сигнали правила на запечатаному hold-out і відбір моделлю допуску (фільтр ⊆ оцінені ⊆ усе правило) — кличе лише допуск (T2.18) |
 | `assert_runtime`, `predict_probability`, `infer_entry`, `accept_primary`, `warm_up_model` | `artifacts.py` | блок інференсу; live-вхід meta — `decide_entry`; `warm_up_model` — прогрів бота на старті (T5.2 4/5): статус торгує в режимі, `assert_runtime`, для meta — один прохід бустера на рядку буфера, результат не повертається |
+| `population_stability_index`, `quantile_edges`, `bin_shares`, `psi_decimal`, `feature_gains`, `key_features`, `measure_drift`, `DriftMeasurement`, `FeatureDrift`, `unmeasurable`, `current_window`, `recipe_window`, `recipe_columns`, `preprocessing_matches`, `load_drift_data` | `drift.py` | drift фіч (T5.8 2/3, ТЗ §5.7, рішення 0049 п. 8): 5 фіч з найбільшим gain бустера (у meta без `side_long`, нульовий gain — ні), 10 квантильних кошиків еталона (`method="lower"`, кошики `(e_i, e_{i+1}]`, повтори меж зливаються, частка ≥ `1e-4`), PSI до 6 знаків, порушення — `> 0.25`. Еталон — усі валідні годинні рядки `compute_features()` торгового символу з входом у `train_range_ms`, поточна вибірка — входи в `[day_ms − 30 діб, day_ms)`; `load_drift_data` читає свічки й деривативи не пізніше кінця вікна (дані від `day_ms` не потрапляють). Схема фіч чи `preprocessing_version` не збігаються, немає gain, еталон < 720 чи вікно < 360 рядків — `UNMEASURABLE` з причиною. Запис і паузу робить `app/jobs/drift.py` |
+| `DriftCheck`, `DRIFT_CHECK_OUTCOMES`, `DRIFT_CHECK_REASONS` | `models.py` | таблиця `drift_checks` |
 
 ## Фічі (T2.1, ТЗ §5.1, §5.5, §5А.4)
 
@@ -316,6 +318,8 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 - `holdout_openings` — кожне відкриття hold-out; `result` — рішення Gate G1 (пороги, стрес, DSR, PBO, позначені спроби), а після `record_holdout_admission` ще `result.admission` (умови §5.3 п. 2–4, `trial_id`, seed, число реплік, ліміт просадки, угоди hold-out, `data_hash`, `backtest`, `n_signals`; один запис на відкриття, і жодного другого для тієї самої моделі чи спроби на цьому вікні); `opening_no ∈ {1, 2}` + `UNIQUE (holdout_from_ms,
   holdout_to_ms, opening_no)` — на відрізок для всіх ліній разом (міграція 0008, T2.18, рішення 0026): третє відкриття того самого відрізка будь-якою лінією → `IntegrityError` (ТЗ §5А.10, рішення 0005).
 
+- `drift_checks` (міграція `0017`, T5.8 2/3) — **append-only** (тригер): одна перевірка drift моделі за добу, `UNIQUE (model_version, day_ms)`, `day_ms` — північ UTC. `outcome` `MEASURED` (є `max_psi`, `breach`, `breach_streak`) або `UNMEASURABLE` (лише `reason` з `DRIFT_CHECK_REASONS`); `breach ⇔ breach_streak > 0`; `paused` — лише при порушенні; `details` — PSI і кошики кожної ключової фічі, кількість рядків, вікна, `paused_bots`.
+
 Схема створюється міграцією `migrations/versions/0001_initial_schema.py` (час угод спроби — `0005_trial_entry_times.py`, позначки недійсних спроб — `0006_trial_invalidations.py`); обмеження й тригери перевіряють `tests/db/test_constraints.py`, `tests/db/test_guards.py` і `tests/db/test_migrations.py`.
 
 
@@ -337,3 +341,4 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 | T2.13 | `[x]` | пряме 3-класове прогнозування: LightGBM multiclass, argmax-сторона, правило входу й оцінка минулими фолдами, як у meta, спроба `label_type=direct` зі стресом у журналі, G1 без умови фільтра, гейт після невдалої ітерації 1 (рішення 0021); допуск і перенавчання — T2.11-розширення (0022); live-інференс — T5.x |
 | T2.14 | `[~]` | `python -m app.ml.research iteration-one`, `load_research_inputs` (розбивка за `PRIMARY_CANDIDATES`), звіт у `docs/research/` |
 | T2.15 | `[x]` | правило входу G1 лише з минулих фолдів для meta і direct, 2 прогрівні фолди, ≥ 4 оцінених фолди (рішення 0024) |
+| T5.8 2/3 | `[~]` | drift фіч: PSI топ-5 за gain на квантильних кошиках еталона `train_range_ms`, таблиця `drift_checks`; рахує задача воркера `drift_check` (`app/jobs/drift.py`). Тести: `tests/ml/test_drift.py` (PSI, кошики, gain, синтетичний зсув і той самий режим, look-ahead), `tests/jobs/test_drift_db.py` |

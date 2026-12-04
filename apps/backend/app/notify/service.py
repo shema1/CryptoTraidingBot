@@ -23,6 +23,7 @@ from app.core.logging import SecretMasker, get_logger
 from app.core.telegram import TelegramClient
 from app.notify.center import AlertCenter, AlertSender
 from app.notify.commands import CommandClient, TelegramCommands
+from app.notify.drift import DriftNotifier
 from app.notify.router import LogRouter
 from app.notify.stop_all import EmergencyLookup, stop_all_own_accounts
 from app.notify.trades import TradeNotifier
@@ -50,12 +51,14 @@ class Notifications:
         client: SenderClient,
         center: AlertCenter,
         trades: TradeNotifier,
+        drift: DriftNotifier,
         router: LogRouter,
         commands: TelegramCommands,
     ) -> None:
         self._client = client
         self._center = center
         self._trades = trades
+        self._drift = drift
         self._router = router
         self._commands = commands
         self._tasks: list[asyncio.Task[None]] = []
@@ -85,6 +88,7 @@ class Notifications:
             scrub=SecretMasker(settings.secret_values()).scrub_text,
         )
         trades = TradeNotifier(sessions, center, host_id=host_id, started_at_ms=started_at_ms)
+        drift = DriftNotifier(sessions, center, started_at_ms=started_at_ms)
         commands = TelegramCommands(
             sender,
             chat_id=chat_id,
@@ -92,12 +96,16 @@ class Notifications:
             acknowledge=center.acknowledge,
             stop_all=lambda: stop_all_own_accounts(sessions, host_id=host_id, emergency=emergency),
         )
-        return cls(client=sender, center=center, trades=trades, router=router, commands=commands)
+        return cls(client=sender, center=center, trades=trades, drift=drift, router=router, commands=commands)
 
     def start(self) -> None:
-        """Увімкнути маршрутизацію логу й запустити задачі відправки, опитування угод і прийому команд."""
+        """Увімкнути маршрутизацію логу й запустити задачі відправки, опитування угод і drift, прийому команд."""
         self._router.attach(asyncio.get_running_loop(), self._center)
-        for name, job in (("telegram_center", self._center.run()), ("telegram_trades", self._trades.run())):
+        for name, job in (
+            ("telegram_center", self._center.run()),
+            ("telegram_trades", self._trades.run()),
+            ("telegram_drift", self._drift.run()),
+        ):
             self._tasks.append(self._spawn(name, job))
         self._command_task = self._spawn("telegram_commands", self._commands.run())
         _log.info("telegram_enabled")

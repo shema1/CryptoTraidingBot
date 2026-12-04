@@ -34,6 +34,7 @@ APPEND_ONLY = {
     "bot_starts",
     "bot_model_swaps",
     "bot_trade_results",
+    "drift_checks",
 }
 FUNCTIONS = {
     "ctb_unix_now_ms",
@@ -142,6 +143,12 @@ MODEL_SWAP_0014_SQL = (
     "SELECT table_name || '.' || column_name FROM information_schema.columns"
     " WHERE (table_name, column_name) IN (('bots', 'previous_model_version')) ORDER BY 1"
 )
+# 0017 (T5.8 2/3): журнал щоденних перевірок drift.
+DRIFT_CHECKS_0017_SQL = (
+    "SELECT tgname FROM pg_trigger WHERE tgrelid = 'drift_checks'::regclass AND NOT tgisinternal ORDER BY tgname"
+)
+DRIFT_CHECKS_TABLE_SQL = "SELECT to_regclass('public.drift_checks')::text"
+DRIFT_CHECKS_0017 = ["trg_drift_checks_append_only", "trg_drift_checks_no_truncate"]
 # 0016 (T5.8 1/3): журнал оцінок угод за коридором і індекси під його запити.
 TRADE_RESULTS_0016_SQL = (
     "SELECT tgname FROM pg_trigger WHERE tgrelid = 'bot_trade_results'::regclass AND NOT tgisinternal ORDER BY tgname"
@@ -195,6 +202,13 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0017 (T5.8 2/3): відкат прибирає журнал перевірок drift разом із тригерами append-only.
+    assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0016"]
+    assert await _scalars(migrated_db, DRIFT_CHECKS_TABLE_SQL) == [None]
+    expected -= {"drift_checks"}
 
     # 0016 (T5.8 1/3): відкат прибирає журнал оцінок угод за коридором разом із тригерами append-only та індекси.
     assert await _scalars(migrated_db, TRADE_RESULTS_0016_SQL) == [
@@ -360,8 +374,14 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert FUNCTIONS.isdisjoint(await _functions(migrated_db))
 
     await run_alembic(migrated_db, "upgrade", "head")
-    assert await _public_tables(migrated_db) == expected | {"bot_starts", "bot_model_swaps", "bot_trade_results"}
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0016"]
+    assert await _public_tables(migrated_db) == expected | {
+        "bot_starts",
+        "bot_model_swaps",
+        "bot_trade_results",
+        "drift_checks",
+    }
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0017"]
+    assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
     assert await _scalars(migrated_db, TRADE_RESULTS_0016_SQL) == [
         "trg_bot_trade_results_append_only",
         "trg_bot_trade_results_no_truncate",

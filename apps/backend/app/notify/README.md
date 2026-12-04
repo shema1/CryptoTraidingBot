@@ -19,6 +19,7 @@
 | --- | --- | --- |
 | structlog-записи процесу | `router.py` (`LogRouter` — `LogTap` з `app/core/logging.py`) + `catalog.py` | CRITICAL і WARNING за каталогом; події, що знімають стан |
 | таблиця `positions` | `trades.py` (`TradeNotifier`, раз на `TRADES_POLL_MS`) | INFO «угоду відкрито / закрито», лише читання |
+| таблиці `drift_checks` і `jobs` (`drift_check` `FAILED`) | `drift.py` (`DriftNotifier`, раз на `DRIFT_POLL_MS`) | drift моделі (T5.8 2/3): рахує воркер, який у Telegram не пише; лише читання |
 
 Вхідні дії — `commands.py` (розділ «Вхідні дії» нижче).
 
@@ -45,7 +46,7 @@
   `clock_jump_detected`, `clock_recheck_requested`), `instrument_not_trading`, прогалини (`data_gap`,
   `bot_data_gap`), розриви потоків (`private_stream_lost`, `kline_stream_lost`). Коридор моделі (T5.8 1/3): CRITICAL
   `model_underperforms` (ключ `bot_id`), `corridor_trade_unmeasurable` (ключ `position_id`) і
-  `corridor_evaluation_failed` (ключ `bot_id`, знімає `corridor_evaluation_restored`); drift — T5.8 2/3.
+  `corridor_evaluation_failed` (ключ `bot_id`, знімає `corridor_evaluation_restored`); drift — не через каталог, а `drift.py` (розділ «Drift моделі» нижче).
 - `key` — назва події й ідентифікатори стану, без часу й лічильників. `SUBMISSION_UNKNOWN` — за `order_id`,
   `emergency_stop_requested` — за запуском, стартова звірка — за акаунтом.
 - `RESOLVERS` — які події знімають стан (напр. `heartbeat_restored` (dead-man's switch, `app/core/heartbeat.py`), `submission_unknown_resolved`, `emergency_stop_completed` /
@@ -65,6 +66,23 @@
 Читаються позиції акаунтів із `allowed_host_id = HOST_ID`. Позиція, відкрита до старту процесу, як нова не
 оголошується (її закриття — оголошується); те, що сталося, поки процес не працював, не відновлюється. Відкрита й
 закрита між двома опитуваннями дає обидва повідомлення.
+
+### Drift моделі (`drift.py`)
+
+Перевірку drift рахує й записує воркер (`app/jobs/drift.py`); торговий процес раз на `DRIFT_POLL_MS` (60 с) читає
+нові рядки `drift_checks` і невдалі задачі `drift_check` і публікує сповіщення в центр напряму:
+
+| Рядок | `key` | Рівень |
+| --- | --- | --- |
+| `paused` (третє порушення поспіль і далі) | `model_drift_paused\|<model_version>` | CRITICAL, повтори до «Підтвердити» |
+| порушення без паузи | `model_drift_warning\|<model_version>\|<day_ms>` | WARNING |
+| `UNMEASURABLE` | `model_drift_unmeasurable\|<model_version>\|<day_ms>` | WARNING |
+| задача `drift_check` `FAILED` | `drift_check_failed\|<job_id>` | WARNING |
+| до 06:00 UTC (`DRIFT_MISSING_AFTER_MS`) у моделі бота немає рядка доби, задача доби не `FAILED` | `drift_check_missing\|<day_ms>` | WARNING, раз на добу |
+
+Перевірка без порушення — без сповіщення. Після старту процесу оголошуються й рядки за останню добу
+(`DRIFT_NOTIFY_LOOKBACK_MS`): запис, зроблений, поки торговий процес не працював, не губиться, а повтор після
+рестарту — ціна цього. Пауза `DRIFT` від сповіщення не залежить: вона вже в БД.
 
 ## Вхідні дії (`commands.py`, `stop_all.py`)
 
@@ -152,6 +170,7 @@ Long polling `getUpdates` (`POLL_TIMEOUT_S`), лише оновлення `messa
 
 У лог пишуться `telegram_send_failed` (раз на серію збоїв), `telegram_send_recovered`, `telegram_alert_dropped`,
 `telegram_scrub_failed`, `telegram_loop_failed`, `telegram_route_failed`, `telegram_trades_poll_failed`,
+`telegram_drift_poll_failed`,
 `telegram_task_died`, `telegram_start_failed`, `telegram_close_failed`, `telegram_updates_failed`,
 `telegram_updates_recovered`, `telegram_command_failed`, `telegram_command_foreign_chat`, `telegram_reply_failed`,
 `telegram_backlog_skipped`, `telegram_stop_all_confirmed` — рівнем нижче CRITICAL; події `telegram_*`
@@ -169,6 +188,6 @@ Long polling `getUpdates` (`POLL_TIMEOUT_S`), лише оновлення `messa
 ## Тести
 
 `tests/notify/` (`test_alert_center.py`, `test_catalog.py`, `test_commands.py`, `test_router.py`, `test_service.py`,
-`test_stop_all.py`, `test_trades.py`;
+`test_stop_all.py`, `test_trades.py`, `test_drift_notifier.py`;
 критерій T5.6 «збій Telegram не впливає на цикл бота» — `test_trading_isolation.py`), `tests/test_telegram_client.py`,
 `tests/test_main.py`.

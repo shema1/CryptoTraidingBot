@@ -39,7 +39,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.clock import now_ms
+from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
 from app.core.instance_lock import (
@@ -79,6 +79,8 @@ HEARTBEAT_INTERVAL_MS: Final = 5_000
 STALE_AFTER_MS: Final = 30_000
 # Пауза, коли черга порожня. Є робота — береться одразу, без цієї паузи.
 POLL_INTERVAL_MS: Final = 1_000
+# Як часто цикл кличе хук розкладу (щоденний `drift_check`, `app/jobs/drift.py`).
+SCHEDULE_INTERVAL_MS: Final = 60_000
 # На скільки підняти niceness (POSIX). Більше — нижчий пріоритет відносно торгового процесу.
 NICE_INCREMENT: Final = 10
 # Windows: нижче звичайного, але не IDLE (IDLE голодує під навантаженням ОС).
@@ -126,6 +128,8 @@ _DB_ERRORS: Final[tuple[type[BaseException], ...]] = (
 )
 
 Sleep = Callable[[float], Coroutine[Any, Any, None]]
+# Хук розкладу: ставить періодичні задачі (у власній транзакції). Його збій чергу не зупиняє.
+Schedule = Callable[[SessionFactory], Awaitable[None]]
 
 
 class WorkerDbUnavailable(Exception):
@@ -348,7 +352,26 @@ async def handle_optuna(ctx: JobContext) -> dict[str, Any]:
     return result.as_dict()
 
 
+async def handle_drift(ctx: JobContext) -> dict[str, Any]:
+    """`drift_check` (T5.8 2/3, ТЗ §5.7): PSI ключових фіч моделей активних ботів за добу `day_ms`.
+
+    Імпорт тут: модуль drift тягне LightGBM лише коли задача справді пішла. Біржа не потрібна.
+    """
+    from app.jobs.drift import parse_drift_job_params, run_drift_checks
+
+    day = parse_drift_job_params(ctx.params)
+    results = await run_drift_checks(ctx.sessions, day_ms=day)
+    return {
+        "day_ms": day,
+        "checked": [result.model_version for result in results if result.recorded],
+        "breach": [result.model_version for result in results if result.recorded and result.measurement.breach],
+        "paused": [result.model_version for result in results if result.paused],
+        "unmeasurable": [result.model_version for result in results if result.measurement.reason is not None],
+    }
+
+
 def default_handlers() -> dict[str, JobHandler]:
+    from app.jobs.drift import JOB_KIND_DRIFT
     from app.ml.optuna_search import JOB_KIND_OPTUNA
 
     return {
@@ -356,7 +379,15 @@ def default_handlers() -> dict[str, JobHandler]:
         JOB_KIND_BACKFILL: handle_backfill,
         JOB_KIND_DERIVATIVES: handle_derivatives,
         JOB_KIND_OPTUNA: handle_optuna,
+        JOB_KIND_DRIFT: handle_drift,
     }
+
+
+def default_schedule() -> Schedule:
+    """Хук розкладу `serve`: задача `drift_check` поточної доби (`app/jobs/drift.py`)."""
+    from app.jobs.drift import schedule_daily_jobs
+
+    return schedule_daily_jobs
 
 
 async def cancel_job(session: AsyncSession, job_id: uuid.UUID) -> bool:
@@ -512,16 +543,21 @@ async def run_worker(
     heartbeat_ms: int = HEARTBEAT_INTERVAL_MS,
     stale_after_ms: int = STALE_AFTER_MS,
     poll_ms: int = POLL_INTERVAL_MS,
+    schedule: Schedule | None = None,
+    schedule_interval_ms: int = SCHEDULE_INTERVAL_MS,
 ) -> None:
     """Цикл черги. Перший прохід знімає прострочені `RUNNING` навіть якщо зупинка вже запитана.
 
     Порожня черга — пауза `poll_ms`. Помилка БД на першому проході — `WorkerDbUnavailable`; далі — пауза і повтор,
     а коли зупинку вже запитано — вихід без повтору (інакше `_wait` не чекає і цикл крутився б без паузи).
+    `schedule` — хук розкладу (`drift_check` доби): перед взяттям задачі, не частіше `schedule_interval_ms`
+    за монотонним годинником; його збій — error у лог, черга йде далі.
     """
     _check_intervals(heartbeat_ms, stale_after_ms, poll_ms)
     registry = dict(default_handlers() if handlers is None else handlers)
     stopping = asyncio.Event() if stop is None else stop
     first = True
+    scheduled_mono: int | None = None
     while True:
         try:
             stale_ids = await _sweep(sessions, stale_after_ms)
@@ -536,6 +572,9 @@ async def run_worker(
             first = False
         if stopping.is_set():
             return
+        if schedule is not None and (scheduled_mono is None or monotonic_ms() - scheduled_mono >= schedule_interval_ms):
+            scheduled_mono = monotonic_ms()
+            await _run_schedule(schedule, sessions)
         try:
             claimed, discarded = await _claim_one(sessions)
         except _DB_ERRORS as exc:
@@ -567,8 +606,11 @@ async def serve(
     *,
     handlers: Mapping[str, JobHandler] | None = None,
     source: MarketDataSource | None = None,
+    schedule: Schedule | None = None,
 ) -> int:
     """Взяти lock воркера, підняти адаптер і крутити чергу під watchdog-ом lock до SIGTERM/SIGINT.
+
+    `schedule` — хук розкладу; `main` передає `default_schedule()` (щоденний `drift_check`).
 
     Повертає код виходу. Втрата lock скасовує цикл (задача лишається `RUNNING`) і дає `EXIT_LOCK_LOST`.
     """
@@ -607,7 +649,7 @@ async def serve(
         jobs_source = source
         await run_exclusive(
             lock,
-            lambda: run_worker(sessions, jobs_source, handlers=handlers, stop=stop),
+            lambda: run_worker(sessions, jobs_source, handlers=handlers, stop=stop, schedule=schedule),
             on_stuck=_exit_stuck,
         )
         return EXIT_OK
@@ -632,7 +674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     settings = Settings()
     configure_logging(settings, process="worker")
     try:
-        code = asyncio.run(serve(settings))
+        code = asyncio.run(serve(settings, schedule=default_schedule()))
         _LOG.info("worker_exit", exit_code=code)
         return code
     except (SystemExit, KeyboardInterrupt):
@@ -685,6 +727,15 @@ def _db_down(exc: BaseException, *, first: bool) -> None:
     _LOG.error("worker_db_unavailable", error_type=type(exc).__name__)
     if first:
         raise WorkerDbUnavailable(type(exc).__name__) from None
+
+
+async def _run_schedule(schedule: Schedule, sessions: SessionFactory) -> None:
+    try:
+        await schedule(sessions)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — розклад не зупиняє черги; наступна спроба — через інтервал
+        _LOG.error("worker_schedule_failed", error_type=type(exc).__name__)
 
 
 async def _sweep(sessions: SessionFactory, stale_after_ms: int) -> list[uuid.UUID]:
