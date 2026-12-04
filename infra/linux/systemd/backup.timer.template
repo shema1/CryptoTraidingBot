@@ -1,0 +1,12 @@
+# Шаблон таймера резервної копії (WSL2, T5.10). Заповнює scripts/wsl/systemd_units.sh. Час — місцевий час WSL.
+# Persistent=true: запуск, пропущений через сон Windows чи вимкнений ПК, виконується одразу після старту (T5.9).
+[Unit]
+Description=CryptoTradingBot __NAME__ schedule
+
+[Timer]
+OnCalendar=__CALENDAR__
+Persistent=true
+Unit=__NAME__.service
+
+[Install]
+WantedBy=timers.target

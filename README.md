@@ -8,6 +8,7 @@
 - План робіт: [`docs/ai/TASKS.md`](docs/ai/TASKS.md), налаштування AI-інструментів: [`docs/ai/AI_SETUP.md`](docs/ai/AI_SETUP.md)
 - Рішення та відхилення від ТЗ: [`docs/decisions/`](docs/decisions/)
 - Перший запуск: [`docs/runbooks/getting-started.md`](docs/runbooks/getting-started.md)
+- Автозапуск після перезавантаження (macOS, Windows + WSL2): [`docs/runbooks/autostart.md`](docs/runbooks/autostart.md)
 
 ## Структура
 
@@ -16,8 +17,10 @@ apps/backend/   Python-бекенд (FastAPI, воркер, колектор) �
 apps/web/       React + Vite + TypeScript — див. apps/web/README.md
 models/         артефакти моделей (у git не потрапляють)
 docs/           план, рішення, інструкції запуску (runbooks), шаблони
-scripts/        службові скрипти (синхронізація правил AI, перевірка секретів, перевірка БД)
+scripts/        службові скрипти (синхронізація правил AI, перевірка секретів, перевірка БД, автозапуск:
+                macos/ — launchd, wsl/ — systemd, windows/ — Task Scheduler)
 infra/db/init/  init-скрипти TimescaleDB (read-only роль, тестова БД)
+infra/macos/, infra/linux/systemd/  шаблони служб автозапуску (заповнюють скрипти scripts/macos, scripts/wsl)
 docker-compose.yml  TimescaleDB (лише 127.0.0.1:5432)
 ```
 

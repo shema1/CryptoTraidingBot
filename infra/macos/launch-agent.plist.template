@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Шаблон launchd-агента (T1.12, ТЗ §12.1.1). Заповнює scripts/macos/launch_agents.sh — вручну не редагувати.
+  Шаблон launchd-агента колектора, воркера (T1.12) і торгового процесу (T5.10), ТЗ §12.1.1. Заповнює
+  scripts/macos/launch_agents.sh — вручну не редагувати.
   caffeinate -i -s -w PID: заборона сну, поки живе процес (-s діє лише від мережі живлення; закрита кришка
   без зовнішнього монітора все одно присипляє Mac). `exec` лишає PID оболонки за Python, тож SIGTERM від
   launchctl отримує сам процес і завершується штатно (код 0), а caffeinate виходить слідом.
   KeepAlive/SuccessfulExit=false: ненульовий код виходу (втрата lock, БД недоступна) → перезапуск; код 0 (SIGTERM
-  від launchctl) — ні. Прапорців перехоплення lock тут немає і не буде (T0.6).
+  від launchctl) — ні (рішення 0051). Прапорців перехоплення lock тут немає і не буде (T0.6).
+  ExitTimeOut: між SIGTERM і SIGKILL — з запасом понад бюджет зупинки процесу (5 с, T0.6).
   LOG_CONSOLE=false: stderr launchd не ротується, логи — у logs/<процес>/ з ротацією.
 -->
 <plist version="1.0">
@@ -36,6 +38,8 @@
     <false/>
   </dict>
   <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ExitTimeOut</key>
   <integer>30</integer>
   <key>ProcessType</key>
   <string>Standard</string>

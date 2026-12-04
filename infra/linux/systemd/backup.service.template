@@ -1,0 +1,15 @@
+# Шаблон user-служби резервної копії (WSL2, T5.10; команда — T5.9, ТЗ §12.2). Заповнює scripts/wsl/systemd_units.sh.
+# Запускає її таймер __NAME__.timer. Type=oneshot без Restart: збій не повторюється в циклі, наступна спроба — за
+# розкладом, а про збій повідомляє сама команда (лог і Telegram). PATH містить /usr/bin: `docker compose exec`
+# запускає pg_dump у контейнері (Docker Engine у WSL).
+[Unit]
+Description=CryptoTradingBot __NAME__ (python -m app.jobs.backup __COMMAND__)
+
+[Service]
+Type=oneshot
+WorkingDirectory=__BACKEND__
+Environment=LOG_CONSOLE=false
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart="__PYTHON__" -m app.jobs.backup __COMMAND__
+StandardOutput=append:__LOGS__/__NAME__.systemd.log
+StandardError=append:__LOGS__/__NAME__.systemd.log

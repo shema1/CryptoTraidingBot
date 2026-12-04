@@ -13,7 +13,9 @@
 
 Розклад на Mac — `scripts/macos/launch_agents.sh install-backup` (прибрати — `uninstall-backup`, стан — `status`).
 Якщо Mac спав, launchd запускає пропущене після пробудження. Якщо Mac був вимкнений, запуск пропадає, а `status`
-повертає код 24, коли найновіша копія старша за 26 год. Розклад на Windows/WSL2 зробить T5.10.
+повертає код 24, коли найновіша копія старша за 26 год. На Windows/WSL2 — таймери systemd
+`scripts/wsl/systemd_units.sh install-backup` (той самий час, місцевий час WSL; `Persistent=true` — пропущений через
+вимкнений ПК запуск виконується одразу після старту), передумови — [`autostart.md`](autostart.md), розділ 2.
 
 Копії лежать у `<BACKUP_DIR>/<POSTGRES_DB>/`:
 

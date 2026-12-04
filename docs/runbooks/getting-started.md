@@ -23,7 +23,7 @@
 WSL2 бере час від Windows). Розбіжність з часом біржі від 1 с блокуватиме нові входи, а стрибок годинника (сон,
 ручна зміна) переведе ботів у звірку (ТЗ §4.3). Зсув на macOS показує `sntp time.apple.com`. У WSL2 після сну
 Windows годинник Linux може відставати від Windows: порівняйте `date -u` у WSL2 з годинником Windows; типовий обхід —
-`sudo hwclock -s` або `wsl --shutdown` (перевірка на реальній WSL2 — T5.10).
+`sudo hwclock -s` або `wsl --shutdown`. Сон, живлення й автозапуск на обох ОС — [`autostart.md`](autostart.md).
 
 ## 2. Файл `.env` — заповнити перед першим запуском
 
@@ -180,7 +180,8 @@ Heartbeat надсилається, лише поки торговий цикл 
 2. Заповніть `BACKUP_DIR` і зробіть першу копію й перевірку вручну (з `apps/backend`, БД запущена):
    `uv run python -m app.jobs.backup dump`, потім `uv run python -m app.jobs.backup verify` — у лозі
    `backup_created` і `restore_verified`.
-3. Розклад на Mac: `scripts/macos/launch_agents.sh install-backup` (копія щодня о 04:20, перевірка 1-го о 05:20).
+3. Розклад на Mac: `scripts/macos/launch_agents.sh install-backup` (копія щодня о 04:20, перевірка 1-го о 05:20);
+   на WSL2 — `scripts/wsl/systemd_units.sh install-backup` ([`autostart.md`](autostart.md)).
 4. Стан копій — `uv run python -m app.jobs.backup status` (код 24 — найновіша копія старша за 26 год).
 
 Збій копії чи перевірки приходить у Telegram (якщо його налаштовано). Повне відновлення після аварії і що робити з
@@ -230,6 +231,10 @@ cd apps/backend && uv run alembic upgrade head
 ```bash
 cd apps/backend && uv run python -m app
 ```
+
+Як службу з автозапуском після перезавантаження (macOS — `scripts/macos/launch_agents.sh install-backend`, WSL2 —
+`scripts/wsl/systemd_units.sh install-backend`) — [`autostart.md`](autostart.md). Служба й ручний запуск на одній БД
+одночасно не працюють: другий чекає lock і завершується з кодом 10.
 
 Процес бере single-instance lock у БД і відкриває API на `127.0.0.1:8000` (лише цей комп'ютер). Зупинка — Ctrl+C
 або SIGTERM (код 0). Логи — `logs/backend/` (`app.log`, `errors.log`, …).
@@ -369,6 +374,8 @@ scripts/macos/launch_agents.sh install
 scripts/macos/launch_agents.sh status
 ```
 
+На Windows + WSL2 те саме дають user-служби systemd (`scripts/wsl/systemd_units.sh install`); передумови (systemd у
+WSL, linger, задача Task Scheduler) і автовхід на Mac — [`autostart.md`](autostart.md).
 Прибрати — `scripts/macos/launch_agents.sh uninstall`. Логи процесів — як і раніше в `logs/collector/` і
 `logs/worker/`; вивід launchd — `logs/launchd/`. Якщо колектор чи воркер уже запущені вручну, агент чекає lock і
 перезапускається кожні 30 с, доки ручний процес не зупиниться. Після `git pull` — `install` ще раз (перезапуск).

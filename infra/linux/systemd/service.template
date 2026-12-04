@@ -1,0 +1,27 @@
+# Шаблон user-служби systemd (WSL2): колектор, воркер, торговий процес (T5.10, ТЗ §12, §12.1).
+# Заповнює scripts/wsl/systemd_units.sh — вручну не редагувати.
+# Restart=on-failure: ненульовий код виходу (втрата lock, БД недоступна, код 15 — неповний конфіг) → перезапуск через
+# RestartSec; код 0 (SIGTERM від systemctl stop) — ні (рішення 0051). StartLimitIntervalSec=0: systemd не здається
+# після серії невдач (БД після старту WSL може підніматися довше). Прапорців перехоплення lock тут немає і не буде (T0.6).
+# KillMode=mixed: SIGTERM отримує лише головний процес і зупиняється сам; SIGKILL усім — після TimeoutStopSec.
+# Конфіг із секретами процес читає сам (файл у корені репозиторію, app/core/config.py): у файлі служби секретів немає.
+# LOG_CONSOLE=false: логи — у logs/<процес>/ з ротацією; тут лише вивід до налаштування логера.
+[Unit]
+Description=CryptoTradingBot __NAME__ (python -m __MODULE__)
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+WorkingDirectory=__BACKEND__
+Environment=LOG_CONSOLE=false
+ExecStart="__PYTHON__" -m __MODULE__
+Restart=on-failure
+RestartSec=30
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=30
+StandardOutput=append:__LOGS__/__NAME__.systemd.log
+StandardError=append:__LOGS__/__NAME__.systemd.log
+
+[Install]
+WantedBy=default.target

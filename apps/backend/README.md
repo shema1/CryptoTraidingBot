@@ -203,8 +203,13 @@ uv run python -m app.data.collector               # публічний WS лік
   необроблений виняток; 2 — аргументи; 11 — БД недоступна; 13 — хоча б одну модель не відкалібрувати (немає моделі
   чи `cost_model` не читається; звіти решти надруковано, причина — у лозі `slippage_calibration_model_refused`);
   15 — немає `POSTGRES_PASSWORD`.
-- launchd-агенти колектора й воркера на macOS — `scripts/macos/launch_agents.sh install|uninstall|status`
-  (T1.12, ТЗ §12.1.1): `caffeinate -i -s`, перезапуск лише після ненульового коду, без перехоплення lock.
+- Автозапуск служб (T1.12, T5.10, ТЗ §12.1, §12.1.1, рішення 0051; інструкція —
+  [`docs/runbooks/autostart.md`](../../docs/runbooks/autostart.md)): перезапуск лише після ненульового коду (раз на
+  30 с, зокрема код 15), без перехоплення lock, торговий процес — окремою командою.
+  - macOS — launchd-агенти `scripts/macos/launch_agents.sh install|uninstall` (колектор, воркер),
+    `install-backend|uninstall-backend` (`python -m app`), `status`; `caffeinate -i -s`.
+  - Windows + WSL2 — user-служби systemd `scripts/wsl/systemd_units.sh` з тими самими командами (linger) і задача
+    Task Scheduler `scripts/windows/register-wsl-autostart.ps1`, що тримає WSL запущеним.
 
 ## Резервні копії БД (`python -m app.jobs.backup`)
 
@@ -225,7 +230,7 @@ T5.9, ТЗ §12.2; модуль — `app/jobs/backup.py` (опис — [`app/job
   той самий диск без `BACKUP_ALLOW_SAME_DISK`, мало місця, зайнята іншим запуском); 21 — копія не вдалась;
   22 — перевірка не пройшла; 23 — немає копії; 24 — `status`: копій немає або найновіша старша за 26 год.
 - Розклад на macOS — `scripts/macos/launch_agents.sh install-backup` (`dump` щодня о 04:20, `verify` 1-го числа
-  о 05:20, місцевий час); на Windows/WSL2 — T5.10.
+  о 05:20, місцевий час); на Windows/WSL2 — таймери systemd `scripts/wsl/systemd_units.sh install-backup` (T5.10).
 
 ## Конфігурація
 

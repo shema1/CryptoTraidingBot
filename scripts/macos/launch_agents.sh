@@ -1,18 +1,23 @@
 #!/bin/sh
-# launchd-агенти на macOS: колектор і воркер (T1.12, ТЗ §12.1.1), резервні копії БД (T5.9, ТЗ §12.2).
-# Без sudo: агенти користувача в ~/Library/LaunchAgents.
+# launchd-агенти на macOS: колектор і воркер (T1.12, ТЗ §12.1.1), резервні копії БД (T5.9, ТЗ §12.2),
+# торговий процес (T5.10). Без sudo: агенти користувача в ~/Library/LaunchAgents — стартують лише після входу
+# користувача (автовхід і FileVault — docs/runbooks/autostart.md).
 #
 #   scripts/macos/launch_agents.sh install           # колектор і воркер: створити/оновити агенти і запустити
 #   scripts/macos/launch_agents.sh uninstall         # колектор і воркер: зупинити (SIGTERM, код 0) і прибрати
+#   scripts/macos/launch_agents.sh install-backend   # торговий процес `python -m app`: створити/оновити і запустити
+#   scripts/macos/launch_agents.sh uninstall-backend # торговий процес: зупинити (SIGTERM, код 0) і прибрати
 #   scripts/macos/launch_agents.sh install-backup    # копія БД щодня о 04:20, перевірка відновлення 1-го о 05:20
 #   scripts/macos/launch_agents.sh uninstall-backup  # прибрати агенти копій (самі копії лишаються)
 #   scripts/macos/launch_agents.sh status            # стан усіх агентів
-#   scripts/macos/launch_agents.sh render collector|worker|backup-dump|backup-verify  # лише вивести plist
+#   scripts/macos/launch_agents.sh render collector|worker|backend|backup-dump|backup-verify  # лише вивести plist
 #
-# Агент колектора/воркера тримає заборону сну (`caffeinate -i -s`) і перезапускає процес після ненульового коду виходу.
+# Агенти колектора, воркера й торгового процесу тримають заборону сну (`caffeinate -i -s`) і перезапускають процес
+# після ненульового коду виходу (рішення 0051), зокрема після коду 15 (немає HOST_ID чи API_TOKEN) — раз на 30 с.
 # Агенти копій запускаються за розкладом (місцевий час) і після збою не перезапускаються: про збій повідомляє сама
 # команда `python -m app.jobs.backup` (лог і Telegram). Перед install-backup задайте BACKUP_DIR (див. getting-started).
-# Торговий процес (`python -m app`) сюди не входить: його автозапуск — T5.10, разом із HOST_ID і звіркою.
+# Торговий процес торгує ключами, тому вмикається окремою командою install-backend; кожен його старт починається зі
+# звірки (ТЗ §11.1), прапорця перехоплення lock у службі немає (T0.6).
 set -eu
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -34,6 +39,7 @@ DOMAIN="gui/$(id -u)"
 
 # ім'я | модуль Python
 SERVICES="collector:app.data.collector worker:app.jobs.worker"
+BACKEND_SERVICES="backend:app"
 # ім'я | команда `python -m app.jobs.backup` | година | хвилина | день місяця (0 — щодня); час місцевий
 BACKUPS="backup-dump:dump:4:20:0 backup-verify:verify:5:20:1"
 
@@ -115,6 +121,7 @@ uninstall_backup_agents() {
     done
 }
 
+# $1 — список «ім'я:модуль» (SERVICES або BACKEND_SERVICES).
 install_agents() {
     if [ ! -x "$PYTHON" ]; then
         echo "Немає $PYTHON — спершу: cd apps/backend && uv sync" >&2
@@ -122,7 +129,7 @@ install_agents() {
     fi
     mkdir -p "$AGENTS" "$LOGS"
     chmod 700 "$LOGS"
-    for item in $SERVICES; do
+    for item in $1; do
         name="${item%%:*}"
         module="${item#*:}"
         target="$AGENTS/$(label "$name").plist"
@@ -137,7 +144,7 @@ install_agents() {
 }
 
 uninstall_agents() {
-    for item in $SERVICES; do
+    for item in $1; do
         name="${item%%:*}"
         target="$AGENTS/$(label "$name").plist"
         launchctl bootout "$DOMAIN/$(label "$name")" 2>/dev/null || true
@@ -147,7 +154,7 @@ uninstall_agents() {
 }
 
 status_agents() {
-    for item in $SERVICES $BACKUPS; do
+    for item in $SERVICES $BACKEND_SERVICES $BACKUPS; do
         name="${item%%:*}"
         if launchctl print "$DOMAIN/$(label "$name")" >/dev/null 2>&1; then
             state="$(launchctl print "$DOMAIN/$(label "$name")" | awk -F' = ' '/^\tstate/ {print $2; exit}')"
@@ -160,7 +167,7 @@ status_agents() {
 }
 
 render_one() {
-    for item in $SERVICES; do
+    for item in $SERVICES $BACKEND_SERVICES; do
         if [ "${item%%:*}" = "${1:-}" ]; then
             render "${item%%:*}" "${item#*:}"
             return 0
@@ -172,19 +179,24 @@ render_one() {
             return 0
         fi
     done
-    echo "Невідома служба: ${1:-} (collector|worker|backup-dump|backup-verify)" >&2
+    echo "Невідома служба: ${1:-} (collector|worker|backend|backup-dump|backup-verify)" >&2
     exit 2
 }
 
 case "${1:-}" in
-    install) install_agents ;;
+    install) install_agents "$SERVICES" ;;
     render) render_one "${2:-}" ;;
-    uninstall) uninstall_agents ;;
+    uninstall) uninstall_agents "$SERVICES" ;;
+    install-backend)
+        install_agents "$BACKEND_SERVICES"
+        echo "Перевірте: $0 status (last_exit=15 — у конфігу немає HOST_ID або API_TOKEN) і logs/backend/"
+        ;;
+    uninstall-backend) uninstall_agents "$BACKEND_SERVICES" ;;
     install-backup) install_backup_agents ;;
     uninstall-backup) uninstall_backup_agents ;;
     status) status_agents ;;
     *)
-        echo "Використання: $0 install|uninstall|install-backup|uninstall-backup|status|render <служба>" >&2
+        echo "Використання: $0 install|uninstall|install-backend|uninstall-backend|install-backup|uninstall-backup|status|render <служба>" >&2
         exit 2
         ;;
 esac

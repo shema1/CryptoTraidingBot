@@ -1,4 +1,4 @@
-"""launchd-агенти колектора і воркера (T1.12, ТЗ §12.1.1): статична перевірка згенерованих plist."""
+"""launchd-агенти колектора, воркера (T1.12) і торгового процесу (T5.10), ТЗ §12.1.1: перевірка згенерованих plist."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from app.core.config import REPO_ROOT
 
 SCRIPT = REPO_ROOT / "scripts" / "macos" / "launch_agents.sh"
 TEMPLATE = REPO_ROOT / "infra" / "macos" / "launch-agent.plist.template"
-SERVICES = {"collector": "app.data.collector", "worker": "app.jobs.worker"}
+SERVICES = {"collector": "app.data.collector", "worker": "app.jobs.worker", "backend": "app"}
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "darwin" or shutil.which("sh") is None, reason="T1.12: launchd-агенти — лише macOS"
@@ -68,10 +68,24 @@ def test_template_never_takes_over_a_lock() -> None:
     assert "takeover" not in SCRIPT.read_text(encoding="utf-8").lower()
 
 
-def test_trading_process_is_not_an_agent_yet() -> None:
-    """Автозапуск торгового процесу — T5.10 (HOST_ID, звірка), не цей скрипт."""
+@pytest.mark.parametrize("name", sorted(SERVICES))
+def test_agent_gets_time_to_stop_cleanly(name: str) -> None:
+    """launchd чекає ExitTimeOut між SIGTERM і SIGKILL: більше за бюджет зупинки процесу (5 с, T0.6)."""
+    assert _render(name)["ExitTimeOut"] >= 20
+
+
+def test_trading_process_has_its_own_install_command() -> None:
+    """Торговий процес торгує ключами: автозапуск вмикається окремою командою, а не разом з колектором (T5.10)."""
+    text = SCRIPT.read_text(encoding="utf-8")
+    assert 'SERVICES="collector:app.data.collector worker:app.jobs.worker"' in text
+    assert 'BACKEND_SERVICES="backend:app"' in text
+    assert "install-backend)" in text
+    assert "uninstall-backend)" in text
+
+
+def test_unknown_service_is_refused() -> None:
     with pytest.raises(subprocess.CalledProcessError) as exc:
-        _render("backend")
+        _render("trader")
     assert exc.value.returncode == 2
 
 
