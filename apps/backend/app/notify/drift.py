@@ -1,11 +1,13 @@
-"""Сповіщення про drift моделі (ТЗ §5.7, §12 «WARNING (drift…)», T5.8 2/3): read-only опитувач `drift_checks` і `jobs`.
+"""Сповіщення про drift моделі (ТЗ §5.7, §12 «WARNING (drift…)», T5.8 2/3 і 4/4): read-only опитувач `drift_checks`
+і `jobs`.
 
 Перевірку рахує й записує воркер (`app/jobs/drift.py`), а він у Telegram не пише. Тому торговий процес раз на
 `DRIFT_POLL_MS` читає нові рядки й публікує сповіщення в центр (як `trades.py`, не через каталог логу):
 
 | Рядок | Сповіщення (`key`) | Рівень |
 | --- | --- | --- |
-| `paused` | `model_drift_paused\\|<model_version>` | CRITICAL: повторюється до «Підтвердити» |
+| `paused` (порушення) | `model_drift_paused\\|<model_version>` | CRITICAL: повторюється до «Підтвердити» |
+| `paused` (`UNMEASURABLE` поспіль) | `model_drift_unmeasurable_paused\\|<model_version>` | CRITICAL, як вище |
 | порушення без паузи | `model_drift_warning\\|<model_version>\\|<day_ms>` | WARNING |
 | `UNMEASURABLE` | `model_drift_unmeasurable\\|<model_version>\\|<day_ms>` | WARNING |
 | задача `drift_check` `FAILED` | `drift_check_failed\\|<job_id>` | WARNING |
@@ -168,18 +170,36 @@ def drift_alert(check: DriftCheck) -> Alert | None:
     details: Mapping[str, Any] = check.details if isinstance(check.details, dict) else {}
     features = details.get("features")
     lines_psi = [
-        f"{item.get('name')}: PSI {item.get('psi')}"
-        for item in (features if isinstance(features, list) else [])
-        if isinstance(item, dict)
+        _feature_line(item) for item in (features if isinstance(features, list) else []) if isinstance(item, dict)
     ]
     head = [f"Модель: {check.model_version}", f"Доба (day_ms): {check.day_ms}"]
+    if check.paused and check.breach is None:
+        bots = details.get("paused_bots", [])
+        text = "\n".join(
+            (
+                "Drift моделі не виміряно: боти на паузі (DRIFT)",
+                *head,
+                f"Причина: {check.reason}",
+                (
+                    f"Останній вимір — drift (порушень поспіль: {details.get('last_breach_streak')}), а нового "
+                    "виміру немає."
+                    if details.get("pause_cause") == "unmeasurable_after_breach"
+                    else f"Не виміряно {details.get('unmeasurable_streak')} перевірки поспіль — бот торгував би без "
+                    "drift-моніторингу."
+                ),
+                f"Боти: {', '.join(str(bot) for bot in bots) if isinstance(bots, list) else bots}",
+                "Зняти паузу — лише вручну після усунення причини (докачати історію еталона, перенавчити чи вивести "
+                "модель).",
+            )
+        )
+        return Alert(Severity.CRITICAL, f"model_drift_unmeasurable_paused|{check.model_version}", text)
     if check.paused:
         bots = details.get("paused_bots", [])
         text = "\n".join(
             (
                 "Drift фіч моделі: боти на паузі (DRIFT)",
                 *head,
-                f"PSI > 0.25 у {check.breach_streak} перевірках поспіль",
+                f"PSI вище порогу у {check.breach_streak} перевірках поспіль",
                 *lines_psi,
                 f"Боти: {', '.join(str(bot) for bot in bots) if isinstance(bots, list) else bots}",
                 "Зняти паузу — лише вручну після розбору (перенавчання чи виведення моделі).",
@@ -189,7 +209,7 @@ def drift_alert(check: DriftCheck) -> Alert | None:
     if check.breach:
         text = "\n".join(
             (
-                "Drift фіч моделі: PSI > 0.25",
+                "Drift фіч моделі: PSI вище порогу",
                 *head,
                 f"Порушень поспіль: {check.breach_streak} (на 3-му — пауза DRIFT)",
                 *lines_psi,
@@ -202,3 +222,9 @@ def drift_alert(check: DriftCheck) -> Alert | None:
         )
         return Alert(Severity.WARNING, f"model_drift_unmeasurable|{check.model_version}|{check.day_ms}", text)
     return None
+
+
+def _feature_line(item: Mapping[str, Any]) -> str:
+    """`назва: PSI x (поріг y)`. Поріг фічі — `max(0.25, p95 нуля)` (T5.8 4/4); у рядках до нього — 0.25."""
+    threshold = item.get("threshold", "0.25")
+    return f"{item.get('name')}: PSI {item.get('psi')} (поріг {threshold})"

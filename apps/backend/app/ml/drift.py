@@ -14,7 +14,14 @@
 - **PSI** — `DRIFT_BINS` квантильних кошиків еталона (`quantile_edges`; повтори меж зливаються, тож у дискретної
   фічі кошиків менше), частка порожнього кошика — не менше `PSI_EPSILON`. Значення округлюється до
   `PSI_DECIMALS` знаків, і поріг порівнюється саме з записаним числом.
-- **Вердикт** — порушення, якщо PSI хоч однієї ключової фічі строго більший за `PSI_WARNING` (0.25).
+- **Поріг фічі — «емпіричний нуль»** (рішення власника 0049, T5.8 4/4): `max(PSI_WARNING, p95)`, де p95 —
+  `DRIFT_NULL_QUANTILE`-перцентиль PSI 30-денних вікон усередині самого еталона (`null_windows`: кінці — кінець
+  еталона, далі крок `DRIFT_NULL_STEP_MS` назад) проти всього еталона на тих самих кошиках. Фіксований 0.25
+  відкалібрований під незалежні вибірки; на автокорельованих фічах (EMA, ATR, старші ТФ) 30-денне вікно без жодного
+  зсуву дає PSI далеко за 0.25. Нуль із власного `train_range_ms` моделі враховує автокореляцію кожної фічі сам. Вікно
+  нуля зараховується, як і поточне, лише з `DRIFT_MIN_CURRENT_ROWS` рядками; менше `DRIFT_MIN_NULL_WINDOWS`
+  зарахованих вікон — `UNMEASURABLE` (`reference_rows`): еталон закороткий для нуля.
+- **Вердикт** — порушення, якщо PSI хоч однієї ключової фічі строго більший за її поріг.
 
 Вимір, який зробити не можна (схема фіч розійшлась, рядків замало, у моделі немає gain), — `UNMEASURABLE` з
 причиною, не порушення і не «норма»: серію порушень він не змінює (рішення 0049).
@@ -50,6 +57,7 @@ from app.ml.features import (
     SOURCE_OPEN_INTEREST,
     SOURCE_PREMIUM,
     CandleBar,
+    FeatureRows,
     LiquidationBar,
     LongShortPoint,
     SymbolData,
@@ -69,8 +77,17 @@ DRIFT_TOP_FEATURES: Final = 5
 DRIFT_BINS: Final = 10
 DRIFT_WINDOW_DAYS: Final = 30
 DRIFT_WINDOW_MS: Final = DRIFT_WINDOW_DAYS * DAY_MS
-# ТЗ §5.7: PSI > 0.25 — попередження; у `DRIFT_PAUSE_STREAK` перевірках поспіль — пауза `DRIFT`.
+# ТЗ §5.7: PSI > 0.25 — попередження; у `DRIFT_PAUSE_STREAK` перевірках поспіль — пауза `DRIFT`. З T5.8 4/4 0.25 —
+# нижня межа порогу фічі: поріг — `max(PSI_WARNING, p95 нуля)` (`drift_threshold`, рішення 0049).
 PSI_WARNING: Final = Decimal("0.25")
+# Емпіричний нуль: перцентиль PSI вікон еталона, крок вікон і мінімум зарахованих вікон (рішення власника 0049).
+DRIFT_NULL_QUANTILE: Final = Decimal("0.95")
+DRIFT_NULL_STEP_MS: Final = D1_MS
+# 60 вікон — еталон щонайменше ~89 діб. Сусідні вікна ділять 29 із 30 діб, тож незалежних серед них одиниці; на
+# коротшому еталоні p95 — це по суті максимум кількох вікон.
+DRIFT_MIN_NULL_WINDOWS: Final = 60
+# Поріг ≥ 90 % досяжного максимуму PSI фічі — попередження в лозі (рев'ю T5.8 4/4): нуль не має мовчки вимкнути фічу.
+DRIFT_CEILING_SHARE: Final = Decimal("0.9")
 DRIFT_PAUSE_STREAK: Final = 3
 # Частка порожнього кошика (стандартна практика PSI): без неї ln(0) дав би нескінченність.
 PSI_EPSILON: Final = 1e-4
@@ -95,15 +112,46 @@ _TIMEFRAME: Final = "1h"
 
 @dataclass(frozen=True, slots=True)
 class FeatureDrift:
-    """PSI однієї ключової фічі. `gain` — gain LightGBM, `bins` — скільки кошиків лишилось після злиття меж."""
+    """PSI однієї ключової фічі. `gain` — gain LightGBM, `bins` — скільки кошиків лишилось після злиття меж.
+
+    `null_p95` — p95 PSI вікон еталона (емпіричний нуль), `threshold` — `max(PSI_WARNING, null_p95)`.
+    `psi_ceiling` — найбільший досяжний PSI на кошиках цієї фічі (уся поточна вибірка в одному кошику): поріг поруч
+    із ним означає, що фіча майже не може дати порушення (`near_ceiling`).
+    """
 
     name: str
     gain: float
     psi: Decimal
     bins: int
+    null_p95: Decimal
+    threshold: Decimal
+    psi_ceiling: Decimal
+
+    def __post_init__(self) -> None:
+        if self.null_p95 < 0 or self.threshold != max(PSI_WARNING, self.null_p95):
+            raise ValueError("поріг фічі — max(PSI_WARNING, null_p95)")
+        if self.psi_ceiling < 0:
+            raise ValueError("стеля PSI від'ємна")
+
+    @property
+    def breach(self) -> bool:
+        return self.psi > self.threshold
+
+    @property
+    def near_ceiling(self) -> bool:
+        """Поріг не нижчий за `DRIFT_CEILING_SHARE` досяжного максимуму PSI: моніторинг фічі майже вимкнено."""
+        return self.threshold >= DRIFT_CEILING_SHARE * self.psi_ceiling
 
     def payload(self) -> dict[str, Any]:
-        return {"name": self.name, "gain": format(self.gain, ".6g"), "psi": format(self.psi, "f"), "bins": self.bins}
+        return {
+            "name": self.name,
+            "gain": format(self.gain, ".6g"),
+            "psi": format(self.psi, "f"),
+            "bins": self.bins,
+            "null_p95": format(self.null_p95, "f"),
+            "threshold": format(self.threshold, "f"),
+            "psi_ceiling": format(self.psi_ceiling, "f"),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +165,7 @@ class DriftMeasurement:
     current_rows: int
     reference_ms: tuple[int, int]
     current_ms: tuple[int, int]
+    null_windows: int = 0
 
     def __post_init__(self) -> None:
         if self.outcome not in DRIFT_CHECK_OUTCOMES:
@@ -129,6 +178,8 @@ class DriftMeasurement:
             raise ValueError("MEASURED без ключових фіч")
         if self.outcome == UNMEASURABLE and self.features:
             raise ValueError("UNMEASURABLE без фіч")
+        if self.outcome == MEASURED and self.null_windows < DRIFT_MIN_NULL_WINDOWS:
+            raise ValueError("MEASURED без емпіричного нуля: замало вікон")
 
     @property
     def max_psi(self) -> Decimal | None:
@@ -136,9 +187,10 @@ class DriftMeasurement:
 
     @property
     def breach(self) -> bool | None:
-        """PSI хоч однієї ключової фічі > 0.25. Для `UNMEASURABLE` — `None` (невідомо)."""
-        top = self.max_psi
-        return None if top is None else top > PSI_WARNING
+        """PSI хоч однієї ключової фічі > її порогу. Для `UNMEASURABLE` — `None` (невідомо)."""
+        if self.outcome == UNMEASURABLE:
+            return None
+        return any(item.breach for item in self.features)
 
     def details(self) -> dict[str, Any]:
         return {
@@ -149,6 +201,9 @@ class DriftMeasurement:
             "current_rows": self.current_rows,
             "bins": DRIFT_BINS,
             "psi_warning": format(PSI_WARNING, "f"),
+            "null_quantile": format(DRIFT_NULL_QUANTILE, "f"),
+            "null_step_ms": DRIFT_NULL_STEP_MS,
+            "null_windows": self.null_windows,
         }
 
 
@@ -159,6 +214,7 @@ def unmeasurable(
     current_ms: tuple[int, int],
     reference_rows: int = 0,
     current_rows: int = 0,
+    null_windows: int = 0,
 ) -> DriftMeasurement:
     return DriftMeasurement(
         outcome=UNMEASURABLE,
@@ -168,6 +224,7 @@ def unmeasurable(
         current_rows=current_rows,
         reference_ms=reference_ms,
         current_ms=current_ms,
+        null_windows=null_windows,
     )
 
 
@@ -209,9 +266,74 @@ def bin_shares(values: FloatArray, edges: FloatArray) -> FloatArray:
 def population_stability_index(reference: FloatArray, current: FloatArray, bins: int = DRIFT_BINS) -> float:
     """PSI = Σ (поточна − еталон) · ln(поточна / еталон) на квантильних кошиках еталона."""
     edges = quantile_edges(reference, bins)
-    expected = np.maximum(bin_shares(reference, edges), PSI_EPSILON)
-    actual = np.maximum(bin_shares(current, edges), PSI_EPSILON)
+    return _psi_on_edges(bin_shares(reference, edges), bin_shares(current, edges))
+
+
+def _psi_on_edges(reference_shares: FloatArray, current_shares: FloatArray) -> float:
+    expected = np.maximum(reference_shares, PSI_EPSILON)
+    actual = np.maximum(current_shares, PSI_EPSILON)
     return float(np.sum((actual - expected) * np.log(actual / expected)))
+
+
+def null_windows(reference_ms: tuple[int, int]) -> tuple[tuple[int, int], ...]:
+    """30-денні вікна емпіричного нуля всередині еталона: останнє закінчується на кінці еталона, кожне попереднє —
+    на `DRIFT_NULL_STEP_MS` раніше; вікно, що почалося б раніше за еталон, не береться. За зростанням часу."""
+    start, end = reference_ms
+    if end <= start:
+        raise ValueError("порожній еталон")
+    windows: list[tuple[int, int]] = []
+    window_end = end
+    while window_end - DRIFT_WINDOW_MS >= start:
+        windows.append((window_end - DRIFT_WINDOW_MS, window_end))
+        window_end -= DRIFT_NULL_STEP_MS
+    return tuple(reversed(windows))
+
+
+def null_psi(
+    reference: FloatArray,
+    entries: NDArray[np.int64],
+    windows: Sequence[tuple[int, int]],
+) -> FloatArray:
+    """PSI кожного вікна нуля, у якому щонайменше `DRIFT_MIN_CURRENT_ROWS` рядків, проти всього еталона.
+
+    `reference` — значення фічі рядків еталона, `entries` — їхній час входу (за зростанням). Кошики — ті самі, що для
+    поточного вікна (`quantile_edges` усього еталона), тож нуль і вимір порівнюються одним інструментом.
+    """
+    values = np.asarray(reference, dtype=np.float64)
+    times = np.asarray(entries, dtype=np.int64)
+    if values.shape != times.shape or (times.size > 1 and bool(np.any(np.diff(times) <= 0))):
+        raise ValueError("рядки еталона — за зростанням часу входу, по одному значенню на рядок")
+    edges = quantile_edges(values)
+    expected = bin_shares(values, edges)
+    result: list[float] = []
+    for start, end in windows:
+        low, high = np.searchsorted(times, [start, end], side="left")
+        if high - low < DRIFT_MIN_CURRENT_ROWS:
+            continue
+        result.append(_psi_on_edges(expected, bin_shares(values[low:high], edges)))
+    return np.asarray(result, dtype=np.float64)
+
+
+def psi_ceiling(reference: FloatArray) -> Decimal:
+    """Найбільший PSI, який може дати поточна вибірка на кошиках еталона: уся вона в одному кошику (найкращий з них)."""
+    values = np.asarray(reference, dtype=np.float64)
+    expected = bin_shares(values, quantile_edges(values))
+    best = 0.0
+    for index in range(expected.size):
+        one_bin = np.zeros_like(expected)
+        one_bin[index] = 1.0
+        best = max(best, _psi_on_edges(expected, one_bin))
+    return psi_decimal(best)
+
+
+def drift_threshold(null_values: FloatArray) -> tuple[Decimal, Decimal]:
+    """`(null_p95, поріг)`: перцентиль `DRIFT_NULL_QUANTILE` PSI вікон нуля (лінійна інтерполяція numpy) і
+    `max(PSI_WARNING, null_p95)`. Обидва — у записаному вигляді (`psi_decimal`)."""
+    values = np.asarray(null_values, dtype=np.float64)
+    if values.size == 0:
+        raise ValueError("нуль без вікон")
+    p95 = psi_decimal(float(np.quantile(values, float(DRIFT_NULL_QUANTILE))))
+    return p95, max(PSI_WARNING, p95)
 
 
 def psi_decimal(value: float) -> Decimal:
@@ -268,12 +390,13 @@ def measure_drift(
         sources = sources_from_columns(wanted)
     except ValueError:
         return unmeasurable(REASON_SCHEMA_MISMATCH, reference_ms=reference_ms, current_ms=current_ms)
-    reference_rows = _window_rows(reference, sources, reference_ms)
-    current_rows = _window_rows(current, sources, current_ms)
-    if reference_rows is None or current_rows is None:
+    reference_features = _features(reference, sources)
+    # Той самий ряд (тести, сусідні вікна) — фічі рахуються один раз: рядок залежить лише від даних до його входу.
+    current_features = reference_features if current is reference else _features(current, sources)
+    if reference_features is None or current_features is None:
         return unmeasurable(REASON_SCHEMA_MISMATCH, reference_ms=reference_ms, current_ms=current_ms)
-    ref_columns, ref_values = reference_rows
-    cur_columns, cur_values = current_rows
+    ref_columns, ref_values, ref_entries = _window_rows(reference_features, reference_ms)
+    cur_columns, cur_values, _ = _window_rows(current_features, current_ms)
     if ref_columns != wanted or cur_columns != wanted:
         return unmeasurable(REASON_SCHEMA_MISMATCH, reference_ms=reference_ms, current_ms=current_ms)
     n_ref, n_cur = ref_values.shape[0], cur_values.shape[0]
@@ -287,16 +410,33 @@ def measure_drift(
     key = key_features(gains)
     if not key:
         return unmeasurable(REASON_NO_GAIN, reference_ms=reference_ms, current_ms=current_ms, **counts)
+    windows = null_windows(reference_ms)
     drifts: list[FeatureDrift] = []
+    counted: int | None = None
     for name in key:
         index = wanted.index(name)
         expected, actual = ref_values[:, index], cur_values[:, index]
+        null_values = null_psi(expected, ref_entries, windows)
+        # Зарахування вікна залежить лише від кількості рядків, тож у всіх фіч воно однакове.
+        counted = int(null_values.size)
+        if counted < DRIFT_MIN_NULL_WINDOWS:
+            return unmeasurable(
+                REASON_REFERENCE_ROWS,
+                reference_ms=reference_ms,
+                current_ms=current_ms,
+                null_windows=counted,
+                **counts,
+            )
+        null_p95, threshold = drift_threshold(null_values)
         drifts.append(
             FeatureDrift(
                 name=name,
                 gain=gains[name],
                 psi=psi_decimal(population_stability_index(expected, actual)),
                 bins=int(quantile_edges(expected).size + 1),
+                null_p95=null_p95,
+                threshold=threshold,
+                psi_ceiling=psi_ceiling(expected),
             )
         )
     return DriftMeasurement(
@@ -307,6 +447,7 @@ def measure_drift(
         current_rows=n_cur,
         reference_ms=reference_ms,
         current_ms=current_ms,
+        null_windows=0 if counted is None else counted,
     )
 
 
@@ -426,19 +567,24 @@ def _recipe_columns(metadata: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(columns)
 
 
-def _window_rows(
-    data: SymbolData, sources: frozenset[str], window: tuple[int, int]
-) -> tuple[tuple[str, ...], FloatArray] | None:
-    """Колонки й валідні рядки `compute_features()` з входом у `[window)`. Невідоме джерело — `None`."""
-    start, end = window
+def _features(data: SymbolData, sources: frozenset[str]) -> FeatureRows | None:
+    """`compute_features()` ряду з джерелами моделі. Невідоме джерело чи відкинуті дані — `None`."""
     try:
-        computed = compute_features({_SERIES_KEY: data}, enabled_sources=sources)
+        return compute_features({_SERIES_KEY: data}, enabled_sources=sources)
     except ValueError:
         return None
+
+
+def _window_rows(
+    computed: FeatureRows, window: tuple[int, int]
+) -> tuple[tuple[str, ...], FloatArray, NDArray[np.int64]]:
+    """Колонки, валідні рядки з входом у `[window)` і час їхнього входу."""
+    start, end = window
     entries = computed.entry_open_time_ms
     keep = computed.valid & (entries >= start) & (entries < end)
     values: FloatArray = computed.values[keep]
-    return computed.columns, values
+    kept: NDArray[np.int64] = np.asarray(entries[keep], dtype=np.int64)
+    return computed.columns, values, kept
 
 
 # Ключ ряду в `compute_features`: символ на фічі не впливає (ідентифікатора символу в колонках немає).

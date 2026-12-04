@@ -16,6 +16,14 @@
 продовжує. Поки порушення тривають, кожна наступна перевірка знову ставить `DRIFT` (fail-closed): людина, що зняла
 причину (T6.2), отримає її знову наступної доби, якщо розподіл не повернувся.
 
+**Стійкий `UNMEASURABLE`** (рішення власника 0049, T5.8 4/4): бот, чию модель не виміряти, торгує без
+drift-моніторингу. Тому `DRIFT_UNMEASURABLE_PAUSE_STREAK` (3) перевірок `UNMEASURABLE` поспіль — без `MEASURED` між
+ними, пропущені доби лік не обривають — теж ставлять `DRIFT` активним ботам моделі, і так щодня, поки виміру немає.
+Лік — `details.unmeasurable_streak`; серію порушень (`breach_streak`) він не змінює. Так само (рев'ю T5.8 4/4)
+`UNMEASURABLE` одразу після активної серії порушень (остання виміряна перевірка мала `breach_streak ≥ 3`) знову
+ставить `DRIFT`: останній відомий стан — drift, а виміру, що його спростовує, немає. Чому пауза — `details.pause_cause`
+(`PAUSE_CAUSE_*`).
+
 Воркер у Telegram не пише (`app/notify/README.md`): про порушення, паузу, `UNMEASURABLE` і збій задачі сповіщає
 торговий процес, читаючи `drift_checks` і `jobs`.
 """
@@ -28,7 +36,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -53,7 +61,7 @@ from app.ml.drift import (
     unmeasurable,
 )
 from app.ml.features import HOUR_MS, sources_from_columns
-from app.ml.models import DRIFT_MEASURED, DriftCheck, ModelArtifact
+from app.ml.models import DRIFT_MEASURED, DRIFT_UNMEASURABLE, DriftCheck, ModelArtifact
 from app.trading.bot_status import add_pause_reason
 from app.trading.models import Bot
 
@@ -63,6 +71,12 @@ DRIFT_JOB_PRIORITY: Final = 260
 # Доба `D` перевіряється не раніше `D + 1 год`: остання свічка доби закривається о `D`, деривативи — з лагом години.
 DRIFT_SETTLE_MS: Final = HOUR_MS
 DRIFT: Final = "DRIFT"
+# Стільки `UNMEASURABLE` поспіль (без `MEASURED` між ними) — пауза `DRIFT` (fail-closed, інваріант 6).
+DRIFT_UNMEASURABLE_PAUSE_STREAK: Final = 3
+# `details.pause_cause` рядка з `paused`.
+PAUSE_CAUSE_BREACH: Final = "breach_streak"
+PAUSE_CAUSE_UNMEASURABLE: Final = "unmeasurable_streak"
+PAUSE_CAUSE_UNMEASURABLE_AFTER_BREACH: Final = "unmeasurable_after_breach"
 _DEDUP_PREFIX: Final = "drift_check:"
 _RULE_ONLY: Final = "rule_only"
 
@@ -83,6 +97,8 @@ class DriftCheckResult:
     breach_streak: int | None
     paused: bool
     paused_bots: tuple[uuid.UUID, ...]
+    # `UNMEASURABLE` поспіль, включно з цією перевіркою; для `MEASURED` — `None`.
+    unmeasurable_streak: int | None = None
 
 
 def drift_day(now_ms_value: int) -> int:
@@ -263,7 +279,8 @@ async def record_drift_check(
     measurement: DriftMeasurement,
     now_ms_value: int,
 ) -> DriftCheckResult:
-    """Рядок `drift_checks` і, якщо серія дійшла `DRIFT_PAUSE_STREAK`, `DRIFT` активним ботам — однією транзакцією.
+    """Рядок `drift_checks` і, якщо серія порушень дійшла `DRIFT_PAUSE_STREAK` або `UNMEASURABLE` поспіль —
+    `DRIFT_UNMEASURABLE_PAUSE_STREAK`, `DRIFT` активним ботам — однією транзакцією.
 
     Спершу рядок (`ON CONFLICT DO NOTHING`): доба, вже записана іншим проходом, нічого не змінює. Потім пауза; її
     збій (`BotStatusConflict`, БД) відкочує й рядок — перевірка повториться лише наступної доби, а задача стане
@@ -273,10 +290,24 @@ async def record_drift_check(
         previous = await _previous_streak(session, model_version, day_ms)
         breach = measurement.breach
         streak = None if breach is None else (previous + 1 if breach else 0)
-        pause = streak is not None and streak >= DRIFT_PAUSE_STREAK
+        unmeasured: int | None = None
+        cause: str | None = None
+        if breach is None:
+            unmeasured = await _previous_unmeasurable_run(session, model_version, day_ms) + 1
+            if unmeasured >= DRIFT_UNMEASURABLE_PAUSE_STREAK:
+                cause = PAUSE_CAUSE_UNMEASURABLE
+            elif previous >= DRIFT_PAUSE_STREAK:
+                cause = PAUSE_CAUSE_UNMEASURABLE_AFTER_BREACH
+        elif streak is not None and streak >= DRIFT_PAUSE_STREAK:
+            cause = PAUSE_CAUSE_BREACH
+        pause = cause is not None
         bots = tuple(await _active_bots(session, model_version)) if pause else ()
         details = measurement.details()
+        if unmeasured is not None:
+            details["unmeasurable_streak"] = unmeasured
         if pause:
+            details["pause_cause"] = cause
+            details["last_breach_streak"] = previous
             details["paused_bots"] = [str(bot_id) for bot_id in bots]
         inserted = (
             await session.execute(
@@ -301,7 +332,7 @@ async def record_drift_check(
             return DriftCheckResult(model_version, day_ms, False, measurement, None, False, ())
         for bot_id in bots:
             await add_pause_reason(session, bot_id, DRIFT, now_ms_value=now_ms_value)
-    return DriftCheckResult(model_version, day_ms, True, measurement, streak, pause, bots)
+    return DriftCheckResult(model_version, day_ms, True, measurement, streak, pause, bots, unmeasured)
 
 
 async def _previous_streak(session: AsyncSession, model_version: str, day_ms: int) -> int:
@@ -317,6 +348,26 @@ async def _previous_streak(session: AsyncSession, model_version: str, day_ms: in
         .limit(1)
     )
     return 0 if streak is None else int(streak)
+
+
+async def _previous_unmeasurable_run(session: AsyncSession, model_version: str, day_ms: int) -> int:
+    """`UNMEASURABLE` моделі до цієї доби після її останньої виміряної перевірки (0 — немає)."""
+    last_measured = await session.scalar(
+        select(func.max(DriftCheck.day_ms)).where(
+            DriftCheck.model_version == model_version,
+            DriftCheck.outcome == DRIFT_MEASURED,
+            DriftCheck.day_ms < day_ms,
+        )
+    )
+    count = await session.scalar(
+        select(func.count()).where(
+            DriftCheck.model_version == model_version,
+            DriftCheck.outcome == DRIFT_UNMEASURABLE,
+            DriftCheck.day_ms < day_ms,
+            DriftCheck.day_ms > (-1 if last_measured is None else last_measured),
+        )
+    )
+    return int(count or 0)
 
 
 async def _active_bots(session: AsyncSession, model_version: str) -> Sequence[uuid.UUID]:
@@ -336,7 +387,9 @@ def _log_result(result: DriftCheckResult) -> None:
         "reason": measurement.reason,
         "max_psi": None if measurement.max_psi is None else format(measurement.max_psi, "f"),
         "breach_streak": result.breach_streak,
+        "unmeasurable_streak": result.unmeasurable_streak,
         "features": {item.name: format(item.psi, "f") for item in measurement.features},
+        "thresholds": {item.name: format(item.threshold, "f") for item in measurement.features},
         "reference_rows": measurement.reference_rows,
         "current_rows": measurement.current_rows,
     }
@@ -344,15 +397,34 @@ def _log_result(result: DriftCheckResult) -> None:
         _LOG.info("drift_check_already_recorded", **fields)
         return
     _LOG.info("drift_check_recorded", **fields, paused=result.paused)
-    if result.paused:
+    if result.paused and measurement.breach is None:
+        _LOG.critical(
+            "drift_check_unmeasurable_paused",
+            **fields,
+            bots=[str(bot_id) for bot_id in result.paused_bots],
+            hint="drift моделі не виміряно (причина — reason) 3 перевірки поспіль або одразу після серії порушень: "
+            "активні боти моделі на паузі DRIFT, зняти — лише вручну після усунення причини (докачати історію "
+            "еталона, перенавчити чи вивести модель)",
+        )
+    elif result.paused:
         _LOG.critical(
             "drift_check_paused",
             **fields,
             bots=[str(bot_id) for bot_id in result.paused_bots],
-            hint="PSI ключових фіч > 0.25 у 3 перевірках поспіль: активні боти моделі на паузі DRIFT, "
-            "зняти — лише вручну після розбору (перенавчання чи виведення моделі)",
+            hint="PSI ключової фічі вище її порогу (max(0.25, p95 нуля еталона)) у 3 перевірках поспіль: активні боти "
+            "моделі на паузі DRIFT, зняти — лише вручну після розбору (перенавчання чи виведення моделі)",
         )
     elif measurement.breach:
         _LOG.warning("drift_check_breach", **fields)
     elif measurement.reason is not None:
         _LOG.warning("drift_check_unmeasurable", **fields)
+    saturated = [item.name for item in measurement.features if item.near_ceiling]
+    if saturated:
+        _LOG.warning(
+            "drift_threshold_near_ceiling",
+            **fields,
+            saturated=saturated,
+            ceilings={item.name: format(item.psi_ceiling, "f") for item in measurement.features},
+            hint="поріг фічі близький до найбільшого досяжного PSI: еталон уже містив такі режими, і drift цієї фічі "
+            "майже не може дати порушення",
+        )

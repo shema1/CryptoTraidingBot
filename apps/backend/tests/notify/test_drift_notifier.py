@@ -1,4 +1,4 @@
-"""Сповіщення про drift з торгового процесу (ТЗ §5.7, §12, T5.8 2/3): опитувач `drift_checks` і `jobs`."""
+"""Сповіщення про drift з торгового процесу (ТЗ §5.7, §12, T5.8 2/3 і 4/4): опитувач `drift_checks` і `jobs`."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from app.jobs.models import Job
 from app.ml.models import DriftCheck
 from app.notify import drift as drift_notify
 from app.notify.center import Alert, Severity
-from app.notify.drift import DRIFT_MISSING_AFTER_MS, DRIFT_NOTIFY_LOOKBACK_MS, DriftNotifier
+from app.notify.drift import DRIFT_MISSING_AFTER_MS, DRIFT_NOTIFY_LOOKBACK_MS, DriftNotifier, drift_alert
 from app.trading.models import Bot
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_model
@@ -89,7 +89,7 @@ async def test_breach_pause_unmeasurable_and_failed_job_are_announced_once(
         breach_streak=3,
         paused=True,
         max_psi=Decimal("0.5"),
-        details={"features": [{"name": "atr_pct", "psi": "0.5"}], "paused_bots": ["b-1"]},
+        details={"features": [{"name": "atr_pct", "psi": "0.5", "threshold": "0.42"}], "paused_bots": ["b-1"]},
     )
     await _check(
         engine,
@@ -128,9 +128,49 @@ async def test_breach_pause_unmeasurable_and_failed_job_are_announced_once(
     warning, critical, unmeasurable, _failed = mine
     assert warning.key == f"model_drift_warning|{model}|{day - DAY_MS}"
     assert critical.key == f"model_drift_paused|{model}"
-    assert "atr_pct: PSI 0.5" in critical.text
+    assert "atr_pct: PSI 0.5 (поріг 0.42)" in critical.text
+    assert "PSI вище порогу у 3 перевірках поспіль" in critical.text
+    assert "(поріг 0.25)" in warning.text  # рядок до T5.8 4/4 — без порогу фічі
     assert "b-1" in critical.text
     assert "current_rows" in unmeasurable.text
+
+
+async def test_pause_after_unmeasurable_checks_is_its_own_critical() -> None:
+    """T5.8 4/4: пауза через `UNMEASURABLE` поспіль — CRITICAL з причиною, а не текст про PSI."""
+    check = DriftCheck(
+        model_version="m-1",
+        day_ms=START - START % DAY_MS,
+        outcome="UNMEASURABLE",
+        reason="reference_rows",
+        max_psi=None,
+        breach=None,
+        breach_streak=None,
+        paused=True,
+        details={"features": [], "unmeasurable_streak": 3, "paused_bots": ["b-1"]},
+        checked_at_ms=START,
+    )
+    alert = drift_alert(check)
+    assert alert is not None
+    assert (alert.severity, alert.key) == (Severity.CRITICAL, "model_drift_unmeasurable_paused|m-1")
+    assert "reference_rows" in alert.text
+    assert "3 перевірки поспіль" in alert.text
+    assert "b-1" in alert.text
+    assert "PSI" not in alert.text
+    after = DriftCheck(
+        **{
+            **{column: getattr(check, column) for column in ("model_version", "day_ms", "outcome", "reason")},
+            "max_psi": None,
+            "breach": None,
+            "breach_streak": None,
+            "paused": True,
+            "details": {"unmeasurable_streak": 1, "pause_cause": "unmeasurable_after_breach", "last_breach_streak": 4},
+            "checked_at_ms": START,
+        }
+    )
+    late = drift_alert(after)
+    assert late is not None
+    assert late.key == "model_drift_unmeasurable_paused|m-1"
+    assert "порушень поспіль: 4" in late.text
 
 
 async def test_poll_failure_is_logged_once_and_polling_goes_on(engine: AsyncEngine) -> None:

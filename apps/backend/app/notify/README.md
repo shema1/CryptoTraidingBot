@@ -75,6 +75,7 @@
 | Рядок | `key` | Рівень |
 | --- | --- | --- |
 | `paused` (третє порушення поспіль і далі) | `model_drift_paused\|<model_version>` | CRITICAL, повтори до «Підтвердити» |
+| `paused` (третій `UNMEASURABLE` поспіль і далі або `UNMEASURABLE` одразу після серії порушень, T5.8 4/4) | `model_drift_unmeasurable_paused\|<model_version>` | CRITICAL, повтори до «Підтвердити» |
 | порушення без паузи | `model_drift_warning\|<model_version>\|<day_ms>` | WARNING |
 | `UNMEASURABLE` | `model_drift_unmeasurable\|<model_version>\|<day_ms>` | WARNING |
 | задача `drift_check` `FAILED` | `drift_check_failed\|<job_id>` | WARNING |

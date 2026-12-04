@@ -1,4 +1,4 @@
-"""Щоденна перевірка drift на справжній тестовій БД (ТЗ §5.7, T5.8 2/3, рішення 0049).
+"""Щоденна перевірка drift на справжній тестовій БД (ТЗ §5.7, T5.8 2/3 і 4/4, рішення 0049).
 
 Вимір підмінено (`measure=`): тут перевіряється запис, серія порушень, пауза `DRIFT` активних ботів моделі однією
 транзакцією з рядком, ідемпотентність доби й розклад задачі. Сам PSI — `tests/ml/test_drift.py`.
@@ -21,6 +21,7 @@ from app.jobs.drift import (
     DRIFT,
     DRIFT_JOB_PRIORITY,
     DRIFT_SETTLE_MS,
+    DRIFT_UNMEASURABLE_PAUSE_STREAK,
     JOB_KIND_DRIFT,
     drift_day,
     parse_drift_job_params,
@@ -33,6 +34,7 @@ from app.ml.drift import (
     DAY_MS,
     DRIFT_WINDOW_MS,
     MEASURED,
+    PSI_WARNING,
     REASON_CURRENT_ROWS,
     DriftMeasurement,
     FeatureDrift,
@@ -65,12 +67,12 @@ def _sessions(conn: AsyncConnection) -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
 
 
-def _measurement(psi: str | None) -> DriftMeasurement:
-    """`None` — `UNMEASURABLE`; інакше одна ключова фіча з цим PSI."""
+def _measurement(psi: str | None, null_p95: str = "0.1") -> DriftMeasurement:
+    """`None` — `UNMEASURABLE`; інакше одна ключова фіча з цим PSI і порогом `max(0.25, null_p95)`."""
     if psi is None:
         return unmeasurable(REASON_CURRENT_ROWS, reference_ms=(0, 1), current_ms=current_window(DAY0))
-    feature = FeatureDrift("atr_pct", 5.0, D(psi), 10)
-    return DriftMeasurement(MEASURED, None, (feature,), 800, 720, (0, 1), current_window(DAY0))
+    feature = FeatureDrift("atr_pct", 5.0, D(psi), 10, D(null_p95), max(PSI_WARNING, D(null_p95)), D("8.283089"))
+    return DriftMeasurement(MEASURED, None, (feature,), 800, 720, (0, 1), current_window(DAY0), null_windows=61)
 
 
 class Script:
@@ -124,7 +126,18 @@ async def test_one_breach_is_a_warning_without_pause(conn: AsyncConnection) -> N
     assert (result.recorded, result.breach_streak, result.paused) == (True, 1, False)
     [row] = await _rows(conn, model)
     assert (row.outcome, row.max_psi, row.breach, row.breach_streak, row.paused) == (MEASURED, D("0.4"), True, 1, False)
-    assert row.details["features"] == [{"name": "atr_pct", "gain": "5", "psi": "0.4", "bins": 10}]
+    assert row.details["features"] == [
+        {
+            "name": "atr_pct",
+            "gain": "5",
+            "psi": "0.4",
+            "bins": 10,
+            "null_p95": "0.1",
+            "threshold": "0.25",
+            "psi_ceiling": "8.283089",
+        }
+    ]
+    assert (row.details["null_quantile"], row.details["null_windows"]) == ("0.95", 61)
     assert row.checked_at_ms == DAY0 + HOUR_MS
     assert await _bot(conn, bot) == ("RUNNING", [])
     assert [entry["event"] for entry in logs if entry["log_level"] == "warning"] == ["drift_check_breach"]
@@ -168,6 +181,30 @@ async def test_psi_exactly_at_the_threshold_resets_the_streak(conn: AsyncConnect
     assert await _bot(conn, bot) == ("RUNNING", [])
 
 
+async def test_psi_above_the_floor_but_within_the_empirical_null_is_not_a_breach(conn: AsyncConnection) -> None:
+    """Поріг фічі — `max(0.25, p95 нуля)` (рішення 0049, T5.8 4/4): PSI 0.4 при p95 0.5 серію не продовжує."""
+    model, bot = await _world(conn)
+    sessions = _sessions(conn)
+    for offset, (psi, null_p95) in enumerate((("0.6", "0.5"), ("0.4", "0.5"), ("0.5", "0.5"), ("0.500001", "0.5"))):
+        day = DAY0 + offset * DAY_MS
+        await record_drift_check(
+            sessions,
+            model_version=model,
+            day_ms=day,
+            measurement=_measurement(psi, null_p95),
+            now_ms_value=day + HOUR_MS,
+        )
+    rows = await _rows(conn, model)
+    assert [(row.max_psi, row.breach, row.breach_streak) for row in rows] == [
+        (D("0.6"), True, 1),
+        (D("0.4"), False, 0),
+        (D("0.5"), False, 0),
+        (D("0.500001"), True, 1),
+    ]
+    assert rows[0].details["features"][0]["threshold"] == "0.5"
+    assert await _bot(conn, bot) == ("RUNNING", [])
+
+
 async def test_unmeasurable_check_neither_breaks_nor_extends_the_streak(conn: AsyncConnection) -> None:
     model, bot = await _world(conn)
     for offset, psi in enumerate(("0.3", "0.3", None)):
@@ -182,6 +219,74 @@ async def test_unmeasurable_check_neither_breaks_nor_extends_the_streak(conn: As
     )
     await _check(conn, DAY0 + 3 * DAY_MS, Script("0.3"))
     assert await _bot(conn, bot) == ("PAUSED", [DRIFT])
+
+
+async def test_three_unmeasurable_checks_in_a_row_pause_the_bots_of_the_model(conn: AsyncConnection) -> None:
+    """Рішення власника (T5.8 4/4): стійкий `UNMEASURABLE` — бот без drift-моніторингу; на третьому поспіль (без
+    `MEASURED` між ними) — `DRIFT`, і щодня далі, поки виміру немає. Серію порушень це не змінює."""
+    model, bot = await _world(conn)
+    assert DRIFT_UNMEASURABLE_PAUSE_STREAK == 3
+    with capture_logs() as logs:
+        for offset, psi in enumerate((None, None, "0.1", None, None)):
+            await _check(conn, DAY0 + offset * DAY_MS, Script(psi))
+        # Вимір між ними обнулив лік: дві `UNMEASURABLE` після нього — ще без паузи.
+        assert await _bot(conn, bot) == ("RUNNING", [])
+        [third] = await _check(conn, DAY0 + 5 * DAY_MS, Script(None))
+    assert (third.paused, third.paused_bots, third.unmeasurable_streak) == (True, (bot,), 3)
+    assert await _bot(conn, bot) == ("PAUSED", [DRIFT])
+    rows = await _rows(conn, model)
+    assert [row.paused for row in rows] == [False, False, False, False, False, True]
+    assert [row.details.get("unmeasurable_streak") for row in rows] == [1, 2, None, 1, 2, 3]
+    assert (rows[-1].outcome, rows[-1].breach, rows[-1].breach_streak) == ("UNMEASURABLE", None, None)
+    assert rows[-1].details["paused_bots"] == [str(bot)]
+    assert [entry["event"] for entry in logs if entry["log_level"] == "critical"] == ["drift_check_unmeasurable_paused"]
+    # Людина зняла паузу, а виміру все ще немає — наступна доба ставить `DRIFT` знову.
+    await conn.execute(
+        update(Bot).where(Bot.id == bot).values(status="RUNNING", pause_reasons=[], version=Bot.version + 1)
+    )
+    [fourth] = await _check(conn, DAY0 + 6 * DAY_MS, Script(None))
+    assert (fourth.paused, fourth.unmeasurable_streak) == (True, 4)
+    assert await _bot(conn, bot) == ("PAUSED", [DRIFT])
+    # Серія порушень іде лише за виміряними: `UNMEASURABLE` її не обривала.
+    [measured] = await _check(conn, DAY0 + 7 * DAY_MS, Script("0.3"))
+    assert (measured.breach_streak, measured.paused, measured.unmeasurable_streak) == (1, False, None)
+
+
+async def test_unmeasurable_right_after_an_active_breach_series_keeps_the_pause(conn: AsyncConnection) -> None:
+    """Рев'ю T5.8 4/4: серія ≥ 3, людина зняла паузу, а наступна перевірка не виміряна — останній відомий стан
+    drift, тож `DRIFT` знову (fail-closed), а не 2–3 доби торгівлі до третього `UNMEASURABLE`."""
+    model, bot = await _world(conn)
+    for offset in range(3):
+        await _check(conn, DAY0 + offset * DAY_MS, Script("0.4"))
+    assert await _bot(conn, bot) == ("PAUSED", [DRIFT])
+    await conn.execute(
+        update(Bot).where(Bot.id == bot).values(status="RUNNING", pause_reasons=[], version=Bot.version + 1)
+    )
+    [result] = await _check(conn, DAY0 + 3 * DAY_MS, Script(None))
+    assert (result.paused, result.unmeasurable_streak, result.breach_streak) == (True, 1, None)
+    assert await _bot(conn, bot) == ("PAUSED", [DRIFT])
+    row = (await _rows(conn, model))[-1]
+    assert (row.details["pause_cause"], row.details["last_breach_streak"]) == ("unmeasurable_after_breach", 3)
+    # Серія без паузи (дві поспіль) — `UNMEASURABLE` паузи не ставить.
+    other, other_bot = await _world(conn)
+    for offset, psi in enumerate(("0.4", "0.4", None)):
+        await _check(conn, DAY0 + offset * DAY_MS, Script(psi, only=other))
+    assert await _bot(conn, other_bot) == ("RUNNING", [])
+
+
+async def test_saturated_threshold_is_logged(conn: AsyncConnection) -> None:
+    """Рев'ю T5.8 4/4: поріг ≥ 90 % досяжного максимуму PSI — warning, а не мовчазне вимкнення фічі."""
+    await _world(conn)
+
+    async def saturated(_sessions: Any, _model_version: str, _day_ms: int) -> DriftMeasurement:
+        return _measurement("0.1", "7.6")
+
+    with capture_logs() as logs:
+        await _check(conn, DAY0, Script("0.1"))
+        await run_drift_checks(_sessions(conn), day_ms=DAY0 + DAY_MS, measure=saturated, now_ms_value=NOW)
+    near = [entry for entry in logs if entry["event"] == "drift_threshold_near_ceiling"]
+    assert [entry["day_ms"] for entry in near] == [DAY0 + DAY_MS]
+    assert near[0]["saturated"] == ["atr_pct"]
 
 
 async def test_ongoing_drift_pauses_again_after_a_manual_resume(conn: AsyncConnection) -> None:
@@ -473,7 +578,7 @@ async def test_measure_registered_reads_the_recipe_booster_and_candles_from_the_
     from tests.ml.test_drift import _walk
 
     day = T0 + 200 * DAY_MS
-    reference = (T0 + 60 * DAY_MS, T0 + 120 * DAY_MS)
+    reference = (T0 + 60 * DAY_MS, T0 + 150 * DAY_MS)  # 90 діб: 61 вікно нуля
     bars = _walk(T0, [0.004] * (200 * 24), seed=5)
     await conn.execute(
         insert(Candle),
@@ -510,7 +615,8 @@ async def test_measure_registered_reads_the_recipe_booster_and_candles_from_the_
     assert [item.name for item in result.features] == list(expected_key)
     assert result.reference_ms == reference
     assert result.current_ms == current_window(day)
-    assert result.reference_rows == 60 * 24
+    assert result.reference_rows == 90 * 24
+    assert result.null_windows == 61
     assert result.current_rows == 30 * 24
 
     # Look-ahead наскрізно: абсурдні свічки від `day` (волатильність ×50) результат доби не змінюють.

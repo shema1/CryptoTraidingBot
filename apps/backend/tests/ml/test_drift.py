@@ -1,4 +1,5 @@
-"""Drift ключових фіч: PSI, вибір фіч за gain і вимір на синтетичному зсуві (ТЗ §5.7, T5.8 2/3, рішення 0049)."""
+"""Drift ключових фіч: PSI, поріг «емпіричний нуль», вибір фіч за gain і вимір на синтетичному зсуві (ТЗ §5.7,
+T5.8 2/3 і 4/4, рішення 0049)."""
 
 from __future__ import annotations
 
@@ -13,8 +14,11 @@ import pytest
 from app.ml.artifacts import ArtifactError, LoadedModel
 from app.ml.drift import (
     DAY_MS,
+    DRIFT_CEILING_SHARE,
     DRIFT_MIN_CURRENT_ROWS,
+    DRIFT_MIN_NULL_WINDOWS,
     DRIFT_MIN_REFERENCE_ROWS,
+    DRIFT_NULL_STEP_MS,
     DRIFT_WINDOW_MS,
     MEASURED,
     PSI_WARNING,
@@ -27,10 +31,14 @@ from app.ml.drift import (
     FeatureDrift,
     bin_shares,
     current_window,
+    drift_threshold,
     feature_gains,
     key_features,
     measure_drift,
+    null_psi,
+    null_windows,
     population_stability_index,
+    psi_ceiling,
     psi_decimal,
     quantile_edges,
     recipe_window,
@@ -42,7 +50,9 @@ pytestmark = pytest.mark.unit
 
 COLUMNS = feature_columns(())
 T0 = 1_767_225_600_000  # 2026-01-01T00:00:00Z — північ UTC
-REF_ROWS = DRIFT_MIN_REFERENCE_ROWS
+# Еталон — 120 діб: 91 вікно емпіричного нуля (мінімум — `DRIFT_MIN_NULL_WINDOWS`).
+REF_DAYS = 120
+REF_ROWS = REF_DAYS * 24
 CUR_ROWS = DRIFT_WINDOW_MS // HOUR_MS
 
 
@@ -112,14 +122,87 @@ def test_unmeasurable_has_no_verdict() -> None:
     with pytest.raises(ValueError, match="причина"):
         DriftMeasurement(UNMEASURABLE, None, (), 0, 0, (0, 1), (0, 1))
     with pytest.raises(ValueError, match="MEASURED без"):
-        DriftMeasurement(MEASURED, None, (), 0, 0, (0, 1), (0, 1))
+        DriftMeasurement(MEASURED, None, (), 0, 0, (0, 1), (0, 1), DRIFT_MIN_NULL_WINDOWS)
+    features = _measured(Decimal("0.1")).features
+    with pytest.raises(ValueError, match="замало вікон"):
+        DriftMeasurement(MEASURED, None, features, 1, 1, (0, 1), (0, 1), DRIFT_MIN_NULL_WINDOWS - 1)
     with pytest.raises(ValueError, match="невідома причина"):
         DriftMeasurement(UNMEASURABLE, "made_up", (), 0, 0, (0, 1), (0, 1))
 
 
-def _measured(*values: Decimal) -> DriftMeasurement:
-    features = tuple(FeatureDrift(f"f{index}", 1.0, value, 10) for index, value in enumerate(values))
-    return DriftMeasurement(MEASURED, None, features, 1, 1, (0, 1), (0, 1))
+def _measured(*values: Decimal, null_p95: Decimal = Decimal("0.1")) -> DriftMeasurement:
+    threshold = max(PSI_WARNING, null_p95)
+    features = tuple(
+        FeatureDrift(f"f{index}", 1.0, value, 10, null_p95, threshold, CEILING) for index, value in enumerate(values)
+    )
+    return DriftMeasurement(MEASURED, None, features, 1, 1, (0, 1), (0, 1), DRIFT_MIN_NULL_WINDOWS)
+
+
+CEILING = Decimal("8.283089")  # 10 рівних кошиків: уся вибірка в одному
+
+
+def test_psi_ceiling_is_the_whole_sample_in_one_bin_and_flags_a_saturated_threshold() -> None:
+    assert psi_ceiling(np.arange(10, dtype=np.float64)) == CEILING
+    assert psi_ceiling(np.arange(10, dtype=np.float64)) == psi_decimal(
+        population_stability_index(np.arange(10, dtype=np.float64), np.zeros(5))
+    )
+    near = DRIFT_CEILING_SHARE * CEILING
+    assert FeatureDrift("x", 1.0, Decimal("0.1"), 10, near, near, CEILING).near_ceiling is True
+    below = near - Decimal("0.000001")
+    assert FeatureDrift("x", 1.0, Decimal("0.1"), 10, below, below, CEILING).near_ceiling is False
+
+
+# --------------------------------------------------------------------------- емпіричний нуль (T5.8 4/4)
+
+
+def test_null_windows_step_back_a_day_from_the_reference_end_and_stay_inside_it() -> None:
+    start = T0 + 5 * HOUR_MS  # еталон не з півночі: вікна прив'язані до кінця
+    end = start + 32 * DAY_MS
+    windows = null_windows((start, end))
+    assert windows == tuple((e - DRIFT_WINDOW_MS, e) for e in (end - 2 * DAY_MS, end - DAY_MS, end))
+    assert DRIFT_NULL_STEP_MS == DAY_MS
+    assert null_windows((start, start + DRIFT_WINDOW_MS - 1)) == ()
+    with pytest.raises(ValueError, match="еталон"):
+        null_windows((end, start))
+
+
+def test_null_psi_uses_the_reference_bins_and_skips_windows_with_too_few_rows() -> None:
+    hours = 40 * 24
+    entries = T0 + np.arange(hours, dtype=np.int64) * HOUR_MS
+    values = np.arange(hours, dtype=np.float64)  # зростає: кожне вікно лягає в свої кошики
+    windows = null_windows((T0, T0 + hours * HOUR_MS))
+    full = null_psi(values, entries, windows)
+    assert full.size == len(windows) == 11
+    first = values[: DRIFT_WINDOW_MS // HOUR_MS]
+    assert full[0] == pytest.approx(population_stability_index(values, first))
+    # Дірка в рядках перших вікон: вікна з менш ніж `DRIFT_MIN_CURRENT_ROWS` рядками не рахуються.
+    keep = (entries < T0 + 2 * DAY_MS) | (entries >= T0 + 20 * DAY_MS)
+    sparse = null_psi(values[keep], entries[keep], windows)
+    kept = entries[keep]
+    expected = sum(1 for a, b in windows if int(np.count_nonzero((kept >= a) & (kept < b))) >= DRIFT_MIN_CURRENT_ROWS)
+    assert 0 < sparse.size == expected < full.size
+    with pytest.raises(ValueError, match="зростанням"):
+        null_psi(values[::-1], entries[::-1], windows)
+
+
+def test_threshold_is_the_floor_or_the_null_p95_whichever_is_higher() -> None:
+    low = np.full(100, 0.05)
+    assert drift_threshold(low) == (Decimal("0.050000"), PSI_WARNING)
+    high = np.linspace(0.0, 1.0, 101)  # p95 лінійно — 0.95
+    assert drift_threshold(high) == (Decimal("0.950000"), Decimal("0.950000"))
+    with pytest.raises(ValueError, match="вікон"):
+        drift_threshold(np.array([]))
+
+
+def test_breach_is_psi_above_the_own_threshold_of_the_feature() -> None:
+    assert _measured(Decimal("0.5"), null_p95=Decimal("0.6")).breach is False
+    assert _measured(Decimal("0.6"), null_p95=Decimal("0.6")).breach is False
+    assert _measured(Decimal("0.600001"), null_p95=Decimal("0.6")).breach is True
+    assert _measured(Decimal("0.1"), Decimal("0.7"), null_p95=Decimal("0.6")).breach is True
+    with pytest.raises(ValueError, match="поріг"):
+        FeatureDrift("x", 1.0, Decimal("0.3"), 10, Decimal("0.6"), PSI_WARNING, CEILING)
+    with pytest.raises(ValueError, match="поріг"):
+        FeatureDrift("x", 1.0, Decimal("0.3"), 10, Decimal("0.1"), Decimal("0.1"), CEILING)
 
 
 # --------------------------------------------------------------------------- ключові фічі
@@ -241,9 +324,65 @@ def test_synthetic_volatility_shift_breaches_the_warning_on_key_features(shifted
     assert [item.name for item in result.features] == ["atr_pct", "ret_std_24", "hl_range"]
     assert result.reference_rows >= DRIFT_MIN_REFERENCE_ROWS
     assert result.current_rows == CUR_ROWS
-    assert all(item.psi > PSI_WARNING for item in result.features)
+    assert all(item.psi > item.threshold for item in result.features)
     assert result.breach is True
-    assert result.details()["features"][0]["name"] == "atr_pct"
+    assert result.null_windows == REF_DAYS - DRIFT_WINDOW_MS // DAY_MS + 1
+    details = result.details()
+    assert details["features"][0]["name"] == "atr_pct"
+    assert set(details["features"][0]) == {"name", "gain", "psi", "bins", "null_p95", "threshold", "psi_ceiling"}
+    assert (details["null_quantile"], details["null_windows"]) == ("0.95", result.null_windows)
+
+
+SLOW_GAINS = dict.fromkeys(COLUMNS, 0.0) | {"atr_pct_1d": 9.0, "ret_1d": 8.0, "atr_pct_4h": 6.0}
+
+
+def test_slow_feature_exceeds_the_fixed_floor_in_a_steady_regime_but_not_its_empirical_null(
+    steady: SymbolData,
+) -> None:
+    """Рішення власника 0049 (T5.8 4/4): без зсуву автокорельована фіча старшого ТФ дає PSI вище 0.25, а нуль з
+    власного еталона піднімає її поріг. Хибні порушення це зменшує, але не прибирає: у цьому ряду `atr_pct_1d` усе
+    одно вище свого порогу (залишковий ризик записано в 0049)."""
+    result = _measure(steady, gains=SLOW_GAINS)
+    features = {item.name: item for item in result.features}
+    ret_1d = features["ret_1d"]
+    assert ret_1d.psi > PSI_WARNING
+    assert ret_1d.threshold == ret_1d.null_p95 > ret_1d.psi
+    assert ret_1d.breach is False
+    assert features["atr_pct_1d"].threshold > PSI_WARNING
+
+
+def test_thresholds_depend_only_on_the_reference(steady: SymbolData, shifted: SymbolData) -> None:
+    """Ряди збігаються до зсуву (той самий seed), тож нуль однаковий: поточне вікно на поріг не впливає."""
+    calm, moved = _measure(steady), _measure(shifted)
+    assert [(item.name, item.null_p95, item.threshold) for item in calm.features] == [
+        (item.name, item.null_p95, item.threshold) for item in moved.features
+    ]
+    assert calm.breach is False
+    assert moved.breach is True
+
+
+def test_reference_too_short_for_the_null_is_unmeasurable(steady: SymbolData) -> None:
+    days = DRIFT_WINDOW_MS // DAY_MS + DRIFT_MIN_NULL_WINDOWS - 1  # рівно мінімум вікон
+    enough = measure_drift(
+        columns=COLUMNS,
+        gains=VOL_GAINS,
+        reference=steady,
+        current=steady,
+        reference_ms=(REF_START, REF_START + days * DAY_MS),
+        current_ms=(CUR_START, CUR_END),
+    )
+    assert (enough.outcome, enough.null_windows) == (MEASURED, DRIFT_MIN_NULL_WINDOWS)
+    short = measure_drift(
+        columns=COLUMNS,
+        gains=VOL_GAINS,
+        reference=steady,
+        current=steady,
+        reference_ms=(REF_START, REF_START + (days - 1) * DAY_MS),
+        current_ms=(CUR_START, CUR_END),
+    )
+    assert (short.outcome, short.reason) == (UNMEASURABLE, REASON_REFERENCE_ROWS)
+    assert short.null_windows == DRIFT_MIN_NULL_WINDOWS - 1  # з рядка видно, чому не виміряно
+    assert short.breach is None
 
 
 HOURLY_GAINS = dict.fromkeys(COLUMNS, 0.0) | {"log_ret_1": 9.0, "hl_range": 8.0, "body_ratio": 7.0}
