@@ -39,7 +39,8 @@
 | `get_clock()`, `use_clock(clock)` | `clock.py` | поточний годинник і context manager підміни (відновлює попередній і при винятку) |
 | `configure_logging(settings, *, process, extra_secrets=(), tap=None)` | `logging.py` | налаштувати логування процесу (`backend` / `worker` / `collector` / `enqueue` / `research` / `keys`); ідемпотентно |
 | `LogTap` | `logging.py` | протокол перехоплення structlog-записів (`wants`, `emit`): стоїть перед фільтром `LOG_LEVEL`, отримує замасковані поля без `exc_info`; збій — `log_tap_failed` у stderr, запис логу не страждає. Використовує торговий процес для сповіщень (`app/notify/router.py`, T5.6) |
-| `TelegramClient(token=, chat_id=, transport=None, timeout_s=10)` | `telegram.py` | Telegram Bot API (ТЗ §12, T5.6): `send_message(text)` → `message_id` (без `parse_mode`, обрізання до 4096 одиниць UTF-16, без редиректів), `aclose()`. Без повторів — їх веде `app/notify/` |
+| `TelegramClient(token=, chat_id=, transport=None, timeout_s=10)` | `telegram.py` | Telegram Bot API (ТЗ §12, T5.6): `send_message(text, buttons=())` → `message_id` (без `parse_mode`, обрізання до 4096 одиниць UTF-16, без редиректів; `buttons` — рядки inline-кнопок), `get_updates(offset=, timeout_s=)` (long polling, лише `message` / `callback_query`, тайм-аут запиту `timeout_s` + власний), `answer_callback_query(id, text)`, `aclose()`. Без повторів — їх веде `app/notify/` |
+| `Button(text, callback_data)` | `telegram.py` | inline-кнопка |
 | `TelegramError`, `TelegramUnavailable`, `TelegramRetryAfter`, `TelegramRejected` | `telegram.py` | недоставлено: мережа / тайм-аут / 5xx; 429 (`retry_after_s`); інший 4xx (`status`, `description`). Жоден не несе URL чи токен |
 | `TelegramTransport`, `AiohttpTelegramTransport`, `HttpReply`, `truncate_text` | `telegram.py` | HTTP-межа клієнта (тести підставляють свою) і обрізання тексту |
 | `interactive_terminal()`, `read_stdin_line()` | `tty.py` | ручні підтвердження людиною: stdin і stderr — TTY; рядок зі stdin у потоці-демоні (Ctrl-C і тайм-аут не блокують вихід). Спільні для перехоплення lock (`app/__main__.py`) і `python -m app.keys confirm` (T3.6) |
@@ -258,4 +259,4 @@
 | T0.4 | `[x]` | `POSTGRES_HOST` (лише loopback), `POSTGRES_PORT`, `database_url()`; `db.py` — `Base`, naming convention, типи колонок, engine/сесії |
 | T0.6 | `[x]` | `instance_lock.py` — advisory lock торгового процесу (окрема сесія з серверними keepalive, повтори `LOCK_WAIT_S`, власник у лог, watchdog втрати, ручне перехоплення з аудитом); `LOCK_WAIT_S` |
 | T1.6 | `[x]` | `CLOCK_DRIFT_LIMIT_MS` перенесено сюди з `app/data/gaps.py` (одне джерело); `RECV_WINDOW_MS` |
-| T5.6 | `[~]` | Telegram: поля `telegram_*`, `critical_repeat_s`, клієнт `telegram.py` (1/3); центр сповіщень — `app/notify/`; `LogTap` і запуск у торговому процесі (2/3); команди — 3/3 |
+| T5.6 | `[x]` | Telegram: поля `telegram_*`, `critical_repeat_s`, клієнт `telegram.py` (1/3); центр сповіщень — `app/notify/`; `LogTap` і запуск у торговому процесі (2/3); кнопки, `getUpdates`, «Підтвердити» і «Зупинити все» (3/3) |

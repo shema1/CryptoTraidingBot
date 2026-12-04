@@ -55,7 +55,12 @@ async def test_bot_cycle_enters_while_telegram_is_broken(
         telegram_chat_id="42",
     )
     notifications = service.Notifications.from_settings(
-        settings, sessions=harness.world.sessions, router=router, started_at_ms=0, client=client
+        settings,
+        sessions=harness.world.sessions,
+        router=router,
+        started_at_ms=0,
+        emergency=lambda _account_id: None,
+        client=client,
     )
     assert notifications is not None
     notifications.start()

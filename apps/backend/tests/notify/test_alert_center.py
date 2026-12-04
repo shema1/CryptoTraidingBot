@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 
 import pytest
 
 from app.core.clock import FakeClock
-from app.core.telegram import TelegramRejected, TelegramRetryAfter, TelegramUnavailable
+from app.core.telegram import Button, TelegramRejected, TelegramRetryAfter, TelegramUnavailable
 from app.notify.center import (
+    ACK_PREFIX,
     NONCRITICAL_TTL_MS,
     Alert,
     AlertCenter,
@@ -28,20 +30,22 @@ class FakeSender:
     def __init__(self, *failures: BaseException) -> None:
         self.failures: list[BaseException] = list(failures)
         self.sent: list[str] = []
+        self.buttons: list[Sequence[Sequence[Button]]] = []
         self.attempts = 0
         self.delivered = asyncio.Event()
 
-    async def send_message(self, text: str) -> int:
+    async def send_message(self, text: str, *, buttons: Sequence[Sequence[Button]] = ()) -> int:
         self.attempts += 1
         if self.failures:
             raise self.failures.pop(0)
         self.sent.append(text)
+        self.buttons.append(buttons)
         self.delivered.set()
         return len(self.sent)
 
 
 class HangingSender(FakeSender):
-    async def send_message(self, text: str) -> int:
+    async def send_message(self, text: str, *, buttons: Sequence[Sequence[Button]] = ()) -> int:
         self.attempts += 1
         await asyncio.Event().wait()
         raise AssertionError("не досяжно")
@@ -602,3 +606,35 @@ async def test_failing_reflects_the_last_attempt(fake_clock: FakeClock) -> None:
     fake_clock.advance(120_000)
     await center.step()
     assert not center.failing
+
+
+# ------------------------------------------------------------------ кнопка «Підтвердити»
+
+
+@pytest.mark.asyncio
+async def test_every_repeating_critical_carries_its_ack_button(fake_clock: FakeClock) -> None:
+    sender = FakeSender()
+    center = _center(sender)
+    alert_id = center.publish(critical())
+
+    await drain(center, fake_clock, horizon_ms=REPEAT_MS)
+
+    assert len(sender.sent) == 2
+    for buttons in sender.buttons:
+        [[button]] = buttons
+        assert button.text == "Підтвердити"
+        assert button.callback_data == f"{ACK_PREFIX}{alert_id}"
+
+
+@pytest.mark.asyncio
+async def test_notices_and_one_time_criticals_have_no_button(fake_clock: FakeClock) -> None:
+    sender = FakeSender()
+    center = _center(sender)
+    center.publish(info())
+    center.publish(critical("once"))
+    center.resolve("once")  # факт, а не стан: повторів не буде — підтверджувати нічого
+
+    await drain(center, fake_clock)
+
+    assert len(sender.sent) == 2
+    assert [tuple(buttons) for buttons in sender.buttons] == [(), ()]

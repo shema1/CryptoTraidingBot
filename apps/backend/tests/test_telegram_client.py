@@ -15,6 +15,7 @@ from app.core.telegram import (
     TELEGRAM_API_BASE,
     TELEGRAM_TEXT_LIMIT,
     AiohttpTelegramTransport,
+    Button,
     HttpReply,
     TelegramClient,
     TelegramError,
@@ -291,3 +292,79 @@ async def test_aiohttp_transport_connection_refused_is_unavailable() -> None:
     finally:
         await client.aclose()
     assert TOKEN not in "".join(traceback.format_exception(caught.value))
+
+
+# ------------------------------------------------------------------ кнопки, getUpdates, answerCallbackQuery
+
+
+@pytest.mark.asyncio
+async def test_buttons_become_an_inline_keyboard() -> None:
+    transport = FakeTransport()
+    buttons = ((Button("Так", "stop:n"),), (Button("Ні", "cancel:n"),))
+
+    await _client(transport).send_message("?", buttons=buttons)
+
+    assert transport.calls[0][1]["reply_markup"] == {
+        "inline_keyboard": [[{"text": "Так", "callback_data": "stop:n"}], [{"text": "Ні", "callback_data": "cancel:n"}]]
+    }
+
+
+@pytest.mark.asyncio
+async def test_message_without_buttons_has_no_markup() -> None:
+    transport = FakeTransport()
+
+    await _client(transport).send_message("?")
+
+    assert "reply_markup" not in transport.calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_get_updates_asks_only_for_messages_and_callbacks() -> None:
+    transport = FakeTransport(HttpReply(200, {"ok": True, "result": [{"update_id": 1}]}))
+
+    updates = await _client(transport).get_updates(offset=5, timeout_s=25)
+
+    assert updates == [{"update_id": 1}]
+    url, payload = transport.calls[0]
+    assert url.endswith("/getUpdates")
+    assert payload == {"offset": 5, "timeout": 25, "allowed_updates": ["message", "callback_query"]}
+
+
+@pytest.mark.asyncio
+async def test_get_updates_without_offset_omits_it() -> None:
+    transport = FakeTransport(HttpReply(200, {"ok": True, "result": []}))
+
+    await _client(transport).get_updates(offset=None, timeout_s=0)
+
+    assert "offset" not in transport.calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_long_poll_gets_more_time_than_an_ordinary_request() -> None:
+    class Slow(FakeTransport):
+        async def post(self, url: str, payload: Mapping[str, object]) -> HttpReply:
+            await asyncio.sleep(0.1)
+            return HttpReply(200, {"ok": True, "result": []})
+
+    # Звичайний запит не вклався б у 0,01 с; long poll має ще `timeout_s` самого Telegram.
+    assert await _client(Slow(), timeout_s=0.01).get_updates(offset=None, timeout_s=1) == []
+
+
+@pytest.mark.asyncio
+async def test_get_updates_with_a_non_list_result_is_unavailable() -> None:
+    transport = FakeTransport(HttpReply(200, {"ok": True, "result": {"update_id": 1}}))
+
+    with pytest.raises(TelegramUnavailable):
+        await _client(transport).get_updates(offset=None, timeout_s=0)
+
+
+@pytest.mark.asyncio
+async def test_answer_callback_query() -> None:
+    transport = FakeTransport(HttpReply(200, {"ok": True, "result": True}))
+
+    await _client(transport).answer_callback_query("cq-1", "я" * 500)
+
+    url, payload = transport.calls[0]
+    assert url.endswith("/answerCallbackQuery")
+    assert payload["callback_query_id"] == "cq-1"
+    assert len(str(payload["text"])) == 200

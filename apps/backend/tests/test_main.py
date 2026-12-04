@@ -10,8 +10,10 @@ import io
 import os
 import secrets
 import sys
+import uuid
 from collections.abc import Callable, Coroutine, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
@@ -37,6 +39,8 @@ from app.exchange.rate_limit import (
     share_capacity,
 )
 from tests.conftest import FAKE_NOW_MS
+
+ACCOUNT_ID = uuid.UUID("11111111-1111-1111-1111-111111111111")
 
 HOLDER = LockHolder(
     session_pid=777,
@@ -210,6 +214,7 @@ class FakeRuntime:
         self.settings = settings
         self.kwargs = kwargs
         self.cancelled = False
+        self.accounts: dict[uuid.UUID, Any] = {}
         # Чи був lock ще не звільнений, коли зупинка runtime завершилась (зупинка — до звільнення lock).
         self.stopped_before_release: bool | None = None
         FakeRuntime.instances.append(self)
@@ -407,6 +412,12 @@ def test_notifications_start_with_the_runtime_and_stop_after_it(
     assert notifications.started
     assert notifications.closed_after_runtime_before_release is True
     assert notifications.kwargs["started_at_ms"] == FAKE_NOW_MS
+    # «Зупинити все» з Telegram будить задачу Emergency Stop зібраного акаунта; не зібраний — `None`.
+    emergency = notifications.kwargs["emergency"]
+    task = object()
+    FakeRuntime.instances[0].accounts = {ACCOUNT_ID: SimpleNamespace(emergency=task)}
+    assert emergency(ACCOUNT_ID) is task
+    assert emergency(uuid.uuid4()) is None
 
 
 def test_notifications_stop_in_parallel_with_a_slow_api(

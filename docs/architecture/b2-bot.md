@@ -120,7 +120,9 @@
 Сповіщення в Telegram (T5.6, `app/notify/service.py`) — не частина runtime: `_work` підключає їх перед `TradingRuntime`
 і зупиняє після нього паралельно з API, до закриття пулу БД. Їхній збій (підключення, задача, недоступний Telegram)
 торгівлю й зупинку процесу не обриває; зупинка сповіщень обмежена `STOP_BUDGET_MS` (3 с) від початку зупинки, менше
-за `BODY_STOP_TIMEOUT_MS`.
+за `BODY_STOP_TIMEOUT_MS`. Звідти ж приходить команда «Зупинити все» (`app/notify/commands.py`): runtime віддає
+сповіщенням лише пошук задачі Emergency Stop зібраного акаунта (`runtime.accounts[...].emergency`), решта — крок 1
+протоколу в БД (`app/notify/stop_all.py`).
 
 `account_trading_block(...)` на кожному `STOPPED → STARTING` і перед виходом зі `STARTING`. Будь-який не-`None` —
 бот не стає `RUNNING` (лишається `STOPPED` або `STARTING`), причина в лог. Зібрати захист акаунта це не скасовує

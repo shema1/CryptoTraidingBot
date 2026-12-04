@@ -1,15 +1,19 @@
-"""Підключення сповіщень у торговому процесі (ТЗ §12, T5.6): клієнт, центр, маршрутизація логу й опитувач угод.
+"""Підключення сповіщень у торговому процесі (ТЗ §12, T5.6): клієнт, центр, маршрутизація логу, опитувач угод і
+вхідні дії (`commands.py`).
 
 Задачі сповіщень не під наглядом торгового процесу: їхня смерть лише пишеться в лог. Зупинка йде паралельно із
 зупинкою API і мусить вкластися в `STOP_BUDGET_MS` від початку зупинки процесу (`aclose(deadline_mono=)`), щоб не
 з'їсти запас `BODY_STOP_TIMEOUT_MS` (5 с). Якщо Telegram уже не відповідає, доставки перед виходом не чекають.
+Прийом команд зупиняється першим, а вже підтвердженого «Зупинити все» чекають (щонайменше `CLOSE_TIMEOUT_MS`):
+обірваний запуск лишив би частину акаунтів без Emergency Stop.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from typing import Final, Protocol
+from collections.abc import Coroutine
+from typing import Any, Final, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -18,7 +22,9 @@ from app.core.config import Settings
 from app.core.logging import SecretMasker, get_logger
 from app.core.telegram import TelegramClient
 from app.notify.center import AlertCenter, AlertSender
+from app.notify.commands import CommandClient, TelegramCommands
 from app.notify.router import LogRouter
+from app.notify.stop_all import EmergencyLookup, stop_all_own_accounts
 from app.notify.trades import TradeNotifier
 
 # Скільки при зупинці чекати доставки ще не надісланих CRITICAL (напр. записаних перед самим виходом).
@@ -33,17 +39,27 @@ _FLUSH_POLL_MS: Final = 20
 _log = get_logger("app.notify")
 
 
-class SenderClient(AlertSender, Protocol):
+class SenderClient(AlertSender, CommandClient, Protocol):
     async def aclose(self) -> None: ...
 
 
 class Notifications:
-    def __init__(self, *, client: SenderClient, center: AlertCenter, trades: TradeNotifier, router: LogRouter) -> None:
+    def __init__(
+        self,
+        *,
+        client: SenderClient,
+        center: AlertCenter,
+        trades: TradeNotifier,
+        router: LogRouter,
+        commands: TelegramCommands,
+    ) -> None:
         self._client = client
         self._center = center
         self._trades = trades
         self._router = router
+        self._commands = commands
         self._tasks: list[asyncio.Task[None]] = []
+        self._command_task: asyncio.Task[None] | None = None
 
     @classmethod
     def from_settings(
@@ -53,11 +69,13 @@ class Notifications:
         sessions: async_sessionmaker[AsyncSession],
         router: LogRouter,
         started_at_ms: int,
+        emergency: EmergencyLookup,
         client: SenderClient | None = None,
     ) -> Notifications | None:
-        """`None` — `TELEGRAM_*` не задані: нічого не підключається."""
-        token, chat_id = settings.telegram_bot_token, settings.telegram_chat_id
-        if token is None or chat_id is None or settings.host_id is None:
+        """`None` — `TELEGRAM_*` не задані: нічого не підключається. `emergency` — задача Emergency Stop зібраного
+        акаунта (для «Зупинити все»)."""
+        token, chat_id, host_id = settings.telegram_bot_token, settings.telegram_chat_id, settings.host_id
+        if token is None or chat_id is None or host_id is None:
             _log.info("telegram_disabled", hint="потрібні TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID і HOST_ID")
             return None
         sender = client if client is not None else TelegramClient(token=token, chat_id=chat_id)
@@ -66,17 +84,28 @@ class Notifications:
             repeat_s=settings.critical_repeat_s,
             scrub=SecretMasker(settings.secret_values()).scrub_text,
         )
-        trades = TradeNotifier(sessions, center, host_id=settings.host_id, started_at_ms=started_at_ms)
-        return cls(client=sender, center=center, trades=trades, router=router)
+        trades = TradeNotifier(sessions, center, host_id=host_id, started_at_ms=started_at_ms)
+        commands = TelegramCommands(
+            sender,
+            chat_id=chat_id,
+            host_id=host_id,
+            acknowledge=center.acknowledge,
+            stop_all=lambda: stop_all_own_accounts(sessions, host_id=host_id, emergency=emergency),
+        )
+        return cls(client=sender, center=center, trades=trades, router=router, commands=commands)
 
     def start(self) -> None:
-        """Увімкнути маршрутизацію логу й запустити задачі відправки та опитування угод."""
+        """Увімкнути маршрутизацію логу й запустити задачі відправки, опитування угод і прийому команд."""
         self._router.attach(asyncio.get_running_loop(), self._center)
         for name, job in (("telegram_center", self._center.run()), ("telegram_trades", self._trades.run())):
-            task = asyncio.create_task(job, name=name)
-            task.add_done_callback(self._task_done)
-            self._tasks.append(task)
+            self._tasks.append(self._spawn(name, job))
+        self._command_task = self._spawn("telegram_commands", self._commands.run())
         _log.info("telegram_enabled")
+
+    def _spawn(self, name: str, job: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        task = asyncio.create_task(job, name=name)
+        task.add_done_callback(self._task_done)
+        return task
 
     async def aclose(self, *, deadline_mono: int | None = None) -> None:
         """Дослати невідправлені CRITICAL, зупинити задачі й закрити клієнт. Не кидає, крім скасування.
@@ -89,6 +118,11 @@ class Notifications:
             return max(floor_ms, left) / 1000
 
         try:
+            if self._command_task is not None:
+                self._command_task.cancel()
+                self._tasks.append(self._command_task)
+                self._command_task = None
+            await self._commands.wait_stops(timeout_s=budget_s(STOP_BUDGET_MS, CLOSE_TIMEOUT_MS))
             await self._flush(budget_s(FLUSH_TIMEOUT_MS))
         finally:
             self._router.detach()

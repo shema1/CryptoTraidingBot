@@ -2,17 +2,16 @@
 
 ## Призначення
 
-Що, коли й скільки разів надсилати в Telegram (ТЗ §12). Транспорт — `app/core/telegram.py`. Модуль не приймає
-торгових рішень і не стоїть на шляху ордерів чи захисту: недоступний Telegram затримує лише самі сповіщення.
+Що, коли й скільки разів надсилати в Telegram (ТЗ §12) і дві вхідні дії: «Підтвердити» та «Зупинити все».
+Транспорт — `app/core/telegram.py`. Модуль не приймає торгових рішень і не стоїть на шляху ордерів чи захисту:
+недоступний Telegram затримує лише самі сповіщення й команди. Єдина дія над торгівлею — крок 1 Emergency Stop за
+підтвердженою командою людини.
 Окремий пакет, а не `app/core/`, — `docs/decisions/0048-notify-module.md`.
 
 ## Розділи ТЗ
 
 ТЗ §12 (Telegram: рівні, повтори CRITICAL, «Підтвердити»), ТЗ §10.1 (команда Emergency Stop з Telegram),
 ТЗ §10.3 п. 6 і §10.4 (звіт і нагадування Emergency Stop), ТЗ §14 (секрети не потрапляють у тексти).
-
-> Заплановано: T5.6 (3/3) — кнопка «Підтвердити» і команда «Зупинити все». Доти CRITICAL, стан якого не знімає
-> подія, повторюється кожні `critical_repeat_s` до рестарту торгового процесу.
 
 ## Звідки беруться сповіщення (торговий процес)
 
@@ -21,16 +20,21 @@
 | structlog-записи процесу | `router.py` (`LogRouter` — `LogTap` з `app/core/logging.py`) + `catalog.py` | CRITICAL і WARNING за каталогом; події, що знімають стан |
 | таблиця `positions` | `trades.py` (`TradeNotifier`, раз на `TRADES_POLL_MS`) | INFO «угоду відкрито / закрито», лише читання |
 
+Вхідні дії — `commands.py` (розділ «Вхідні дії» нижче).
+
 Збирає й зупиняє все `service.py` (`Notifications`): `app/__main__.py::_work` створює його перед торговим процесом і
 зупиняє після нього. Без `TELEGRAM_*` нічого не підключається (`telegram_disabled`). Збій підключення —
 `telegram_start_failed`, смерть задачі — `telegram_task_died`: торгівля працює далі, нагляду й перезапуску задач
 сповіщень немає.
 
-Зупинка: після торгового процесу, паралельно з API. Недоставлені CRITICAL досилаються не довше `FLUSH_TIMEOUT_MS` і
+Зупинка: після торгового процесу, паралельно з API. Спершу припиняється прийом команд і чекається вже підтверджене
+«Зупинити все» (щонайменше `CLOSE_TIMEOUT_MS`; не встигло — CRITICAL `emergency_stop_command_interrupted` у лог,
+скасуванню дається `CANCEL_WAIT_S`).
+Далі недоставлені CRITICAL досилаються не довше `FLUSH_TIMEOUT_MS` і
 лише якщо остання доставка не впала; усе разом — у межах `STOP_BUDGET_MS` від початку зупинки процесу (менше за
 `BODY_STOP_TIMEOUT_MS`). CRITICAL, записані після цього (напр. під час довгої зупинки API), лишаються лише в лозі.
 
-Лише торговий процес: воркер, колектор і команди в Telegram не пишуть. Записи сторонніх бібліотек (stdlib
+Лише торговий процес: воркер, колектор і CLI-команди в Telegram не пишуть. Записи сторонніх бібліотек (stdlib
 `logging`) не маршрутизуються.
 
 ### Каталог (`catalog.py`)
@@ -46,6 +50,7 @@
   `emergency_stop_released`, `risk_status_changed` → `NORMAL`, `startup_reconcile_done`, `position_protected` /
   `protection_recovered` / `position_closed`, `private_stream_connected`). `protection_degraded` знімають лише
   `protection_recovered` і `position_closed`: підтверджений SL ще не означає, що символ вийшов із деградації.
+  `position_closed_externally` (звірка) знімає тривоги захисту позиції, але не `protection_degraded`.
   CRITICAL без такої пари — зокрема кожен поза каталогом — повторюється, доки його не підтвердять.
 - `once` (доставити один раз): `emergency_stop_completed` — звіт (`report` = `emergency_runs.report`), ключ — за
   запуском; `emergency_stop_reminder` — частоту задає сам протокол (`emergency_alert_interval_s`, ТЗ §10.4), тож
@@ -58,6 +63,40 @@
 Читаються позиції акаунтів із `allowed_host_id = HOST_ID`. Позиція, відкрита до старту процесу, як нова не
 оголошується (її закриття — оголошується); те, що сталося, поки процес не працював, не відновлюється. Відкрита й
 закрита між двома опитуваннями дає обидва повідомлення.
+
+## Вхідні дії (`commands.py`, `stop_all.py`)
+
+Long polling `getUpdates` (`POLL_TIMEOUT_S`), лише оновлення `message` і `callback_query`.
+
+**Права.** Приймається лише чат `TELEGRAM_CHAT_ID`; інші не отримують навіть відповіді (у лозі раз на процес
+`telegram_command_foreign_chat`). У груповому чаті права має **кожен учасник**, тому для керування — приватний чат.
+
+| Дія | Як | Що робить |
+| --- | --- | --- |
+| «Підтвердити» | inline-кнопка під кожним CRITICAL, який повторюється (`callback_data` = `ack:<alert_id>`) | лише `AlertCenter.acknowledge`: повтори припиняються. Захист, ордери й статуси — без змін. Сповіщення, якого вже немає, — відповідь «неактуальне» |
+| «Зупинити все», крок 1 | текст `/stop_all` (приймається й будь-який суфікс `@…`: так команду пише Telegram у групах) або «Зупинити все» | нічого не запускає: надсилає запит із кнопками «Так, зупинити все» / «Скасувати» |
+| крок 2 | кнопка підтвердження | `stop_all_own_accounts` → `request_emergency_stop_all(trigger="TELEGRAM")` для акаунтів з `allowed_host_id = HOST_ID`; відповідь називає акаунти: запущено / записано, але позиції не закриваються / не запущено |
+| `/start`, `/help` | текст | підказка |
+
+- Nonce одноразовий, лежить у пам'яті й діє `CONFIRM_TTL_MS` (60 с) від доставки запиту; чинний лише останній запит.
+  Прострочена, стара чи чужа кнопка — окреме повідомлення «Emergency Stop НЕ запущено».
+- Запуск записується й для акаунта, який процес не зібрав (напр. без ключа): входи заблоковано, задача підхопить
+  запуск, коли акаунт зберуть; доти — CRITICAL `emergency_stop_requested`, а відповідь прямо каже, що позиції цього
+  акаунта ніхто не закриває (`StopAllResult.unattended`). Задачу зібраного акаунта шукають у мить `wake`
+  (`LateWaker`).
+- Запуск іде окремою задачею: скасування опитування його не обриває. Збій читання акаунтів — CRITICAL
+  `emergency_stop_command_failed` і відповідь «НЕ запущено»; збій окремого акаунта — `emergency_stop_all_account_failed`.
+- Оновлення, накопичені до старту, пропускаються (`offset=-1`); доки це не вдалося, нічого не обробляється. Якщо серед
+  них було щось із вашого чату — повідомлення «пропущено, повторіть». Тому команда, надіслана під час недоступності
+  Telegram **на старті**, не виконується.
+- Кожне оновлення обробляється не більше одного разу (`offset` зсувається до обробки).
+- Відповіді на команди — до `REPLY_ATTEMPTS` спроб, пауза не довша за `REPLY_RETRY_MAX_S`; кнопки старих запитів у чаті
+  лишаються, але не діють.
+- **Один бот — один комп'ютер.** Два торгові процеси з тим самим токеном перехоплюють оновлення один одного (`409` у
+  `telegram_updates_failed`), і «Зупинити все» зупинить лише акаунти того, хто отримав натискання. На кожному
+  комп'ютері — свій бот.
+- Telegram — не єдиний шлях зупинки: якщо він недоступний чи процес завис, діють біржовий SL, Risk Engine і ручні дії
+  на біржі.
 
 ## Центр (`center.py`)
 
@@ -111,17 +150,23 @@
 
 У лог пишуться `telegram_send_failed` (раз на серію збоїв), `telegram_send_recovered`, `telegram_alert_dropped`,
 `telegram_scrub_failed`, `telegram_loop_failed`, `telegram_route_failed`, `telegram_trades_poll_failed`,
-`telegram_task_died`, `telegram_start_failed`, `telegram_close_failed` — рівнем нижче CRITICAL; події `telegram_*`
+`telegram_task_died`, `telegram_start_failed`, `telegram_close_failed`, `telegram_updates_failed`,
+`telegram_updates_recovered`, `telegram_command_failed`, `telegram_command_foreign_chat`, `telegram_reply_failed`,
+`telegram_backlog_skipped`, `telegram_stop_all_confirmed` — рівнем нижче CRITICAL; події `telegram_*`
 ніколи не маршрутизуються, щоб збій Telegram не став сповіщенням у Telegram.
 
 ## Інваріанти
 
 - `publish` не чекає мережі: торговий цикл не залежить від Telegram.
 - «Підтвердити» зупиняє лише повтори — жодної дії над торгівлею чи захистом.
+- Emergency Stop з Telegram — лише з `TELEGRAM_CHAT_ID` і лише після підтвердження одноразовою кнопкою; інших команд
+  керування немає (вихід з `EMERGENCY_STOP`, старт ботів, зміна лімітів — не з Telegram).
+- CRITICAL, стан якого не знімає подія, повторюється кожні `critical_repeat_s` до «Підтвердити» або рестарту.
 - Стан не зберігається в БД: після рестарту стан, що триває, сповіщається знову (рішення власника, T5.6).
 
 ## Тести
 
-`tests/notify/` (`test_alert_center.py`, `test_catalog.py`, `test_router.py`, `test_service.py`, `test_trades.py`;
+`tests/notify/` (`test_alert_center.py`, `test_catalog.py`, `test_commands.py`, `test_router.py`, `test_service.py`,
+`test_stop_all.py`, `test_trades.py`;
 критерій T5.6 «збій Telegram не впливає на цикл бота» — `test_trading_isolation.py`), `tests/test_telegram_client.py`,
 `tests/test_main.py`.

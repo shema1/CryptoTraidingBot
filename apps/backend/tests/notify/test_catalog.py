@@ -188,6 +188,14 @@ def _resolves(resolver: str, level: str, target: str, target_level: str = "criti
         ("private_stream_connected", "info", "private_stream_down", {"account_id": ACCOUNT}),
         ("position_protected", "info", "protection_sl_not_confirmed", {"account_id": ACCOUNT, "symbol": "BTCUSDT"}),
         ("position_closed", "info", "protection_force_close_failed", {"account_id": ACCOUNT, "symbol": "BTCUSDT"}),
+        # Зовнішнє закриття не пише `position_closed`: без цього нова тривога захисту того самого символу після
+        # «Підтвердити» мовчала б.
+        (
+            "position_closed_externally",
+            "critical",
+            "protection_force_close_failed",
+            {"account_id": ACCOUNT, "symbol": "BTCUSDT"},
+        ),
     ],
 )
 def test_state_ending_events_resolve_the_alert(resolver: str, level: str, target: str, ids: dict[str, str]) -> None:

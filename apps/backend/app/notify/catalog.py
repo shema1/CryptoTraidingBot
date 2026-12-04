@@ -171,6 +171,8 @@ RESOLVERS: Final[Mapping[str, Resolver]] = {
     "kline_stream_connected": Resolver(("kline_stream_lost",)),
     "position_protected": Resolver(_PROTECTION_TARGETS),
     "position_closed": Resolver((*_PROTECTION_TARGETS, "protection_degraded")),
+    # Звірка: позиції на біржі вже немає. Деградацію символу, як і раніше, знімає лише PPM.
+    "position_closed_externally": Resolver(_PROTECTION_TARGETS),
     "protection_recovered": Resolver((*_PROTECTION_TARGETS, "protection_degraded")),
     "clock_drift_ok": Resolver(("clock_drift_exceeded",)),
     "clock_jump_reconciled": Resolver(("clock_jump_detected",)),

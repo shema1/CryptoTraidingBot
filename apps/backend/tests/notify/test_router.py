@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -17,6 +17,7 @@ from pydantic import SecretStr
 
 from app.core.config import Settings
 from app.core.logging import bind_context, clear_context, configure_logging, get_logger, shutdown_logging
+from app.core.telegram import Button
 from app.notify.center import AlertCenter, Severity
 from app.notify.router import LogRouter
 
@@ -28,7 +29,7 @@ class Sender:
     def __init__(self) -> None:
         self.sent: list[str] = []
 
-    async def send_message(self, text: str) -> int:
+    async def send_message(self, text: str, *, buttons: Sequence[Sequence[Button]] = ()) -> int:
         self.sent.append(text)
         return len(self.sent)
 

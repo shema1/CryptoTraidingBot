@@ -5,9 +5,9 @@ single-instance lock (`app/core/instance_lock.py`) → робота під lock 
 звільнення lock.
 «Робота» — локальний API (`app/api/server.py`, T0.7) на `127.0.0.1:API_PORT` і, паралельно з ним, торговий процес
 (`app/trading/runtime.py`, T5.1): перевірка дозволів ключів (ТЗ §14, T3.6), акаунти цього комп'ютера з потоком,
-захистом, Emergency Stop і звірками; цикли ботів — T5.2. Сповіщення в Telegram (`app/notify/service.py`, T5.6) —
-якщо задано `TELEGRAM_*`: їхній збій торгівлю не зупиняє. Лімітер REST торгового процесу (`RateLimiter`, роль `trading`)
-— один на всю роботу; черга UID — на акаунт (T3.8).
+захистом, Emergency Stop і звірками; цикли ботів — T5.2. Сповіщення й команди Telegram (`app/notify/service.py`,
+T5.6) — якщо задано `TELEGRAM_*`: їхній збій торгівлю не зупиняє. Лімітер REST торгового процесу (`RateLimiter`,
+роль `trading`) — один на всю роботу; черга UID — на акаунт (T3.8).
 
 `--force-takeover` — лише людиною з інтерактивного терміналу після перевірки, що старий процес не працює:
 без TTY процес відмовляє ще до підключення до БД (прапорець у конфігу служби launchd/systemd вбивав би робочий
@@ -23,6 +23,7 @@ import asyncio
 import os
 import signal
 import sys
+import uuid
 from collections.abc import Callable, Coroutine, Sequence
 from datetime import UTC, datetime
 from typing import Any, Final, TextIO
@@ -48,6 +49,8 @@ from app.core.tty import read_stdin_line as _read_stdin_line
 from app.exchange.rate_limit import ProcessRole, RateLimiter
 from app.notify.router import LogRouter
 from app.notify.service import STOP_BUDGET_MS, Notifications
+from app.notify.stop_all import EmergencyLookup
+from app.protection.emergency import EmergencyWaker
 from app.trading.runtime import TradingRuntime
 
 EXIT_OK: Final = 0  # завершення за сигналом
@@ -200,7 +203,6 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
     try:
         engine = create_engine(settings.database_url())
         sessions = session_factory(engine)
-        notifications = _start_notifications(settings, sessions, router, work_started_ms)
         runtime = TradingRuntime(
             settings,
             sessions=sessions,
@@ -208,6 +210,12 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
             instance_lock=lock,
             process_started_at_ms=work_started_ms,
         )
+
+        def emergency(account_id: uuid.UUID) -> EmergencyWaker | None:
+            account = runtime.accounts.get(account_id)
+            return None if account is None else account.emergency
+
+        notifications = _start_notifications(settings, sessions, router, work_started_ms, emergency)
         trading = asyncio.create_task(runtime.run(), name="trading_runtime")
         api = asyncio.create_task(serve_api(settings, lock, keys_checked_since_ms=work_started_ms), name="api")
         tasks += (api, trading)
@@ -233,12 +241,16 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
 
 
 def _start_notifications(
-    settings: Settings, sessions: async_sessionmaker[AsyncSession], router: LogRouter, started_at_ms: int
+    settings: Settings,
+    sessions: async_sessionmaker[AsyncSession],
+    router: LogRouter,
+    started_at_ms: int,
+    emergency: EmergencyLookup,
 ) -> Notifications | None:
     """Сповіщення не є умовою торгівлі: збій їх підключення — лог `error`, процес працює без них."""
     try:
         notifications = Notifications.from_settings(
-            settings, sessions=sessions, router=router, started_at_ms=started_at_ms
+            settings, sessions=sessions, router=router, started_at_ms=started_at_ms, emergency=emergency
         )
         if notifications is not None:
             notifications.start()

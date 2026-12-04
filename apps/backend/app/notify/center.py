@@ -18,14 +18,14 @@ import contextlib
 import random
 import uuid
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Protocol
 
 from app.core.clock import monotonic_ms
 from app.core.logging import get_logger
-from app.core.telegram import TelegramRejected, TelegramRetryAfter, truncate_text
+from app.core.telegram import Button, TelegramRejected, TelegramRetryAfter, truncate_text
 
 # Пауза між повідомленнями: Telegram обмежує один чат приблизно 1 повідомленням за секунду.
 SEND_INTERVAL_MS: Final = 1000
@@ -43,6 +43,9 @@ QUIET_INTERVALS: Final = 2
 # Місце під рядки «Повтор №», «Подій», «Відкинуто» поза обрізанням основного тексту.
 _BODY_LIMIT: Final = 3800
 _HIDDEN_TEXT: Final = "(текст приховано: збій маскування, деталі в логах)"
+# `callback_data` кнопки «Підтвердити»: префікс і `alert_id` (обробляє `commands.py`).
+ACK_PREFIX: Final = "ack:"
+_ACK_LABEL: Final = "Підтвердити"
 
 _log = get_logger()
 
@@ -84,7 +87,7 @@ class ActiveAlert:
 
 
 class AlertSender(Protocol):
-    async def send_message(self, text: str) -> int: ...
+    async def send_message(self, text: str, *, buttons: Sequence[Sequence[Button]] = ()) -> int: ...
 
 
 @dataclass(slots=True, eq=False)
@@ -240,8 +243,10 @@ class AlertCenter:
             footer.append(f"Повтор №{entry.deliveries}")
         if entry.occurrences > 1:
             footer.append(f"Подій: {entry.occurrences}")
+        # Кнопка — лише там, де будуть повтори: стан, що вже минув (чи разовий факт), доставляється раз.
+        buttons = () if entry.resolved else ((Button(_ACK_LABEL, f"{ACK_PREFIX}{entry.alert_id}"),),)
         try:
-            await self._send(Severity.CRITICAL, entry.text, footer)
+            await self._send(Severity.CRITICAL, entry.text, footer, buttons)
         except TelegramRejected as exc:
             now = monotonic_ms()
             entry.due_mono = now + REJECTED_RETRY_MS
@@ -269,12 +274,14 @@ class AlertCenter:
         else:
             self._remove_notice(notice)
 
-    async def _send(self, severity: Severity, text: str, footer: list[str]) -> None:
+    async def _send(
+        self, severity: Severity, text: str, footer: list[str], buttons: Sequence[Sequence[Button]] = ()
+    ) -> None:
         reported = self._dropped_unreported
         lines = [_PREFIX[severity], truncate_text(self._safe_text(text), _BODY_LIMIT), *footer]
         if reported:
             lines.append(f"Відкинуто INFO/WARNING: {reported}")
-        await self._sender.send_message("\n".join(lines))
+        await self._sender.send_message("\n".join(lines), buttons=buttons)
         self._dropped_unreported -= reported
         self._blocked_until_mono = monotonic_ms() + self._send_interval_ms
         if self._failures:
