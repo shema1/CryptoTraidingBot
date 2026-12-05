@@ -233,14 +233,18 @@ async def _sleep_forever(_ms: int) -> None:
 
 
 class StubTimeStop:
-    """Виконавець time-stop акаунта (`TimeStopWaker`): пробудження і чи тримав цикл лок бота в момент виклику."""
+    """Виконавець time-stop акаунта (`TimeStopWaker`): пробудження і чи тримав цикл лок бота в момент виклику; межа
+    свічки (`exchange_ms`) і скільки разів до цього моменту спрацював крок даних `on_closed` (T5.12)."""
 
-    def __init__(self, bot_lock: asyncio.Lock) -> None:
+    def __init__(self, bot_lock: asyncio.Lock, data: StubData) -> None:
         self.bot_lock = bot_lock
+        self.data = data
         self.wakes: list[tuple[str, bool]] = []
+        self.boundaries: list[tuple[int | None, int]] = []
 
-    def wake(self, reason: str) -> None:
+    def wake(self, reason: str, *, exchange_ms: int | None = None) -> None:
         self.wakes.append((reason, self.bot_lock.locked()))
+        self.boundaries.append((exchange_ms, self.data.closed_calls))
 
 
 class Harness:
@@ -290,7 +294,7 @@ class Harness:
         world.fake.set_leverage = leverage  # type: ignore[method-assign]
         world.fake.cancel_order = cancel  # type: ignore[method-assign]
         self.timeouts = self.entry_timeouts()
-        self.time_stop = StubTimeStop(self.bot_lock)
+        self.time_stop = StubTimeStop(self.bot_lock, self.data)
         # `MODEL_SWAP`: моделі за версією (файли — межа процесу) і буфери, які будує процедура для нових джерел.
         self.models: dict[str, StubModel] = {world.model: self.model}
         self.load_error: Exception | None = None
@@ -469,6 +473,16 @@ async def test_every_candle_wakes_the_time_stop_executor_whatever_the_status(har
     await harness.set_bot(status=status, pause_reasons=["MANUAL"] if status == "PAUSED" else [])
     await harness.loop().on_candle(_candle())
     assert harness.time_stop.wakes == [("candle", True)]
+
+
+@pytest.mark.asyncio
+async def test_candle_wakes_the_time_stop_executor_with_its_boundary_before_the_data_step(harness: Harness) -> None:
+    """T5.12 (рев'ю T5.3): межа свічки (`T` — кінець закритої свічки за часом біржі) іде у `wake`, і пробудження — до
+    `on_closed`: докачування даних (REST) не затримує закриття, а локальний годинник, що ще до межі (дрейф < 1 с),
+    не відкладає його до тіку виконавця."""
+    await harness.loop().on_candle(_candle())
+    assert harness.time_stop.boundaries == [(T, 0)]
+    assert harness.data.closed_calls == 1
 
 
 @pytest.mark.asyncio
@@ -1863,3 +1877,63 @@ async def test_one_broken_slippage_row_does_not_block_the_others(harness: Harnes
         await _next_candle(harness, T + HOUR)
     assert [log["log_level"] for log in logs if log["event"] == "slippage_row_failed"] == ["error"]
     assert [row.reason_code for row in await _slippage_rows(harness)] == ["TIME_STOP"]
+
+
+@pytest.mark.asyncio
+async def test_time_stop_slippage_of_an_unsupported_bot_timeframe_fails_only_its_row(harness: Harness) -> None:
+    """T5.12 (рев'ю T5.3): `Timeframe(bot.timeframe)` поза `try` валив увесь крок slippage (`bot_slippage_failed`).
+    Тепер — error `slippage_row_failed` лише рядка time-stop-виходу; рядок входу на тій самій свічці пишеться."""
+    from app.trading.models import Bot
+
+    _signal_id, position_id = await _bot_position(harness, status="CLOSED")
+    async with harness.world.engine.begin() as conn:
+        entry_signal = (
+            await conn.execute(
+                insert(Signal)
+                .values(
+                    signal_values(
+                        harness.world.bot,
+                        harness.world.model,
+                        T - 2 * HOUR,
+                        status="DONE",
+                        reference_price=PRICE,
+                        entry_atr=D("100"),
+                    )
+                )
+                .returning(Signal.id)
+            )
+        ).scalar_one()
+        for values in (
+            order_values(
+                harness.world.account,
+                harness.world.mode,
+                harness.world.bot,
+                signal_id=entry_signal,
+                state="FILLED",
+                filled_qty=D("0.010"),
+                exchange_order_id=f"ex-entry-{uuid.uuid4().hex}",
+            ),
+            order_values(
+                harness.world.account,
+                harness.world.mode,
+                harness.world.bot,
+                origin="BOT",
+                side="SELL",
+                reduce_only=True,
+                position_id=position_id,
+                exit_reason="TIME_STOP",
+                state="FILLED",
+                filled_qty=D("0.010"),
+                exchange_order_id=f"ex-ts-{uuid.uuid4().hex}",
+            ),
+        ):
+            order_id = (await conn.execute(insert(Order).values(values).returning(Order.id))).scalar_one()
+            fill = fill_values(order_id, harness.world.account, harness.world.mode, f"e-{uuid.uuid4().hex}")
+            fill.update(side=values["side"], qty=D("0.010"))
+            await conn.execute(insert(Fill_).values(fill))
+        await conn.execute(update(Bot).where(Bot.id == harness.world.bot).values(timeframe="2w"))
+    with capture_logs() as logs:
+        await _next_candle(harness, T + HOUR)
+    assert [log["log_level"] for log in logs if log["event"] == "slippage_row_failed"] == ["error"]
+    assert not [log for log in logs if log["event"] == "bot_slippage_failed"]
+    assert [row.reason_code for row in await _slippage_rows(harness)] == ["ENTRY"]

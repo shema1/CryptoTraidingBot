@@ -795,7 +795,7 @@ class _TimeStop:
     def __init__(self) -> None:
         self.reasons: list[str] = []
 
-    def wake(self, reason: str) -> None:
+    def wake(self, reason: str, *, exchange_ms: int | None = None) -> None:
         self.reasons.append(reason)
 
 
@@ -863,6 +863,26 @@ async def test_step_7a_check_failure_is_a_warning(world: World, logs: list[Mutab
     assert _events(logs, "periodic_time_stop_check_failed", "warning")
     assert not _events(logs, "periodic_time_stop_check_failed", "critical")
     assert executor.reasons == []
+
+
+async def test_step_7a_unsupported_bot_timeframe_is_a_warning_not_a_crash(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """T5.12 (рев'ю T5.3): непідтримуваний таймфрейм бота з позицією (`Timeframe(...)` поза `try`) валив прохід
+    звірки — тепер це та сама «межу не порахувати»: warning, прохід іде далі, боти не `ERROR`."""
+    from app.trading.models import Bot
+
+    await _aged_position(world, age_bars=2)
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Bot).where(Bot.id == world.bot).values(timeframe="2w"))
+    executor = _TimeStop()
+    report = await world.reconcile(time_stop=executor).run_pass()
+    assert report.time_stops == ()
+    assert _events(logs, "periodic_time_stop_check_failed", "warning")
+    assert executor.reasons == []
+    async with world.sessions() as session:
+        status = await session.scalar(select(Bot.status).where(Bot.id == world.bot))
+    assert status != "ERROR"
 
 
 # --- run(): інтервал, прапорець, зупинка ---

@@ -28,7 +28,8 @@ NULL` (міграція 0013) і `ON CONFLICT DO NOTHING` — повтор св�
 з яким gate рахував розмір входу; `CostModels` — кеш за версією). Не модель циклу: після `MODEL_SWAP` рядки ордерів
 старої моделі інакше отримали б чужу модель витрат (рев'ю T5.3, T5.4 3/3). Нога — як у симуляторі (`trade_sim`):
 вхід і time-stop — `ENTRY`, SL — `STOP`, TP — `TARGET`; пишеться в `details` разом із цінами й версією моделі ордера.
-Модель витрат, що не читається, — error `slippage_row_failed` лише для рядків цієї моделі.
+Модель витрат, що не читається, чи межа time-stop, яку не порахувати (таймфрейм бота поза `Timeframe`, T5.12), —
+error `slippage_row_failed` лише для рядків цієї моделі чи цього ордера.
 **Систематичне перевищення** — середнє останніх `SLIPPAGE_SERIES` рядків одного типу бота понад середнє
 очікуване: warning раз на серію (`SlippageWatch`), доки середнє не повернеться в межу моделі. Перекалібрування
 моделі витрат — звіт `app/ml/slippage_calibration.py` (T5.8 3/4), поза цим модулем.
@@ -466,7 +467,18 @@ async def _candidates(
     ).all()
     candidates: list[_Candidate] = []
     for row in rows:
-        candidate = _classify(row, open_of=open_of)
+        try:
+            candidate = _classify(row, open_of=open_of)
+        except ValueError as exc:
+            # Межу time-stop не порахувати (таймфрейм бота поза `Timeframe`, T5.12): лише рядок цього ордера.
+            _LOG.error(
+                "slippage_row_failed",
+                bot_id=str(bot_id),
+                order_id=str(row.id),
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            continue
         if candidate is not None:
             candidates.append(candidate)
     return candidates

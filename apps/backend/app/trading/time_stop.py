@@ -41,8 +41,26 @@ time-stop-виходом. Задача на `position_id` реєструєтьс
    ≠ розміру з fills — нічого (`POSITION_SIZE_MISMATCH`, рішення людини).
 5. `create_order` (`reduce_only`, market, розмір позиції, `exit_reason = TIME_STOP`, новий `clientOrderId`) і
    `submit_order(PROTECTION, reconcile=AccountStream.trigger)`. Друга вставка живого time-stop-виходу —
-   `IntegrityError` частковим UNIQUE: не слати. `REJECTED` — CRITICAL, повтор на наступному проході новим ордером;
-   невизначеність, що ескалувала, — CRITICAL, ордер розв'язує наступний прохід (п. 1) або звірка.
+   `IntegrityError` частковим UNIQUE: не слати. `REJECTED` (пряма відмова біржі) — повтор новим ордером після паузи
+   backoff (нижче); невизначеність, що ескалувала, — CRITICAL, ордер розв'язує наступний прохід (п. 1) або звірка.
+
+**Backoff після прямої відмови біржі** (T5.12, рев'ю T5.3; рішення власника 2026-12-05). Запити time-stop ідуть із
+`PROTECTION`, що не чекає паузи 429 / `10006` акаунта (рішення 0042), тож без паузи стабільна відмова давала б новий
+ордер на кожному проході (кожні 15 с, на кожній свічці й кроці 7а). Серія відмов — на позицію, у пам'яті виконавця:
+пауза `REJECT_BACKOFF_MIN_MS` × 2ⁿ до `REJECT_BACKOFF_MAX_MS`, jitter ±`REJECT_BACKOFF_JITTER`; поки вона не минула,
+прохід задачу позиції не запускає, хоч би що його розбудило (власний невизначений вихід позиції розв'язується без
+паузи). CRITICAL `time_stop_rejected` — перша відмова серії, далі warning `time_stop_rejected_again`. Серія
+закінчується, коли біржа прийняла вихід (`ACCEPTED` / `FOUND`) або позиція вже не на time-stop (закрита, межу
+подовжено, межу не порахувати). Після перезапуску виконавця серія починається заново (ще один CRITICAL). Весь цей час
+позиція під біржовим SL.
+
+**Час межі** (T5.12, рев'ю T5.3). Межа time-stop рахується за часом біржі, а не лише локальним годинником: цикл бота
+кличе `wake("candle", exchange_ms=T)` з межею закритої свічки (кінець свічки `t-1` за часом біржі) **до** кроку даних
+`on_closed`. Прохід бере `max(now_ms(), min(T, now_ms() + CLOCK_DRIFT_LIMIT_MS))`: WS `confirm` може прийти, коли
+локальний годинник ще до межі (дрейф < 1 с), і позиція, чия межа — ця свічка, закривається на ній, а не через тік до
+15 с. Межа, що випереджає локальний годинник більше ніж на `CLOCK_DRIFT_LIMIT_MS`, — збій годинника (його ловить
+`ClockGuard`): warning `time_stop_exchange_time_ignored`, рахунок за локальним часом. Віки ордерів (`CREATED`,
+ескалація) — за локальним годинником, як `created_at_ms`.
 
 Збій задачі: передбачений (біржа, програна гонка, таймаут, конфлікт блокувань) — warning і повтор на наступному
 проході; непередбачений — CRITICAL `time_stop_crashed` і виняток з `run()` (нагляд перезапускає виконавця) — після
@@ -58,6 +76,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import random
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -67,7 +86,7 @@ from sqlalchemy import exists, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.core.clock import monotonic_ms, now_ms
+from app.core.clock import CLOCK_DRIFT_LIMIT_MS, monotonic_ms, now_ms
 from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.rate_limit import RequestPriority
@@ -90,6 +109,9 @@ from app.trading.submission import (
 
 __all__ = [
     "CREATED_EXIT_MAX_AGE_MS",
+    "REJECT_BACKOFF_JITTER",
+    "REJECT_BACKOFF_MAX_MS",
+    "REJECT_BACKOFF_MIN_MS",
     "TIME_STOP_EXIT_REASON",
     "TIME_STOP_TICK_MS",
     "SymbolExits",
@@ -97,6 +119,7 @@ __all__ = [
     "TimeStopPass",
     "TimeStopScan",
     "TimeStopWaker",
+    "reject_backoff_ms",
     "scan_time_stops",
     "symbol_exits",
     "time_stop_start_ms",
@@ -111,6 +134,13 @@ TIME_STOP_TICK_MS: Final = 15_000
 # `CREATED`-вихід, старший за це, не відправлений і нічий: write-ahead іде одразу після `create_order`, а допуск входу
 # живе 5 с — та сама межа, що `CREATED_ENTRY_MAX_AGE_MS` звірки (тест на рівність).
 CREATED_EXIT_MAX_AGE_MS: Final = 15_000
+# Backoff після прямої відмови біржі (T5.12, рішення власника 2026-12-05): 15 с × 2ⁿ до 5 хв, jitter ±20 %. Позиція
+# весь цей час під біржовим SL; межа 5 хв обмежує запізнення закриття, коли відмова мине.
+REJECT_BACKOFF_MIN_MS: Final = 15_000
+REJECT_BACKOFF_MAX_MS: Final = 300_000
+REJECT_BACKOFF_JITTER: Final = 0.2
+# Показник степеня обмежено: далі пауза однаково впирається в `REJECT_BACKOFF_MAX_MS`.
+_REJECT_BACKOFF_MAX_SHIFT: Final = 16
 # Ордер «у дорозі»: ще може змінити позицію.
 _IN_FLIGHT: Final = ("CREATED", "SUBMITTING", "SUBMISSION_UNKNOWN", "OPEN", "PARTIALLY_FILLED", "PENDING_CANCEL")
 _CLOSE_SIDE: Final = {"LONG": "SELL", "SHORT": "BUY"}
@@ -120,9 +150,22 @@ TimeStopWaiter = Callable[[asyncio.Event, int], Awaitable[None]]
 
 
 class TimeStopWaker(Protocol):
-    """Що бачать цикл бота й звірка: розбудити виконавця акаунта (синхронно, без мережі)."""
+    """Що бачать цикл бота й звірка: розбудити виконавця акаунта (синхронно, без мережі). `exchange_ms` — час біржі,
+    до якого вже дійшла свічка (межа закритої свічки бота, T5.12); звірка його не передає."""
 
-    def wake(self, reason: str) -> None: ...
+    def wake(self, reason: str, *, exchange_ms: int | None = None) -> None: ...
+
+
+def _jitter(delay_ms: int) -> int:
+    factor = random.uniform(1 - REJECT_BACKOFF_JITTER, 1 + REJECT_BACKOFF_JITTER)  # noqa: S311 — jitter паузи
+    return max(0, round(delay_ms * factor))
+
+
+def reject_backoff_ms(attempt: int) -> int:
+    """Номінальна пауза після `attempt`-ї відмови серії (1, 2, …): 15 с × 2^(attempt−1), не більше 5 хв."""
+    if type(attempt) is not int or attempt < 1:
+        raise ValueError("attempt має бути int ≥ 1")
+    return min(REJECT_BACKOFF_MIN_MS << min(attempt - 1, _REJECT_BACKOFF_MAX_SHIFT), REJECT_BACKOFF_MAX_MS)
 
 
 async def _wait_event(event: asyncio.Event, timeout_ms: int) -> None:
@@ -172,9 +215,13 @@ async def scan_time_stops(
     for position, timeframe, entry_open_ms in rows:
         if position.max_hold_bars is None:  # pragma: no cover — відсіяно запитом
             continue
-        bar_ms = Timeframe(timeframe).duration_ms
-        opened_ms = time_stop_start_ms(entry_open_ms=entry_open_ms, opened_at_ms=position.opened_at_ms, bar_ms=bar_ms)
         try:
+            # Таймфрейм бота, якого немає в `Timeframe` (CHECK БД пропускає, напр. `2w`), — та сама «межу не
+            # порахувати», а не збій усього проходу виконавця й звірки (T5.12, рев'ю T5.3).
+            bar_ms = Timeframe(timeframe).duration_ms
+            opened_ms = time_stop_start_ms(
+                entry_open_ms=entry_open_ms, opened_at_ms=position.opened_at_ms, bar_ms=bar_ms
+            )
             decision = check_time_stop(
                 opened_at_ms=opened_ms, now_ms=now, max_hold_bars=position.max_hold_bars, bar_ms=bar_ms
             )
@@ -234,12 +281,22 @@ async def symbol_exits(session: AsyncSession, account_id: uuid.UUID, symbol: str
 
 @dataclass(frozen=True, slots=True)
 class TimeStopPass:
-    """Підсумок проходу: позиції на time-stop, задачі, запущені цим проходом, активний Emergency Stop акаунта."""
+    """Підсумок проходу: позиції на time-stop, задачі, запущені цим проходом, позиції, що чекають паузи backoff після
+    відмови біржі, активний Emergency Stop акаунта."""
 
     account_id: uuid.UUID
     due: tuple[uuid.UUID, ...] = ()
     started: tuple[uuid.UUID, ...] = ()
+    backoff: tuple[uuid.UUID, ...] = ()
     emergency_run_id: uuid.UUID | None = None
+
+
+@dataclass(slots=True)
+class _RejectSeries:
+    """Серія прямих відмов біржі на закриття позиції: номер відмови й монотонний час, раніше якого не слати."""
+
+    attempts: int
+    retry_at_mono_ms: int
 
 
 class TimeStopExecutor:
@@ -260,6 +317,7 @@ class TimeStopExecutor:
         process_started_at_ms: int,
         tick_ms: int = TIME_STOP_TICK_MS,
         waiter: TimeStopWaiter | None = None,
+        jitter: Callable[[int], int] = _jitter,
     ) -> None:
         if type(host_id) is not str or not host_id:
             raise ValueError("host_id має бути непорожнім рядком")
@@ -277,7 +335,11 @@ class TimeStopExecutor:
         self._process_started_at_ms = process_started_at_ms
         self._tick_ms = tick_ms
         self._waiter: TimeStopWaiter = waiter if waiter is not None else _wait_event
+        self._jitter = jitter
         self._event = asyncio.Event()
+        # Серії прямих відмов біржі на позицію (backoff, T5.12) і найпізніша межа свічки за часом біржі з `wake`.
+        self._rejects: dict[uuid.UUID, _RejectSeries] = {}
+        self._exchange_ms: int | None = None
         # Задача на позицію: реєструється синхронно (без `await` між перевіркою й записом).
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
         # Про що вже було CRITICAL: межу не порахувати (позиція), застарілий чужий `CREATED`-вихід (ордер).
@@ -298,10 +360,36 @@ class TimeStopExecutor:
         """Позиції, чия задача закриття чи розв'язання зараз іде."""
         return frozenset(self._tasks)
 
-    def wake(self, reason: str) -> None:
-        """Розбудити виконавця (свічка бота, крок 7а). Синхронно: лок бота не тримається на час відправки."""
-        self._log.debug("time_stop_wake", reason=reason)
+    @property
+    def backing_off(self) -> frozenset[uuid.UUID]:
+        """Позиції з незакінченою серією прямих відмов біржі (backoff)."""
+        return frozenset(self._rejects)
+
+    def wake(self, reason: str, *, exchange_ms: int | None = None) -> None:
+        """Розбудити виконавця (свічка бота, крок 7а). Синхронно: лок бота не тримається на час відправки.
+        `exchange_ms` — межа закритої свічки за часом біржі (див. docstring модуля, «Час межі»)."""
+        self._log.debug("time_stop_wake", reason=reason, exchange_ms=exchange_ms)
+        if exchange_ms is not None:
+            local = now_ms()
+            if type(exchange_ms) is not int or exchange_ms > local + CLOCK_DRIFT_LIMIT_MS:
+                self._log.warning(
+                    "time_stop_exchange_time_ignored",
+                    reason=reason,
+                    exchange_ms=exchange_ms,
+                    local_ms=local,
+                    hint="межа свічки випереджає локальний годинник більше за допуск: рахунок за локальним часом",
+                )
+            elif self._exchange_ms is None or exchange_ms > self._exchange_ms:
+                self._exchange_ms = exchange_ms
         self._event.set()
+
+    def _time_now(self) -> int:
+        """Час для межі time-stop: локальний, але не раніше межі свічки біржі з `wake` — у межах допуску годинника
+        від **поточного** локального часу (стрибок годинника назад після `wake` час уперед не тягне)."""
+        local = now_ms()
+        if self._exchange_ms is None:
+            return local
+        return max(local, min(self._exchange_ms, local + CLOCK_DRIFT_LIMIT_MS))
 
     async def run(self) -> None:
         """Проходи до скасування: одразу при старті, далі за пробудженням або кожні `tick_ms`. Непередбачений збій
@@ -346,7 +434,7 @@ class TimeStopExecutor:
 
     async def run_pass(self) -> TimeStopPass:
         """Один прохід (див. docstring модуля). Мережі не чекає: закриття й розв'язання — у задачах позицій."""
-        now = now_ms()
+        now = self._time_now()
         async with self._sessions() as session:
             emergency_run = await session.scalar(
                 select(SystemState.emergency_run_id).where(SystemState.account_id == self._account_id)
@@ -375,6 +463,10 @@ class TimeStopExecutor:
                 hint="межу time-stop не порахувати: перевірка повториться на наступному проході; позиція під SL",
             )
         due = tuple(position.id for position in scan.due)
+        for position_id in [pid for pid in self._rejects if pid not in due]:
+            # Позиція вже не на time-stop (закрита, межу подовжено, межу не порахувати): серію відмов закінчено.
+            series = self._rejects.pop(position_id)
+            self._log.info("time_stop_reject_series_ended", position_id=str(position_id), attempts=series.attempts)
         if emergency_run is not None:
             if due or pending:
                 self._log.warning(
@@ -383,17 +475,25 @@ class TimeStopExecutor:
                     positions=[str(position_id) for position_id in due],
                 )
             return TimeStopPass(self._account_id, due=due, emergency_run_id=emergency_run)
-        candidates = list(dict.fromkeys([*due, *(pid for pid in pending if pid is not None)]))
+        own_pending = {pid for pid in pending if pid is not None}
+        candidates = list(dict.fromkeys([*due, *own_pending]))
         started: list[uuid.UUID] = []
+        backoff: list[uuid.UUID] = []
+        mono = monotonic_ms()
         for position_id in candidates:
             if position_id in self._tasks:
                 continue  # задача цієї позиції ще йде (друге пробудження, попередній прохід)
+            pause = self._rejects.get(position_id)
+            if pause is not None and mono < pause.retry_at_mono_ms and position_id not in own_pending:
+                # Пауза після прямої відмови біржі: пробудження (свічка, крок 7а, інтервал) її не обходить.
+                backoff.append(position_id)
+                continue
             task = asyncio.ensure_future(self._position_task(position_id))
             task.set_name(f"time-stop-{position_id}")
             self._tasks[position_id] = task  # синхронно, до першого `await`
             task.add_done_callback(functools.partial(self._task_done, position_id))
             started.append(position_id)
-        return TimeStopPass(self._account_id, due=due, started=tuple(started))
+        return TimeStopPass(self._account_id, due=due, started=tuple(started), backoff=tuple(backoff))
 
     def _task_done(self, position_id: uuid.UUID, task: asyncio.Task[None]) -> None:
         if self._tasks.get(position_id) is task:
@@ -445,7 +545,7 @@ class TimeStopExecutor:
         if own is not None and await self._own_exit(own, unknown_since=unknown_since, now=now, log=log):
             return  # власний вихід у дорозі або щойно розв'язаний: наступний прохід вирішить знову
         async with self._sessions() as session:
-            scan = await scan_time_stops(session, self._account_id, now=now_ms(), position_id=position_id)
+            scan = await scan_time_stops(session, self._account_id, now=self._time_now(), position_id=position_id)
         if not scan.due:
             return  # позиція закрита, не на time-stop або межу не порахувати (про це пише прохід)
         position = scan.due[0]
@@ -588,15 +688,42 @@ class TimeStopExecutor:
             reconcile=self._reconcile,
         )
         if result.outcome is SubmitOutcome.REJECTED:
-            self._log.critical(
-                "time_stop_rejected",
-                client_order_id=result.order.client_order_id,
-                hint="біржа відхилила закриття за time-stop: повтор на наступному проході новим ордером; під SL",
-                **log,
-            )
+            self._rejected(order.position_id, result.order.client_order_id, log)
+        elif result.outcome in (SubmitOutcome.ACCEPTED, SubmitOutcome.FOUND):
+            # Біржа прийняла вихід: серію відмов закінчено (наступна відмова — нова серія і знову CRITICAL).
+            if order.position_id is not None and self._rejects.pop(order.position_id, None) is not None:
+                self._log.info("time_stop_reject_series_ended", outcome=result.outcome.value, **log)
         elif result.outcome is SubmitOutcome.ESCALATED:
             # Ордер лишився `SUBMISSION_UNKNOWN`: його розв'язує наступний прохід (власний вихід) або звірка.
             self._log.critical("time_stop_escalated", client_order_id=result.order.client_order_id, **log)
+
+    def _rejected(self, position_id: uuid.UUID | None, client_order_id: str | None, log: Mapping[str, Any]) -> None:
+        """Пряма відмова біржі на закриття: наступна спроба — після паузи backoff серії; CRITICAL — раз на серію."""
+        if position_id is None:  # pragma: no cover — вихід time-stop завжди має позицію (`_close`, `Resolution.retry`)
+            self._log.critical("time_stop_rejected", client_order_id=client_order_id, **log)
+            return
+        series = self._rejects.get(position_id)
+        attempt = 1 if series is None else series.attempts + 1
+        retry_in_ms = self._jitter(reject_backoff_ms(attempt))
+        self._rejects[position_id] = _RejectSeries(attempt, monotonic_ms() + retry_in_ms)
+        if attempt == 1:
+            self._log.critical(
+                "time_stop_rejected",
+                client_order_id=client_order_id,
+                attempt=attempt,
+                retry_in_ms=retry_in_ms,
+                hint="біржа відхилила закриття за time-stop: повтор новим ордером після паузи (backoff до 5 хв); "
+                "позиція під біржовим SL",
+                **log,
+            )
+        else:
+            self._log.warning(
+                "time_stop_rejected_again",
+                client_order_id=client_order_id,
+                attempt=attempt,
+                retry_in_ms=retry_in_ms,
+                **log,
+            )
 
     async def _exchange_position(self, symbol: str) -> ExchangePosition | None:
         positions = await self._adapter.fetch_positions(priority=RequestPriority.PROTECTION, symbols=[symbol])

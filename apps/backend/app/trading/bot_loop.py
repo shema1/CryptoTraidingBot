@@ -14,9 +14,11 @@
 
 **Одна закрита свічка `t-1`** (`on_candle`, під `asyncio.Lock` бота; `T` — відкриття `t`):
 1. бот `STOPPED` (або рядка немає) — задача завершується без помилки; інакше свічка обробляється за будь-якого
-   статусу (b2 §5): `BotMarketData.on_closed` — буфер, запис (Demo/Live), цілісність вікна, `DATA_GAP`;
-2. time-stop: синхронне пробудження виконавця акаунта (`TimeStopWaker.wake("candle")`, T5.3 2/3; закриття веде
-   виконавець `app/trading/time_stop.py`, лок бота на час відправки не тримається); далі `MODEL_SWAP`
+   статусу (b2 §5). Спершу time-stop: синхронне пробудження виконавця акаунта з межею свічки за часом біржі
+   (`TimeStopWaker.wake("candle", exchange_ms=T)`, T5.3 2/3, T5.12; закриття веде виконавець
+   `app/trading/time_stop.py`, лок бота на час відправки не тримається) — **до** кроку даних, щоб докачування не
+   затримувало закриття; далі `BotMarketData.on_closed` — буфер, запис (Demo/Live), цілісність вікна, `DATA_GAP`;
+2. `MODEL_SWAP`
    (`app/trading/model_swap.py`, T5.4 2/3): застаріла причина знімається, є pending і бот без позиції — процедура з
    5 кроків. `DONE` — модель (і буфер, якщо джерела інші) підміняються в пам'яті вже після коміту, вікно нового
    буфера перевіряється заново, і та сама свічка йде далі новою моделлю; інакше — старою; далі коридор результатів
@@ -498,9 +500,11 @@ class BotLoop:
 
     async def _candle_steps(self, closed: ClosedCandle) -> None:
         """Кроки 1–10 docstring модуля для бота не `STOPPED`."""
+        # Time-stop — до кроку даних (T5.12, рев'ю T5.3): докачування (REST) не затримує закриття, а межа свічки за
+        # часом біржі (`T`, кінець закритої свічки) іде у `wake`, бо локальний годинник може бути ще до неї.
+        await self._time_stop_hook(closed.candle.open_time_ms + closed.candle.timeframe.duration_ms)
         check = await self._data.on_closed(closed.candle)
         decision_ms = check.decision_ms
-        await self._time_stop_hook(decision_ms)
         check = await self._model_swap_hook(check)
         await self._evaluate_corridor()
         fresh = await self._settle_signals()
@@ -598,11 +602,12 @@ class BotLoop:
         except Exception as exc:  # noqa: BLE001 — журнал не зупиняє бота; error і повтор на наступній свічці
             self._log.error("bot_slippage_failed", error_type=type(exc).__name__, error=str(exc)[:200])
 
-    async def _time_stop_hook(self, decision_ms: int) -> None:
+    async def _time_stop_hook(self, boundary_ms: int) -> None:
         """Time-stop (b2 §5 крок 2, розділ 6; T5.3 2/3): на кожній свічці, за будь-якого статусу, крім `STOPPED`, і
         навіть без кандидата входу — розбудити виконавця акаунта. Синхронно й без мережі: відправку веде виконавець,
-        лок бота на час відправки не тримається (b2 §11)."""
-        self._time_stop.wake("candle")
+        лок бота на час відправки не тримається (b2 §11). `boundary_ms` — межа закритої свічки (`T`) за часом біржі;
+        виклик — до `on_closed` (T5.12)."""
+        self._time_stop.wake("candle", exchange_ms=boundary_ms)
 
     async def _model_swap_hook(self, check: WindowCheck) -> WindowCheck:
         """`MODEL_SWAP` на межі свічки (b2 §7, T5.4 2/3; процедура — `app/trading/model_swap.py`). Під локом бота, за

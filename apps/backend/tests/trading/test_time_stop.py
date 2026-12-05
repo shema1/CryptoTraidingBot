@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy import insert, select, update
 
 import app.trading.time_stop as time_stop_module
+from app.core.clock import CLOCK_DRIFT_LIMIT_MS
 from app.exchange.errors import ExchangeUnavailable
 from app.exchange.fake import Fault
 from app.exchange.models import ExchangeAccount
@@ -28,6 +29,8 @@ from app.trading.order_state import NewOrder, OrderRef, begin_submission, create
 from app.trading.submission import NOT_SENT_CODE, SubmissionPolicy, abandon_created, submit_order
 from app.trading.time_stop import (
     CREATED_EXIT_MAX_AGE_MS,
+    REJECT_BACKOFF_MAX_MS,
+    REJECT_BACKOFF_MIN_MS,
     TIME_STOP_EXIT_REASON,
     TIME_STOP_TICK_MS,
     TimeStopExecutor,
@@ -73,6 +76,7 @@ def _executor(
         process_started_at_ms=world.process_started_at_ms,
         tick_ms=tick_ms,
         waiter=waiter,
+        jitter=lambda delay_ms: delay_ms,  # backoff без випадковості: пауза рівно номінальна
     )
 
 
@@ -260,6 +264,8 @@ async def test_rejected_time_stop_close_is_repeated_with_a_new_client_order_id(
     assert len(first) == 1
     assert await _exchange_qty(world) == D("0.010")
     assert len(_events(logs, "time_stop_rejected", "critical")) == 1
+    # T5.12: повтор — не на наступному ж проході, а після паузи backoff (перша — `REJECT_BACKOFF_MIN_MS`).
+    world.clock.advance(REJECT_BACKOFF_MIN_MS)
     await _pass(executor)
     second = _closes(world)
     assert len(second) == 2
@@ -706,3 +712,194 @@ async def test_wake_sets_the_event_and_stop_cancels_the_position_tasks(world: Wo
 async def test_created_exit_age_limit_matches_the_reconcile_one(unused: None) -> None:
     """Межа «застарілого `CREATED`» виконавця — та сама, що у звірки (`CREATED_ENTRY_MAX_AGE_MS`): одне число."""
     assert CREATED_EXIT_MAX_AGE_MS == CREATED_ENTRY_MAX_AGE_MS
+
+
+# --- T5.12: backoff після прямої відмови біржі (рев'ю T5.3) ---
+
+
+def _rejected(world: World, times: int) -> None:
+    world.fake.fail_next("place_order", Fault.rejected(code="110017", reason="injected"), times=times)
+
+
+async def test_stable_rejection_is_backed_off_with_one_critical_per_series(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Стабільна відмова біржі: виконавець прокидається кожні 15 с (свічка, крок 7а, власний інтервал), але шле не
+    частіше за backoff позиції — 15 с, ×2, до `REJECT_BACKOFF_MAX_MS`; CRITICAL — один на серію, далі warning.
+    Запити йдуть із `PROTECTION`, що не чекає паузи 429 акаунта, тож без backoff — новий ордер на кожному проході."""
+    position_id = await _aged_position(world, age_bars=2)
+    _rejected(world, times=100)
+    executor = _executor(world)
+    for _ in range(41):  # 10 хв проходів кожні 15 с
+        await _pass(executor)
+        world.clock.advance(TIME_STOP_TICK_MS)
+    # Відправки на 0, 15, 45, 105, 225, 465 с (паузи 15, 30, 60, 120, 240, далі 300 — межа).
+    assert len(_closes(world)) == 6
+    assert len(_events(logs, "time_stop_rejected", "critical")) == 1
+    again = _events(logs, "time_stop_rejected_again", "warning")
+    assert [event["retry_in_ms"] for event in again] == [30_000, 60_000, 120_000, 240_000, REJECT_BACKOFF_MAX_MS]
+    assert [event["attempt"] for event in again] == [2, 3, 4, 5, 6]
+    assert _events(logs, "time_stop_rejected", "critical")[0]["retry_in_ms"] == REJECT_BACKOFF_MIN_MS
+    assert executor.backing_off == frozenset({position_id})
+    assert await _exchange_qty(world) == D("0.010")  # позиція під біржовим SL
+
+
+async def test_backoff_is_not_bypassed_by_a_candle_or_the_periodic_wake(world: World) -> None:
+    """Пауза — на позицію: пробудження від свічки бота чи кроку 7а її не обходить (інакше кожна свічка — запит)."""
+    position_id = await _aged_position(world, age_bars=2)
+    _rejected(world, times=10)
+    executor = _executor(world)
+    await _pass(executor)
+    assert len(_closes(world)) == 1
+    world.clock.advance(REJECT_BACKOFF_MIN_MS - 1)
+    executor.wake("candle", exchange_ms=world.clock.now_ms())
+    report = await _pass(executor)
+    executor.wake("periodic")
+    report_periodic = await _pass(executor)
+    assert len(_closes(world)) == 1
+    assert (report.backoff, report.started) == ((position_id,), ())
+    assert (report_periodic.backoff, report_periodic.started) == ((position_id,), ())
+    world.clock.advance(1)
+    report = await _pass(executor)
+    assert report.started == (position_id,)
+    assert len(_closes(world)) == 2
+
+
+async def test_backoff_jitter_is_applied_to_the_nominal_pause(world: World) -> None:
+    """Jitter — на номінальну паузу (`jitter(delay_ms)`): тест підміняє його, як `EntryTimeouts`."""
+    seen: list[int] = []
+
+    def jitter(delay_ms: int) -> int:
+        seen.append(delay_ms)
+        return delay_ms + 1_000
+
+    await _aged_position(world, age_bars=2)
+    _rejected(world, times=10)
+    executor = TimeStopExecutor(
+        world.sessions,
+        world.fake,
+        account_id=world.account,
+        host_id=HOST,
+        policy=SubmissionPolicy.from_settings(world.settings),
+        sleeper=world.sleep,
+        reconcile=world.stream.trigger,
+        process_started_at_ms=world.process_started_at_ms,
+        jitter=jitter,
+    )
+    await _pass(executor)
+    world.clock.advance(REJECT_BACKOFF_MIN_MS)
+    await _pass(executor)
+    assert len(_closes(world)) == 1  # номінальні 15 с ще не досить
+    world.clock.advance(1_000)
+    await _pass(executor)
+    assert len(_closes(world)) == 2
+    assert seen == [REJECT_BACKOFF_MIN_MS, 2 * REJECT_BACKOFF_MIN_MS]
+
+
+async def test_backoff_series_ends_when_the_exit_is_accepted(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    await _aged_position(world, age_bars=2)
+    _rejected(world, times=1)
+    executor = _executor(world)
+    await _pass(executor)
+    assert executor.backing_off
+    world.clock.advance(REJECT_BACKOFF_MIN_MS)
+    await _pass(executor)
+    assert executor.backing_off == frozenset()
+    assert await _exchange_qty(world) == D("0")
+    assert len(_events(logs, "time_stop_rejected", "critical")) == 1
+    assert _events(logs, "time_stop_rejected_again", "warning") == []
+
+
+async def test_new_series_after_the_position_left_the_time_stop_is_critical_again(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Серія закінчується, коли позиція вже не на time-stop (тут — `max_hold_bars` бота подовжено): нова відмова
+    пізніше — нова серія і знову CRITICAL, з першою паузою."""
+    position_id = await _aged_position(world, age_bars=2)
+    _rejected(world, times=2)
+    executor = _executor(world)
+    await _pass(executor)
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Position).where(Position.id == position_id).values(max_hold_bars=5))
+    report = await _pass(executor)
+    assert report.due == ()
+    assert executor.backing_off == frozenset()
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Position).where(Position.id == position_id).values(max_hold_bars=2))
+    await _pass(executor)  # пауза попередньої серії не тримає: серії немає
+    assert len(_closes(world)) == 2
+    critical = _events(logs, "time_stop_rejected", "critical")
+    assert [event["retry_in_ms"] for event in critical] == [REJECT_BACKOFF_MIN_MS, REJECT_BACKOFF_MIN_MS]
+
+
+# --- T5.12: межа свічки в `wake` (рев'ю T5.3) ---
+
+
+async def _just_before_the_hour(world: World, before_ms: int) -> int:
+    """Локальний годинник — за `before_ms` до межі години; повертає межу."""
+    now = world.clock.now_ms()
+    world.clock.advance((HOUR_MS - before_ms - now % HOUR_MS) % HOUR_MS)
+    return world.clock.now_ms() + before_ms
+
+
+async def test_candle_boundary_closes_the_position_on_this_candle(world: World) -> None:
+    """WS `confirm` за часом біржі може прийти, коли локальний годинник ще до межі (дрейф < 1 с): межа свічки в
+    `wake` — і позиція, чия межа time-stop саме ця свічка, закривається на ній, а не через тік до 15 с."""
+    boundary = await _just_before_the_hour(world, 500)
+    position_id = await _aged_position(world, age_bars=1)  # вхід годину тому, `max_hold_bars` = 2: межа — `boundary`
+    executor = _executor(world)
+    report = await _pass(executor)
+    assert (report.due, _closes(world)) == ((), [])  # за локальним годинником ще рано
+    executor.wake("candle", exchange_ms=boundary)
+    report = await _pass(executor)
+    assert report.due == (position_id,)
+    assert len(_closes(world)) == 1
+    assert await _exchange_qty(world) == D("0")
+
+
+async def test_boundary_too_far_ahead_of_the_local_clock_is_ignored(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Межа, що випереджає локальний годинник більше ніж на `CLOCK_DRIFT_LIMIT_MS`, — збій годинника (його ловить
+    `ClockGuard`): warning і рахунок за локальним часом, як свічку з таким кінцем не приймає `on_closed`."""
+    boundary = await _just_before_the_hour(world, CLOCK_DRIFT_LIMIT_MS + 1)
+    await _aged_position(world, age_bars=1)
+    executor = _executor(world)
+    executor.wake("candle", exchange_ms=boundary)
+    report = await _pass(executor)
+    assert (report.due, _closes(world)) == ((), [])
+    assert _events(logs, "time_stop_exchange_time_ignored", "warning")
+
+
+async def test_boundary_counts_only_up_to_the_drift_limit_later(world: World) -> None:
+    """Збережена межа не «тягне» час уперед, якщо локальний годинник потім стрибнув назад: щоразу —
+    `min(межа, now + CLOCK_DRIFT_LIMIT_MS)`."""
+    boundary = await _just_before_the_hour(world, 500)
+    await _aged_position(world, age_bars=1)
+    executor = _executor(world)
+    executor.wake("candle", exchange_ms=boundary)
+    world.clock.jump_wall(-5_000)
+    report = await _pass(executor)
+    assert (report.due, _closes(world)) == ((), [])
+
+
+# --- T5.12: непідтримуваний таймфрейм бота (рев'ю T5.3) ---
+
+
+async def test_unsupported_bot_timeframe_is_a_check_failure_not_a_crash(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """`Timeframe(bot.timeframe)` поза `try` валив прохід виконавця, звірки й slippage: тепер — `failed` (CRITICAL раз
+    на позицію), решта позицій акаунта закривається."""
+    position_id = await _aged_position(world, age_bars=2)
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Bot).where(Bot.id == world.bot).values(timeframe="2w"))
+    executor = _executor(world)
+    report = await _pass(executor)
+    await _pass(executor)
+    assert report.due == ()
+    assert _closes(world) == []
+    critical = _events(logs, "time_stop_check_failed", "critical")
+    assert [event["position_id"] for event in critical] == [str(position_id)]
