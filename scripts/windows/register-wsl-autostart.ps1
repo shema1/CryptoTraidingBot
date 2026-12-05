@@ -11,7 +11,7 @@
     .\scripts\windows\register-wsl-autostart.ps1 -Distro Ubuntu-24.04  # інший дистрибутив (див. `wsl -l -v`)
     .\scripts\windows\register-wsl-autostart.ps1 -Unregister           # прибрати задачу
 
-  TODO(verify-wsl): запуск WSL із задачі «при старті» без входу користувача (LogonType S4U) перевіряється на ПК власника
+  TODO(verify-wsl, T5.13): запуск WSL із задачі «при старті» без входу користувача (LogonType S4U) перевіряється на ПК власника
   (docs/runbooks/autostart.md, «Перевірка після перезавантаження»). Якщо дистрибутив так не стартує — -Trigger Logon
   разом з автоматичним входом у Windows.
 #>
