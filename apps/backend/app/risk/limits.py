@@ -42,22 +42,64 @@ class RiskLimits(FrozenModel):
     за 2% — межа з підказки ТЗ §16А («вище небезпечне»).
     """
 
-    risk_per_trade_pct: Annotated[Decimal, Field(gt=0, le=Decimal("0.02"))] = Decimal("0.005")
-    max_leverage: Annotated[Decimal, Field(ge=1, le=100)] = Decimal(3)
-    max_open_positions: Annotated[int, Field(ge=1, le=100)] = 3
-    max_total_exposure_pct: Annotated[Decimal, Field(gt=0, le=10)] = Decimal("1.5")
-    max_notional_per_symbol_usd: Annotated[Decimal, Field(gt=0)]
-    daily_loss_limit_pct: Annotated[Decimal, Field(gt=0, le=1)] = Decimal("0.02")
-    max_drawdown_pct: Annotated[Decimal, Field(gt=0, le=1)] = Decimal("0.10")
-    max_consecutive_losses: Annotated[int, Field(ge=1, le=100)] = 4
-    cooldown_bars: Annotated[int, Field(ge=1, le=10_000)] = 8
-    max_trades_per_day: Annotated[int, Field(ge=1, le=10_000)] = 10
+    risk_per_trade_pct: Annotated[
+        Decimal,
+        Field(
+            gt=0,
+            le=Decimal("0.02"),
+            description="Ризик на угоду від капіталу при спрацюванні SL, частка від 1 (`0.005` = 0,5%); не вище 2%",
+        ),
+    ] = Decimal("0.005")
+    max_leverage: Annotated[
+        Decimal, Field(ge=1, le=100, description="Верхня межа ефективного плеча, множник (`3` = 3×)")
+    ] = Decimal(3)
+    max_open_positions: Annotated[
+        int, Field(ge=1, le=100, description="Найбільша кількість одночасно відкритих позицій акаунта")
+    ] = 3
+    max_total_exposure_pct: Annotated[
+        Decimal,
+        Field(gt=0, le=10, description="Сумарний номінал усіх позицій від капіталу, частка від 1 (`1.5` = 150%)"),
+    ] = Decimal("1.5")
+    max_notional_per_symbol_usd: Annotated[
+        Decimal, Field(gt=0, description="Абсолютна межа номіналу на один символ, USDT; без значення за замовчуванням")
+    ]
+    daily_loss_limit_pct: Annotated[
+        Decimal,
+        Field(
+            gt=0,
+            le=1,
+            description="Денний збиток (реалізований + нереалізований) від капіталу на 00:00 UTC, частка від 1",
+        ),
+    ] = Decimal("0.02")
+    max_drawdown_pct: Annotated[
+        Decimal,
+        Field(gt=0, le=1, description="Просадка від піку капіталу, частка від 1 (`0.1` = 10%)"),
+    ] = Decimal("0.10")
+    max_consecutive_losses: Annotated[
+        int,
+        Field(ge=1, le=100, description="Серія збиткових угод поспіль, після якої вмикається пауза `cooldown_bars`"),
+    ] = 4
+    cooldown_bars: Annotated[int, Field(ge=1, le=10_000, description="Пауза після серії збитків, барів")] = 8
+    max_trades_per_day: Annotated[
+        int, Field(ge=1, le=10_000, description="Найбільша кількість угод за добу UTC (захист від «розкрутки»)")
+    ] = 10
     # Строго більше 1: оцінка ліквідації не покриває комісію закриття, множник 1 її запасу не дає.
-    min_liq_distance_sl_multiple: Annotated[Decimal, Field(gt=1, le=20)] = Decimal(2)
-    max_slippage_bps: Annotated[Decimal, Field(gt=0, le=10_000)] = Decimal(15)
-    min_equity_usd: Annotated[Decimal, Field(gt=0)]
+    min_liq_distance_sl_multiple: Annotated[
+        Decimal,
+        Field(gt=1, le=20, description="Ціна ліквідації не ближче цього множника відстані до SL; строго більше 1"),
+    ] = Decimal(2)
+    max_slippage_bps: Annotated[
+        Decimal, Field(gt=0, le=10_000, description="Допустиме відхилення ціни входу, базисних пунктів (100 bps = 1%)")
+    ] = Decimal(15)
+    min_equity_usd: Annotated[
+        Decimal,
+        Field(gt=0, description="Нижче цього капіталу, USDT, нові входи заборонені; без значення за замовчуванням"),
+    ]
     # None — перевірку funding не вмикати (ТЗ: опція).
-    max_funding_rate_abs: Annotated[Decimal, Field(gt=0, lt=1)] | None = None
+    max_funding_rate_abs: Annotated[Decimal, Field(gt=0, lt=1)] | None = Field(
+        default=None,
+        description="Не входити, коли |funding rate| вище (частка від 1); `null` — перевірку вимкнено",
+    )
 
 
 class LimitDecision(FrozenModel):

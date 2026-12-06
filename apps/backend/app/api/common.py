@@ -18,7 +18,7 @@ from collections.abc import Mapping
 from decimal import Decimal
 from typing import Annotated, Any, Final
 
-from fastapi import Query, Request
+from fastapi import Path, Query, Request
 from pydantic import PlainSerializer
 from sqlalchemy import Select, literal, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -26,6 +26,7 @@ from sqlalchemy.orm import InstrumentedAttribute
 
 from app.api.context import context
 from app.api.errors import ApiError, ErrorCode
+from app.core.db import SYMBOL_RE
 from app.core.logging import get_logger
 from app.trading.bot_control import BotControlRefused
 
@@ -50,6 +51,20 @@ PageLimit = Annotated[
 PageCursor = Annotated[
     str | None,
     Query(max_length=256, description="`next_cursor` попередньої сторінки; без нього — з початку"),
+]
+
+# Ідентифікатори в шляху й фільтри списків: однакові опис і форма в усіх групах (повноту перевіряє
+# `tests/api/test_openapi_complete.py`).
+BotIdPath = Annotated[uuid.UUID, Path(description="Ідентифікатор бота")]
+AccountIdPath = Annotated[uuid.UUID, Path(description="Ідентифікатор акаунта біржі")]
+JobIdPath = Annotated[uuid.UUID, Path(description="Ідентифікатор задачі воркера")]
+PositionIdPath = Annotated[uuid.UUID, Path(description="Ідентифікатор позиції")]
+OrderIdPath = Annotated[uuid.UUID, Path(description="Ідентифікатор ордера")]
+BotIdFilter = Annotated[uuid.UUID | None, Query(description="Лише цього бота")]
+AccountIdFilter = Annotated[uuid.UUID | None, Query(description="Лише цей акаунт біржі")]
+PositionIdFilter = Annotated[uuid.UUID | None, Query(description="Лише ця позиція")]
+SymbolFilter = Annotated[
+    str | None, Query(pattern=SYMBOL_RE, description="Лише цей символ USDT-perpetual, напр. `BTC/USDT:USDT`")
 ]
 
 

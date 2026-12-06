@@ -15,10 +15,10 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.api.base import ApiModel
 from app.core.logging import get_logger
 
 _log = get_logger("app.api")
@@ -60,16 +60,20 @@ class ErrorCode(StrEnum):
     INTERNAL_ERROR = "INTERNAL_ERROR"
 
 
-class ErrorBody(BaseModel):
+class ErrorBody(ApiModel):
     code: ErrorCode
+    """Стабільний код помилки для UI."""
     message: str
+    """Пояснення людині українською, без внутрішніх подробиць."""
     details: Any | None = None
+    """Додаткові дані (напр. поля, що не пройшли валідацію); лише якщо є що показати."""
 
 
-class ErrorResponse(BaseModel):
+class ErrorResponse(ApiModel):
     """Схема помилки в OpenAPI (для згенерованих TS-типів UI)."""
 
     error: ErrorBody
+    """Опис помилки."""
 
 
 class ApiError(Exception):

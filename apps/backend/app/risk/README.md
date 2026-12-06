@@ -232,7 +232,7 @@ Pre-trade перевірки `RiskGate` (ТЗ §8.4, Б1 §5; T4.1), бекте�
 
 - `risk_config` — версії лімітів, **append-only** (тригер): `UNIQUE (account_id, version)`, чинна — найбільша
   версія; `params` (JSONB, схема — `RiskLimits`, T2.2; запис і підтвердження послаблення — T4.1). `RiskLimits` строга
-  (strict): писати `model_dump_json()` (Decimal — рядками, без float), читати `model_validate_json()`; `model_validate`
+  (strict; `description` кожного поля, default і діапазони — єдине джерело для OpenAPI `/risk` і довідки UI, T6.1): писати `model_dump_json()` (Decimal — рядками, без float), читати `model_validate_json()`; `model_validate`
   на dict з JSONB відхиляє рядки і float. `loosening` → обов'язковий `confirmed_audit_id`
   (підтверджений запис `audit_log` цього акаунта з дією `risk.config.loosen`, тригер
   `ctb_require_confirmed_audit()`; один запис — одна версія).

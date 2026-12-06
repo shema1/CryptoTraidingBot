@@ -50,6 +50,9 @@ class TestRiskBody:
             {**LIMITS, "max_leverage": "NaN"},
             {**LIMITS, "max_funding_rate_abs": "1"},
             {**LIMITS, "min_liq_distance_sl_multiple": "1"},
+            {**LIMITS, "max_slippage_bps": "1E-99999999"},
+            {**LIMITS, "max_notional_per_symbol_usd": "1E+99999999"},
+            {**LIMITS, "min_equity_usd": "1" + "0" * 40},
         ],
         ids=[
             "empty",
@@ -62,6 +65,9 @@ class TestRiskBody:
             "nan",
             "funding-not-below-1",
             "liq-multiple-not-above-1",
+            "tiny-exponent",
+            "huge-exponent",
+            "too-many-digits",
         ],
     )
     def test_invalid_body_is_422_before_the_database(self, body: dict[str, Any]) -> None:

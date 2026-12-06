@@ -27,12 +27,13 @@ from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from typing import TYPE_CHECKING, Any, Final, get_args
 
 from fastapi import APIRouter, Request
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, create_model, model_validator
+from pydantic import ConfigDict, Field, ValidationError, create_model, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.common import MAX_PAGE_LIMIT, DecimalStr, idempotency_key
+from app.api.base import ApiModel
+from app.api.common import MAX_PAGE_LIMIT, AccountIdPath, DecimalStr, idempotency_key
 from app.api.context import context, db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
 from app.core.logging import get_logger
@@ -64,6 +65,31 @@ def _reject_float(data: Any) -> Any:
     return data
 
 
+# Межі запису числа в тілі: `Decimal("1E+99999999")` валідний, але його текст займає сотні МБ (серіалізація відповіді
+# блокує event loop торгового процесу, ТЗ §14, інваріант 9). Реальні ліміти вкладаються в цифри нижче з великим запасом.
+MAX_DECIMAL_DIGITS: Final = 28
+MAX_DECIMAL_EXPONENT: Final = 18
+
+
+def _bounded_decimals(model: Any) -> Any:
+    for name in type(model).model_fields:
+        value = getattr(model, name)
+        if not isinstance(value, Decimal):
+            continue
+        sign, digits, exponent = value.as_tuple()
+        del sign
+        if (
+            not value.is_finite()
+            or not isinstance(exponent, int)
+            or len(digits) > MAX_DECIMAL_DIGITS
+            or abs(exponent) > MAX_DECIMAL_EXPONENT
+        ):
+            raise ValueError(
+                f"{name}: число поза межами запису (до {MAX_DECIMAL_DIGITS} цифр, порядок до {MAX_DECIMAL_EXPONENT})"
+            )
+    return model
+
+
 def _build_models() -> tuple[Any, Any]:
     """`RiskLimitsIn` (діапазони й default з `RiskLimits`) і `RiskLimitsOut` (Decimal → рядок)."""
     incoming: dict[str, Any] = {}
@@ -78,7 +104,10 @@ def _build_models() -> tuple[Any, Any]:
     body = type(
         "RiskLimitsIn",
         (base_in,),
-        {"_reject_float": model_validator(mode="before")(staticmethod(_reject_float))},
+        {
+            "_reject_float": model_validator(mode="before")(staticmethod(_reject_float)),
+            "_bounded_decimals": model_validator(mode="after")(_bounded_decimals),
+        },
     )
     out = create_model("RiskLimitsOut", **outgoing)
     return body, out
@@ -92,63 +121,82 @@ else:
     RiskLimitsIn, RiskLimitsOut = _build_models()
 
 
-class RiskConfigOut(BaseModel):
+class RiskConfigOut(ApiModel):
     account_id: uuid.UUID
-    # Версія лімітів акаунта (1, 2, …); чинна — найбільша. Її пише RiskGate у кожне рішення.
+    """Акаунт біржі."""
     version: int
+    """Версія лімітів акаунта (1, 2, …); чинна — найбільша. Її пише RiskGate у кожне рішення."""
     limits: RiskLimitsOut
-    # Версія послабила ліміти відносно попередньої (можлива лише з підтвердженням людини, T6.2).
+    """Ліміти цієї версії (ТЗ §8.2)."""
     loosening: bool
+    """Версія послабила ліміти відносно попередньої (можлива лише з підтвердженням людини, T6.2)."""
     created_at_ms: int
+    """Час створення версії, мс UTC."""
 
 
 class RiskConfigSaved(RiskConfigOut):
-    # `false` — ліміти збігаються з чинною версією: нової версії немає.
     changed: bool
+    """`false` — ліміти збігаються з чинною версією: нової версії немає."""
 
 
-class EquityOut(BaseModel):
+class EquityOut(ApiModel):
     ts_ms: int
+    """Час знімка, мс UTC."""
     equity: DecimalStr
+    """Капітал (USDT)."""
     wallet_balance: DecimalStr
+    """Баланс гаманця (USDT)."""
     unrealized_pnl: DecimalStr
+    """Нереалізований PnL (USDT)."""
     peak_equity: DecimalStr
+    """Пік капіталу (USDT)."""
     day_start_equity: DecimalStr
-    # Просадка від піку, частка від 1 (`0.1` = 10%); `null`, коли пік 0. Довідкове значення.
+    """Капітал на 00:00 UTC (USDT)."""
     drawdown_pct: DecimalStr | None
-    # Результат від капіталу на 00:00 UTC, частка від 1 (від'ємний — збиток); `null`, коли початок доби 0.
+    """Просадка від піку, частка від 1 (`0.1` = 10%); `null`, коли пік 0. Довідкове значення."""
     day_pnl_pct: DecimalStr | None
+    """Результат від капіталу на 00:00 UTC, частка від 1 (від'ємний — збиток); `null`, коли початок доби 0."""
 
 
-class EmergencyStopOut(BaseModel):
+class EmergencyStopOut(ApiModel):
     run_id: uuid.UUID
-    # `RUNNING` — цикл до цільового стану; `COMPLETED` — позицій і ордерів немає, стан триває (ТЗ §10).
+    """Ідентифікатор запуску Emergency Stop."""
     status: str
+    """`RUNNING` — цикл до цільового стану; `COMPLETED` — позицій і ордерів немає, стан триває (ТЗ §10)."""
     trigger: str
+    """Що запустило: `UI`, `RISK_HALTED`, `CRITICAL_ERROR` або `TELEGRAM`."""
     current_step: int
+    """Поточний крок циклу аварійного закриття."""
     started_at_ms: int
+    """Початок, мс UTC."""
     completed_at_ms: int | None
+    """Завершення циклу, мс UTC; `null` — цикл триває."""
 
 
-class RiskStatusOut(BaseModel):
+class RiskStatusOut(ApiModel):
     account_id: uuid.UUID
+    """Акаунт біржі."""
     account_name: str
+    """Назва акаунта."""
     mode: str
-    # `NORMAL` / `RESTRICTED` / `HALTED` (ТЗ §8.5). `HALTED` запускає Emergency Stop; вихід — лише людина (T6.2).
+    """Режим акаунта: `demo` / `testnet` / `live`."""
     risk_status: str
+    """`NORMAL` / `RESTRICTED` / `HALTED` (ТЗ §8.5). `HALTED` запускає Emergency Stop; вихід — лише людина (T6.2)."""
     risk_status_changed_at_ms: int
-    # Активний Emergency Stop акаунта; `null` — його немає.
+    """Коли `risk_status` змінився, мс UTC."""
     emergency_stop: EmergencyStopOut | None
-    # Остання успішна звірка акаунта, мс UTC; `null` — ще не було (нові входи заблоковані).
+    """Активний Emergency Stop акаунта; `null` — його немає."""
     last_reconcile_at_ms: int | None
-    # Чинна версія лімітів; `null` — конфігу немає (нових входів немає).
+    """Остання успішна звірка акаунта, мс UTC; `null` — ще не було (нові входи заблоковані)."""
     config_version: int | None
-    # Останній знімок капіталу; `null` — знімків ще немає.
+    """Чинна версія лімітів; `null` — конфігу немає (нових входів немає)."""
     equity: EquityOut | None
+    """Останній знімок капіталу; `null` — знімків ще немає."""
 
 
-class RiskStatusList(BaseModel):
+class RiskStatusList(ApiModel):
     accounts: list[RiskStatusOut]
+    """Статус ризику кожного акаунта."""
 
 
 def _parse_limits(params: dict[str, Any]) -> RiskLimits:
@@ -223,11 +271,11 @@ def _config_out(row: RiskConfig) -> dict[str, Any]:
             "model": ErrorResponse,
             "description": "Акаунта чи конфігу немає (ACCOUNT_NOT_FOUND, RISK_CONFIG_NOT_FOUND)",
         },
-        503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
     description="Остання версія `risk_config`. Без конфігу нових входів немає (fail-closed, ТЗ §8.1).",
 )
-async def get_config(account_id: uuid.UUID, request: Request) -> RiskConfigOut:
+async def get_config(account_id: AccountIdPath, request: Request) -> RiskConfigOut:
     sessions = db_sessions(request)
     async with sessions() as session:
         await _account(session, account_id)
@@ -254,7 +302,7 @@ async def get_config(account_id: uuid.UUID, request: Request) -> RiskConfigOut:
             "model": ErrorResponse,
             "description": "Одночасна зміна лімітів (COMMAND_REFUSED, `risk_config_conflict`)",
         },
-        503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
     description=(
         "Повний набір лімітів (поля без значення за замовчуванням обов'язкові). Нова версія — лише якщо жодне поле "
@@ -262,7 +310,7 @@ async def get_config(account_id: uuid.UUID, request: Request) -> RiskConfigOut:
         "нової версії не створюють. Нові значення діють з наступного рішення RiskGate."
     ),
 )
-async def put_config(account_id: uuid.UUID, body: RiskLimitsIn, request: Request) -> RiskConfigSaved:
+async def put_config(account_id: AccountIdPath, body: RiskLimitsIn, request: Request) -> RiskConfigSaved:
     sessions = db_sessions(request)
     try:
         limits = RiskLimits.model_validate_json(body.model_dump_json())
@@ -372,11 +420,11 @@ async def _status(session: AsyncSession, account: ExchangeAccount) -> RiskStatus
     summary="Статус Risk Engine акаунта",
     responses={
         404: {"model": ErrorResponse, "description": "Акаунта немає (ACCOUNT_NOT_FOUND)"},
-        503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
     description="Статус, Emergency Stop, звірка, версія лімітів і останній знімок капіталу (ТЗ §8.1, §8.5, §10).",
 )
-async def get_status(account_id: uuid.UUID, request: Request) -> RiskStatusOut:
+async def get_status(account_id: AccountIdPath, request: Request) -> RiskStatusOut:
     sessions = db_sessions(request)
     async with sessions() as session:
         account = await _account(session, account_id)
@@ -387,7 +435,7 @@ async def get_status(account_id: uuid.UUID, request: Request) -> RiskStatusOut:
     "/status",
     response_model=RiskStatusList,
     summary="Статус Risk Engine усіх акаунтів",
-    responses={503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"}},
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
     description=f"Нові акаунти першими, не більше {MAX_PAGE_LIMIT}. Стан кожного акаунта окремий (ТЗ §8.1).",
 )
 async def list_status(request: Request) -> RiskStatusList:

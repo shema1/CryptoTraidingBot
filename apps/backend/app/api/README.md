@@ -6,11 +6,11 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.1 частина 4 (повнота OpenAPI, ТЗ §16 і рішення 0053), T6.2 (небезпечні дії з підтвердженням, зокрема
-> Live, послаблення ризику, approve моделі, Emergency Stop), T6.3 (WebSocket-канали), T6.9 (створення Optuna-задачі з
-> UI). Зараз є `GET /system/health`, `GET /system/keys` (T3.6), `POST /system/accounts/{id}/reconcile` і
-> `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders` (частина 2), `/system/accounts`, `/risk`,
-> `/data`, `/models` (лише читання), `/jobs` (частина 3).
+> Заплановано: T6.2 (небезпечні дії з підтвердженням, зокрема Live, послаблення ризику, approve моделі, Emergency
+> Stop), T6.3 (WebSocket-канали, центр сповіщень без Telegram), T6.9 (створення Optuna-задачі з UI). Зараз є
+> `GET /system/health`, `GET /system/keys` (T3.6), `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1,
+> частина 1), `/bots`, `/positions`, `/orders` (частина 2), `/system/accounts`, `/risk`, `/data`, `/models` (лише
+> читання), `/jobs` (частина 3). Групи `/jobs` і `/system/accounts` ТЗ §16 описує після рішення 0053.
 
 ## Розділи ТЗ
 
@@ -41,7 +41,8 @@
 | `ReconcileRequested`, `AlertsResponse`, `AlertItem`, `AlertAcknowledged`, `RECONCILE_REASON` | `system.py` | `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack` (T6.1, розділи нижче) |
 | `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
 | `ApiContext.key_statuses` (`KeyStatusReader`) | `context.py` | читач стану ключів: у процесі — `app.exchange.accounts.key_statuses` з `HOST_ID` і межею `keys_checked_since_ms` (старт роботи процесу, `serve_api`); у тестах — фейк |
-| `DecimalStr`, `PageLimit`, `PageCursor`, `MAX_PAGE_LIMIT`, `DEFAULT_PAGE_LIMIT`, `encode_cursor`, `decode_cursor`, `fetch_page`, `one_of`, `refusal_error`, `idempotency_key`, `audit_after` | `common.py` | спільні правила обробників (розділ «Спільні правила») |
+| `ApiModel` | `base.py` | база всіх схем: `use_attribute_docstrings` — docstring під полем стає `description` у OpenAPI (розділ «Повнота OpenAPI») |
+| `DecimalStr`, `PageLimit`, `PageCursor`, `BotIdPath`, `AccountIdPath`, `JobIdPath`, `PositionIdPath`, `OrderIdPath`, `BotIdFilter`, `AccountIdFilter`, `PositionIdFilter`, `SymbolFilter`, `MAX_PAGE_LIMIT`, `DEFAULT_PAGE_LIMIT`, `encode_cursor`, `decode_cursor`, `fetch_page`, `one_of`, `refusal_error`, `idempotency_key`, `audit_after` | `common.py` | спільні правила обробників (розділ «Спільні правила») |
 | `router`, `AccountCreate`, `AccountOut`, `AccountListItem`, `AccountPage`, `AUDIT_ACTION_ACCOUNT_CREATE` | `accounts.py` | `POST/GET /system/accounts` (розділ «`/system/accounts`») |
 | `router`, `RiskLimitsIn`, `RiskLimitsOut`, `RiskConfigOut`, `RiskConfigSaved`, `RiskStatusOut`, `EquityOut`, `EmergencyStopOut`, `AUDIT_ACTION_RISK_CONFIG_SAVE` | `risk.py` | група `/risk` (розділ «`/risk`») |
 | `router`, `GapOut`, `GapPage`, `BackfillQueued`, `AUDIT_ACTION_DATA_BACKFILL` | `data.py` | `GET /data/gaps`, `POST /data/backfill` |
@@ -126,7 +127,7 @@
 
 Тіло: `{"error": {"code": "<ErrorCode>", "message": "<текст українською>", "details": ...}}` (`details` — лише якщо є,
 напр. для `VALIDATION_ERROR`: `loc`, `type`, `msg` без введених значень). OpenAPI описує 401/403 для кожної
-операції і 400/409/413/422/503 для змінюючих; 422 — схемою `ErrorResponse` (схеми FastAPI `HTTPValidationError`
+операції, 400/409/413/422/503 для змінюючих і 422 для читання з параметрами; 422 — схемою `ErrorResponse` (схеми FastAPI `HTTPValidationError`
 прибрано).
 
 | Код | HTTP | Коли |
@@ -142,7 +143,7 @@
 | `VALIDATION_ERROR` | 422 | параметри не пройшли валідацію |
 | `NOT_FOUND` / `METHOD_NOT_ALLOWED` / `HTTP_ERROR` | 404 / 405 / інший | помилки роутера; 405 — і для невідомого небезпечного методу |
 | `INSTANCE_LOCK_LOST` | 503 | `require_instance_lock`: lock втрачено, процес завершується |
-| `DATABASE_UNAVAILABLE` | 503 | обробник лише на читання не дочекався БД (`GET /system/keys`, `KEYS_DB_TIMEOUT_MS`) |
+| `DATABASE_UNAVAILABLE` | 503 | БД не підключено до API (`ApiContext.sessions is None`, усі групи з БД) або обробник лише на читання не дочекався БД (`GET /system/keys`, `KEYS_DB_TIMEOUT_MS`). Збій БД посеред запиту іншої групи — 500 `INTERNAL_ERROR` (відображення в 503 — відкрите питання, `docs/ai/TASKS.md` розділ 5) |
 | `TRADING_UNAVAILABLE` | 503 | API без торгового процесу (`ApiContext.trading is None`) |
 | `ACCOUNT_NOT_ASSEMBLED` | 409 | `POST /system/accounts/{id}/reconcile`: акаунта немає серед зібраних цим процесом (не існує, чужий `HOST_ID`, ключ не пройшов перевірку) |
 | `ALERTS_UNAVAILABLE` | 503 | центру сповіщень немає (без `TELEGRAM_*`; центр без Telegram — T6.3) |
@@ -190,6 +191,24 @@
 зупиняє повтори — торгівля, захист і статуси ботів не змінюються; 200 `{"alert_id", "acknowledged": true}`, невідоме
 сповіщення — 404 `ALERT_NOT_FOUND`, `alert_id` поза `^[A-Za-z0-9]{1,64}$` — 422. Без центру (немає `TELEGRAM_*`) обидва
 ендпоінти — 503 `ALERTS_UNAVAILABLE`. `audit_log` не пишеться (дія не небезпечна), лог `api_alert_acknowledged`.
+
+## Повнота OpenAPI (T6.1, частина 4)
+
+Схема `create_app(ctx).openapi()` — єдине джерело для TS-типів UI (T6.4) і довідки полів (T6.5), тож її повноту
+перевіряє `tests/api/test_openapi_complete.py` для всіх груп (допоміжні `/test/*` фікстури не рахуються):
+
+- кожна операція має `summary`; 401/403/503 — завжди, 400/409/413/422 — для змінюючих, 404 — для шляху з `{id}` (крім
+  `reconcile`: акаунт не шукається в таблиці), 422 — для будь-якої операції з параметрами; усі 4xx/5xx мають опис і
+  схему `ErrorResponse` (єдиний виняток — 503 `/system/health`, тіло якого — `HealthResponse`);
+- кожен параметр шляху й запиту має опис (спільні типи в `common.py`: `BotIdPath`, `SymbolFilter`, …), а вільний
+  текст — патерн, довжину чи перелік;
+- кожне поле кожної схеми має `description` — docstring під полем (`ApiModel`), `Field(description=…)` або, для
+  `RiskLimits*`, опис у `app/risk/limits.py` (одне джерело default, діапазонів і описів);
+- у тілах запитів необов'язкове поле має `default` (або `null`), число — діапазон, рядок — довжину, патерн чи перелік,
+  зайві поля відхиляються (`additionalProperties: false`), гроші приймаються рядком;
+- усі `$ref` ведуть на наявні схеми (читання з параметрами раніше мало `$ref` на прибрану `HTTPValidationError`).
+
+Нове поле схеми без опису або новий параметр без `description` ламає цей тест.
 
 ## Спільні правила (`common.py`, T6.1)
 
@@ -367,6 +386,8 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 
 ## Тести
 
+- `tests/api/test_openapi_complete.py` (T6.1, частина 4; без БД): повнота OpenAPI всіх груп (розділ «Повнота
+  OpenAPI»).
 - `tests/api/test_system_control.py` (T6.1): звірка (202, повтор з тим самим ключем не тригерить вдруге, 409/503/422,
   токен і ключ обов'язкові, збій тригера → 500 і повтор не виконується, працює без lock), список і підтвердження
   сповіщень (404, 503, некоректний `alert_id`, підтвердження без ключа).
@@ -397,6 +418,6 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T0.4 | `[x]` | модель і таблиця `audit_log` (append-only) |
 | T0.7 | `[x]` | каркас FastAPI: `127.0.0.1`, токен, `Host`/`Origin`, CORS, `Idempotency-Key` (таблиця `api_idempotency_keys`), `AuditWriter`, `/system/health` |
 | T3.6 | `[x]` | `GET /system/keys` — статус перевірки ключів без самих ключів |
-| T6.1 | `[~]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders`; частина 3/4 — `/system/accounts`, `/risk`, `/data`, `/models` (читання), `/jobs` |
+| T6.1 | `[~]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders`; частина 3/4 — `/system/accounts`, `/risk`, `/data`, `/models` (читання), `/jobs`; частина 4/4 — повнота OpenAPI (описи полів і параметрів, коди помилок, `$ref`), ТЗ §16, рішення 0053 |
 | T6.2 | `[ ]` | Небезпечні дії в API |
 | T6.3 | `[ ]` | WebSocket-канали для UI |

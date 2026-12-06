@@ -294,6 +294,17 @@ printf 'Authorization: Bearer %s\n' "$API_TOKEN" | curl -H @- http://127.0.0.1:8
 (`CHECK_FAILED`: мережа, 5xx, ліміт), процес сам повторює перевірку цього ключа з паузою від 5 с до 5 хв
 (`key_check_retry_scheduled` у лозі).
 
+Повний опис REST API (групи `/system`, `/risk`, `/data`, `/models`, `/jobs`, `/bots`, `/positions`, `/orders`: усі
+поля з описами, значеннями за замовчуванням і діапазонами, коди помилок) віддає `GET /openapi.json` з тим самим токеном
+(Swagger UI вимкнено навмисно):
+
+```bash
+printf 'Authorization: Bearer %s\n' "$API_TOKEN" | curl -H @- http://127.0.0.1:8000/openapi.json
+```
+
+Кожна змінююча команда (`POST`/`PUT`/`DELETE`) потребує заголовка `Idempotency-Key` (унікальний UUID). Без запущеного
+процесу ту саму схему дає `create_app(ctx).openapi()` — так її бере генерація типів UI (T6.4).
+
 Якщо `key_check_result` = `UNVERIFIABLE` (біржа не дала однозначно перевірити право виводу), відкрийте в кабінеті
 Bybit (API Management) цей ключ, переконайтеся, що Withdraw вимкнено, і підтвердьте це з терміналу (команда покаже
 стан ключа й попросить ввести назву акаунта):

@@ -7,81 +7,102 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 from sqlalchemy import select
 
+from app.api.base import ApiModel
 from app.api.common import (
     DEFAULT_PAGE_LIMIT,
+    AccountIdFilter,
+    BotIdFilter,
     DecimalStr,
     PageCursor,
     PageLimit,
+    PositionIdPath,
+    SymbolFilter,
     fetch_page,
     one_of,
 )
 from app.api.context import db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
-from app.core.db import SYMBOL_RE
 from app.trading.models import POSITION_STATUSES, Position
 
 router = APIRouter(prefix="/positions", tags=["positions"])
 
 
-class PositionOut(BaseModel):
+class PositionOut(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    """Ідентифікатор позиції."""
     bot_id: uuid.UUID
+    """Бот, якому належить позиція."""
     account_id: uuid.UUID
-    # Режим бота: `demo` / `testnet` / `live`.
+    """Акаунт біржі."""
     mode: str
+    """Режим бота: `demo` / `testnet` / `live`."""
     symbol: str
-    # `LONG` / `SHORT`.
+    """Символ USDT-perpetual."""
     side: str
-    # `OPEN` / `CLOSED` / `CLOSED_EXTERNALLY`.
+    """`LONG` / `SHORT`."""
     status: str
-    # Кількість у базовій монеті (рядок).
+    """`OPEN` / `CLOSED` / `CLOSED_EXTERNALLY`."""
     qty: DecimalStr
+    """Кількість у базовій монеті (рядок)."""
     entry_price: DecimalStr | None
+    """Середня ціна входу, лише з `fills`; `null` — fills ще немає."""
     sl_price: DecimalStr | None
+    """Біржовий stop-loss; `null` — немає."""
     tp_price: DecimalStr | None
-    # `PROTECTED` — біржовий SL підтверджено; `ENTRY_FILLED_UNPROTECTED` — позиція без підтвердженого SL (ТЗ §9.2).
+    """Take-profit; `null` — не задано."""
     protection_status: str | None
-    # З якого моменту позиція без підтвердженого SL, мс UTC.
+    """`PROTECTED` — біржовий SL підтверджено; `ENTRY_FILLED_UNPROTECTED` — позиція без підтвердженого SL (ТЗ §9.2)."""
     unprotected_since_ms: int | None
-    # ATR(t-1) на момент входу й time-stop у барах (ТЗ §6.6).
+    """З якого моменту позиція без підтвердженого SL, мс UTC."""
     entry_atr: DecimalStr | None
+    """ATR(t-1) на момент входу (ТЗ §6.6)."""
     max_hold_bars: int | None
+    """Time-stop позиції, барів (ТЗ §6.6)."""
     signal_id: uuid.UUID | None
+    """Сигнал, що відкрив позицію; `null` — позиція без сигналу."""
     model_version: str | None
-    # PnL у USDT, лише з `fills` (після закриття).
+    """Версія моделі на момент входу."""
     realized_pnl: DecimalStr | None
+    """PnL у USDT, лише з `fills` (після закриття)."""
     close_reason: str | None
+    """Причина закриття (напр. `EXTERNAL` — закрито поза ботом, `FLIPPED` — розворот); `null` — позиція відкрита."""
     opened_at_ms: int
+    """Час відкриття, мс UTC."""
     closed_at_ms: int | None
+    """Час закриття, мс UTC; `null` — відкрита."""
     updated_at_ms: int
+    """Час останньої зміни, мс UTC."""
 
 
-class PositionPage(BaseModel):
+class PositionPage(ApiModel):
     items: list[PositionOut]
-    # `null` — це остання сторінка.
+    """Позиції сторінки, нові першими."""
     next_cursor: str | None
+    """`null` — це остання сторінка."""
 
 
 @router.get(
     "",
     response_model=PositionPage,
     summary="Список позицій",
-    responses={503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"}},
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
     description="Нові першими; сторінки за курсором `next_cursor`.",
 )
 async def list_positions(
     request: Request,
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: PageCursor = None,
-    status: Annotated[str | None, Query(pattern=one_of(POSITION_STATUSES))] = None,
-    bot_id: uuid.UUID | None = None,
-    account_id: uuid.UUID | None = None,
-    symbol: Annotated[str | None, Query(pattern=SYMBOL_RE)] = None,
+    status: Annotated[
+        str | None, Query(pattern=one_of(POSITION_STATUSES), description="Лише позиції в цьому статусі")
+    ] = None,
+    bot_id: BotIdFilter = None,
+    account_id: AccountIdFilter = None,
+    symbol: SymbolFilter = None,
 ) -> PositionPage:
     sessions = db_sessions(request)
     stmt = select(Position)
@@ -106,10 +127,10 @@ async def list_positions(
     summary="Картка позиції",
     responses={
         404: {"model": ErrorResponse, "description": "Позиції немає (POSITION_NOT_FOUND)"},
-        503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
 )
-async def get_position(position_id: uuid.UUID, request: Request) -> PositionOut:
+async def get_position(position_id: PositionIdPath, request: Request) -> PositionOut:
     sessions = db_sessions(request)
     async with sessions() as session:
         row = await session.get(Position, position_id)

@@ -46,6 +46,7 @@ _COMMON_ERRORS: Final = {
     "401": "Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID)",
     "403": "Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED)",
 }
+_QUERY_422: Final = "Некоректні параметри шляху чи запиту (VALIDATION_ERROR)"
 _MUTATION_ERRORS: Final = {
     "400": "Немає або некоректний Idempotency-Key",
     "409": "Запит з цим ключем ще виконується або його результат невідомий",
@@ -123,6 +124,10 @@ def _document_security(schema: dict[str, Any]) -> None:
             if method.upper() in MUTATING_METHODS:
                 errors.update(_MUTATION_ERRORS)
                 _add_idempotency_header(operation)
+            if "422" in responses and "422" not in errors:
+                # Читання з параметрами: 422 додає FastAPI зі схемою HTTPValidationError, якої в `components` уже
+                # немає (див. нижче) — без цього `$ref` висів би в нікуди й ламав генерацію TS-типів.
+                errors["422"] = _QUERY_422
             for status, description in errors.items():
                 if status not in responses or status == "422":
                     # 422 FastAPI описує своєю схемою HTTPValidationError, а реальне тіло — ErrorResponse.

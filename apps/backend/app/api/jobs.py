@@ -16,12 +16,13 @@ import uuid
 from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel
 from sqlalchemy import select
 
+from app.api.base import ApiModel
 from app.api.common import (
     DEFAULT_PAGE_LIMIT,
     DecimalStr,
+    JobIdPath,
     PageCursor,
     PageLimit,
     fetch_page,
@@ -44,33 +45,42 @@ AUDIT_ACTION_JOB_RESTART: Final = "job.restart"
 KIND_RE: Final = "^[a-z][a-z0-9_]*$"
 
 
-class JobOut(BaseModel):
+class JobOut(ApiModel):
     id: uuid.UUID
-    # Вид задачі: `backfill_candles`, `backfill_derivatives`, `refresh_instruments`, `optuna_meta`, `drift_check`.
+    """Ідентифікатор задачі."""
     kind: str
-    # `QUEUED` / `RUNNING` / `DONE` / `FAILED` / `CANCELED` (ТЗ §5.6).
+    """Вид задачі: `backfill_candles`, `backfill_derivatives`, `refresh_instruments`, `optuna_meta`, `drift_check`."""
     status: str
-    # Менше значення — раніше в черзі воркера.
+    """`QUEUED` / `RUNNING` / `DONE` / `FAILED` / `CANCELED` (ТЗ §5.6)."""
     priority: int
+    """Менше значення — раніше в черзі воркера."""
     params: dict[str, Any]
-    # Частка виконаного, від 0 до 1.
+    """Параметри задачі (за видом)."""
     progress: DecimalStr
+    """Частка виконаного, від 0 до 1."""
     progress_message: str | None
+    """Короткий опис поточного кроку; `null` — немає."""
     result: dict[str, Any] | None
-    # Код причини (`STALE_HEARTBEAT`, `HANDLER_ERROR`, `BACKFILL_INCOMPLETE`, `CANCELED`, …), без тексту винятку.
+    """Підсумок виконання (за видом); `null` — задача не завершена."""
     error: str | None
-    # Номер спроби: росте при ручному перезапуску.
+    """Код причини (`STALE_HEARTBEAT`, `HANDLER_ERROR`, `BACKFILL_INCOMPLETE`, `CANCELED`, …), без тексту винятку."""
     attempt: int
+    """Номер спроби: росте при ручному перезапуску."""
     created_at_ms: int
+    """Час постановки в чергу, мс UTC."""
     started_at_ms: int | None
+    """Початок виконання, мс UTC; `null` — ще не стартувала."""
     heartbeat_at_ms: int | None
+    """Останній сигнал життя воркера, мс UTC; `null` — задача не виконувалась."""
     finished_at_ms: int | None
+    """Завершення (`DONE` / `FAILED` / `CANCELED`), мс UTC; `null` — ще триває."""
 
 
-class JobPage(BaseModel):
+class JobPage(ApiModel):
     items: list[JobOut]
-    # `null` — це остання сторінка.
+    """Задачі сторінки, нові першими."""
     next_cursor: str | None
+    """`null` — це остання сторінка."""
 
 
 def _out(job: Job) -> JobOut:
@@ -108,7 +118,7 @@ def _not_found() -> ApiError:
 _JOB_ERRORS: Final[dict[int | str, dict[str, Any]]] = {
     404: {"model": ErrorResponse, "description": "Задачі немає (JOB_NOT_FOUND)"},
     409: {"model": ErrorResponse, "description": "Команду відхилено (COMMAND_REFUSED, `details.reason`)"},
-    503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+    503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
 }
 
 
@@ -116,15 +126,17 @@ _JOB_ERRORS: Final[dict[int | str, dict[str, Any]]] = {
     "",
     response_model=JobPage,
     summary="Список задач воркера",
-    responses={503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"}},
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
     description="Нові першими; сторінки за курсором `next_cursor`.",
 )
 async def list_jobs(
     request: Request,
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: PageCursor = None,
-    status: Annotated[str | None, Query(pattern=one_of(JOB_STATUSES))] = None,
-    kind: Annotated[str | None, Query(pattern=KIND_RE, max_length=64)] = None,
+    status: Annotated[
+        str | None, Query(pattern=one_of(JOB_STATUSES), description="Лише задачі в цьому статусі")
+    ] = None,
+    kind: Annotated[str | None, Query(pattern=KIND_RE, max_length=64, description="Лише задачі цього виду")] = None,
 ) -> JobPage:
     sessions = db_sessions(request)
     stmt = select(Job)
@@ -145,7 +157,7 @@ async def list_jobs(
     summary="Картка задачі",
     responses={k: v for k, v in _JOB_ERRORS.items() if k != 409},
 )
-async def get_job(job_id: uuid.UUID, request: Request) -> JobOut:
+async def get_job(job_id: JobIdPath, request: Request) -> JobOut:
     sessions = db_sessions(request)
     async with sessions() as session:
         job = await session.get(Job, job_id)
@@ -164,7 +176,7 @@ async def get_job(job_id: uuid.UUID, request: Request) -> JobOut:
         "в журнал не пишеться. Завершену задачу скасувати не можна (`job_not_cancelable`)."
     ),
 )
-async def cancel(job_id: uuid.UUID, request: Request) -> JobOut:
+async def cancel(job_id: JobIdPath, request: Request) -> JobOut:
     sessions = db_sessions(request)
     async with sessions() as session, session.begin():
         job = await session.scalar(select(Job).where(Job.id == job_id).with_for_update())
@@ -197,7 +209,7 @@ async def cancel(job_id: uuid.UUID, request: Request) -> JobOut:
         "Якщо тим часом є активна задача з тим самим `dedup_key` — `job_dedup_active`."
     ),
 )
-async def restart(job_id: uuid.UUID, request: Request) -> JobOut:
+async def restart(job_id: JobIdPath, request: Request) -> JobOut:
     sessions = db_sessions(request)
     async with sessions() as session, session.begin():
         try:

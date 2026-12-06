@@ -15,20 +15,20 @@ import uuid
 from typing import Annotated, Final
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel
 from sqlalchemy import select
 
+from app.api.base import ApiModel
 from app.api.common import (
     DEFAULT_PAGE_LIMIT,
     PageCursor,
     PageLimit,
+    SymbolFilter,
     fetch_page,
     idempotency_key,
     one_of,
 )
 from app.api.context import context, db_sessions
 from app.api.errors import ErrorResponse
-from app.core.db import SYMBOL_RE
 from app.core.logging import get_logger
 from app.data.backfill import backfill_symbols, enqueue_backfill_job
 from app.data.derivatives import derivative_symbols, enqueue_derivatives_job
@@ -42,42 +42,52 @@ AUDIT_ACTION_DATA_BACKFILL: Final = "data.backfill"
 GAP_STATES: Final = ("open", "resolved")
 
 
-class GapOut(BaseModel):
+class GapOut(ApiModel):
     id: int
-    # Ряд даних, у якому виявлено прогалину: `candles`, `open_interest`, `premium_index`, `mark_candles`, …
+    """Ідентифікатор прогалини."""
     source: str
+    """Ряд даних, у якому виявлено прогалину: `candles`, `open_interest`, `premium_index`, `mark_candles`, …"""
     exchange: str
+    """Біржа даних."""
     symbol: str
+    """Символ ряду даних."""
     timeframe: str
-    # Напіввідкритий інтервал `[from_ms, to_ms)`, мс UTC (ТЗ §4.2).
+    """Таймфрейм ряду (`1m`, `1h`, …)."""
     from_ms: int
+    """Напіввідкритий інтервал `[from_ms, to_ms)`, мс UTC (ТЗ §4.2)."""
     to_ms: int
+    """Кінець прогалини (не включно), мс UTC."""
     detected_at_ms: int
-    # `null` — прогалина відкрита: дані не докачано (чи їх на біржі немає).
+    """Коли прогалину виявлено, мс UTC."""
     resolved_at_ms: int | None
+    """`null` — прогалина відкрита: дані не докачано (чи їх на біржі немає)."""
 
 
-class GapPage(BaseModel):
+class GapPage(ApiModel):
     items: list[GapOut]
-    # `null` — це остання сторінка.
+    """Прогалини сторінки, нові першими."""
     next_cursor: str | None
+    """`null` — це остання сторінка."""
 
 
-class BackfillQueued(BaseModel):
-    # Задачі воркера (нові або вже активні): прогрес і стан — `GET /jobs/{id}`.
+class BackfillQueued(ApiModel):
     candles_job_id: uuid.UUID
+    """Задачі воркера (нові або вже активні): прогрес і стан — `GET /jobs/{id}`."""
     derivatives_job_id: uuid.UUID
+    """Задача докачування похідних даних (OI, premium index, mark-свічки)."""
     candle_symbols: list[str]
+    """Символи, для яких докачуються свічки."""
     derivative_symbols: list[str]
-    # Початок докачування (`BACKFILL_START_MS`), мс UTC; докачується лише відсутнє.
+    """Символи, для яких докачуються похідні дані."""
     start_ms: int
+    """Початок докачування (`BACKFILL_START_MS`), мс UTC; докачується лише відсутнє."""
 
 
 @router.get(
     "/gaps",
     response_model=GapPage,
     summary="Прогалини в даних",
-    responses={503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"}},
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
     description=(
         "Нові (за часом виявлення) першими; сторінки за курсором `next_cursor`. Інтерполяції OHLCV немає: прогалину "
         "закриває лише докачування (ТЗ §4.2)."
@@ -88,9 +98,11 @@ async def list_gaps(
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: PageCursor = None,
     state: Annotated[str | None, Query(pattern=one_of(GAP_STATES), description="`open` або `resolved`")] = None,
-    source: Annotated[str | None, Query(pattern=one_of(GAP_SOURCES))] = None,
-    symbol: Annotated[str | None, Query(pattern=SYMBOL_RE)] = None,
-    timeframe: Annotated[str | None, Query(pattern=INTERVAL_RE)] = None,
+    source: Annotated[str | None, Query(pattern=one_of(GAP_SOURCES), description="Лише цей ряд даних")] = None,
+    symbol: SymbolFilter = None,
+    timeframe: Annotated[
+        str | None, Query(pattern=INTERVAL_RE, description="Лише цей таймфрейм (`1m`, `1h`, …)")
+    ] = None,
 ) -> GapPage:
     sessions = db_sessions(request)
     stmt = select(DataGap)
@@ -132,7 +144,7 @@ async def list_gaps(
     status_code=202,
     response_model=BackfillQueued,
     summary="Поставити докачування даних",
-    responses={503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"}},
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
     description=(
         "Свічки 1h, funding і деривативи для символів налаштувань від `BACKFILL_START_MS`. Виконує воркер "
         "(`python -m app.jobs.worker`); поки така задача активна, повертається її id. Без тіла."

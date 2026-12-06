@@ -10,8 +10,9 @@ from typing import Annotated, Final, Literal
 
 from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
 
+from app.api.base import ApiModel
+from app.api.common import AccountIdPath
 from app.api.context import DbPing, context
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
 from app.core.clock import monotonic_ms, now_ms
@@ -29,20 +30,22 @@ KEYS_DB_TIMEOUT_MS: Final = 5000
 router = APIRouter(prefix="/system", tags=["system"])
 
 
-class HealthChecks(BaseModel):
-    # Торговий процес досі тримає single-instance lock (ТЗ §6.4); `false` — процес завершується.
+class HealthChecks(ApiModel):
     instance_lock: bool
-    # `SELECT 1` у БД пройшов за HEALTH_DB_TIMEOUT_MS.
+    """Торговий процес досі тримає single-instance lock (ТЗ §6.4); `false` — процес завершується."""
     database: bool
+    """`SELECT 1` у БД пройшов за HEALTH_DB_TIMEOUT_MS."""
 
 
-class HealthResponse(BaseModel):
+class HealthResponse(ApiModel):
     status: Literal["ok", "degraded"]
-    # Поточний час сервера, мс UTC.
+    """`ok` — усі перевірки пройшли; `degraded` — є збій (див. `checks`)."""
     time_ms: int
-    # Скільки працює API, мс (монотонний годинник).
+    """Поточний час сервера, мс UTC."""
     uptime_ms: int
+    """Скільки працює API, мс (монотонний годинник)."""
     checks: HealthChecks
+    """Результати перевірок."""
 
 
 @router.get(
@@ -80,34 +83,37 @@ async def _database_ok(ping: DbPing) -> bool:
     return True
 
 
-class AccountKeyCheck(BaseModel):
+class AccountKeyCheck(ApiModel):
     """Стан ключа одного акаунта. Самих ключів, секретів і відбитка ключа тут немає (ТЗ §14)."""
 
     account_id: uuid.UUID
+    """Акаунт біржі."""
     name: str
-    # Режим акаунта: `demo` / `testnet` / `live`.
+    """Назва акаунта."""
     mode: str
-    # Комп'ютер, якому дозволено торгувати цим акаунтом (ТЗ §6.4).
+    """Режим акаунта: `demo` / `testnet` / `live`."""
     allowed_host_id: str
-    # Результат останньої перевірки дозволів; `null` — ще не перевірявся.
+    """Комп'ютер, якому дозволено торгувати цим акаунтом (ТЗ §6.4)."""
     key_check_result: KeyCheckResult | None
-    # Час останньої перевірки, мс UTC.
+    """Результат останньої перевірки дозволів; `null` — ще не перевірявся."""
     key_check_at_ms: int | None
-    # Машинний код причини (`ok`, `withdraw_permission`, `key_not_configured`, `unknown_permission:…` …).
+    """Час останньої перевірки, мс UTC."""
     reason: str | None
-    # Попередження без блокування (`no_ip_whitelist`, `expires_soon`, `master_account_key`, `no_trade_permission`).
+    """Машинний код причини (`ok`, `withdraw_permission`, `key_not_configured`, `unknown_permission:…` …)."""
     warnings: list[str]
-    # `UNVERIFIABLE` підтверджено людиною для ключа й дозволів останньої перевірки (за відбитком у БД; якщо ключ
-    # у `.env` з того часу замінили, `trading_block` = `KEY_NOT_CHECKED`) (`python -m app.keys confirm`).
+    """Попередження без блокування (`no_ip_whitelist`, `expires_soon`, `master_account_key`, `no_trade_permission`)."""
     unverifiable_confirmed: bool
-    # Чому боти акаунта не стартують на цьому комп'ютері; `null` — ключ допущений до торгівлі.
+    """`UNVERIFIABLE` підтверджено людиною для ключа й дозволів останньої перевірки (за відбитком у БД; якщо ключ
+    у `.env` з того часу замінили, `trading_block` = `KEY_NOT_CHECKED`); підтверджує лише людина з терміналу."""
     trading_block: TradingBlock | None
+    """Чому боти акаунта не стартують на цьому комп'ютері; `null` — ключ допущений до торгівлі."""
 
 
-class KeysResponse(BaseModel):
-    # `HOST_ID` цього комп'ютера.
+class KeysResponse(ApiModel):
     host_id: str | None
+    """`HOST_ID` цього комп'ютера."""
     accounts: list[AccountKeyCheck]
+    """Результат перевірки ключа кожного акаунта (без самих ключів)."""
 
 
 @router.get(
@@ -139,10 +145,11 @@ AlertId = Annotated[
 ]
 
 
-class ReconcileRequested(BaseModel):
+class ReconcileRequested(ApiModel):
     account_id: uuid.UUID
-    # `true`: тригер прийнято; результат звірки видно в статусах ботів і `GET /system/health`/логах.
+    """Акаунт, для якого запрошено звірку."""
     requested: bool
+    """`true`: тригер прийнято; результат звірки видно в статусах ботів і `GET /system/health`/логах."""
 
 
 @router.post(
@@ -159,7 +166,7 @@ class ReconcileRequested(BaseModel):
         "Лише зменшує ризик, тож не потребує підтвердження людини й lock-перевірки (ТЗ §6.1, §11, §16)."
     ),
 )
-async def request_reconcile(account_id: uuid.UUID, request: Request) -> ReconcileRequested:
+async def request_reconcile(account_id: AccountIdPath, request: Request) -> ReconcileRequested:
     ctx = context(request)
     if ctx.trading is None:
         raise ApiError(503, ErrorCode.TRADING_UNAVAILABLE, "Торговий процес недоступний")
@@ -175,26 +182,31 @@ async def request_reconcile(account_id: uuid.UUID, request: Request) -> Reconcil
     return ReconcileRequested(account_id=account_id, requested=True)
 
 
-class AlertItem(BaseModel):
+class AlertItem(ApiModel):
     alert_id: str
-    # Ключ події (стабільний між повторами одного стану).
+    """Ідентифікатор сповіщення (для підтвердження)."""
     key: str
-    # Текст сповіщення, пропущений через маскування секретів.
+    """Ключ події (стабільний між повторами одного стану)."""
     text: str
-    # `true` — людина вже підтвердила: повтори в Telegram зупинено.
+    """Текст сповіщення, пропущений через маскування секретів."""
     acknowledged: bool
-    # Скільки разів доставлено в Telegram і скільки разів подія повторилась.
+    """`true` — людина вже підтвердила: повтори в Telegram зупинено."""
     deliveries: int
+    """Скільки разів доставлено в Telegram і скільки разів подія повторилась."""
     occurrences: int
+    """Скільки разів сповіщення повторилось."""
 
 
-class AlertsResponse(BaseModel):
+class AlertsResponse(ApiModel):
     alerts: list[AlertItem]
+    """Активні CRITICAL-сповіщення, що чекають підтвердження."""
 
 
-class AlertAcknowledged(BaseModel):
+class AlertAcknowledged(ApiModel):
     alert_id: str
+    """Підтверджене сповіщення."""
     acknowledged: bool
+    """`true` — повтори зупинено."""
 
 
 _ALERTS_UNAVAILABLE: Final = "Центр сповіщень не запущено: задайте TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID і HOST_ID"

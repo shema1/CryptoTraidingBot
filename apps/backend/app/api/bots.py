@@ -23,14 +23,18 @@ from collections.abc import Mapping
 from typing import Annotated, Any, Final, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api.base import ApiModel
 from app.api.common import (
     DEFAULT_PAGE_LIMIT,
+    AccountIdFilter,
+    BotIdPath,
     PageCursor,
     PageLimit,
+    SymbolFilter,
     fetch_page,
     one_of,
     refusal_error,
@@ -90,44 +94,54 @@ _LIVE_ERRORS: Final[dict[int | str, dict[str, Any]]] = {
 }
 
 
-class BotOut(BaseModel):
+class BotOut(ApiModel):
     id: uuid.UUID
+    """Ідентифікатор бота."""
     account_id: uuid.UUID
-    # Режим бота = режиму акаунта: `demo` / `testnet` / `live` (ТЗ §13).
+    """Акаунт біржі, до якого належить бот."""
     mode: str
+    """Режим бота = режиму акаунта: `demo` / `testnet` / `live` (ТЗ §13)."""
     symbol: str
+    """Символ USDT-perpetual, напр. `BTC/USDT:USDT`."""
     timeframe: str
-    # `STOPPED` / `STARTING` / `RUNNING` / `PAUSED` / `RECONCILING` / `ERROR` / `EMERGENCY_STOP` (ТЗ §6.1).
+    """Таймфрейм бота (зараз лише `1h`)."""
     status: str
-    # Причини паузи (ТЗ §6.1); бот виходить з паузи, коли знято всі.
+    """`STOPPED` / `STARTING` / `RUNNING` / `PAUSED` / `RECONCILING` / `ERROR` / `EMERGENCY_STOP` (ТЗ §6.1)."""
     pause_reasons: list[str]
+    """Причини паузи (ТЗ §6.1); бот виходить з паузи, коли знято всі."""
     model_version: str | None
-    # Модель, на яку бот перейде на межі свічки без позиції (процедура `MODEL_SWAP`, ТЗ §5.4.1).
+    """Версія моделі бота; `null` — моделі немає."""
     pending_model_version: str | None
-    # Модель до останнього перемикання (для відкату однією дією).
+    """Модель, на яку бот перейде на межі свічки без позиції (процедура `MODEL_SWAP`, ТЗ §5.4.1)."""
     previous_model_version: str | None
-    # Скорочення time-stop бота, барів (`null` — горизонт моделі).
+    """Модель до останнього перемикання (для відкату однією дією)."""
     max_hold_bars: int | None
+    """Скорочення time-stop бота, барів (`null` — горизонт моделі)."""
     version: int
+    """Версія рядка бота для оптимістичного блокування (росте при кожній зміні)."""
     created_at_ms: int
+    """Час створення бота, мс UTC."""
     updated_at_ms: int
+    """Час останньої зміни бота, мс UTC."""
 
 
 class BotCard(BotOut):
     account_name: str
-    # Відкрита позиція бота (одна: ТЗ §6.2).
+    """Назва акаунта бота."""
     open_position: PositionOut | None
-    # Ордери бота в нетермінальних станах (включно з `SUBMISSION_UNKNOWN`).
+    """Відкрита позиція бота (одна: ТЗ §6.2)."""
     active_orders: int
+    """Ордери бота в нетермінальних станах (включно з `SUBMISSION_UNKNOWN`)."""
 
 
-class BotPage(BaseModel):
+class BotPage(ApiModel):
     items: list[BotOut]
-    # `null` — це остання сторінка.
+    """Боти сторінки, нові першими."""
     next_cursor: str | None
+    """`null` — це остання сторінка."""
 
 
-class BotCreate(BaseModel):
+class BotCreate(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     account_id: uuid.UUID = Field(description="Акаунт біржі; режим бота береться з нього")
@@ -142,7 +156,7 @@ class BotCreate(BaseModel):
     )
 
 
-class PendingModelRequest(BaseModel):
+class PendingModelRequest(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     model_version: str = Field(min_length=1, max_length=200, description="Модель, на яку перейде бот")
@@ -231,7 +245,7 @@ def _refused(refused: BotControlRefused) -> ApiError:
     summary="Створити бота",
     responses={
         404: {"model": ErrorResponse, "description": "Акаунта чи моделі немає (ACCOUNT_NOT_FOUND, MODEL_NOT_FOUND)"},
-        503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
     description=(
         "Бот створюється `STOPPED`; режим береться з акаунта. Символ і таймфрейм мають збігатися з моделлю, "
@@ -296,17 +310,17 @@ def _check_model_fits(model: ModelArtifact, body: BotCreate) -> None:
     "",
     response_model=BotPage,
     summary="Список ботів",
-    responses={503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"}},
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
     description="Нові першими; сторінки за курсором `next_cursor`.",
 )
 async def list_bots(
     request: Request,
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: PageCursor = None,
-    status: Annotated[str | None, Query(pattern=one_of(BOT_STATUSES))] = None,
-    mode: Annotated[str | None, Query(pattern=one_of(tuple(MODES)))] = None,
-    account_id: uuid.UUID | None = None,
-    symbol: Annotated[str | None, Query(pattern=SYMBOL_RE)] = None,
+    status: Annotated[str | None, Query(pattern=one_of(BOT_STATUSES), description="Лише боти в цьому статусі")] = None,
+    mode: Annotated[str | None, Query(pattern=one_of(tuple(MODES)), description="Лише боти цього режиму")] = None,
+    account_id: AccountIdFilter = None,
+    symbol: SymbolFilter = None,
 ) -> BotPage:
     sessions = db_sessions(request)
     stmt = select(Bot)
@@ -331,10 +345,10 @@ async def list_bots(
     summary="Картка бота",
     responses={
         404: {"model": ErrorResponse, "description": "Бота немає (BOT_NOT_FOUND)"},
-        503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
 )
-async def get_bot(bot_id: uuid.UUID, request: Request) -> BotCard:
+async def get_bot(bot_id: BotIdPath, request: Request) -> BotCard:
     sessions = db_sessions(request)
     async with sessions() as session:
         bot = await session.get(Bot, bot_id)
@@ -371,7 +385,7 @@ async def get_bot(bot_id: uuid.UUID, request: Request) -> BotCard:
         "режиму). Live без підтвердження відхиляється (403): підтвердження — T6.2."
     ),
 )
-async def start(bot_id: uuid.UUID, request: Request) -> BotOut:
+async def start(bot_id: BotIdPath, request: Request) -> BotOut:
     sessions = db_sessions(request)
     ctx = context(request)
     trading = _trading_of(ctx)
@@ -398,7 +412,7 @@ async def start(bot_id: uuid.UUID, request: Request) -> BotOut:
     responses=_BOT_ERRORS,
     description="Причина `MANUAL`: нові входи заборонені, захист і закриття працюють. Повтор нічого не змінює.",
 )
-async def pause(bot_id: uuid.UUID, request: Request) -> BotOut:
+async def pause(bot_id: BotIdPath, request: Request) -> BotOut:
     sessions = db_sessions(request)
     try:
         await pause_bot(sessions, bot_id)
@@ -420,7 +434,7 @@ async def pause(bot_id: uuid.UUID, request: Request) -> BotOut:
         "У `RUNNING` — лише при порожньому допуску акаунта."
     ),
 )
-async def resume(bot_id: uuid.UUID, request: Request) -> BotOut:
+async def resume(bot_id: BotIdPath, request: Request) -> BotOut:
     sessions = db_sessions(request)
     ctx = context(request)
     trading = _trading_of(ctx)
@@ -444,7 +458,7 @@ async def resume(bot_id: uuid.UUID, request: Request) -> BotOut:
         "Pending-модель знімається."
     ),
 )
-async def stop(bot_id: uuid.UUID, request: Request) -> BotOut:
+async def stop(bot_id: BotIdPath, request: Request) -> BotOut:
     sessions = db_sessions(request)
     try:
         await stop_bot(sessions, bot_id)
@@ -469,7 +483,7 @@ async def stop(bot_id: uuid.UUID, request: Request) -> BotOut:
         "Попередній pending замінюється. Зупиненому боту не призначається. Live без підтвердження — 403 (T6.2)."
     ),
 )
-async def set_pending(bot_id: uuid.UUID, body: PendingModelRequest, request: Request) -> BotOut:
+async def set_pending(bot_id: BotIdPath, body: PendingModelRequest, request: Request) -> BotOut:
     sessions = db_sessions(request)
     ctx = context(request)
     try:
@@ -499,7 +513,7 @@ async def set_pending(bot_id: uuid.UUID, body: PendingModelRequest, request: Req
         "Попередньої моделі немає — 409 (`no_previous_model`). Live без підтвердження — 403 (T6.2)."
     ),
 )
-async def rollback(bot_id: uuid.UUID, request: Request) -> BotOut:
+async def rollback(bot_id: BotIdPath, request: Request) -> BotOut:
     sessions = db_sessions(request)
     ctx = context(request)
     try:
@@ -520,7 +534,7 @@ async def rollback(bot_id: uuid.UUID, request: Request) -> BotOut:
         "Бот лишається на поточній моделі. Без підтвердження: дія лише зменшує ризик. Pending немає — без змін."
     ),
 )
-async def clear_pending(bot_id: uuid.UUID, request: Request) -> BotOut:
+async def clear_pending(bot_id: BotIdPath, request: Request) -> BotOut:
     sessions = db_sessions(request)
     try:
         change = await clear_pending_model(sessions, bot_id)

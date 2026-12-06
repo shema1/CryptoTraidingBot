@@ -7,84 +7,112 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, ConfigDict
+from pydantic import ConfigDict
 from sqlalchemy import select
 
+from app.api.base import ApiModel
 from app.api.common import (
     DEFAULT_PAGE_LIMIT,
+    AccountIdFilter,
+    BotIdFilter,
     DecimalStr,
+    OrderIdPath,
     PageCursor,
     PageLimit,
+    PositionIdFilter,
+    SymbolFilter,
     fetch_page,
     one_of,
 )
 from app.api.context import db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
-from app.core.db import SYMBOL_RE
 from app.trading.models import ORDER_STATES, Order
 
 router = APIRouter(prefix="/orders", tags=["orders"])
 
 
-class OrderOut(BaseModel):
+class OrderOut(ApiModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    """Ідентифікатор ордера."""
     account_id: uuid.UUID
+    """Акаунт біржі."""
     mode: str
-    # `null` — ордер без бота (імпортований при звірці чи створений біржею).
+    """Режим: `demo` / `testnet` / `live`."""
     bot_id: uuid.UUID | None
-    # `BOT` / `MANUAL_TEST` / `ORPHAN` / `EXCHANGE` (ТЗ §7, §11.4).
+    """`null` — ордер без бота (імпортований при звірці чи створений біржею)."""
     origin: str
+    """`BOT` / `MANUAL_TEST` / `ORPHAN` / `EXCHANGE` (ТЗ §7, §11.4)."""
     signal_id: uuid.UUID | None
+    """Сигнал, що породив ордер; `null` — ордер без сигналу."""
     position_id: uuid.UUID | None
+    """Позиція, до якої належить ордер; `null` — ще не прив'язано."""
     client_order_id: str | None
+    """`clientOrderId`, записаний до відправки (write-ahead)."""
     exchange_order_id: str | None
+    """Ідентифікатор ордера на біржі; `null` — біржа ще не підтвердила."""
     symbol: str
-    # `BUY` / `SELL`.
+    """Символ USDT-perpetual."""
     side: str
-    # `MARKET` / `LIMIT`.
+    """`BUY` / `SELL`."""
     order_type: str
+    """`MARKET` / `LIMIT`."""
     reduce_only: bool
+    """`true` — ордер лише зменшує позицію."""
     time_in_force: str | None
+    """Строк дії (`GTC`, `IOC`, …); `null` — за замовчуванням біржі."""
     qty: DecimalStr
+    """Кількість у базовій монеті (рядок)."""
     price: DecimalStr | None
+    """Ціна ліміт-ордера; `null` — ринковий."""
     sl_price: DecimalStr | None
+    """Stop-loss, прикріплений до ордера; `null` — немає."""
     tp_price: DecimalStr | None
-    # Стан за графом ТЗ §7.1 (`SUBMISSION_UNKNOWN` — результат відправки невідомий).
+    """Take-profit, прикріплений до ордера; `null` — немає."""
     state: str
+    """Стан за графом ТЗ §7.1 (`SUBMISSION_UNKNOWN` — результат відправки невідомий)."""
     filled_qty: DecimalStr
+    """Виконана кількість, лише з `fills` (рядок)."""
     reject_code: str | None
+    """Код відмови біржі; `null` — відмови не було."""
     reject_reason: str | None
-    # `TIME_STOP` — вихід за часом.
+    """Причина відмови (текст біржі без секретів); `null` — відмови не було."""
     exit_reason: str | None
+    """`TIME_STOP` — вихід за часом."""
     created_at_ms: int
+    """Час створення запису, мс UTC."""
     updated_at_ms: int
+    """Час останньої зміни, мс UTC."""
     submitted_at_ms: int | None
+    """Час відправки на біржу, мс UTC; `null` — ще не відправлено."""
 
 
-class OrderPage(BaseModel):
+class OrderPage(ApiModel):
     items: list[OrderOut]
-    # `null` — це остання сторінка.
+    """Ордери сторінки, нові першими."""
     next_cursor: str | None
+    """`null` — це остання сторінка."""
 
 
 @router.get(
     "",
     response_model=OrderPage,
     summary="Список ордерів",
-    responses={503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"}},
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
     description="Нові першими; сторінки за курсором `next_cursor`.",
 )
 async def list_orders(
     request: Request,
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: PageCursor = None,
-    state: Annotated[str | None, Query(pattern=one_of(ORDER_STATES))] = None,
-    bot_id: uuid.UUID | None = None,
-    account_id: uuid.UUID | None = None,
-    position_id: uuid.UUID | None = None,
-    symbol: Annotated[str | None, Query(pattern=SYMBOL_RE)] = None,
+    state: Annotated[
+        str | None, Query(pattern=one_of(ORDER_STATES), description="Лише ордери в цьому стані (ТЗ §7.1)")
+    ] = None,
+    bot_id: BotIdFilter = None,
+    account_id: AccountIdFilter = None,
+    position_id: PositionIdFilter = None,
+    symbol: SymbolFilter = None,
 ) -> OrderPage:
     sessions = db_sessions(request)
     stmt = select(Order)
@@ -111,10 +139,10 @@ async def list_orders(
     summary="Картка ордера",
     responses={
         404: {"model": ErrorResponse, "description": "Ордера немає (ORDER_NOT_FOUND)"},
-        503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
 )
-async def get_order(order_id: uuid.UUID, request: Request) -> OrderOut:
+async def get_order(order_id: OrderIdPath, request: Request) -> OrderOut:
     sessions = db_sessions(request)
     async with sessions() as session:
         row = await session.get(Order, order_id)

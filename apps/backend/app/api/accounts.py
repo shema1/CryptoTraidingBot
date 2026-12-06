@@ -17,10 +17,11 @@ import uuid
 from typing import Annotated, Final, Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from app.api.base import ApiModel
 from app.api.common import (
     DEFAULT_PAGE_LIMIT,
     PageCursor,
@@ -46,7 +47,7 @@ NAME_MAX_LEN: Final = 64
 _ACCOUNT_EXISTS: Final = "Акаунт з такою назвою чи таким набором ключів (режимом) уже є"
 
 
-class AccountCreate(BaseModel):
+class AccountCreate(ApiModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(min_length=1, max_length=NAME_MAX_LEN, description="Назва акаунта (унікальна)")
@@ -55,32 +56,40 @@ class AccountCreate(BaseModel):
     )
 
 
-class AccountOut(BaseModel):
+class AccountOut(ApiModel):
     id: uuid.UUID
+    """Ідентифікатор акаунта."""
     name: str
+    """Назва акаунта (унікальна)."""
     exchange: str
+    """Біржа (зараз лише `bybit`)."""
     mode: str
-    # Набір змінних оточення (`BYBIT_DEMO`, …); самих ключів тут немає.
+    """Режим акаунта: `demo` / `testnet` / `live`."""
     env_key_set: str
-    # Комп'ютер, якому дозволено торгувати цим акаунтом (ТЗ §6.4); задається лише при створенні = `HOST_ID`.
+    """Набір змінних оточення (`BYBIT_DEMO`, …); самих ключів тут немає."""
     allowed_host_id: str
-    # `allowed_host_id` збігається з `HOST_ID` цього комп'ютера.
+    """Комп'ютер, якому дозволено торгувати цим акаунтом (ТЗ §6.4); задається лише при створенні = `HOST_ID`."""
     this_host: bool
-    # Результат останньої перевірки дозволів ключа; `null` — ще не перевірявся.
+    """`allowed_host_id` збігається з `HOST_ID` цього комп'ютера."""
     key_check_result: str | None
+    """Результат останньої перевірки дозволів ключа; `null` — ще не перевірявся."""
     key_check_at_ms: int | None
+    """Час останньої перевірки дозволів ключа, мс UTC; `null` — ще не перевірявся."""
     created_at_ms: int
+    """Час створення акаунта, мс UTC."""
 
 
 class AccountListItem(AccountOut):
-    # Торговий процес зібрав акаунт (ключ перевірено, потік і захист запущено); `null` — стан невідомий (процесу немає).
     assembled: bool | None
+    """Торговий процес зібрав акаунт (ключ перевірено, потік і захист запущено); `null` — стан невідомий
+    (процесу немає)."""
 
 
-class AccountPage(BaseModel):
+class AccountPage(ApiModel):
     items: list[AccountListItem]
-    # `null` — це остання сторінка.
+    """Акаунти сторінки, нові першими."""
     next_cursor: str | None
+    """`null` — це остання сторінка."""
 
 
 def _out(account: ExchangeAccount, host_id: str | None) -> AccountOut:
@@ -108,7 +117,7 @@ def _out(account: ExchangeAccount, host_id: str | None) -> AccountOut:
             "model": ErrorResponse,
             "description": "Акаунт уже є (ACCOUNT_EXISTS) або на комп'ютері не задано HOST_ID (HOST_ID_NOT_CONFIGURED)",
         },
-        503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
     description=(
         "`allowed_host_id` = `HOST_ID` цього комп'ютера (ТЗ §6.4), змінити його через API не можна. Ключі беруться зі "
@@ -159,14 +168,14 @@ async def create_account(body: AccountCreate, request: Request) -> AccountOut:
     "",
     response_model=AccountPage,
     summary="Список акаунтів біржі",
-    responses={503: {"model": ErrorResponse, "description": "БД недоступна (DATABASE_UNAVAILABLE)"}},
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
     description="Нові першими; сторінки за курсором `next_cursor`. Стан перевірки ключів — також `GET /system/keys`.",
 )
 async def list_accounts(
     request: Request,
     limit: PageLimit = DEFAULT_PAGE_LIMIT,
     cursor: PageCursor = None,
-    mode: Annotated[str | None, Query(pattern=one_of(tuple(MODES)))] = None,
+    mode: Annotated[str | None, Query(pattern=one_of(tuple(MODES)), description="Лише акаунти цього режиму")] = None,
 ) -> AccountPage:
     ctx = context(request)
     sessions = db_sessions(request)
