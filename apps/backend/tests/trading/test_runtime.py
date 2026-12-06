@@ -391,6 +391,29 @@ async def test_each_account_gets_one_wired_set_and_its_bots_run_after_the_reconc
     assert all(public.closed for public in world.publics.values())
 
 
+async def test_request_reconcile_bumps_the_generation_of_that_account_only(world: World) -> None:
+    """API-запит звірки (T6.1): тригер потоку цього акаунта; не зібраний акаунт — `KeyError`."""
+    demo, demo_bot = await _own_account(world, "demo")
+    testnet, _ = await _own_account(world, "testnet")
+    runtime = world.runtime(_settings("demo", "testnet"))
+    async with _running(runtime):
+        await _until(_confirmed(runtime, demo), "стартова звірка demo підтверджена")
+        await _until(_confirmed(runtime, testnet), "стартова звірка testnet підтверджена")
+        before = {a: runtime.accounts[a].stream.generation for a in (demo, testnet)}
+        await runtime.request_reconcile(demo, "api_request")
+        assert runtime.accounts[demo].stream.generation == before[demo] + 1
+        assert runtime.accounts[testnet].stream.generation == before[testnet]
+        with pytest.raises(KeyError):
+            await runtime.request_reconcile(uuid.uuid4(), "api_request")
+
+        async def running_again() -> bool:
+            return (await world.status(demo_bot))[0] == "RUNNING"
+
+        # Звірку підтверджено знову — бот повертається в `RUNNING` (входи відкриває лише підтверджена звірка).
+        await _until(_confirmed(runtime, demo), "нову звірку demo підтверджено")
+        await _until(running_again, "бот demo знову RUNNING")
+
+
 async def test_bots_go_to_starting_before_the_stream_and_the_reconcile(world: World) -> None:
     """Крок 1: `mark_process_start` — раніше за перевірку ключів і звірку. Звірка, що не може піти (ключ ще
     перевіряється), лишає ботів `STARTING`."""

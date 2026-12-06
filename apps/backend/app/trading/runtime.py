@@ -440,6 +440,11 @@ class TradingRuntime:
             ],
         )
 
+    async def request_reconcile(self, account_id: uuid.UUID, reason: str) -> None:
+        """Тригер звірки зібраного акаунта за запитом людини (API, T6.1): `AccountStream.trigger`. Не зібраний —
+        `KeyError` (чужого акаунта, акаунта без пройденої перевірки ключа чи якого немає не чіпаємо)."""
+        await self._accounts[account_id].stream.trigger(reason)
+
     async def wait_assembled(self) -> None:
         """Дочекатися кінця збирання (кроки 1–7 запущені; звірки й перевірка ключів ідуть далі задачами)."""
         await self._assembled.wait()

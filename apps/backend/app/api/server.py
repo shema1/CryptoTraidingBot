@@ -27,6 +27,7 @@ from sqlalchemy import text
 from app.api.app import create_app as create_app
 from app.api.audit import AuditWriter
 from app.api.context import ApiContext, LockState
+from app.api.control import AlertsControl, TradingControl
 from app.api.idempotency import DbIdempotencyStore
 from app.core.clock import now_ms
 from app.core.config import API_BIND_HOST, Settings
@@ -109,11 +110,14 @@ async def serve_api(
     *,
     sock: socket.socket | None = None,
     keys_checked_since_ms: int | None = None,
+    trading: TradingControl | None = None,
+    alerts: AlertsControl | None = None,
 ) -> None:
     """Обслуговувати API до скасування. `sock` — уже зайнятий сокет (тести); інакше — `API_PORT`.
 
     `keys_checked_since_ms` — старт роботи процесу: результат перевірки ключа, старший за нього (попередній запуск),
-    `GET /system/keys` показує як `KEY_NOT_CHECKED` (за замовчуванням — момент виклику).
+    `GET /system/keys` показує як `KEY_NOT_CHECKED` (за замовчуванням — момент виклику). `trading` і `alerts` —
+    торговий процес і центр сповіщень, яких торкаються ендпоінти (T6.1); без них ті відповідають 503.
     """
     checked_since_ms = now_ms() if keys_checked_since_ms is None else keys_checked_since_ms
     try:
@@ -153,6 +157,8 @@ async def serve_api(
             idempotency=DbIdempotencyStore(sessions),
             audit=AuditWriter.from_settings(settings),
             key_statuses=read_key_statuses,
+            trading=trading,
+            alerts=alerts,
         )
         server = _Server(uvicorn_config(create_app(ctx), settings))
         _log.info(

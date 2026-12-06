@@ -255,6 +255,23 @@ async def _run_body(lock: object, body: Callable[[], Coroutine[Any, Any, None]],
     await body()
 
 
+def test_api_gets_no_alert_center_without_telegram(
+    fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Без `TELEGRAM_*` центру немає: API отримує `alerts=None` (503), але торговий процес є."""
+    api_kwargs: list[dict[str, object]] = []
+
+    async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
+        api_kwargs.append(kwargs)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(backend, "serve_api", fake_serve_api)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
+    assert backend.main([]) == backend.EXIT_OK
+    assert api_kwargs[0]["alerts"] is None
+    assert api_kwargs[0]["trading"] is fake_runtime.instances[0]
+
+
 def test_work_under_lock_is_the_api_server_and_the_trading_runtime(
     fake_lock: type[FakeLock], fake_runtime: type[FakeRuntime], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -388,6 +405,8 @@ class FakeNotifications:
         self.started = False
         # Закрито, коли торговий процес уже зупинений, а lock ще не звільнений.
         self.closed_after_runtime_before_release: bool | None = None
+        # Центр сповіщень, який `_work` передає в API (T6.1).
+        self.center = object()
 
     def start(self) -> None:
         self.started = True
@@ -409,7 +428,10 @@ def test_notifications_start_with_the_runtime_and_stop_after_it(
         FakeNotifications.instances.append(value)
         return value
 
+    api_kwargs: list[dict[str, object]] = []
+
     async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
+        api_kwargs.append(kwargs)
         await asyncio.sleep(0.01)
 
     monkeypatch.setattr(backend.Notifications, "from_settings", from_settings)
@@ -417,6 +439,9 @@ def test_notifications_start_with_the_runtime_and_stop_after_it(
     monkeypatch.setattr(backend, "run_exclusive", _run_body)
     assert backend.main([]) == backend.EXIT_OK
     (notifications,) = FakeNotifications.instances
+    # API отримує той самий торговий процес і центр сповіщень (T6.1).
+    assert api_kwargs[0]["trading"] is FakeRuntime.instances[0]
+    assert api_kwargs[0]["alerts"] is notifications.center
     assert notifications.started
     assert notifications.closed_after_runtime_before_release is True
     assert notifications.kwargs["started_at_ms"] == FAKE_NOW_MS

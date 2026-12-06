@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import secrets
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -19,6 +20,7 @@ from app.api.idempotency import IdempotencyRecord, IdempotencyStatus, Idempotenc
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
 from app.exchange.accounts import AccountKeyStatus
+from app.notify.center import ActiveAlert
 
 # Токен генерується на кожен запуск тестів: у коді немає жодного «секрету»-літерала.
 API_TOKEN = secrets.token_urlsafe(32)
@@ -80,6 +82,39 @@ class FakeKeyStatuses:
 
 
 @dataclass
+class FakeTrading:
+    """Торговий процес для `/system/accounts/{id}/reconcile` без реальних акаунтів."""
+
+    assembled: frozenset[uuid.UUID] = frozenset()
+    requests: list[tuple[uuid.UUID, str]] = field(default_factory=list)
+    error: BaseException | None = None
+
+    async def request_reconcile(self, account_id: uuid.UUID, reason: str) -> None:
+        if account_id not in self.assembled:
+            raise KeyError(account_id)
+        if self.error is not None:
+            raise self.error
+        self.requests.append((account_id, reason))
+
+
+@dataclass
+class FakeAlerts:
+    """Центр сповіщень для `/system/alerts`: `acknowledge` ставить прапорець, як справжній."""
+
+    alerts: list[ActiveAlert] = field(default_factory=list)
+
+    def active_critical(self) -> tuple[ActiveAlert, ...]:
+        return tuple(self.alerts)
+
+    def acknowledge(self, alert_id: str) -> bool:
+        for index, alert in enumerate(self.alerts):
+            if alert.alert_id == alert_id:
+                self.alerts[index] = replace(alert, acknowledged=True)
+                return True
+        return False
+
+
+@dataclass
 class MemoryIdempotencyStore:
     """Сховище в пам'яті з тією самою семантикою, що й `DbIdempotencyStore`, і з ін'єкцією збоїв."""
 
@@ -137,6 +172,8 @@ def make_app(
     settings: Settings | None = None,
     instance_id: str = "test-instance",
     key_statuses: FakeKeyStatuses | None = None,
+    trading: FakeTrading | None = None,
+    alerts: FakeAlerts | None = None,
 ) -> FastAPI:
     settings = settings or make_settings()
     ctx = ApiContext(
@@ -147,6 +184,8 @@ def make_app(
         audit=AuditWriter.from_settings(settings),
         key_statuses=key_statuses or FakeKeyStatuses(),
         instance_id=instance_id,
+        trading=trading,
+        alerts=alerts,
     )
     app = create_app(ctx)
     routes = Routes()

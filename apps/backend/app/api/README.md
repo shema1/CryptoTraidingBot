@@ -6,8 +6,9 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.1 (групи `/data /models /bots /positions /orders /risk /system`), T6.2 (небезпечні дії з
-> підтвердженням), T6.3 (WebSocket-канали). Зараз є `GET /system/health` і `GET /system/keys` (T3.6).
+> Заплановано: T6.1 частини 2–4 (групи `/data /models /bots /positions /orders /risk`, створення акаунтів у
+> `/system`), T6.2 (небезпечні дії з підтвердженням), T6.3 (WebSocket-канали). Зараз є `GET /system/health`,
+> `GET /system/keys` (T3.6), `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1).
 
 ## Розділи ТЗ
 
@@ -24,7 +25,8 @@
 | `bind_api_socket(port)`, `ApiBindError`, `ApiStoppedUnexpectedly` | `server.py` | слухаючий сокет лише на `API_BIND_HOST`; порт зайнятий → `ApiBindError` (`port`, `reason`); сервер зупинився без сигналу → помилка процесу |
 | `uvicorn_config(app, settings)`, `GRACEFUL_SHUTDOWN_S`, `SERVER_STOP_TIMEOUT_MS`, `SERVER_FORCE_STOP_MS`, `DISPOSE_TIMEOUT_MS`, `DB_*_TIMEOUT_S` | `server.py` | конфіг uvicorn і таймінги зупинки/БД (розділ «Сервер») |
 | `create_app(ctx)`, `LocalApi` | `app.py` | застосунок FastAPI з middleware безпеки і OpenAPI, що описує токен і `Idempotency-Key`; без `API_TOKEN` → `ValueError` |
-| `ApiContext`, `LockState`, `DbPing`, `context(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту |
+| `ApiContext`, `LockState`, `DbPing`, `context(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче) |
+| `TradingControl`, `AlertsControl` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1): API бачить лише ці протоколи. У процесі — `TradingRuntime.request_reconcile` і `AlertCenter` (`active_critical`, `acknowledge`), які `app/__main__.py` передає в `serve_api(trading=, alerts=)`. `None` — їх немає: ендпоінти відповідають 503 `TRADING_UNAVAILABLE` / `ALERTS_UNAVAILABLE` |
 | `require_instance_lock` | `context.py` | залежність для ендпоінтів, що збільшують експозицію: lock втрачено → 503 `INSTANCE_LOCK_LOST` |
 | `LocalOriginGuard`, `BearerAuth`, `allowed_hosts(port)`, `is_cors_preflight`, `header_values` | `security.py` | ASGI-middleware `Host`/`Origin` (403) і токена (401) |
 | `RejectionLog`, `REJECTION_LOG_BURST`, `REJECTION_LOG_WINDOW_MS` | `security.py` | обмежений лог відмов (спільний для обох middleware) |
@@ -34,6 +36,7 @@
 | `AuditWriter`, `AuditWriter.from_settings(settings)`, `API_ACTOR` | `audit.py` | запис `audit_log` у транзакції викликача з маскуванням секретів |
 | `ErrorCode`, `ErrorResponse`, `ApiError`, `install_error_handlers` | `errors.py` | єдиний формат помилок |
 | `router`, `HealthResponse`, `HEALTH_DB_TIMEOUT_MS` | `system.py` | `GET /system/health` |
+| `ReconcileRequested`, `AlertsResponse`, `AlertItem`, `AlertAcknowledged`, `RECONCILE_REASON` | `system.py` | `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack` (T6.1, розділи нижче) |
 | `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
 | `ApiContext.key_statuses` (`KeyStatusReader`) | `context.py` | читач стану ключів: у процесі — `app.exchange.accounts.key_statuses` з `HOST_ID` і межею `keys_checked_since_ms` (старт роботи процесу, `serve_api`); у тестах — фейк |
 | `AuditLog`, `ApiIdempotencyKey` | `models.py` | таблиці `audit_log`, `api_idempotency_keys` |
@@ -129,6 +132,10 @@
 | `NOT_FOUND` / `METHOD_NOT_ALLOWED` / `HTTP_ERROR` | 404 / 405 / інший | помилки роутера; 405 — і для невідомого небезпечного методу |
 | `INSTANCE_LOCK_LOST` | 503 | `require_instance_lock`: lock втрачено, процес завершується |
 | `DATABASE_UNAVAILABLE` | 503 | обробник лише на читання не дочекався БД (`GET /system/keys`, `KEYS_DB_TIMEOUT_MS`) |
+| `TRADING_UNAVAILABLE` | 503 | API без торгового процесу (`ApiContext.trading is None`) |
+| `ACCOUNT_NOT_ASSEMBLED` | 409 | `POST /system/accounts/{id}/reconcile`: акаунта немає серед зібраних цим процесом (не існує, чужий `HOST_ID`, ключ не пройшов перевірку) |
+| `ALERTS_UNAVAILABLE` | 503 | центру сповіщень немає (без `TELEGRAM_*`; центр без Telegram — T6.3) |
+| `ALERT_NOT_FOUND` | 404 | сповіщення минуло або було до рестарту |
 | `INTERNAL_ERROR` | 500 | необроблений виняток |
 
 ## `GET /system/health`
@@ -149,6 +156,24 @@
 результат попереднього запуску процесу або для іншого ключа, ніж у `.env`, показується, але дає `KEY_NOT_CHECKED`.
 БД не відповіла за `KEYS_DB_TIMEOUT_MS` = 5000 мс — 503 `DATABASE_UNAVAILABLE`; інший збій читання — 500
 `INTERNAL_ERROR` без тексту. Лише читання: `Idempotency-Key` не потрібен. Потрібен токен.
+
+## `POST /system/accounts/{account_id}/reconcile` (T6.1)
+
+Тригер звірки акаунта (`AccountStream.trigger("api_request")`): покоління звірки `+1`, боти акаунта → `RECONCILING`, нові
+входи заблоковані, доки звірка не підтвердить нове покоління; після цього боти повертаються в попередній стан (ТЗ §6.1,
+§11). 202 `{"account_id", "requested": true}` — тригер прийнято; результат звірки видно в статусах ботів і в логах.
+Акаунт, якого процес не зібрав, — 409 `ACCOUNT_NOT_ASSEMBLED`, нічого не змінюється. Дія лише зменшує ризик, тому не
+потребує підтвердження людини і `require_instance_lock`; запис — лог `api_reconcile_requested` (з `idempotency_key`),
+`audit_log` не пишеться. Потрібні токен і `Idempotency-Key`.
+
+## `GET /system/alerts` і `POST /system/alerts/{alert_id}/ack` (T6.1)
+
+Список CRITICAL-сповіщень, що тривають, у центрі сповіщень (ТЗ §12; стан у пам'яті процесу): `{"alerts": [{"alert_id",
+"key", "text", "acknowledged", "deliveries", "occurrences"}]}`. `text` проходить те саме маскування секретів, що й
+повідомлення в Telegram (`AlertCenter.active_critical`); збій маскування — текст прихований. «Підтвердити» (`ack`) лише
+зупиняє повтори — торгівля, захист і статуси ботів не змінюються; 200 `{"alert_id", "acknowledged": true}`, невідоме
+сповіщення — 404 `ALERT_NOT_FOUND`, `alert_id` поза `^[A-Za-z0-9]{1,64}$` — 422. Без центру (немає `TELEGRAM_*`) обидва
+ендпоінти — 503 `ALERTS_UNAVAILABLE`. `audit_log` не пишеться (дія не небезпечна), лог `api_alert_acknowledged`.
 
 ## Аудит (`audit.py`)
 
@@ -214,6 +239,9 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 
 ## Тести
 
+- `tests/api/test_system_control.py` (T6.1): звірка (202, повтор з тим самим ключем не тригерить вдруге, 409/503/422,
+  токен і ключ обов'язкові, збій тригера → 500 і повтор не виконується, працює без lock), список і підтвердження
+  сповіщень (404, 503, некоректний `alert_id`, підтвердження без ключа).
 - `tests/api/` (unit, без БД; фейки — `tests/api/fakes.py`): `test_security.py` (`Host`/`Origin` → 403, токен → 401,
   CORS, preflight, WebSocket, заголовки, логи без токена), `test_idempotency.py` (повтор не виконує дію двічі, 400/409/
   413/422/503, збої сховища), `test_health.py`, `test_system_keys.py` (поля, без ключа/секрету/відбитка, 401, збій читання, тайм-аут БД → 503),
@@ -229,6 +257,6 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T0.4 | `[x]` | модель і таблиця `audit_log` (append-only) |
 | T0.7 | `[x]` | каркас FastAPI: `127.0.0.1`, токен, `Host`/`Origin`, CORS, `Idempotency-Key` (таблиця `api_idempotency_keys`), `AuditWriter`, `/system/health` |
 | T3.6 | `[x]` | `GET /system/keys` — статус перевірки ключів без самих ключів |
-| T6.1 | `[ ]` | REST API |
+| T6.1 | `[~]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts` |
 | T6.2 | `[ ]` | Небезпечні дії в API |
 | T6.3 | `[ ]` | WebSocket-канали для UI |

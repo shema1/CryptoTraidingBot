@@ -98,6 +98,11 @@ class Notifications:
         )
         return cls(client=sender, center=center, trades=trades, drift=drift, router=router, commands=commands)
 
+    @property
+    def center(self) -> AlertCenter:
+        """Центр сповіщень (для API: список CRITICAL і «Підтвердити», T6.1)."""
+        return self._center
+
     def start(self) -> None:
         """Увімкнути маршрутизацію логу й запустити задачі відправки, опитування угод і drift, прийому команд."""
         self._router.attach(asyncio.get_running_loop(), self._center)

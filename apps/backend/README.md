@@ -75,7 +75,7 @@ uv run python -m app                              # торговий проце�
   single-instance lock (`app/core/instance_lock.py`, деталі — [`app/core/README.md`](app/core/README.md)) → робота під
   watchdog-ом lock → звільнення lock. Робота — локальний API (`app/api/server.py`, деталі —
   [`app/api/README.md`](app/api/README.md)): uvicorn лише на `127.0.0.1:API_PORT`, bearer-токен, перевірка
-  `Host`/`Origin`, CORS, `Idempotency-Key`, `GET /system/health`, `GET /system/keys`; паралельно з API — перевірка
+  `Host`/`Origin`, CORS, `Idempotency-Key`, `GET /system/health`, `GET /system/keys`, `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack`; паралельно з API — перевірка
   дозволів ключів акаунтів цього комп'ютера (`app/exchange/accounts.py`, ТЗ §14; деталі —
   [`app/exchange/README.md`](app/exchange/README.md), «Ключі й акаунти») (> Заплановано: цикли ботів — етап 5).
 - Перевірка, що API живий (токен через stdin, а не в аргументах — інакше його видно в `ps`):

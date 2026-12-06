@@ -189,7 +189,7 @@ class AlertCenter:
 
     def active_critical(self) -> tuple[ActiveAlert, ...]:
         return tuple(
-            ActiveAlert(e.alert_id, e.key, e.text, e.acknowledged, e.deliveries, e.occurrences)
+            ActiveAlert(e.alert_id, e.key, self._safe_text(e.text), e.acknowledged, e.deliveries, e.occurrences)
             for e in self._critical.values()
         )
 

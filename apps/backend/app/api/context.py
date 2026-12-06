@@ -10,6 +10,7 @@ from typing import Protocol
 from fastapi import Request
 
 from app.api.audit import AuditWriter
+from app.api.control import AlertsControl, TradingControl
 from app.api.errors import ApiError, ErrorCode
 from app.api.idempotency import IdempotencyStore
 from app.core.clock import monotonic_ms, now_ms
@@ -42,6 +43,10 @@ class ApiContext:
     idempotency: IdempotencyStore
     audit: AuditWriter
     key_statuses: KeyStatusReader
+    # Торговий процес і центр сповіщень (T6.1). `None` — їх немає (немає `TELEGRAM_*`, тести): ендпоінти, що їх
+    # потребують, відповідають 503 `TRADING_UNAVAILABLE` / `ALERTS_UNAVAILABLE`.
+    trading: TradingControl | None = None
+    alerts: AlertsControl | None = None
     # Власник записів `api_idempotency_keys`: новий на кожен запуск процесу.
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_ms: int = field(default_factory=now_ms)

@@ -226,6 +226,24 @@ async def test_active_critical_lists_unresolved(fake_clock: FakeClock) -> None:
     )
 
 
+@pytest.mark.asyncio
+async def test_active_critical_text_is_scrubbed_for_the_api(fake_clock: FakeClock) -> None:
+    """`GET /system/alerts` (T6.1) віддає текст після маскування, як і Telegram; збій маскування текст ховає."""
+    center = _center(FakeSender(), scrub=lambda text: text.replace("s3cret-value", "***"))
+    center.publish(critical("k1", "ключ s3cret-value у тексті"))
+
+    [active] = center.active_critical()
+    assert active.text == "ключ *** у тексті"
+
+    def broken(text: str) -> str:
+        raise RuntimeError("scrub failed")
+
+    hidden = _center(FakeSender(), scrub=broken)
+    hidden.publish(critical("k2", "ключ s3cret-value"))
+    [active] = hidden.active_critical()
+    assert "s3cret-value" not in active.text
+
+
 # ------------------------------------------------------------------ збої Telegram
 
 

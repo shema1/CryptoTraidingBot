@@ -1,12 +1,14 @@
-"""Група `/system` (ТЗ §16): `GET /system/health` (T0.7), `GET /system/keys` (T3.6); решта — T6.1/T6.2."""
+"""Група `/system` (ТЗ §16): `GET /system/health` (T0.7), `GET /system/keys` (T3.6),
+`POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1); створення акаунтів — T6.1 (3/4),
+небезпечні дії (Emergency Stop) — T6.2."""
 
 from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
@@ -127,6 +129,125 @@ async def keys(request: Request) -> KeysResponse:
         _log.warning("api_keys_db_timeout", timeout_ms=KEYS_DB_TIMEOUT_MS)
         raise ApiError(503, ErrorCode.DATABASE_UNAVAILABLE, "БД не відповіла вчасно: стан ключів невідомий") from exc
     return KeysResponse(host_id=ctx.settings.host_id, accounts=[_key_check(status) for status in statuses])
+
+
+# Причина тригера звірки з API (`reconcile_triggered.reason` у логу).
+RECONCILE_REASON: Final = "api_request"
+# `alert_id` центру сповіщень — 16 hex-символів; шаблон ширший, щоб не прив'язуватись до формату.
+AlertId = Annotated[
+    str, Path(pattern=r"^[A-Za-z0-9]{1,64}$", description="Ідентифікатор сповіщення (`GET /system/alerts`)")
+]
+
+
+class ReconcileRequested(BaseModel):
+    account_id: uuid.UUID
+    # `true`: тригер прийнято; результат звірки видно в статусах ботів і `GET /system/health`/логах.
+    requested: bool
+
+
+@router.post(
+    "/accounts/{account_id}/reconcile",
+    status_code=202,
+    response_model=ReconcileRequested,
+    summary="Запустити звірку акаунта",
+    responses={
+        409: {"model": ErrorResponse, "description": "Акаунт не зібраний цим процесом (ACCOUNT_NOT_ASSEMBLED)"},
+        503: {"model": ErrorResponse, "description": "Торговий процес недоступний (TRADING_UNAVAILABLE)"},
+    },
+    description=(
+        "Тригер звірки: боти акаунта стають `RECONCILING`, нові входи заблоковані до підтвердженої звірки. "
+        "Лише зменшує ризик, тож не потребує підтвердження людини й lock-перевірки (ТЗ §6.1, §11, §16)."
+    ),
+)
+async def request_reconcile(account_id: uuid.UUID, request: Request) -> ReconcileRequested:
+    ctx = context(request)
+    if ctx.trading is None:
+        raise ApiError(503, ErrorCode.TRADING_UNAVAILABLE, "Торговий процес недоступний")
+    try:
+        await ctx.trading.request_reconcile(account_id, RECONCILE_REASON)
+    except KeyError as exc:
+        raise ApiError(
+            409,
+            ErrorCode.ACCOUNT_NOT_ASSEMBLED,
+            "Акаунт не зібраний цим процесом: його немає, ключ не пройшов перевірку або акаунт іншого комп'ютера",
+        ) from exc
+    _log.info("api_reconcile_requested", account_id=str(account_id), idempotency_key=_key(request))
+    return ReconcileRequested(account_id=account_id, requested=True)
+
+
+class AlertItem(BaseModel):
+    alert_id: str
+    # Ключ події (стабільний між повторами одного стану).
+    key: str
+    # Текст сповіщення, пропущений через маскування секретів.
+    text: str
+    # `true` — людина вже підтвердила: повтори в Telegram зупинено.
+    acknowledged: bool
+    # Скільки разів доставлено в Telegram і скільки разів подія повторилась.
+    deliveries: int
+    occurrences: int
+
+
+class AlertsResponse(BaseModel):
+    alerts: list[AlertItem]
+
+
+class AlertAcknowledged(BaseModel):
+    alert_id: str
+    acknowledged: bool
+
+
+_ALERTS_UNAVAILABLE: Final = "Центр сповіщень не запущено: задайте TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID і HOST_ID"
+
+
+@router.get(
+    "/alerts",
+    response_model=AlertsResponse,
+    summary="CRITICAL-сповіщення, що тривають",
+    responses={503: {"model": ErrorResponse, "description": "Центр сповіщень не запущено (ALERTS_UNAVAILABLE)"}},
+    description="Стан у пам'яті процесу: після рестарту сповіщення, що триває, з'явиться знову (ТЗ §12).",
+)
+async def list_alerts(request: Request) -> AlertsResponse:
+    center = context(request).alerts
+    if center is None:
+        raise ApiError(503, ErrorCode.ALERTS_UNAVAILABLE, _ALERTS_UNAVAILABLE)
+    return AlertsResponse(
+        alerts=[
+            AlertItem(
+                alert_id=a.alert_id,
+                key=a.key,
+                text=a.text,
+                acknowledged=a.acknowledged,
+                deliveries=a.deliveries,
+                occurrences=a.occurrences,
+            )
+            for a in center.active_critical()
+        ]
+    )
+
+
+@router.post(
+    "/alerts/{alert_id}/ack",
+    response_model=AlertAcknowledged,
+    summary="Підтвердити CRITICAL-сповіщення",
+    responses={
+        404: {"model": ErrorResponse, "description": "Такого сповіщення немає (ALERT_NOT_FOUND)"},
+        503: {"model": ErrorResponse, "description": "Центр сповіщень не запущено (ALERTS_UNAVAILABLE)"},
+    },
+    description="Зупиняє лише повтори сповіщення; на торгівлю, захист і стан ботів не впливає (ТЗ §12).",
+)
+async def acknowledge_alert(alert_id: AlertId, request: Request) -> AlertAcknowledged:
+    center = context(request).alerts
+    if center is None:
+        raise ApiError(503, ErrorCode.ALERTS_UNAVAILABLE, _ALERTS_UNAVAILABLE)
+    if not center.acknowledge(alert_id):
+        raise ApiError(404, ErrorCode.ALERT_NOT_FOUND, "Такого сповіщення немає (минуло або було до рестарту)")
+    _log.info("api_alert_acknowledged", alert_id=alert_id, idempotency_key=_key(request))
+    return AlertAcknowledged(alert_id=alert_id, acknowledged=True)
+
+
+def _key(request: Request) -> str | None:
+    return getattr(request.state, "idempotency_key", None)
 
 
 def _key_check(status: AccountKeyStatus) -> AccountKeyCheck:

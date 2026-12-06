@@ -220,7 +220,16 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
 
         notifications = _start_notifications(settings, sessions, router, work_started_ms, emergency)
         trading = asyncio.create_task(runtime.run(), name="trading_runtime")
-        api = asyncio.create_task(serve_api(settings, lock, keys_checked_since_ms=work_started_ms), name="api")
+        api = asyncio.create_task(
+            serve_api(
+                settings,
+                lock,
+                keys_checked_since_ms=work_started_ms,
+                trading=runtime,
+                alerts=None if notifications is None else notifications.center,
+            ),
+            name="api",
+        )
         tasks += (api, trading)
         heartbeat = _start_heartbeat(settings, runtime)
         if heartbeat is not None:
