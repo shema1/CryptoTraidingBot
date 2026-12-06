@@ -68,7 +68,7 @@
 
 | Операція | Перехід | Хто кличе |
 | --- | --- | --- |
-| Старт бота | `STOPPED → STARTING` | людина (API — T6.2; операція — T5.1). Далі в `RUNNING`/`PAUSED` бота виводить **звірка**, не старт |
+| Старт бота | `STOPPED → STARTING` | людина (операція — T5.1; HTTP — T6.1, Live із підтвердженням — T6.2). Далі в `RUNNING`/`PAUSED` бота виводить **звірка**, не старт |
 | Ручна пауза | `RUNNING → PAUSED` + `MANUAL`; у `STARTING`/`PAUSED`/`RECONCILING` причина лише дописується | T5.1. `STOPPED`/`ERROR`/`EMERGENCY_STOP` — відмова (`not_active`) |
 | Зняти лише `MANUAL` | `PAUSED → RUNNING`, якщо причин не лишилось і допуск акаунта порожній; зі `STARTING`/`RECONCILING` статус не змінюється | T5.1. `remove_pause_reason` лишається тільки для `AUTO_EXIT_REASONS` |
 | Зупинка | `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING → STOPPED` | T5.1. Не з `EMERGENCY_STOP` (це лише `mark_emergency_released` після `RELEASED`) |

@@ -39,6 +39,9 @@ version` (OCC). Програна гонка — перечитати рядок 
   записом очищає `pending_model_version` (`BotStatusChange.pending_cleared`; рішення власника 2026-12-03, T5.4 3/3).
   Відкрита позиція чи нетермінальний ордер — `IntegrityError` від `ctb_bots_guard`.
 
+Створення бота (T6.1, `insert_stopped_bot`): новий рядок завжди `STOPPED` без причин і pending — інші статуси
+ставлять лише операції вище; запис в `bots` поза цим модулем заборонено тестом так само, як зміну статусу.
+
 Pending-модель (T5.4, рішення 0047) — той самий рядок і той самий OCC `version`, тому теж тут: `write_pending_model`
 (призначити pending, лише якщо модель і статус бота ті самі, що перевірив викликач; умови й підтвердження —
 `app/trading/bot_control.set_pending_model` / `rollback_model`), `clear_pending_model_row` (за будь-якого статусу; з
@@ -83,6 +86,7 @@ __all__ = [
     "emergency_released",
     "emergency_stop",
     "escalate_error",
+    "insert_stopped_bot",
     "manual_pause",
     "manual_resume",
     "mark_account_emergency_stop",
@@ -588,6 +592,32 @@ async def mark_bot_stop(
 
 
 # --- pending-модель (T5.4 1/3) ---
+
+
+async def insert_stopped_bot(
+    session: AsyncSession,
+    *,
+    account_id: uuid.UUID,
+    mode: str,
+    symbol: str,
+    timeframe: str,
+    model_version: str | None,
+    config: dict[str, Any] | None = None,
+) -> Bot:
+    """Новий бот: `STOPPED`, без причин паузи й pending (значення за замовчуванням таблиці). Режим має збігатися з
+    режимом акаунта (складений FK), символ і таймфрейм — канонічні (CHECK). Коміт і `audit_log` — за викликачем
+    (T6.1: той самий транзакції)."""
+    bot = Bot(
+        account_id=account_id,
+        mode=mode,
+        symbol=symbol,
+        timeframe=timeframe,
+        model_version=model_version,
+        config={} if config is None else config,
+    )
+    session.add(bot)
+    await session.flush()
+    return bot
 
 
 async def write_pending_model(

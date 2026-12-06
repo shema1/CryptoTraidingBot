@@ -14,6 +14,16 @@ from app.notify.center import ActiveAlert
 class TradingControl(Protocol):
     """Торговий процес, яким API керує. Виклики йдуть у циклі подій процесу (API живе в ньому ж)."""
 
+    @property
+    def assembled(self) -> frozenset[uuid.UUID]:
+        """Акаунти, які процес зібрав (адаптер, потік, захист, звірки): лише їхніх ботів можна стартувати."""
+        ...
+
+    @property
+    def process_started_at_ms(self) -> int:
+        """Старт роботи процесу, мс UTC: ключ, перевірений раніше, для допуску ботів не вважається перевіреним."""
+        ...
+
     async def request_reconcile(self, account_id: uuid.UUID, reason: str) -> None:
         """Тригер звірки акаунта (`AccountStream.trigger`): боти акаунта → `RECONCILING`, входи заблоковані до
         підтвердженої звірки. Не зібраний цим процесом акаунт — `KeyError`."""

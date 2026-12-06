@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from fastapi import Request
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.audit import AuditWriter
 from app.api.control import AlertsControl, TradingControl
@@ -17,6 +18,8 @@ from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
 from app.exchange.accounts import AccountKeyStatus
+from app.ml.artifacts import load_registered_model
+from app.trading.bot_control import ModelLoader
 
 # Перевірка БД для health: `SELECT 1`; помилка або виняток — БД недоступна.
 DbPing = Callable[[], Awaitable[None]]
@@ -47,6 +50,11 @@ class ApiContext:
     # потребують, відповідають 503 `TRADING_UNAVAILABLE` / `ALERTS_UNAVAILABLE`.
     trading: TradingControl | None = None
     alerts: AlertsControl | None = None
+    # Сесії БД обробників (T6.1, група `/bots` і далі). `None` — БД немає (тести без БД): ендпоінти з БД → 503.
+    sessions: async_sessionmaker[AsyncSession] | None = None
+    # Завантаження артефакту моделі для команд бота (`start_bot`, `set_pending_model`); підміна — лише в тестах,
+    # на межі файлів артефакту (як `model_loader` в `app/trading/bot_control.py`).
+    model_loader: ModelLoader = load_registered_model
     # Власник записів `api_idempotency_keys`: новий на кожен запуск процесу.
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_ms: int = field(default_factory=now_ms)
@@ -58,6 +66,14 @@ def context(request: Request) -> ApiContext:
     if not isinstance(ctx, ApiContext):
         raise TypeError("app.state.ctx не налаштовано (create_app)")
     return ctx
+
+
+def db_sessions(request: Request) -> async_sessionmaker[AsyncSession]:
+    """Сесії БД обробника; без БД — 503 `DATABASE_UNAVAILABLE` (а не 500)."""
+    sessions = context(request).sessions
+    if sessions is None:
+        raise ApiError(503, ErrorCode.DATABASE_UNAVAILABLE, "БД API не налаштовано")
+    return sessions
 
 
 def require_instance_lock(request: Request) -> None:

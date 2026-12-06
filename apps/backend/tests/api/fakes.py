@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse
 from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.app import create_app
 from app.api.audit import AuditWriter
@@ -20,7 +21,9 @@ from app.api.idempotency import IdempotencyRecord, IdempotencyStatus, Idempotenc
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
 from app.exchange.accounts import AccountKeyStatus
+from app.ml.artifacts import load_registered_model
 from app.notify.center import ActiveAlert
+from app.trading.bot_control import ModelLoader
 
 # Токен генерується на кожен запуск тестів: у коді немає жодного «секрету»-літерала.
 API_TOKEN = secrets.token_urlsafe(32)
@@ -86,6 +89,7 @@ class FakeTrading:
     """Торговий процес для `/system/accounts/{id}/reconcile` без реальних акаунтів."""
 
     assembled: frozenset[uuid.UUID] = frozenset()
+    process_started_at_ms: int = 0
     requests: list[tuple[uuid.UUID, str]] = field(default_factory=list)
     error: BaseException | None = None
 
@@ -174,6 +178,8 @@ def make_app(
     key_statuses: FakeKeyStatuses | None = None,
     trading: FakeTrading | None = None,
     alerts: FakeAlerts | None = None,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+    model_loader: ModelLoader | None = None,
 ) -> FastAPI:
     settings = settings or make_settings()
     ctx = ApiContext(
@@ -186,6 +192,8 @@ def make_app(
         instance_id=instance_id,
         trading=trading,
         alerts=alerts,
+        sessions=sessions,
+        model_loader=model_loader or load_registered_model,
     )
     app = create_app(ctx)
     routes = Routes()

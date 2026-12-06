@@ -6,9 +6,10 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.1 частини 2–4 (групи `/data /models /bots /positions /orders /risk`, створення акаунтів у
-> `/system`), T6.2 (небезпечні дії з підтвердженням), T6.3 (WebSocket-канали). Зараз є `GET /system/health`,
-> `GET /system/keys` (T3.6), `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1).
+> Заплановано: T6.1 частини 3–4 (групи `/data /models /risk`, створення акаунтів у `/system`, jobs), T6.2 (небезпечні
+> дії з підтвердженням, зокрема Live), T6.3 (WebSocket-канали). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
+> `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders`
+> (T6.1, частина 2).
 
 ## Розділи ТЗ
 
@@ -25,8 +26,8 @@
 | `bind_api_socket(port)`, `ApiBindError`, `ApiStoppedUnexpectedly` | `server.py` | слухаючий сокет лише на `API_BIND_HOST`; порт зайнятий → `ApiBindError` (`port`, `reason`); сервер зупинився без сигналу → помилка процесу |
 | `uvicorn_config(app, settings)`, `GRACEFUL_SHUTDOWN_S`, `SERVER_STOP_TIMEOUT_MS`, `SERVER_FORCE_STOP_MS`, `DISPOSE_TIMEOUT_MS`, `DB_*_TIMEOUT_S` | `server.py` | конфіг uvicorn і таймінги зупинки/БД (розділ «Сервер») |
 | `create_app(ctx)`, `LocalApi` | `app.py` | застосунок FastAPI з middleware безпеки і OpenAPI, що описує токен і `Idempotency-Key`; без `API_TOKEN` → `ValueError` |
-| `ApiContext`, `LockState`, `DbPing`, `context(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче) |
-| `TradingControl`, `AlertsControl` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1): API бачить лише ці протоколи. У процесі — `TradingRuntime.request_reconcile` і `AlertCenter` (`active_critical`, `acknowledge`), які `app/__main__.py` передає в `serve_api(trading=, alerts=)`. `None` — їх немає: ендпоінти відповідають 503 `TRADING_UNAVAILABLE` / `ALERTS_UNAVAILABLE` |
+| `ApiContext`, `LockState`, `DbPing`, `context(request)`, `db_sessions(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче), `sessions` (фабрика сесій БД; `None` → `db_sessions` дає 503 `DATABASE_UNAVAILABLE`) і `model_loader` (завантаження артефакту моделі для команд бота; підміна — лише в тестах) |
+| `TradingControl`, `AlertsControl` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled` (зібрані акаунти) і `process_started_at_ms` (межа «ключ перевірено цим процесом») — вони потрібні `start_bot`/`resume_bot`. У процесі — `TradingRuntime` і `AlertCenter` (`active_critical`, `acknowledge`), які `app/__main__.py` передає в `serve_api(trading=, alerts=)`. `None` — їх немає: ендпоінти відповідають 503 `TRADING_UNAVAILABLE` / `ALERTS_UNAVAILABLE` |
 | `require_instance_lock` | `context.py` | залежність для ендпоінтів, що збільшують експозицію: lock втрачено → 503 `INSTANCE_LOCK_LOST` |
 | `LocalOriginGuard`, `BearerAuth`, `allowed_hosts(port)`, `is_cors_preflight`, `header_values` | `security.py` | ASGI-middleware `Host`/`Origin` (403) і токена (401) |
 | `RejectionLog`, `REJECTION_LOG_BURST`, `REJECTION_LOG_WINDOW_MS` | `security.py` | обмежений лог відмов (спільний для обох middleware) |
@@ -39,6 +40,10 @@
 | `ReconcileRequested`, `AlertsResponse`, `AlertItem`, `AlertAcknowledged`, `RECONCILE_REASON` | `system.py` | `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack` (T6.1, розділи нижче) |
 | `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
 | `ApiContext.key_statuses` (`KeyStatusReader`) | `context.py` | читач стану ключів: у процесі — `app.exchange.accounts.key_statuses` з `HOST_ID` і межею `keys_checked_since_ms` (старт роботи процесу, `serve_api`); у тестах — фейк |
+| `DecimalStr`, `PageLimit`, `PageCursor`, `MAX_PAGE_LIMIT`, `DEFAULT_PAGE_LIMIT`, `encode_cursor`, `decode_cursor`, `fetch_page`, `one_of`, `refusal_error` | `common.py` | спільні правила обробників (розділ «Спільні правила») |
+| `router`, `BotOut`, `BotCard`, `BotPage`, `BotCreate`, `PendingModelRequest`, `AUDIT_ACTION_BOT_*` | `bots.py` | група `/bots` (розділ нижче) |
+| `router`, `PositionOut`, `PositionPage` | `positions.py` | `GET /positions`, `GET /positions/{id}` |
+| `router`, `OrderOut`, `OrderPage` | `orders.py` | `GET /orders`, `GET /orders/{id}` |
 | `AuditLog`, `ApiIdempotencyKey` | `models.py` | таблиці `audit_log`, `api_idempotency_keys` |
 | `AUDIT_ACTION_RISK_LOOSEN`, `AUDIT_ACTION_EMERGENCY_RELEASE`, `AUDIT_ACTION_MODEL_APPROVE`, `AUDIT_ACTION_TRIAL_INVALIDATE` | `models.py` | дії, що підтверджують небезпечні зміни (`risk.config.loosen`, `emergency.release`, `model.approve`, `trial.invalidate`) |
 | `UNVERIFIABLE_CONFIRM_ACTION` | `app/exchange/accounts.py` | `keys.unverifiable_confirmed` — людина з терміналу підтвердила, що в ключа з результатом `UNVERIFIABLE` немає права виводу (`app/keys.py`, `actor = cli`, `confirmed = true`, `target` = відбиток ключа й набору дозволів; запис іншого `actor` допуску не дає; рішення 0032). Через API не пишеться |
@@ -136,6 +141,9 @@
 | `ACCOUNT_NOT_ASSEMBLED` | 409 | `POST /system/accounts/{id}/reconcile`: акаунта немає серед зібраних цим процесом (не існує, чужий `HOST_ID`, ключ не пройшов перевірку) |
 | `ALERTS_UNAVAILABLE` | 503 | центру сповіщень немає (без `TELEGRAM_*`; центр без Telegram — T6.3) |
 | `ALERT_NOT_FOUND` | 404 | сповіщення минуло або було до рестарту |
+| `BOT_NOT_FOUND` / `ACCOUNT_NOT_FOUND` / `MODEL_NOT_FOUND` / `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND` | 404 | сутності немає (`ACCOUNT_*`/`MODEL_*` — у тілі `POST /bots`) |
+| `COMMAND_REFUSED` | 409 | доменна команда відхилена (`BotControlRefused`); `details`: `command`, `reason` (код `app/trading/bot_control.py`: `not_stopped`, `symbol_busy`, `position_open`, `account_not_assembled`, `trading_blocked`, `model_not_tradable`, `locked` …) і деталі відмови (без секретів). Стан не змінено |
+| `CONFIRMATION_REQUIRED` | 403 | дія потребує підтвердження людини (`confirmation_required` / `confirmation_rejected` з домену): Live-старт і Live-pending-модель — T6.2; через `/bots` недоступні |
 | `INTERNAL_ERROR` | 500 | необроблений виняток |
 
 ## `GET /system/health`
@@ -174,6 +182,63 @@
 зупиняє повтори — торгівля, захист і статуси ботів не змінюються; 200 `{"alert_id", "acknowledged": true}`, невідоме
 сповіщення — 404 `ALERT_NOT_FOUND`, `alert_id` поза `^[A-Za-z0-9]{1,64}$` — 422. Без центру (немає `TELEGRAM_*`) обидва
 ендпоінти — 503 `ALERTS_UNAVAILABLE`. `audit_log` не пишеться (дія не небезпечна), лог `api_alert_acknowledged`.
+
+## Спільні правила (`common.py`, T6.1)
+
+- **Гроші, ціни, кількості** у JSON — рядок без експоненти (`DecimalStr`: `65000.50`, `1E+3` → `1000`); `float` у
+  відповіді втратив би точність. Час — `int` мс UTC.
+- **Пагінація курсором**: `limit` 1–`MAX_PAGE_LIMIT` (500, за замовчуванням 100), `cursor` — `next_cursor`
+  попередньої сторінки. Порядок «нові першими»: `(час створення, id)` за спаданням; `next_cursor = null` — остання
+  сторінка. Курсор — непрозорий рядок (позиція в списку, не секрет); чужий чи зіпсований — 422 `VALIDATION_ERROR`.
+  Фільтри — query-параметри з набором значень зі схеми БД (`pattern`); невідоме значення — 422.
+- **Відмова команди** (`BotControlRefused`) → відповідь: `bot_not_found` → 404 `BOT_NOT_FOUND`, `confirmation_*` → 403
+  `CONFIRMATION_REQUIRED`, решта → 409 `COMMAND_REFUSED` з `details.reason` (`command` і `reason` не перекриваються
+  деталями домену). Стан бота не змінюється.
+- Обробники з БД беруть сесії через `db_sessions(request)` у тілі, після валідації запиту: без БД — 503
+  `DATABASE_UNAVAILABLE`.
+
+## `/bots` (T6.1, частина 2)
+
+Доменні операції — `app/trading/bot_control.py` (умови безпеки перевіряє сама операція); API додає схеми, коди
+помилок і `audit_log`. **Підтверджень людини тут немає** (T6.2): Live-бот через ці ендпоінти не стартує і не отримує
+pending-модель (403 `CONFIRMATION_REQUIRED`).
+
+| Метод і шлях | Дія | Успіх |
+| --- | --- | --- |
+| `POST /bots` | створити бота: `{account_id, symbol, timeframe="1h", model_version, max_hold_bars?}`; режим береться з акаунта; модель — `CANDIDATE`/`APPROVED`, її символ і таймфрейм збігаються (інакше 422 `details.reason`: `model_symbol_mismatch`, `model_timeframe_mismatch`, `model_not_bindable`); немає акаунта/моделі — 404 | 201 `BotOut` (`STOPPED`) |
+| `GET /bots` | список; фільтри `status`, `mode`, `account_id`, `symbol`; пагінація | `BotPage` |
+| `GET /bots/{id}` | картка: `BotOut` + `account_name`, `open_position`, `active_orders` | `BotCard` |
+| `POST /bots/{id}/start` | `STOPPED → STARTING` (`start_bot`; `assembled`, `process_started_at_ms` — з `TradingControl`) | `BotOut` |
+| `POST /bots/{id}/pause` | ручна пауза `MANUAL` (`pause_bot`) | `BotOut` |
+| `POST /bots/{id}/resume` | зняти `MANUAL` (`resume_bot`) | `BotOut` |
+| `POST /bots/{id}/stop` | у `STOPPED` (`stop_bot`); позицію не закриває: відкрита позиція чи живий ордер — 409 | `BotOut` |
+| `PUT /bots/{id}/pending-model` | `{model_version}` → pending (`set_pending_model`) | `BotOut` |
+| `POST /bots/{id}/pending-model/rollback` | pending ← попередня модель (`rollback_model`) | `BotOut` |
+| `DELETE /bots/{id}/pending-model` | скасувати pending (`clear_pending_model`); pending немає — без змін | `BotOut` |
+
+- `BotOut`: `id`, `account_id`, `mode`, `symbol`, `timeframe`, `status`, `pause_reasons`, `model_version`,
+  `pending_model_version`, `previous_model_version`, `max_hold_bars` (з `bots.config`), `version`, `created_at_ms`,
+  `updated_at_ms`.
+- `start`, `resume`, `PUT`/`rollback` pending мають `Depends(require_instance_lock)`: lock втрачено → 503
+  `INSTANCE_LOCK_LOST` до будь-якої дії. `start` і `resume` без торгового процесу — 503 `TRADING_UNAVAILABLE`;
+  `pause`, `stop`, `DELETE pending-model` працюють лише з БД.
+- Створення бота — `bot_status.insert_stopped_bot` (єдине місце запису в `bots`, тест
+  `test_only_the_status_module_writes_bot_status`) у тій самій транзакції, що й запис `audit_log` `bot.create`.
+- **`audit_log`:** `bot.create` (та сама транзакція), `bot.start`, `bot.pause`, `bot.resume`, `bot.stop`,
+  `bot.model.set`, `bot.model.rollback`, `bot.model.clear` — з `bot_id`, `account_id`, `idempotency_key`, `confirmed =
+  false`. Доменні операції мають власні транзакції, тож запис команд — окремою транзакцією після успіху; збій запису
+  не скасовує виконану команду (відповідь 5xx казала б, що бота не запущено) — error-лог `api_audit_write_failed`.
+  Відхилені команди й `DELETE pending-model` без pending в `audit_log` не пишуться (причина — лог
+  `bot_command_refused`).
+- Повтор запиту з тим самим `Idempotency-Key` повертає збережену відповідь і команду не повторює (напр., один старт).
+
+## `/positions` і `/orders` (T6.1, частина 2)
+
+Лише читання (ордери й позиції веде торговий процес). `GET /positions` — фільтри `status`, `bot_id`, `account_id`,
+`symbol`; порядок за `opened_at_ms`. `GET /orders` — фільтри `state`, `bot_id`, `account_id`, `position_id`, `symbol`;
+порядок за `created_at_ms`. `GET /…/{id}` — картка (404 `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND`). Кількості й ціни —
+рядки (`DecimalStr`). Позиція показує `protection_status` і `unprotected_since_ms` (ТЗ §9.2), ордер — `state`
+(зокрема `SUBMISSION_UNKNOWN`), `reject_code`, `exit_reason`.
 
 ## Аудит (`audit.py`)
 
@@ -242,6 +307,11 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 - `tests/api/test_system_control.py` (T6.1): звірка (202, повтор з тим самим ключем не тригерить вдруге, 409/503/422,
   токен і ключ обов'язкові, збій тригера → 500 і повтор не виконується, працює без lock), список і підтвердження
   сповіщень (404, 503, некоректний `alert_id`, підтвердження без ключа).
+- `tests/api/test_common.py` (T6.1, частина 2; без БД): `DecimalStr`, курсор, мапінг відмов, 503 без БД, lock і
+  `Idempotency-Key` для команд, валідація тіла й query, повнота OpenAPI (маршрути, числа рядками, коди помилок, ліміт
+  сторінки); `tests/api/test_bots_db.py` (integration, `httpx.AsyncClient` + БД): створення, відмови створення, список
+  без втрат і повторів між сторінками, картка, `start`/`pause`/`resume`/`stop`, Live → 403, pending-модель,
+  `audit_log`, позиції й ордери.
 - `tests/api/` (unit, без БД; фейки — `tests/api/fakes.py`): `test_security.py` (`Host`/`Origin` → 403, токен → 401,
   CORS, preflight, WebSocket, заголовки, логи без токена), `test_idempotency.py` (повтор не виконує дію двічі, 400/409/
   413/422/503, збої сховища), `test_health.py`, `test_system_keys.py` (поля, без ключа/секрету/відбитка, 401, збій читання, тайм-аут БД → 503),
@@ -257,6 +327,6 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T0.4 | `[x]` | модель і таблиця `audit_log` (append-only) |
 | T0.7 | `[x]` | каркас FastAPI: `127.0.0.1`, токен, `Host`/`Origin`, CORS, `Idempotency-Key` (таблиця `api_idempotency_keys`), `AuditWriter`, `/system/health` |
 | T3.6 | `[x]` | `GET /system/keys` — статус перевірки ключів без самих ключів |
-| T6.1 | `[~]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts` |
+| T6.1 | `[~]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders` |
 | T6.2 | `[ ]` | Небезпечні дії в API |
 | T6.3 | `[ ]` | WebSocket-канали для UI |

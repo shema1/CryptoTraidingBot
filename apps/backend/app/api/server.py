@@ -159,6 +159,7 @@ async def serve_api(
             key_statuses=read_key_statuses,
             trading=trading,
             alerts=alerts,
+            sessions=sessions,
         )
         server = _Server(uvicorn_config(create_app(ctx), settings))
         _log.info(

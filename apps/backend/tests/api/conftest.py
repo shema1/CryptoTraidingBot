@@ -18,6 +18,10 @@ from tests.api.fakes import (
     MemoryIdempotencyStore,
     make_app,
 )
+from tests.db.conftest import migrated_db, test_db_lock, test_db_url
+
+# Фікстури тестової БД для `test_bots_db.py` (ті самі, що в `tests/db`: лише `*_test`, блокування прогону).
+__all__ = ["migrated_db", "test_db_lock", "test_db_url"]
 
 
 @pytest.fixture
