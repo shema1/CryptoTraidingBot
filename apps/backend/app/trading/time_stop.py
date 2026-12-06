@@ -26,7 +26,11 @@ time-stop-виходом. Задача на `position_id` реєструєтьс
      встиг у `SUBMITTING` (`ALREADY_RESOLVED`) — у дорозі, без CRITICAL;
      молодший — у дорозі;
    - `SUBMITTING` попереднього процесу (`created_at_ms` < старту) — `resolve_unknown(process_restarted=True)`; цього
-     процесу — у дорозі (відправка може бути ще в польоті);
+     процесу — у дорозі (відправка може бути ще в польоті), але лише до `unknown_escalation_s` від події
+     `→ SUBMITTING`: далі — так само, як після рестарту (T5.12, рішення 0052). Time-stop-ордери шле лише виконавець
+     (крок 4 звірок повтор лише будить його — `leave_retry_to_executor`), задача, що сама відправляє вихід, живе в
+     `_tasks`, і прохід поруч із нею задачу позиції не запускає, тож розв'язується лише вихід без власника
+     (напр. `submission_record_failed` після `place_order`);
    - `SUBMISSION_UNKNOWN` попереднього процесу — одразу; цього процесу — лише коли від переходу в невизначений минуло
      `unknown_escalation_s` (до того його розв'язують `submit_order` і крок 4 звірки, дубль розв'язання гасить OCC);
    - `OPEN` / `PARTIALLY_FILLED` / `PENDING_CANCEL` — у дорозі.
@@ -50,9 +54,10 @@ time-stop-виходом. Задача на `position_id` реєструєтьс
 пауза `REJECT_BACKOFF_MIN_MS` × 2ⁿ до `REJECT_BACKOFF_MAX_MS`, jitter ±`REJECT_BACKOFF_JITTER`; поки вона не минула,
 прохід задачу позиції не запускає, хоч би що його розбудило (власний невизначений вихід позиції розв'язується без
 паузи). CRITICAL `time_stop_rejected` — перша відмова серії, далі warning `time_stop_rejected_again`. Серія
-закінчується, коли біржа прийняла вихід (`ACCEPTED` / `FOUND`) або позиція вже не на time-stop (закрита, межу
-подовжено, межу не порахувати). Після перезапуску виконавця серія починається заново (ще один CRITICAL). Весь цей час
-позиція під біржовим SL.
+закінчується, коли біржа прийняла вихід (`ACCEPTED` / `FOUND` зі станом `OPEN`…`FILLED`; знайдений відхиленим чи
+скасованим — ні) або позиція вже не на time-stop (закрита, межу подовжено, межу не порахувати). Серія живе в об'єкті
+виконавця: нагляд після збою перезапускає `run()` того самого об'єкта, і серія лишається; заново (ще один CRITICAL)
+вона починається лише після рестарту процесу. Весь цей час позиція під біржовим SL.
 
 **Час межі** (T5.12, рев'ю T5.3). Межа time-stop рахується за часом біржі, а не лише локальним годинником: цикл бота
 кличе `wake("candle", exchange_ms=T)` з межею закритої свічки (кінець свічки `t-1` за часом біржі) **до** кроку даних
@@ -96,19 +101,21 @@ from app.reconcile.common import expected_failure
 from app.risk.limits import check_time_stop
 from app.risk.models import SystemState
 from app.trading.models import Bot, Order, OrderEvent, Position, Signal
-from app.trading.order_state import NewOrder, create_order, is_time_stop_conflict
+from app.trading.order_state import NewOrder, OrderRef, create_order, is_time_stop_conflict
 from app.trading.submission import (
     ReconcileTrigger,
     Sleep,
     SubmissionPolicy,
     SubmitOutcome,
     abandon_created,
+    create_exit_retry,
     resolve_unknown,
     submit_order,
 )
 
 __all__ = [
     "CREATED_EXIT_MAX_AGE_MS",
+    "RECONCILE_RETRY_WAKE",
     "REJECT_BACKOFF_JITTER",
     "REJECT_BACKOFF_MAX_MS",
     "REJECT_BACKOFF_MIN_MS",
@@ -119,6 +126,7 @@ __all__ = [
     "TimeStopPass",
     "TimeStopScan",
     "TimeStopWaker",
+    "leave_retry_to_executor",
     "reject_backoff_ms",
     "scan_time_stops",
     "symbol_exits",
@@ -141,6 +149,8 @@ REJECT_BACKOFF_MAX_MS: Final = 300_000
 REJECT_BACKOFF_JITTER: Final = 0.2
 # Показник степеня обмежено: далі пауза однаково впирається в `REJECT_BACKOFF_MAX_MS`.
 _REJECT_BACKOFF_MAX_SHIFT: Final = 16
+# Стан ордера, що означає «біржа прийняла вихід» (кінець серії відмов).
+_ACCEPTED: Final = frozenset({"OPEN", "PARTIALLY_FILLED", "FILLED", "PENDING_CANCEL"})
 # Ордер «у дорозі»: ще може змінити позицію.
 _IN_FLIGHT: Final = ("CREATED", "SUBMITTING", "SUBMISSION_UNKNOWN", "OPEN", "PARTIALLY_FILLED", "PENDING_CANCEL")
 _CLOSE_SIDE: Final = {"LONG": "SELL", "SHORT": "BUY"}
@@ -154,6 +164,37 @@ class TimeStopWaker(Protocol):
     до якого вже дійшла свічка (межа закритої свічки бота, T5.12); звірка його не передає."""
 
     def wake(self, reason: str, *, exchange_ms: int | None = None) -> None: ...
+
+
+# Причина пробудження виконавця, коли звірка віддала йому повтор time-stop-виходу.
+RECONCILE_RETRY_WAKE: Final = "reconcile_retry"
+
+
+def leave_retry_to_executor(
+    retry: NewOrder | None, executor: TimeStopWaker | None, *, event: str, log: Mapping[str, Any]
+) -> bool:
+    """Повтор time-stop-виходу звірки (`Resolution.retry` кроку 4 періодичної і стартової звірки) звірка не пише й не
+    шле: time-stop-ордери відправляє лише виконавець (рішення власника 2026-12-05, варіант A рев'ю T5.12; рішення
+    0052). Тоді реєстр задач виконавця — повний список відправок time-stop живого процесу, і завислий `SUBMITTING`
+    (розділ «Задача позиції», п. 1) він ніколи не розв'язує з-під чужої живої відправки. `True` — повтор віддано
+    виконавцю: info `event`, пробудження (`RECONCILE_RETRY_WAKE`); без виконавця позицію підхопить його власний тік
+    (`TIME_STOP_TICK_MS`). Повтори інших виходів — `False`, звірка шле їх сама."""
+    if retry is None or retry.exit_reason != TIME_STOP_EXIT_REASON:
+        return False
+    # Без виконавця — дефект збирання (`runtime.py` передає його обом звіркам): warning, а не тихе info.
+    (_LOG.info if executor is not None else _LOG.warning)(
+        event,
+        **{
+            **log,
+            "symbol": retry.symbol,
+            "bot_id": None if retry.bot_id is None else str(retry.bot_id),
+            "position_id": None if retry.position_id is None else str(retry.position_id),
+            "executor_woken": executor is not None,
+        },
+    )
+    if executor is not None:
+        executor.wake(RECONCILE_RETRY_WAKE)
+    return True
 
 
 def _jitter(delay_ms: int) -> int:
@@ -342,6 +383,9 @@ class TimeStopExecutor:
         self._exchange_ms: int | None = None
         # Задача на позицію: реєструється синхронно (без `await` між перевіркою й записом).
         self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
+        # Позиції, чию задачу прохід пропустив, бо попередня ще йшла: щойно вона завершиться — ще один прохід (інакше
+        # пробудження, напр. повтор, відданий звіркою, чекало б тіку до `tick_ms`; рев'ю T5.12).
+        self._rerun: set[uuid.UUID] = set()
         # Про що вже було CRITICAL: межу не порахувати (позиція), застарілий чужий `CREATED`-вихід (ордер).
         self._check_failed: set[uuid.UUID] = set()
         self._stale_reported: set[uuid.UUID] = set()
@@ -359,6 +403,11 @@ class TimeStopExecutor:
     def closing(self) -> frozenset[uuid.UUID]:
         """Позиції, чия задача закриття чи розв'язання зараз іде."""
         return frozenset(self._tasks)
+
+    @property
+    def wake_pending(self) -> bool:
+        """Чи чекає пробудження, яке ще не обробив прохід."""
+        return self._event.is_set()
 
     @property
     def backing_off(self) -> frozenset[uuid.UUID]:
@@ -482,7 +531,9 @@ class TimeStopExecutor:
         mono = monotonic_ms()
         for position_id in candidates:
             if position_id in self._tasks:
-                continue  # задача цієї позиції ще йде (друге пробудження, попередній прохід)
+                # Задача цієї позиції ще йде (друге пробудження, попередній прохід): після неї — ще один прохід.
+                self._rerun.add(position_id)
+                continue
             pause = self._rejects.get(position_id)
             if pause is not None and mono < pause.retry_at_mono_ms and position_id not in own_pending:
                 # Пауза після прямої відмови біржі: пробудження (свічка, крок 7а, інтервал) її не обходить.
@@ -498,6 +549,10 @@ class TimeStopExecutor:
     def _task_done(self, position_id: uuid.UUID, task: asyncio.Task[None]) -> None:
         if self._tasks.get(position_id) is task:
             del self._tasks[position_id]
+        if position_id in self._rerun:
+            # Пробудження прийшло, поки задача йшла: один прохід одразу (обмежено — одна позначка на пропуск).
+            self._rerun.discard(position_id)
+            self._event.set()
 
     async def _position_task(self, position_id: uuid.UUID) -> None:
         log = {"position_id": str(position_id)}
@@ -535,14 +590,16 @@ class TimeStopExecutor:
                     .limit(1)
                 )
             ).scalar_one_or_none()
-            unknown_since = None
-            if own is not None and own.state == "SUBMISSION_UNKNOWN":
-                unknown_since = await session.scalar(
+            state_since = None
+            if own is not None and own.state in ("SUBMITTING", "SUBMISSION_UNKNOWN"):
+                # Вік невизначеності — від останнього переходу в поточний стан (`order_events`), а не від створення:
+                # давно створений ордер, що щойно пішов у write-ahead, ще в дорозі.
+                state_since = await session.scalar(
                     select(func.max(OrderEvent.ts_ms)).where(
-                        OrderEvent.order_id == own.id, OrderEvent.to_state == "SUBMISSION_UNKNOWN"
+                        OrderEvent.order_id == own.id, OrderEvent.to_state == own.state
                     )
                 )
-        if own is not None and await self._own_exit(own, unknown_since=unknown_since, now=now, log=log):
+        if own is not None and await self._own_exit(own, state_since=state_since, now=now, log=log):
             return  # власний вихід у дорозі або щойно розв'язаний: наступний прохід вирішить знову
         async with self._sessions() as session:
             scan = await scan_time_stops(session, self._account_id, now=self._time_now(), position_id=position_id)
@@ -601,12 +658,15 @@ class TimeStopExecutor:
         )
         await self._send(order, max_hold_bars=current.max_hold_bars, log=log)
 
-    async def _own_exit(self, own: Order, *, unknown_since: int | None, now: int, log: Mapping[str, Any]) -> bool:
+    async def _own_exit(self, own: Order, *, state_since: int | None, now: int, log: Mapping[str, Any]) -> bool:
         """Власний нетермінальний time-stop-вихід позиції. `True` — далі нічого (у дорозі або розв'язано);
-        `False` — застарілий `CREATED` знято, можна слати новий."""
+        `False` — застарілий `CREATED` знято, можна слати новий. `state_since` — час останньої події переходу в
+        поточний стан (`SUBMITTING` / `SUBMISSION_UNKNOWN`)."""
         base = dict(log)
         log = {**base, "order_id": str(own.id), "client_order_id": own.client_order_id, "state": own.state}
         previous_process = own.created_at_ms < self._process_started_at_ms
+        # Невизначеність живого процесу старша за вікно ескалації: без задачі-власника її ніхто не розв'яже.
+        late = state_since is not None and now - state_since >= self._policy.escalation_ms
         if own.state == "CREATED":
             created_before = now - CREATED_EXIT_MAX_AGE_MS
             if own.created_at_ms >= created_before:
@@ -626,19 +686,19 @@ class TimeStopExecutor:
                 **log,
             )
             return False
-        if own.state == "SUBMITTING":
-            if not previous_process:
-                self._log.info("time_stop_exit_in_flight", **log)
-                return True
-        elif own.state == "SUBMISSION_UNKNOWN":
-            late = unknown_since is not None and now - unknown_since >= self._policy.escalation_ms
-            if not (previous_process or late):
-                self._log.info("time_stop_exit_in_flight", **log)
-                return True
-        else:
+        if own.state not in ("SUBMITTING", "SUBMISSION_UNKNOWN") or not (previous_process or late):
+            # `OPEN` / `PARTIALLY_FILLED` / `PENDING_CANCEL`; невизначений цього процесу молодший за вікно — його ще
+            # веде `submit_order` (відправка в черзі лімітера, перевірки) чи крок 4 звірки.
             self._log.info("time_stop_exit_in_flight", **log)
             return True
-        self._log.warning("time_stop_resolving_exit", previous_process=previous_process, **log)
+        # `SUBMITTING` живого процесу старший за `unknown_escalation_s` від write-ahead (T5.12, рішення 0052): задачі
+        # цієї позиції в пам'яті виконавця немає (прохід її не запустив би), а інших відправників time-stop-ордерів
+        # немає (`leave_retry_to_executor`), тож відправку обірвано без запису результату (`submission_record_failed`)
+        # — розв'язати, як після рестарту.
+        stale_submitting = own.state == "SUBMITTING" and not previous_process
+        self._log.warning(
+            "time_stop_resolving_exit", previous_process=previous_process, stale_submitting=stale_submitting, **log
+        )
         resolution = await resolve_unknown(
             self._sessions,
             self._adapter,
@@ -646,17 +706,19 @@ class TimeStopExecutor:
             policy=self._policy,
             sleeper=self._sleeper,
             priority=RequestPriority.PROTECTION,
-            process_restarted=previous_process,
+            process_restarted=own.state == "SUBMITTING",
         )
         self._log.info("time_stop_exit_resolved", outcome=resolution.outcome.value, **log)
         retry = resolution.retry
         if retry is None:
             return True
-        if retry.position_id is None or await self._open_position(retry.position_id) is None:
-            # Позиція в БД уже закрита: на біржі — інша позиція тієї самої сторони, закриття старої її не зачепить.
-            self._log.warning("time_stop_retry_skipped_position_closed", **log)
-            return True
-        await self._send(retry, max_hold_bars=None, log={**base, "previous_order_id": str(own.id)})
+        retry_log = {**base, "previous_order_id": str(own.id)}
+        # Спільний помічник повтору (як `submit_order` і крок 4 звірок, T5.12): позиція в БД не `OPEN` — на біржі вже
+        # інша позиція тієї самої сторони, повтор не пишеться (`exit_retry_skipped_position_closed`); частковий UNIQUE —
+        # `exit_retry_superseded`.
+        ref = await create_exit_retry(self._sessions, retry, host_id=self._host_id, log=retry_log)
+        if ref is not None:
+            await self._submit(ref, retry, max_hold_bars=None, log=retry_log)
         return True
 
     async def _send(self, order: NewOrder, *, max_hold_bars: int | None, log: Mapping[str, Any]) -> None:
@@ -670,6 +732,11 @@ class TimeStopExecutor:
             # Живий time-stop-вихід цієї позиції вже є (гонка поза пам'яттю процесу): частковий UNIQUE — не слати.
             self._log.info("time_stop_exit_exists", **log)
             return
+        await self._submit(ref, order, max_hold_bars=max_hold_bars, log=log)
+
+    async def _submit(
+        self, ref: OrderRef, order: NewOrder, *, max_hold_bars: int | None, log: Mapping[str, Any]
+    ) -> None:
         self._log.warning(
             "time_stop_close",
             client_order_id=ref.client_order_id,
@@ -689,8 +756,9 @@ class TimeStopExecutor:
         )
         if result.outcome is SubmitOutcome.REJECTED:
             self._rejected(order.position_id, result.order.client_order_id, log)
-        elif result.outcome in (SubmitOutcome.ACCEPTED, SubmitOutcome.FOUND):
-            # Біржа прийняла вихід: серію відмов закінчено (наступна відмова — нова серія і знову CRITICAL).
+        elif result.outcome in (SubmitOutcome.ACCEPTED, SubmitOutcome.FOUND) and result.order.state in _ACCEPTED:
+            # Біржа прийняла вихід: серію відмов закінчено (наступна відмова — нова серія і знову CRITICAL). `FOUND`
+            # ордера, знайденого відхиленим чи скасованим (повтор пропущено), серію не закінчує (рев'ю T5.12).
             if order.position_id is not None and self._rejects.pop(order.position_id, None) is not None:
                 self._log.info("time_stop_reject_series_ended", outcome=result.outcome.value, **log)
         elif result.outcome is SubmitOutcome.ESCALATED:

@@ -534,6 +534,70 @@ async def test_time_stop_retry_superseded_by_a_live_time_stop_exit_is_not_an_err
     assert [(o.id, o.state) for o in await _bot_orders(world)] == [(ref.id, "REJECTED"), (competitor[0].id, "CREATED")]
 
 
+@pytest.mark.parametrize("exit_reason", [None, "TIME_STOP"], ids=["plain", "time_stop"])
+async def test_exit_retry_of_a_position_closed_in_the_db_is_not_written(world: World, exit_reason: str | None) -> None:
+    """T5.12 п. 4 (рев'ю T5.3): між «не знайдено → REJECTED» і повтором позицію виходу в БД закрито, а на біржі за
+    символом — позиція тієї самої сторони (нова, напр. ручна). Повтор закрив би чужу позицію: його не пишуть і не
+    шлють — warning `exit_retry_skipped_position_closed`, не `exit_retry_failed` і не бот `ERROR`. Позиція повтору
+    читається в тій самій транзакції, що вставка (`create_exit_retry`)."""
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=QTY)
+    position = await _position(world)
+    ref = await _create(world, _exit(world, position_id=position, exit_reason=exit_reason))
+    world.fake.fail_next("place_order", Fault.unavailable())
+    hooks = FlakySessions(world.sessions)
+    original = world.fake.fetch_positions
+
+    async def close_position() -> None:
+        async with world.engine.begin() as conn:
+            await conn.execute(
+                update(Position)
+                .where(Position.id == position)
+                .values(status="CLOSED", closed_at_ms=world.clock.now_ms(), realized_pnl=Decimal("0"))
+            )
+
+    async def then_closed(*, priority: RequestPriority, symbols: object = None) -> object:
+        # Читання позицій — останнє перед «не знайдено → REJECTED»; наступна сесія після коміту — запис повтору.
+        hooks.after_commit = lambda: setattr(hooks, "before_next", close_position)
+        return await original(priority=priority, symbols=symbols)  # type: ignore[arg-type]
+
+    world.fake.fetch_positions = then_closed  # type: ignore[assignment,method-assign]
+    with capture_logs() as logs:
+        result = await submit_order(
+            hooks,  # type: ignore[arg-type]
+            world.fake,
+            ref,
+            priority=RequestPriority.PROTECTION,
+            policy=POLICY,
+            sleeper=world.sleep,
+            host_id=HOST,
+        )
+    assert result.outcome is SubmitOutcome.NOT_FOUND
+    assert result.order.id == ref.id
+    assert _places(world) == 1
+    skipped = [e for e in logs if e["event"] == "exit_retry_skipped_position_closed"]
+    assert [(e["log_level"], e["position_id"], e["position_status"]) for e in skipped] == [
+        ("warning", str(position), "CLOSED")
+    ]
+    assert not [e for e in logs if e["event"] in ("exit_retry_failed", "exit_retried")]
+    assert await _bot_status(world) == "RUNNING"
+    assert [(o.id, o.state) for o in await _bot_orders(world)] == [(ref.id, "REJECTED")]
+
+
+async def test_exit_retry_of_an_open_position_is_written_and_sent(world: World) -> None:
+    """Позиція повтору в БД `OPEN` — повтор пишеться й шлеться, як і раніше (перевірка не зупиняє закриття)."""
+    world.fake.open_external_position(symbol=SYMBOL, side=PositionSide.LONG, qty=QTY)
+    position = await _position(world)
+    ref = await _create(world, _exit(world, position_id=position))
+    world.fake.fail_next("place_order", Fault.unavailable())
+    result = await _submit(world, ref, priority=RequestPriority.PROTECTION)
+    assert result.outcome is SubmitOutcome.ACCEPTED
+    assert [(o.state, o.position_id) for o in await _bot_orders(world)] == [
+        ("REJECTED", position),
+        ("OPEN", position),
+    ]
+    assert _places(world) == 2
+
+
 # --- Біржа недоступна, невідомий статус, невідповідність, WS ---
 
 

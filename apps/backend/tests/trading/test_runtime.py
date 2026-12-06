@@ -354,6 +354,8 @@ async def test_each_account_gets_one_wired_set_and_its_bots_run_after_the_reconc
             # Виконавець time-stop акаунта (T5.3 2/3): адаптер і тригер звірки цього акаунта, той самий об'єкт будить
             # крок 7а періодичної звірки; задача — під наглядом акаунта.
             assert wired.periodic._time_stop is wired.time_stop
+            # T5.12 (варіант A): стартова звірка повтор time-stop-виходу віддає тому самому виконавцю.
+            assert wired.startup._time_stop is wired.time_stop
             assert wired.time_stop._adapter is wired.adapter
             assert wired.time_stop._reconcile.__self__.stream is wired.stream  # type: ignore[attr-defined]
             assert not wired.tasks["time_stop"].done()

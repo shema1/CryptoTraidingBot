@@ -24,9 +24,10 @@ from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import OrderType, Side
 from app.protection.emergency import request_emergency_stop
 from app.reconcile.periodic import CREATED_ENTRY_MAX_AGE_MS
+from app.reconcile.startup import StartupReconcile
 from app.trading.models import Bot, Order, Position
 from app.trading.order_state import NewOrder, OrderRef, begin_submission, create_order, transition_order
-from app.trading.submission import NOT_SENT_CODE, SubmissionPolicy, abandon_created, submit_order
+from app.trading.submission import NOT_SENT_CODE, SubmissionPolicy, abandon_created, order_request, submit_order
 from app.trading.time_stop import (
     CREATED_EXIT_MAX_AGE_MS,
     REJECT_BACKOFF_MAX_MS,
@@ -40,6 +41,7 @@ from tests.exchange.factories import OTHER_SYMBOL, SYMBOL
 from tests.reconcile.test_periodic import (
     World,
     _aged_position,
+    _bot,
     _bot_position,
     _closes,
     _created,
@@ -324,19 +326,68 @@ async def test_unknown_exit_of_this_process_waits_for_the_escalation_window(worl
     assert (await _order(world, str(unknown.client_order_id))).state == "REJECTED"
 
 
-async def test_submitting_exit_of_this_process_is_left_in_flight(world: World) -> None:
-    """`SUBMITTING` живого процесу: відправка може бути ще в польоті — не розв'язувати й нового не слати."""
+async def test_submitting_exit_of_this_process_is_left_in_flight_within_the_escalation_window(world: World) -> None:
+    """`SUBMITTING` живого процесу, молодший за `unknown_escalation_s` від переходу в `SUBMITTING`: відправка може
+    бути ще в польоті — не розв'язувати й нового не слати. Відлік — від події `→ SUBMITTING`, а не від створення:
+    давно створений ордер, що щойно пішов у write-ahead, ще в дорозі (T5.12, рішення 0052)."""
+    position_id = await _aged_position(world, age_bars=3)
+    window_ms = world.settings.unknown_escalation_s * 1_000
+    created = await _time_stop_exit(world, position_id, state="CREATED")  # створено вже в цьому процесі
+    world.clock.advance(2 * window_ms)
+    ref = await begin_submission(world.sessions, created)
+    world.clock.advance(window_ms - 1)
+    await _pass(_executor(world))
+    assert _closes(world) == []
+    assert world.fake.calls_to("fetch_order_by_client_id") == []
+    assert (await _order(world, str(ref.client_order_id))).state == "SUBMITTING"
+
+
+async def test_submitting_exit_of_this_process_without_its_task_is_resolved_after_the_escalation_window(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """T5.12 п. 3 (рев'ю T5.3; рішення власника 2026-12-05, рішення 0052): власний time-stop-вихід живого процесу
+    лишився `SUBMITTING` без задачі-власника (напр. `submission_record_failed` після `place_order`). Через
+    `unknown_escalation_s` від переходу в `SUBMITTING` виконавець розв'язує його як після рестарту
+    (`process_restarted=True`): «не знайдено» → `REJECTED`, повтор із тією самою ознакою закриває позицію."""
     position_id = await _aged_position(world, age_bars=3)
     ref = await _time_stop_exit(world, position_id, state="SUBMITTING")
     world.clock.advance(world.settings.unknown_escalation_s * 1_000)
     await _pass(_executor(world))
-    assert _closes(world) == []
-    assert (await _order(world, str(ref.client_order_id))).state == "SUBMITTING"
+    assert await _exchange_qty(world) == D("0")
+    orders = await _orders(world)
+    assert orders[0].id == ref.id
+    assert (orders[0].state, orders[0].reject_code) == ("REJECTED", "NOT_FOUND")
+    assert [(order.state, order.exit_reason) for order in orders[1:]] == [("OPEN", TIME_STOP_EXIT_REASON)]
+    resolving = _events(logs, "time_stop_resolving_exit", "warning")
+    assert [(e["state"], e["previous_process"], e["stale_submitting"]) for e in resolving] == [
+        ("SUBMITTING", False, True)
+    ]
 
 
-async def test_retry_of_a_resolved_exit_is_not_sent_when_the_position_is_closed(world: World) -> None:
+async def test_submitting_exit_accepted_by_the_exchange_but_not_recorded_is_found_without_a_second_exit(
+    world: World,
+) -> None:
+    """Сценарій п. 3 рев'ю T5.3: `place_order` пройшов (позицію закрито на біржі), а запис результату впав
+    (`submission_record_failed`) — ордер у БД лишився `SUBMITTING`. Після вікна виконавець знаходить його на біржі за
+    `clientOrderId` (`FOUND` → `FILLED`) і другого виходу не шле."""
+    position_id = await _aged_position(world, age_bars=3)
+    ref = await _time_stop_exit(world, position_id, state="SUBMITTING")
+    row = await _order(world, str(ref.client_order_id))
+    await world.fake.place_order(order_request(row), priority=RequestPriority.PROTECTION)  # дійшов, не записаний
+    assert await _exchange_qty(world) == D("0")
+    world.clock.advance(world.settings.unknown_escalation_s * 1_000)
+    await _pass(_executor(world))
+    assert len(_closes(world)) == 1
+    orders = await _orders(world)
+    assert [(order.id, order.state) for order in orders] == [(ref.id, "FILLED")]
+
+
+async def test_retry_of_a_resolved_exit_is_not_sent_when_the_position_is_closed(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
     """Невизначений вихід позиції, вже закритої в БД: розв'язання дає «повтор», бо на біржі є позиція тієї самої
-    сторони (нова), — повтор не шлеться: закриття старої не має зачепити нову."""
+    сторони (нова), — виконавець повтор не пише й не шле (спільний `create_exit_retry`): закриття старої не має
+    зачепити нову."""
     position_id = await _aged_position(world, age_bars=3)
     await _time_stop_exit(world, position_id, state="SUBMITTING", previous_process=True)
     async with world.engine.begin() as conn:
@@ -348,6 +399,239 @@ async def test_retry_of_a_resolved_exit_is_not_sent_when_the_position_is_closed(
     await _pass(_executor(world))
     assert _closes(world) == []
     assert await _exchange_qty(world) == D("0.010")
+    skipped = _events(logs, "exit_retry_skipped_position_closed", "warning")
+    assert [(e["position_id"], e["position_status"]) for e in skipped] == [(str(position_id), "CLOSED")]
+    assert len(await _orders(world)) == 1
+
+
+async def test_wake_while_the_position_task_runs_gives_one_more_pass_after_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Рев'ю T5.12: пробудження (напр. повтор, відданий звіркою) прийшло, поки задача позиції ще йде, — прохід її
+    пропускає, а щойно вона завершиться, виконавець проходить ще раз, не чекаючи тіку (до 15 с)."""
+    position_id = await _aged_position(world, age_bars=3)
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    real_place = world.fake.place_order
+
+    async def queued_place(request: Any, *, priority: RequestPriority) -> Any:
+        entered.set()
+        await release.wait()
+        return await real_place(request, priority=priority)
+
+    monkeypatch.setattr(world.fake, "place_order", queued_place)
+    executor = _executor(world)
+    assert (await executor.run_pass()).started == (position_id,)
+    await asyncio.wait_for(entered.wait(), 5)
+    assert (await executor.run_pass()).started == ()
+    assert not executor.wake_pending
+    release.set()
+    await executor.settle()
+    assert executor.wake_pending
+
+
+async def test_pass_without_a_skipped_task_does_not_request_another(world: World) -> None:
+    """Без пропущеної задачі завершення задачі позиції нового проходу не просить (без циклу проходів)."""
+    await _aged_position(world, age_bars=3)
+    executor = _executor(world)
+    await _pass(executor)
+    assert not executor.wake_pending
+
+
+async def test_submitting_exit_sent_by_the_executor_itself_is_never_resolved_under_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Відправка задачі самого виконавця стоїть у черзі (напр. IP-бан) довше `unknown_escalation_s`: задача позиції
+    ще живе, тож прохід задачу не запускає і ордер з-під неї не розв'язує (рішення 0052)."""
+    position_id = await _aged_position(world, age_bars=3)
+    release = asyncio.Event()
+    entered = asyncio.Event()
+    real_place = world.fake.place_order
+
+    async def queued_place(request: Any, *, priority: RequestPriority) -> Any:
+        entered.set()
+        await release.wait()
+        return await real_place(request, priority=priority)
+
+    monkeypatch.setattr(world.fake, "place_order", queued_place)
+    executor = _executor(world)
+    first = await executor.run_pass()
+    assert first.started == (position_id,)
+    await asyncio.wait_for(entered.wait(), 5)
+    world.clock.advance(3 * world.settings.unknown_escalation_s * 1_000)
+    second = await executor.run_pass()
+    assert second.started == ()
+    assert world.fake.calls_to("fetch_order_by_client_id") == []
+    (own,) = await _orders(world)
+    assert own.state == "SUBMITTING"
+    release.set()
+    await executor.settle()
+    assert (await _order(world, str(own.client_order_id))).state == "OPEN"
+    assert await _exchange_qty(world) == D("0")
+
+
+# --- T5.12 (варіант A власника): повтор time-stop-виходу шле лише виконавець; крок 4 звірок — лише будить ---
+
+
+class _Waker:
+    """Виконавець, якого будить звірка (лише записує причини)."""
+
+    def __init__(self) -> None:
+        self.reasons: list[str] = []
+
+    def wake(self, reason: str, *, exchange_ms: int | None = None) -> None:
+        self.reasons.append(reason)
+
+
+def _startup(world: World, *, time_stop: _Waker | None) -> StartupReconcile:
+    return StartupReconcile(
+        world.sessions,
+        world.fake,
+        account_id=world.account,
+        settings=world.settings,
+        account_check=world.check,
+        clock=world.guard,
+        stream=world.stream,
+        process_started_at_ms=world.process_started_at_ms,
+        protection=world.protection,
+        sleeper=world.sleep,
+        time_stop=time_stop,
+    )
+
+
+async def test_step_4_of_the_periodic_reconcile_leaves_the_time_stop_retry_to_the_executor(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Рішення власника 2026-12-05 (варіант A, рев'ю T5.12; рішення 0052): крок 4 періодичної звірки розв'язує власний
+    time-stop-вихід («не знайдено» → `REJECTED`), але `Resolution.retry` не пише й не шле — лише будить виконавця.
+    Time-stop-ордери відправляє тільки виконавець: його реєстр задач — повний, і завислий `SUBMITTING` він ніколи не
+    розв'яже з-під чужої живої відправки. Наступний прохід виконавця закриває позицію."""
+    position_id = await _aged_position(world, age_bars=3)
+    own = await _time_stop_exit(world, position_id, state="SUBMISSION_UNKNOWN")
+    waker = _Waker()
+    reconcile = world.reconcile(time_stop=waker)
+    await reconcile.run_pass()
+    await reconcile.settle()
+    assert _closes(world) == []
+    assert [(order.id, order.state) for order in await _orders(world)] == [(own.id, "REJECTED")]
+    left = _events(logs, "periodic_time_stop_retry_left_to_executor", "info")
+    assert [(e["position_id"], e["executor_woken"]) for e in left] == [(str(position_id), True)]
+    assert "reconcile_retry" in waker.reasons
+    assert [e for e in logs if e["event"] in ("periodic_exit_retried", "exit_retry_superseded")] == []
+    await _pass(_executor(world))
+    assert [(request.side, request.qty) for request, _ in _closes(world)] == [(Side.SELL, D("0.010"))]
+    assert await _exchange_qty(world) == D("0")
+    assert [(order.state, order.exit_reason) for order in (await _orders(world))[1:]] == [
+        ("OPEN", TIME_STOP_EXIT_REASON)
+    ]
+
+
+async def test_step_4_of_the_startup_reconcile_leaves_the_time_stop_retry_to_the_executor(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """Те саме для стартової звірки: `SUBMITTING` попереднього процесу розв'язано, повтор — лише через виконавця.
+    Без виконавця (`time_stop=None`) повтор однаково не шлеться: виконавець підхопить позицію на своєму тіку (15 с)."""
+    position_id = await _aged_position(world, age_bars=3)
+    own = await _time_stop_exit(world, position_id, state="SUBMITTING", previous_process=True)
+    waker = _Waker()
+    report = await _startup(world, time_stop=waker).run()
+    assert [resolution.retry is not None for resolution in report.resolutions] == [True]
+    assert _closes(world) == []
+    assert [(order.id, order.state) for order in await _orders(world)] == [(own.id, "REJECTED")]
+    left = _events(logs, "startup_time_stop_retry_left_to_executor", "info")
+    assert [(e["position_id"], e["executor_woken"]) for e in left] == [(str(position_id), True)]
+    assert waker.reasons == ["reconcile_retry"]
+    await _pass(_executor(world))
+    assert len(_closes(world)) == 1
+    assert await _exchange_qty(world) == D("0")
+
+
+async def test_startup_without_the_executor_still_does_not_send_the_time_stop_retry(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    position_id = await _aged_position(world, age_bars=3)
+    await _time_stop_exit(world, position_id, state="SUBMITTING", previous_process=True)
+    await _startup(world, time_stop=None).run()
+    assert _closes(world) == []
+    left = _events(logs, "startup_time_stop_retry_left_to_executor", "warning")
+    assert [e["executor_woken"] for e in left] == [False]
+
+
+async def test_step_4_still_retries_an_exit_without_the_time_stop_mark(world: World) -> None:
+    """Повтори інших виходів (PPM, Emergency Stop, без ознаки) крок 4 звірки шле, як і раніше (ТЗ §7.2 крок 5)."""
+    position_id = await _aged_position(world, age_bars=1)  # не на time-stop: виконавець позицію не закриває
+    async with world.sessions() as session:
+        plain = await create_order(session, _close_order(world, position_id, exit_reason=None), host_id=HOST)
+        await session.commit()
+    plain = await begin_submission(world.sessions, plain)
+    async with world.sessions() as session:
+        plain = await transition_order(session, plain, "SUBMISSION_UNKNOWN", source="LOCAL", reason="timeout")
+        await session.commit()
+    waker = _Waker()
+    reconcile = world.reconcile(time_stop=waker)
+    await reconcile.run_pass()
+    await reconcile.settle()
+    assert len(_closes(world)) == 1
+    assert await _exchange_qty(world) == D("0")
+    orders = await _orders(world)
+    assert [(order.state, order.exit_reason) for order in orders] == [("REJECTED", None), ("OPEN", None)]
+
+
+async def test_step_4_retry_of_a_position_closed_in_the_db_is_not_sent(
+    world: World, logs: list[MutableMapping[str, Any]]
+) -> None:
+    """T5.12 п. 4: позицію невизначеного виходу (без ознаки time-stop: PPM, Emergency Stop) у БД уже закрито, а на
+    біржі за символом — позиція тієї самої сторони (нова). Крок 4 звірки розв'язує вихід, але повтор не пише й не шле:
+    закриття старої не має зачепити нову (`create_exit_retry`)."""
+    position_id = await _aged_position(world, age_bars=1)
+    async with world.sessions() as session:
+        plain = await create_order(session, _close_order(world, position_id, exit_reason=None), host_id=HOST)
+        await session.commit()
+    plain = await begin_submission(world.sessions, plain)
+    async with world.sessions() as session:
+        plain = await transition_order(session, plain, "SUBMISSION_UNKNOWN", source="LOCAL", reason="timeout")
+        await session.commit()
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            update(Position)
+            .where(Position.id == position_id)
+            .values(status="CLOSED", closed_at_ms=world.clock.now_ms(), realized_pnl=D("0"))
+        )
+    reconcile = world.reconcile()
+    await reconcile.run_pass()
+    await reconcile.settle()
+    assert _closes(world) == []
+    assert await _exchange_qty(world) == D("0.010")
+    skipped = _events(logs, "exit_retry_skipped_position_closed", "warning")
+    assert [(e["position_id"], e["position_status"]) for e in skipped] == [(str(position_id), "CLOSED")]
+    assert [(order.id, order.state) for order in await _orders(world)] == [(plain.id, "REJECTED")]
+
+
+async def test_own_unknown_exit_resolved_at_once_by_the_executor_and_step_4_gives_one_close(world: World) -> None:
+    """Рев'ю T5.3: власний `SUBMISSION_UNKNOWN` time-stop-вихід (старший за `unknown_escalation_s`) одночасно
+    розв'язують виконавець і крок 4 періодичної звірки. Перехід у `REJECTED` виграє один (OCC графа), другий —
+    `ALREADY_RESOLVED`; звірка повтору не шле в жодному разі (варіант A). Рівно одне закриття: його шле виконавець —
+    у тому самому проході, якщо він виграв, інакше на наступному."""
+    position_id = await _aged_position(world, age_bars=3)
+    own = await _time_stop_exit(world, position_id, state="SUBMISSION_UNKNOWN")
+    world.clock.advance(world.settings.unknown_escalation_s * 1_000)
+    world.hold = asyncio.Event()  # обидва розв'язання стають на першу паузу й далі йдуть пліч-о-пліч
+    reconcile = world.reconcile(time_stop=_Waker())
+    executor = _executor(world)
+    report = await reconcile.run_pass()
+    assert report.resolving == (own.id,)
+    assert (await executor.run_pass()).started == (position_id,)
+    await _until(lambda: len(world.sleeps) >= 2, "обидва розв'язання на паузі")
+    world.hold.set()
+    await asyncio.gather(reconcile.settle(), executor.settle())
+    await _pass(executor)  # якщо `REJECTED` записала звірка — закриття на цьому проході
+    assert await _exchange_qty(world) == D("0")
+    assert len(_closes(world)) == 1
+    orders = await _orders(world)
+    assert orders[0].id == own.id
+    assert (orders[0].state, orders[0].reject_code) == ("REJECTED", "NOT_FOUND")
+    assert [(order.state, order.exit_reason) for order in orders[1:]] == [("OPEN", TIME_STOP_EXIT_REASON)]
+    assert (await _bot(world))[0] != "ERROR"
 
 
 # --- одна відправка: реєстрація задачі, UNIQUE, вихід у дорозі ---

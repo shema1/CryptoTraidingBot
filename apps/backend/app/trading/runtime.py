@@ -639,6 +639,16 @@ class TradingRuntime:
             max_reconcile_age_s=settings.max_reconcile_age_s,
             equity_snapshot_max_age_s=settings.equity_snapshot_max_age_s,
         )
+        time_stop = TimeStopExecutor(
+            self._sessions,
+            adapter,
+            account_id=account_id,
+            host_id=self._host_id,
+            policy=submission,
+            sleeper=self._sleep,
+            reconcile=link.trigger,
+            process_started_at_ms=self._process_started_at_ms,
+        )
         startup = StartupReconcile(
             self._sessions,
             adapter,
@@ -650,16 +660,7 @@ class TradingRuntime:
             process_started_at_ms=self._process_started_at_ms,
             protection=protection,
             sleeper=self._sleep,
-        )
-        time_stop = TimeStopExecutor(
-            self._sessions,
-            adapter,
-            account_id=account_id,
-            host_id=self._host_id,
-            policy=submission,
-            sleeper=self._sleep,
-            reconcile=link.trigger,
-            process_started_at_ms=self._process_started_at_ms,
+            time_stop=time_stop,
         )
         periodic = PeriodicReconcile(
             self._sessions,

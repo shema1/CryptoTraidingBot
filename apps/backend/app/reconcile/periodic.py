@@ -21,8 +21,10 @@
    - `SUBMITTING` не чіпається (відправка цього процесу може бути ще в польоті, `resolve_unknown` без
      `process_restarted`); старший за `unknown_escalation_s` — CRITICAL `periodic_submitting_stuck` раз на ордер;
    - `SUBMISSION_UNKNOWN` → `resolve_unknown` без `process_restarted` — **фонова задача на ордер** (одна на ордер:
-     дедуплікація між проходами; прохід її не чекає). `Resolution.retry` виконує задача (`create_order` +
-     `submit_order(PROTECTION, reconcile=stream.trigger)`). Розв'язано — `reconcile_requested` (новий прохід
+     дедуплікація між проходами; прохід її не чекає). `Resolution.retry` виконує задача (`create_exit_retry` +
+     `submit_order(PROTECTION, reconcile=stream.trigger)`), крім повтору time-stop-виходу: його задача не пише й не
+     шле, а лише будить виконавця time-stop (`time_stop.leave_retry_to_executor`, info
+     `periodic_time_stop_retry_left_to_executor`; рішення 0052). Розв'язано — `reconcile_requested` (новий прохід
      випустить ботів без невизначених ордерів); ескальовано — ні (наступний прохід за інтервалом розв'язує знову,
      кожен раз новий CRITICAL `submission_unknown_escalated` — дедуплікація T5.6).
 5. **Fills** від REST-горизонту (час попереднього повного дозавантаження цього процесу; перший раз — як у стартової:
@@ -69,9 +71,10 @@
 Чого тут немає: запуску й перезапуску в процесі (`app/trading/runtime.py`, T5.1), закриття за time-stop (виконавець
 акаунта `app/trading/time_stop.py`, T5.3).
 
-Повтор виходу після розв'язання (`Resolution.retry`, крок 4) несе ознаку `exit_reason`; повтор time-stop-виходу, що
-вперся в частковий UNIQUE (інший живий time-stop-вихід тієї самої позиції вже створив виконавець), не шлеться —
-warning `exit_retry_superseded` (`common.create_exit_retry`)."""
+Повтор виходу після розв'язання (`Resolution.retry`, крок 4) пише `common.create_exit_retry` (спільний помічник
+`submission`): позиція повтору в БД не `OPEN` — warning `exit_retry_skipped_position_closed`, не шлеться. Повтор
+time-stop-виходу крок 4 не шле взагалі — time-stop-ордери відправляє лише виконавець (рішення 0052, варіант A
+власника рев'ю T5.12)."""
 
 from __future__ import annotations
 
@@ -118,7 +121,7 @@ from app.reconcile.common import (
 from app.reconcile.stream import FILL_BACKFILL_OVERLAP_MS, FIRST_BACKFILL_LOOKBACK_MS, ReconcileToken
 from app.trading.models import Bot, Fill, Order, Position
 from app.trading.submission import ResolutionOutcome, Sleep, SubmitOutcome, resolve_unknown, submit_order
-from app.trading.time_stop import TimeStopWaker, scan_time_stops
+from app.trading.time_stop import TimeStopWaker, leave_retry_to_executor, scan_time_stops
 
 __all__ = [
     "CREATED_ENTRY_MAX_AGE_MS",
@@ -606,7 +609,8 @@ class PeriodicReconcile(AccountReconcile):
                 symbol=symbol,
                 reduce_only=reduce_only,
                 hint="ордер завис у SUBMITTING: живий процес його не розв'язує (відправка могла бути в польоті); "
-                "ордер попереднього процесу розв'язує стартова звірка, інакше — рішення людини",
+                "ордер попереднього процесу розв'язує стартова звірка, власний time-stop-вихід — виконавець time-stop "
+                "(рішення 0052), інакше — рішення людини",
             )
 
     async def _start_resolutions(self, run: PassState) -> None:
@@ -638,6 +642,11 @@ class PeriodicReconcile(AccountReconcile):
                 priority=RequestPriority.RECONCILE,
             )
             retry = resolution.retry
+            if leave_retry_to_executor(
+                retry, self._time_stop, event="periodic_time_stop_retry_left_to_executor", log=log
+            ):
+                # Time-stop-ордери шле лише виконавець (рішення 0052, варіант A): звірка лише будить його.
+                retry = None
             ref = None if retry is None else await create_exit_retry(self._sessions, retry, host_id=host_id, log=log)
             if retry is not None and ref is not None:
                 _LOG.warning("periodic_exit_retried", retry_order_id=str(ref.id), symbol=retry.symbol, **log)

@@ -26,9 +26,12 @@
    справа їхнього власника, `submission`/PPM): `CREATED`-входи → `NOT_SENT` (`submit_order` без допуску: допуск
    попереднього процесу не пережив рестарт, рішення 0036); `CREATED`-виходи не чіпаються (рішення PPM, лог `warning`);
    `SUBMITTING`/`SUBMISSION_UNKNOWN` → `resolve_unknown(process_restarted=True)` (паралельно — кожен ордер
-   незалежний), `Resolution.retry` виконує звірка (`common.create_exit_retry` — та сама ознака `exit_reason`, конфлікт
-   UNIQUE time-stop — `exit_retry_superseded` без відправки, T5.3; + `submit_order`, `PROTECTION`). Ескалація —
-   аномалія (CRITICAL і бот `ERROR` уже зробив `submission`); `seen_then_missing`/`intent_mismatch` — runbook.
+   незалежний), `Resolution.retry` виконує звірка (`common.create_exit_retry` — та сама ознака `exit_reason`; позиція
+   повтору в БД не `OPEN` — `exit_retry_skipped_position_closed` без відправки, T5.12; + `submit_order`,
+   `PROTECTION`). Повтор time-stop-виходу звірка не шле, а будить виконавця time-stop (`time_stop=`, info
+   `startup_time_stop_retry_left_to_executor`; без виконавця — його власний тік; рішення 0052, варіант A власника
+   рев'ю T5.12). Ескалація — аномалія (CRITICAL і бот `ERROR` уже зробив `submission`);
+   `seen_then_missing`/`intent_mismatch` — runbook.
 5. **Fills** (`backfill_fills`, `REST`): від останнього fill акаунта, записаного **до старту процесу**
    (`fills.created_at_ms < process_started_at_ms`; fill, записаний уже потоком цього процесу, не зсуває вікно повз
    простій), мінус `FILL_BACKFILL_OVERLAP_MS`; без fills — `FIRST_BACKFILL_LOOKBACK_MS`. Новий fill → PPM символу
@@ -129,6 +132,7 @@ from app.trading.submission import (
     resolve_unknown,
     submit_order,
 )
+from app.trading.time_stop import TimeStopWaker, leave_retry_to_executor
 
 __all__ = [
     "EXECUTIONS_LAG_MS",
@@ -226,6 +230,7 @@ class StartupReconcile(AccountReconcile):
         process_started_at_ms: int,
         protection: ReconcileProtection | None = None,
         sleeper: Sleep | None = None,
+        time_stop: TimeStopWaker | None = None,
     ) -> None:
         super().__init__(
             sessions,
@@ -241,6 +246,9 @@ class StartupReconcile(AccountReconcile):
             raise ValueError("process_started_at_ms має бути int мс ≥ 0")
         self._account_check = account_check
         self._process_started_at_ms = process_started_at_ms
+        # Виконавець time-stop акаунта: повтор time-stop-виходу кроку 4 звірка лише будить (рішення 0052, варіант A);
+        # без нього позицію підхопить власний тік виконавця.
+        self._time_stop = time_stop
 
     async def run(self) -> StartupReport:
         """Кроки 0–10. Виняток посеред звірки не летить далі (крім скасування): передбачений — боти лишаються
@@ -453,6 +461,8 @@ class StartupReconcile(AccountReconcile):
         if resolution.retry is None:
             return
         retry = resolution.retry
+        if leave_retry_to_executor(retry, self._time_stop, event="startup_time_stop_retry_left_to_executor", log=log):
+            return  # time-stop-ордери шле лише виконавець (рішення 0052, варіант A)
         ref = await create_exit_retry(self._sessions, retry, host_id=run.host_id, log=log)
         if ref is None:
             return

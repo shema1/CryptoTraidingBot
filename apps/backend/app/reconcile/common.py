@@ -83,20 +83,18 @@ from app.trading.bot_status import (
 from app.trading.fills import FillIngestError, FillResult, backfill_fills
 from app.trading.models import Bot, DecisionLog, Order, Position
 from app.trading.order_state import (
-    NewOrder,
     OrderConflict,
     OrderRef,
     OrphanOrderImport,
-    create_order,
     exchange_target,
     import_orphan_order,
-    is_time_stop_conflict,
 )
 from app.trading.submission import (
     Resolution,
     Sleep,
     SubmissionPolicy,
     SubmitOutcome,
+    create_exit_retry,
     submit_order,
 )
 
@@ -111,6 +109,7 @@ __all__ = [
     "ReconcileFailure",
     "ReconcileProtection",
     "ReconcileStream",
+    "create_exit_retry",
     "expected_failure",
 ]
 
@@ -1284,30 +1283,6 @@ def _retryable(exc: BaseException, sqlstates: frozenset[str]) -> bool:
     if isinstance(exc, BotStatusConflict):
         return True
     return isinstance(exc, DBAPIError) and getattr(exc.orig, "sqlstate", None) in sqlstates
-
-
-async def create_exit_retry(
-    sessions: async_sessionmaker[AsyncSession], retry: NewOrder, *, host_id: str, log: Mapping[str, object]
-) -> OrderRef | None:
-    """Записати повтор виходу (`Resolution.retry`, ТЗ §7.2 крок 5) — новий ордер з новим `clientOrderId` і тією самою
-    ознакою `exit_reason`. Повтор time-stop-виходу, що вперся в частковий UNIQUE (інший живий time-stop-вихід тієї
-    самої позиції вже створив виконавець акаунта, T5.3), не потрібен: warning `exit_retry_superseded` і `None`.
-    Інша помилка летить далі."""
-    try:
-        async with sessions() as session:
-            ref = await create_order(session, retry, host_id=host_id)
-            await session.commit()
-    except IntegrityError as exc:
-        if not is_time_stop_conflict(exc):
-            raise
-        _LOG.warning(
-            "exit_retry_superseded",
-            symbol=retry.symbol,
-            position_id=None if retry.position_id is None else str(retry.position_id),
-            **log,
-        )
-        return None
-    return ref
 
 
 def expected_failure(exc: BaseException) -> bool:

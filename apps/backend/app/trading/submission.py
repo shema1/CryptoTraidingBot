@@ -17,9 +17,11 @@
    `submission_record_failed` і (якщо БД дозволяє) бот `ERROR`;
 4. вихід, що виявився `REJECTED` при розв'язанні («не знайдено» чи відхилено біржею), при відкритій позиції
    повторюється **новим** ордером з новим `clientOrderId` (не більше `MAX_EXIT_RETRIES`) з тією самою ознакою
-   `exit_reason` (T5.3). Повтор time-stop-виходу, що вперся в частковий UNIQUE (інший живий time-stop-вихід тієї
-   самої позиції вже є — його створив виконавець акаунта), не потрібен: warning `exit_retry_superseded`, результат
-   попереднього ордера. Вхід не повторюється ніколи.
+   `exit_reason` (T5.3). Повтор пише `create_exit_retry` (спільний із кроком 4 звірок, T5.12): позиція повтору в БД
+   не `OPEN` — повтор не пишеться (warning `exit_retry_skipped_position_closed`), бо на біржі вже інша позиція тієї
+   самої сторони; повтор time-stop-виходу, що вперся в частковий UNIQUE (інший живий time-stop-вихід тієї самої
+   позиції вже є — його створив виконавець акаунта), не потрібен: warning `exit_retry_superseded`. В обох випадках —
+   результат попереднього ордера. Вхід не повторюється ніколи.
 
 **Пізній вхід** (Б1 §2, §6.4; T4.6): між комітом write-ahead і `place_order` входу стан акаунта й бота читається ще
 раз — свіжою сесією, якомога ближче до відправки. Активний Emergency Stop (`emergency_run_id`), бот не `RUNNING`, акаунт
@@ -61,16 +63,17 @@ Stop. Виходи (`reduceOnly`) перевірки не мають — Emergen
   `submission_resolution_failed`, спроба перевести бота в `ERROR` і виняток далі.
 
 `SUBMITTING` розв'язується лише з `process_restarted=True`: у живому процесі відправка може бути ще в польоті
-(цього код перевірити не може — передає лише стартова звірка T4.4). Якір і дедлайн — настінний час з БД; відлік
-усередині виклику — за монотонним годинником (`monotonic_ms`), тож стрибок системного часу не розтягує й не
-вкорочує паузи.
+(цього код перевірити не може — передає стартова звірка T4.4, а ще виконавець time-stop для власного виходу, що завис
+у `SUBMITTING` довше `unknown_escalation_s` без його задачі, T5.12, рішення 0052). Якір і дедлайн — настінний час з
+БД; відлік усередині виклику — за монотонним годинником (`monotonic_ms`), тож стрибок системного часу не розтягує й
+не вкорочує паузи.
 """
 
 from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Final, TypeVar
@@ -91,6 +94,7 @@ from app.risk.models import SystemState
 from app.risk.permit import EntryPermit
 from app.trading.bot_status import mark_error
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, OrderEvent, Signal
+from app.trading.models import Position as DbPosition
 from app.trading.order_state import (
     NewOrder,
     OrderConflict,
@@ -302,26 +306,17 @@ async def submit_order(
             return SubmitResult(SubmitOutcome.ESCALATED, result.order)
         retries += 1
         try:
-            async with sessions() as session:
-                current = await create_order(session, retry, host_id=host_id)
-                await session.commit()
-        except IntegrityError as exc:
-            if not is_time_stop_conflict(exc):
-                await _exit_retry_failed(sessions, retry, result, exc)
-                raise
-            # Інший живий time-stop-вихід тієї самої позиції вже є (виконавець акаунта встиг першим): повтор не
-            # потрібен — закриття веде той ордер (b2 §6). Не збій і не бот `ERROR`.
-            _LOG.warning(
-                "exit_retry_superseded",
-                previous_order_id=str(result.order.id),
-                bot_id=None if retry.bot_id is None else str(retry.bot_id),
-                symbol=retry.symbol,
-                position_id=None if retry.position_id is None else str(retry.position_id),
+            written = await create_exit_retry(
+                sessions, retry, host_id=host_id, log={"previous_order_id": str(result.order.id)}
             )
-            return result
         except Exception as exc:
             await _exit_retry_failed(sessions, retry, result, exc)
             raise
+        if written is None:
+            # Повтор не потрібен (живий time-stop-вихід позиції вже є) або небезпечний (позицію в БД закрито): не
+            # збій і не бот `ERROR` — результат попереднього ордера.
+            return result
+        current = written
         _LOG.warning(
             "exit_retried",
             order_id=str(current.id),
@@ -331,6 +326,57 @@ async def submit_order(
             symbol=retry.symbol,
             attempt=retries,
         )
+
+
+async def create_exit_retry(
+    sessions: async_sessionmaker[AsyncSession], retry: NewOrder, *, host_id: str, log: Mapping[str, object]
+) -> OrderRef | None:
+    """Записати повтор виходу (ТЗ §7.2 крок 5; `_exit_retry` / `Resolution.retry`) — новий `CREATED` з новим
+    `clientOrderId` і тією самою ознакою `exit_reason`. Спільний для `submit_order` і кроку 4 обох звірок
+    (`app/reconcile/common.create_exit_retry`, T5.12). `None` — повтор не записано, слати нічого:
+
+    - **позиція повтору в БД уже не `OPEN`** (T5.12, рев'ю T5.3) — warning `exit_retry_skipped_position_closed`. Повтор
+      рахує розмір за позицією біржі тієї самої сторони, а це вже може бути інша (напр. ручна) позиція: закриття старої
+      не має її зачепити. Позиція читається `FOR SHARE` у тій самій транзакції, що вставка, тож до коміту повтору її
+      не закриють; між комітом і `place_order` вікно лишається (звужене, не закрите) — там страхує `reduceOnly`.
+      Повтор без `position_id` (виходи без прив'язки до позиції) — як раніше, без перевірки;
+    - **частковий UNIQUE time-stop** (інший живий time-stop-вихід тієї самої позиції вже створив виконавець, T5.3) —
+      warning `exit_retry_superseded`: закриття веде той ордер.
+
+    Інша помилка (БД, інше порушення цілісності) летить далі — `CRITICAL` і бот `ERROR` за викликачем.
+    `log` — контекст викликача; поля помічника (`symbol`, `bot_id`, `position_id`, …) мають перевагу, тож збіг ключів
+    не ламає запис події (`TypeError` став би `exit_retry_failed` і ботом `ERROR`)."""
+    context: dict[str, object] = {
+        **log,
+        "symbol": retry.symbol,
+        "bot_id": None if retry.bot_id is None else str(retry.bot_id),
+        "position_id": None if retry.position_id is None else str(retry.position_id),
+    }
+    try:
+        async with sessions() as session:
+            if retry.position_id is not None:
+                status = await session.scalar(
+                    select(DbPosition.status).where(DbPosition.id == retry.position_id).with_for_update(read=True)
+                )
+                if status != "OPEN":
+                    _LOG.warning(
+                        "exit_retry_skipped_position_closed",
+                        **{
+                            **context,
+                            "position_status": status,
+                            "hint": "позицію виходу в БД закрито: позиція біржі тієї самої сторони — інша (напр. "
+                            "ручна) або REST ще не показав закриття; повтор її не чіпає, розбирає крок 6 звірки",
+                        },
+                    )
+                    return None
+            ref = await create_order(session, retry, host_id=host_id)
+            await session.commit()
+    except IntegrityError as exc:
+        if not is_time_stop_conflict(exc):
+            raise
+        _LOG.warning("exit_retry_superseded", **context)
+        return None
+    return ref
 
 
 async def _exit_retry_failed(
@@ -669,7 +715,9 @@ async def resolve_unknown(
     """Розв'язати невизначений ордер (ТЗ §7.2, рішення 0028; див. docstring модуля). Ідемпотентно: стан, змінений
     кимось іншим, лишається як є; ескальований ордер можна розв'язувати повторно.
 
-    Прямий викликач (звірка T4.4/T4.5) сам виконує `Resolution.retry` — новий вихід (`create_order` + `submit_order`).
+    Прямий викликач (звірка T4.4/T4.5, виконавець time-stop) сам виконує `Resolution.retry`: новий вихід пише
+    `create_exit_retry` (лише для позиції, відкритої в БД), відправляє `submit_order`. Повтор time-stop-виходу звірка не
+    виконує, а будить виконавця (`time_stop.leave_retry_to_executor`, рішення 0052).
     """
     row = await _load(sessions, order_id)
     if row.client_order_id is None:
