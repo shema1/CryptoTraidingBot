@@ -76,6 +76,17 @@ class TestCursor:
         assert caught.value.status == 422
         assert caught.value.code is ErrorCode.VALIDATION_ERROR
 
+    @pytest.mark.parametrize("row_id", [7, "lgbm-meta-2026-11-15-001"], ids=["int", "text"])
+    def test_int_and_text_ids_roundtrip_through_json(self, row_id: int | str) -> None:
+        cursor = encode_cursor(1_767_225_600_000, row_id)
+        assert json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))) == [1_767_225_600_000, row_id]
+
+    @pytest.mark.parametrize("row_id", [7, "lgbm-meta-2026-11-15-001"], ids=["int", "text"])
+    def test_uuid_cursor_decoder_rejects_other_id_types(self, row_id: int | str) -> None:
+        with pytest.raises(ApiError) as caught:
+            decode_cursor(encode_cursor(1, row_id))
+        assert (caught.value.status, caught.value.code) == (422, ErrorCode.VALIDATION_ERROR)
+
     def test_page_limits(self) -> None:
         assert MAX_PAGE_LIMIT == 500
         assert 1 <= DEFAULT_PAGE_LIMIT <= MAX_PAGE_LIMIT
@@ -108,7 +119,24 @@ class TestWithoutDatabase:
     """`ApiContext.sessions = None` (тести, запуск без БД): ендпоінти з БД відповідають 503, а не 500."""
 
     @pytest.mark.parametrize(
-        "path", ["/bots", f"/bots/{BOT}", "/positions", f"/positions/{BOT}", "/orders", f"/orders/{BOT}"]
+        "path",
+        [
+            "/bots",
+            f"/bots/{BOT}",
+            "/positions",
+            f"/positions/{BOT}",
+            "/orders",
+            f"/orders/{BOT}",
+            "/system/accounts",
+            f"/risk/accounts/{BOT}/config",
+            f"/risk/accounts/{BOT}/status",
+            "/risk/status",
+            "/data/gaps",
+            "/models",
+            "/models/m-1",
+            "/jobs",
+            f"/jobs/{BOT}",
+        ],
     )
     def test_reads_are_503(self, path: str) -> None:
         with TestClient(make_app(), base_url=BASE_URL, raise_server_exceptions=False) as client:

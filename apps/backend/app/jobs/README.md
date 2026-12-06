@@ -42,7 +42,8 @@
 | `check_backup_dir`, `backup_lock`, `MIN_FREE_AFTER_BYTES` | `backup.py` | `BACKUP_DIR` має існувати (незмонтований диск не підміняється текою), бути поза репозиторієм і на іншому пристрої (`st_dev`), ніж репозиторій і домашня тека, — інакше лише з `BACKUP_ALLOW_SAME_DISK=true` (warning у кожному запуску). Після копії на диску має лишитися ≥ 5 ГіБ (оцінка — розмір попередньої копії або `pg_database_size`). `flock` на `.lock`: один `dump`/`verify` на теку; недописані `*.partial` прибирає наступний `dump` |
 | `restore_check_name`, `RESTORE_CHECK_SUFFIX` | `backup.py` | тимчасова БД перевірки `<POSTGRES_DB>_restore_check` (не для `*_test*`): створюється з `REVOKE CONNECT … FROM PUBLIC`, після відновлення фонові завдання TimescaleDB у ній вимикаються, і вона видаляється `WITH (FORCE)` завжди, навіть після помилки (відновлена копія з ботами того самого акаунта не має лишатися: lock діє в межах БД, T0.6) |
 | `send_alert` | `backup.py` | одне повідомлення Telegram (`TelegramClient`, якщо `TELEGRAM_*` задані) про невдалий `dump`/`verify`, зменшення `public.candles`/`public.orders` проти попередньої копії і вдалий `verify`; збій доставки — лише лог `backup_alert_not_delivered`, код виходу не змінюється |
-| `cancel_job` | `worker.py` | `QUEUED` або `RUNNING` → `CANCELED` (`error=CANCELED`). Фініш `DONE`/`FAILED` такий рядок уже не переписує |
+| `cancel_job` | `worker.py` | `QUEUED` або `RUNNING` → `CANCELED` (`error=CANCELED`). Фініш `DONE`/`FAILED` такий рядок уже не переписує. Викликає `POST /jobs/{id}/cancel` (T6.1) |
+| `restart_failed_job`, `JobRestartRefused`, `RESTART_REFUSED_KINDS` | `worker.py` | ручний перезапуск (T1.8, API `POST /jobs/{id}/restart`, T6.1): `FAILED` → `QUEUED` того самого рядка (`FOR UPDATE`), `attempt` + 1; `params`, `dedup_key`, `created_at_ms` лишаються, результат, помилка, прогрес і часи виконання скидаються. Відмова (задачу не змінено): `job_not_found`, `job_not_failed` (`status`), `job_kind_not_restartable` (`backfill_candles`, `backfill_derivatives`: їх ставить наступний прохід, `kind`), `job_dedup_active` (частковий UNIQUE: тим часом є активна задача з тим самим `dedup_key`, `active_job_id`) |
 | `open_worker_market` | `worker.py` | публічний `BybitAdapter` режиму `demo` (mainnet без ключів) і `RateLimiter` з роллю `WORKER` |
 | `JobContext.report` | `worker.py` | прогрес `Decimal` у `[0, 1]` і `progress_message` (обрізається до 500 символів); разом оновлює heartbeat |
 | `lower_os_priority` | `worker.py` | POSIX `nice(+NICE_INCREMENT)`; Windows — `BELOW_NORMAL`. Немає прав — попередження в лог, процес працює далі |
@@ -62,7 +63,7 @@
 
 Прострочення знімається на початку кожної ітерації, включно з першою після старту. Свіжий heartbeat не чіпається.
 Після `FAILED` частковий `UNIQUE` на `dedup_key` цей рядок уже не тримає: наступний `enqueue_backfill_job` ставить
-нову задачу. Сам воркер `FAILED` назад у чергу не кладе.
+нову задачу. Сам воркер `FAILED` назад у чергу не кладе; людина — лише не-backfill через `restart_failed_job`.
 
 Lock воркера: старт повторює спроби кожну секунду до `LOCK_WAIT_S` (зокрема поки БД ще не піднялась); зайнятий весь
 цей час — `instance_lock_held_by_other` з власником (`ctb-worker pid=…`) і код 10, задачі не беруться. SIGTERM /

@@ -14,17 +14,22 @@ import base64
 import binascii
 import json
 import uuid
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Annotated, Any, Final
 
-from fastapi import Query
+from fastapi import Query, Request
 from pydantic import PlainSerializer
 from sqlalchemy import Select, literal, tuple_
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
 
+from app.api.context import context
 from app.api.errors import ApiError, ErrorCode
+from app.core.logging import get_logger
 from app.trading.bot_control import BotControlRefused
+
+_log = get_logger("app.api")
 
 MAX_PAGE_LIMIT: Final = 500
 DEFAULT_PAGE_LIMIT: Final = 100
@@ -48,24 +53,51 @@ PageCursor = Annotated[
 ]
 
 
-def encode_cursor(created_at_ms: int, row_id: uuid.UUID) -> str:
-    raw = json.dumps([created_at_ms, str(row_id)], separators=(",", ":")).encode()
+def encode_cursor(created_at_ms: int, row_id: uuid.UUID | int | str) -> str:
+    """Курсор за `(час, id)`. `id` — UUID чи текст (як рядок) або ціле (як число): тип відновлює `fetch_page`
+    за типом стовпця, тож курсор іншої сутності відхиляється."""
+    raw_id: int | str = row_id if type(row_id) is int else str(row_id)
+    raw = json.dumps([created_at_ms, raw_id], separators=(",", ":")).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def decode_cursor(cursor: str) -> tuple[int, uuid.UUID]:
-    """Позиція зі `next_cursor`. Будь-що інше — 422 `VALIDATION_ERROR` (курсор не вгадують і не конструюють)."""
+def _decode_raw(cursor: str) -> tuple[int, int | str]:
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
         data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
         if not isinstance(data, list) or len(data) != 2:
             raise ValueError("форма")
         created, raw_id = data
-        if type(created) is not int or created < 0 or not isinstance(raw_id, str):
+        if type(created) is not int or created < 0 or type(raw_id) not in (int, str):
             raise ValueError("типи")
-        return created, uuid.UUID(raw_id)
+        return created, raw_id
     except (ValueError, binascii.Error, UnicodeError) as exc:
         raise ApiError(422, ErrorCode.VALIDATION_ERROR, "Некоректний cursor") from exc
+
+
+def _typed_id(raw_id: int | str, kind: type[Any]) -> int | str | uuid.UUID:
+    try:
+        if kind is uuid.UUID and type(raw_id) is str:
+            return uuid.UUID(raw_id)
+        if kind is int and type(raw_id) is int and raw_id >= 0:
+            return raw_id
+        if kind is str and type(raw_id) is str:
+            return raw_id
+    except ValueError:
+        pass
+    raise ApiError(422, ErrorCode.VALIDATION_ERROR, "Некоректний cursor")
+
+
+def decode_cursor(cursor: str) -> tuple[int, uuid.UUID]:
+    """Позиція зі `next_cursor` списку з UUID-ключем. Будь-що інше — 422 `VALIDATION_ERROR` (курсор не вгадують
+    і не конструюють)."""
+    created, raw_id = _decode_raw(cursor)
+    try:
+        if type(raw_id) is str:
+            return created, uuid.UUID(raw_id)
+    except ValueError:
+        pass
+    raise ApiError(422, ErrorCode.VALIDATION_ERROR, "Некоректний cursor")
 
 
 async def fetch_page(
@@ -73,16 +105,18 @@ async def fetch_page(
     stmt: Select[Any],
     *,
     time_col: InstrumentedAttribute[int],
-    id_col: InstrumentedAttribute[uuid.UUID],
+    id_col: InstrumentedAttribute[Any],
     limit: int,
     cursor: str | None,
 ) -> tuple[list[Any], str | None]:
     """Сторінка сутностей `stmt` у порядку «нові першими» (`time_col`, `id_col` за спаданням) і `next_cursor`.
 
-    Береться `limit + 1` рядків: зайвий лише показує, що далі є ще (курсор — позиція останнього рядка сторінки).
+    `id_col` — UUID, ціле чи текст (унікальний ключ сутності); курсор іншого типу — 422. Береться `limit + 1`
+    рядків: зайвий лише показує, що далі є ще (курсор — позиція останнього рядка сторінки).
     """
     if cursor is not None:
-        after_time, after_id = decode_cursor(cursor)
+        after_time, raw_id = _decode_raw(cursor)
+        after_id = _typed_id(raw_id, id_col.type.python_type)
         stmt = stmt.where(tuple_(time_col, id_col) < tuple_(literal(after_time), literal(after_id)))
     rows = list((await session.scalars(stmt.order_by(time_col.desc(), id_col.desc()).limit(limit + 1))).all())
     if len(rows) <= limit:
@@ -114,3 +148,39 @@ def refusal_error(refused: BotControlRefused) -> ApiError:
 def _details(refused: BotControlRefused) -> dict[str, Any]:
     # `command` і `reason` — після `details`: деталі домену не можуть їх перекрити.
     return {**refused.details, "command": refused.command, "reason": refused.reason}
+
+
+def idempotency_key(request: Request) -> str | None:
+    """Ключ дії, який поклало middleware ідемпотентності (`request.state.idempotency_key`)."""
+    key = getattr(request.state, "idempotency_key", None)
+    return key if isinstance(key, str) else None
+
+
+async def audit_after(
+    request: Request,
+    sessions: async_sessionmaker[AsyncSession],
+    *,
+    action: str,
+    account_id: uuid.UUID | None = None,
+    target: str | None = None,
+    payload: Mapping[str, Any] | None = None,
+    result: Mapping[str, Any] | None = None,
+) -> None:
+    """Запис `audit_log` після виконаної дії окремою транзакцією (для дій, чия операція має власну транзакцію).
+
+    Збій запису не скасовує виконану дію (відповідь 5xx помилково казала б, що її не виконано): лише error-лог
+    `api_audit_write_failed`. Дії, що пишуть свої рядки самі, записують аудит у тій самій транзакції (`AuditWriter`).
+    """
+    try:
+        async with sessions() as session, session.begin():
+            await context(request).audit.write(
+                session,
+                action=action,
+                account_id=account_id,
+                target=target,
+                idempotency_key=idempotency_key(request),
+                request=payload,
+                result=result,
+            )
+    except Exception as exc:  # noqa: BLE001 — дію вже виконано: збій аудиту логуємо, а не видаємо за збій дії
+        _log.error("api_audit_write_failed", action=action, error_type=type(exc).__name__)

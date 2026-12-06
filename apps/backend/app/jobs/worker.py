@@ -406,6 +406,66 @@ async def cancel_job(session: AsyncSession, job_id: uuid.UUID) -> bool:
     return result.scalar_one_or_none() is not None
 
 
+# Види, які вручну не перезапускаються: backfill ставить новий рядок наступний прохід (`enqueue_*_job`, розклад чи
+# `POST /data/backfill`), а старий `FAILED` лишається історією (T1.8).
+RESTART_REFUSED_KINDS: Final = (JOB_KIND_BACKFILL, JOB_KIND_DERIVATIVES)
+
+
+class JobRestartRefused(Exception):
+    """Ручний перезапуск відхилено; задачу не змінено. `reason` — машинний код, `details` — для відповіді API."""
+
+    def __init__(self, reason: str, details: Mapping[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.details: dict[str, Any] = dict(details or {})
+
+
+async def restart_failed_job(session: AsyncSession, job_id: uuid.UUID) -> None:
+    """`FAILED` → `QUEUED` того самого рядка (ручний перезапуск, T6.1). Викликати в транзакції.
+
+    Рядок зберігає `params` (зокрема `experiment_id` Optuna: задача продовжує дослідження), `dedup_key` і
+    `created_at_ms`; `attempt` росте, результат, помилка, прогрес і часи виконання скидаються. Відмова
+    (`JobRestartRefused`): `job_not_found`, `job_not_failed` (`status`), `job_kind_not_restartable` (`kind`),
+    `job_dedup_active` (`active_job_id`: тим часом поставлено таку саму активну задачу — частковий UNIQUE).
+    Рядок блокується (`FOR UPDATE`), тож паралельні скасування й перезапуск не перетинаються.
+    """
+    job = await session.scalar(select(Job).where(Job.id == job_id).with_for_update())
+    if job is None:
+        raise JobRestartRefused("job_not_found")
+    if job.status != "FAILED":
+        raise JobRestartRefused("job_not_failed", {"status": job.status})
+    if job.kind in RESTART_REFUSED_KINDS:
+        raise JobRestartRefused("job_kind_not_restartable", {"kind": job.kind})
+    try:
+        async with session.begin_nested():
+            await session.execute(
+                update(Job)
+                .where(Job.id == job_id, Job.status == "FAILED")
+                .values(
+                    status="QUEUED",
+                    attempt=Job.attempt + 1,
+                    progress=Decimal(0),
+                    progress_message=None,
+                    result=None,
+                    error=None,
+                    started_at_ms=None,
+                    heartbeat_at_ms=None,
+                    finished_at_ms=None,
+                )
+            )
+    except IntegrityError as exc:
+        active = None
+        if job.dedup_key is not None:
+            active = await session.scalar(
+                select(Job.id).where(Job.dedup_key == job.dedup_key, Job.status.in_(("QUEUED", "RUNNING"))).limit(1)
+            )
+        if active is None:
+            raise
+        raise JobRestartRefused("job_dedup_active", {"active_job_id": str(active)}) from exc
+    await session.refresh(job)
+    _LOG.info("job_restarted", job_id=str(job_id), kind=job.kind, attempt=job.attempt)
+
+
 _DERIVATIVE_METHODS: Final = (
     "fetch_open_interest",
     "fetch_premium_index",

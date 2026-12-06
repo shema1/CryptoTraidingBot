@@ -6,10 +6,11 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.1 частини 3–4 (групи `/data /models /risk`, створення акаунтів у `/system`, jobs), T6.2 (небезпечні
-> дії з підтвердженням, зокрема Live), T6.3 (WebSocket-канали). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
-> `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders`
-> (T6.1, частина 2).
+> Заплановано: T6.1 частина 4 (повнота OpenAPI, ТЗ §16 і рішення 0053), T6.2 (небезпечні дії з підтвердженням, зокрема
+> Live, послаблення ризику, approve моделі, Emergency Stop), T6.3 (WebSocket-канали), T6.9 (створення Optuna-задачі з
+> UI). Зараз є `GET /system/health`, `GET /system/keys` (T3.6), `POST /system/accounts/{id}/reconcile` і
+> `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders` (частина 2), `/system/accounts`, `/risk`,
+> `/data`, `/models` (лише читання), `/jobs` (частина 3).
 
 ## Розділи ТЗ
 
@@ -40,7 +41,12 @@
 | `ReconcileRequested`, `AlertsResponse`, `AlertItem`, `AlertAcknowledged`, `RECONCILE_REASON` | `system.py` | `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack` (T6.1, розділи нижче) |
 | `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
 | `ApiContext.key_statuses` (`KeyStatusReader`) | `context.py` | читач стану ключів: у процесі — `app.exchange.accounts.key_statuses` з `HOST_ID` і межею `keys_checked_since_ms` (старт роботи процесу, `serve_api`); у тестах — фейк |
-| `DecimalStr`, `PageLimit`, `PageCursor`, `MAX_PAGE_LIMIT`, `DEFAULT_PAGE_LIMIT`, `encode_cursor`, `decode_cursor`, `fetch_page`, `one_of`, `refusal_error` | `common.py` | спільні правила обробників (розділ «Спільні правила») |
+| `DecimalStr`, `PageLimit`, `PageCursor`, `MAX_PAGE_LIMIT`, `DEFAULT_PAGE_LIMIT`, `encode_cursor`, `decode_cursor`, `fetch_page`, `one_of`, `refusal_error`, `idempotency_key`, `audit_after` | `common.py` | спільні правила обробників (розділ «Спільні правила») |
+| `router`, `AccountCreate`, `AccountOut`, `AccountListItem`, `AccountPage`, `AUDIT_ACTION_ACCOUNT_CREATE` | `accounts.py` | `POST/GET /system/accounts` (розділ «`/system/accounts`») |
+| `router`, `RiskLimitsIn`, `RiskLimitsOut`, `RiskConfigOut`, `RiskConfigSaved`, `RiskStatusOut`, `EquityOut`, `EmergencyStopOut`, `AUDIT_ACTION_RISK_CONFIG_SAVE` | `risk.py` | група `/risk` (розділ «`/risk`») |
+| `router`, `GapOut`, `GapPage`, `BackfillQueued`, `AUDIT_ACTION_DATA_BACKFILL` | `data.py` | `GET /data/gaps`, `POST /data/backfill` |
+| `router`, `ModelOut`, `ModelCard`, `ModelPage` | `ml_models.py` | `GET /models`, `GET /models/{version}` (файл названо `ml_models`: `models.py` — таблиці API) |
+| `router`, `JobOut`, `JobPage`, `AUDIT_ACTION_JOB_CANCEL`, `AUDIT_ACTION_JOB_RESTART` | `jobs.py` | `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/{id}/restart` |
 | `router`, `BotOut`, `BotCard`, `BotPage`, `BotCreate`, `PendingModelRequest`, `AUDIT_ACTION_BOT_*` | `bots.py` | група `/bots` (розділ нижче) |
 | `router`, `PositionOut`, `PositionPage` | `positions.py` | `GET /positions`, `GET /positions/{id}` |
 | `router`, `OrderOut`, `OrderPage` | `orders.py` | `GET /orders`, `GET /orders/{id}` |
@@ -144,6 +150,8 @@
 | `BOT_NOT_FOUND` / `ACCOUNT_NOT_FOUND` / `MODEL_NOT_FOUND` / `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND` | 404 | сутності немає (`ACCOUNT_*`/`MODEL_*` — у тілі `POST /bots`) |
 | `COMMAND_REFUSED` | 409 | доменна команда відхилена (`BotControlRefused`); `details`: `command`, `reason` (код `app/trading/bot_control.py`: `not_stopped`, `symbol_busy`, `position_open`, `account_not_assembled`, `trading_blocked`, `model_not_tradable`, `locked` …) і деталі відмови (без секретів). Стан не змінено |
 | `CONFIRMATION_REQUIRED` | 403 | дія потребує підтвердження людини (`confirmation_required` / `confirmation_rejected` з домену): Live-старт і Live-pending-модель — T6.2; через `/bots` недоступні |
+| `JOB_NOT_FOUND` / `RISK_CONFIG_NOT_FOUND` | 404 | задачі немає / в акаунта немає жодної версії `risk_config` |
+| `ACCOUNT_EXISTS` / `HOST_ID_NOT_CONFIGURED` | 409 | `POST /system/accounts`: назва чи набір ключів (режим) зайняті / на комп'ютері не задано `HOST_ID` |
 | `INTERNAL_ERROR` | 500 | необроблений виняток |
 
 ## `GET /system/health`
@@ -190,10 +198,15 @@
 - **Пагінація курсором**: `limit` 1–`MAX_PAGE_LIMIT` (500, за замовчуванням 100), `cursor` — `next_cursor`
   попередньої сторінки. Порядок «нові першими»: `(час створення, id)` за спаданням; `next_cursor = null` — остання
   сторінка. Курсор — непрозорий рядок (позиція в списку, не секрет); чужий чи зіпсований — 422 `VALIDATION_ERROR`.
+  Тип `id` у курсорі (UUID, ціле чи текст — `data_gaps.id`, `models.model_version`) `fetch_page` бере з типу стовпця,
+  тож курсор іншого списку відхиляється.
   Фільтри — query-параметри з набором значень зі схеми БД (`pattern`); невідоме значення — 422.
 - **Відмова команди** (`BotControlRefused`) → відповідь: `bot_not_found` → 404 `BOT_NOT_FOUND`, `confirmation_*` → 403
   `CONFIRMATION_REQUIRED`, решта → 409 `COMMAND_REFUSED` з `details.reason` (`command` і `reason` не перекриваються
   деталями домену). Стан бота не змінюється.
+- **Аудит після дії**: `audit_after(request, sessions, action=…)` — окрема транзакція для дій, чия доменна операція
+  має власну транзакцію (збій запису лише в лог `api_audit_write_failed`); решта дій пише `AuditWriter` у тій самій
+  транзакції, що й зміна.
 - Обробники з БД беруть сесії через `db_sessions(request)` у тілі, після валідації запиту: без БД — 503
   `DATABASE_UNAVAILABLE`.
 
@@ -239,6 +252,56 @@ pending-модель (403 `CONFIRMATION_REQUIRED`).
 порядок за `created_at_ms`. `GET /…/{id}` — картка (404 `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND`). Кількості й ціни —
 рядки (`DecimalStr`). Позиція показує `protection_status` і `unprotected_since_ms` (ТЗ §9.2), ордер — `state`
 (зокрема `SUBMISSION_UNKNOWN`), `reject_code`, `exit_reason`.
+
+## `/system/accounts` (T6.1, частина 3)
+
+| Ендпоінт | Дія | Відповідь |
+| --- | --- | --- |
+| `POST /system/accounts` | `{name, mode}` → акаунт Bybit; `allowed_host_id` = `HOST_ID` цього комп'ютера, `env_key_set` = `BYBIT_<MODE>` | 201 `AccountOut` |
+| `GET /system/accounts` | список; фільтр `mode`; пагінація | `AccountPage` (`this_host`, `assembled`) |
+
+Тіло не приймає `allowed_host_id` і `env_key_set` (`extra="forbid"` → 422): акаунт завжди належить комп'ютеру, що його
+створив, а змінити власника через API не можна (ТЗ §6.4; перенесення — вручну поза API). Без `HOST_ID` — 409
+`HOST_ID_NOT_CONFIGURED`; зайняті назва чи режим — 409 `ACCOUNT_EXISTS` (один акаунт на режим: ключі
+`BYBIT_<MODE>`). `audit_log` `account.create` — у тій самій транзакції. Створення торгівлі не запускає: ключ
+перевіряється при старті процесу (`assembled = false` до того), без `risk_config` нових входів немає. Ключів і
+`key_check_details` відповіді не містять.
+
+## `/risk` (T6.1, частина 3)
+
+Усе окремо для кожного акаунта (ТЗ §8.1): `/risk/accounts/{account_id}/…`.
+
+| Ендпоінт | Дія | Відповідь |
+| --- | --- | --- |
+| `GET …/config` | чинна версія `risk_config`; 404 `ACCOUNT_NOT_FOUND` / `RISK_CONFIG_NOT_FOUND` | `RiskConfigOut` |
+| `PUT …/config` | повний набір лімітів → нова версія, **лише посилення** | `RiskConfigSaved` (`changed`) |
+| `GET …/status` | `risk_status`, Emergency Stop, звірка, `config_version`, останній знімок капіталу | `RiskStatusOut` |
+| `GET /risk/status` | те саме для всіх акаунтів | `RiskStatusList` |
+
+`PUT`: схеми `limits` будуються з полів `RiskLimits` (діапазони й значення за замовчуванням в OpenAPI — одне джерело;
+поля без значення за замовчуванням, `max_notional_per_symbol_usd` і `min_equity_usd`, обов'язкові). Значення —
+`Decimal` рядком чи ціле, `float` → 422. Версія пишеться `save_risk_limits` без `confirmed_audit_id`, тож будь-яке
+послаблення (поле ризиковіше за чинну версію, а для першої — за дефолт `RiskLimits`; вимкнення `max_funding_rate_abs`
+теж) → 403 `CONFIRMATION_REQUIRED` з `details.reason = risk_loosening_unconfirmed` і `loosened_fields`; нічого не
+пишеться. Підтвердження послаблення (`risk.config.loosen`) — T6.2. Ті самі ліміти → 200 `changed = false` без нової
+версії й аудиту. Паралельна зміна → 409 `COMMAND_REFUSED` (`risk_config_conflict`, UNIQUE `(account_id, version)`).
+`audit_log` `risk.config.save` (`target` = версія) — у транзакції версії; lock не потрібен (дія не збільшує
+експозицію). `status`: `drawdown_pct` і `day_pnl_pct` — довідкові похідні останнього знімка (частка від 1, шість знаків),
+рішення про ліміти приймає лише `RiskGate`/монітор (`app/risk`); без стану `system_state` — 500, `NORMAL` не вигадується.
+
+## `/data`, `/models`, `/jobs` (T6.1, частина 3)
+
+| Ендпоінт | Дія |
+| --- | --- |
+| `GET /data/gaps` | прогалини `data_gaps`; фільтри `state` (`open`/`resolved`), `source`, `symbol`, `timeframe`; пагінація за `detected_at_ms` |
+| `POST /data/backfill` | 202: ставить `backfill_candles` і `backfill_derivatives` для символів налаштувань від `BACKFILL_START_MS` (з API символи й початок не приймаються); активна задача з тим самим `dedup_key` повертається, а не дублюється; `audit_log` `data.backfill` |
+| `GET /models`, `GET /models/{model_version}` | лише читання: список (фільтри `status`, `trade_symbol`, `label_type`) і картка (`metrics`, `live_corridor`, правило входу, таргет, витрати). Шляху артефакту й `confirmed_audit_id` немає. **Approve моделі — T6.2**, у цій групі змінюючих ендпоінтів немає |
+| `GET /jobs`, `GET /jobs/{id}` | задачі воркера; фільтри `status`, `kind`; `progress` — рядок |
+| `POST /jobs/{id}/cancel` | `QUEUED`/`RUNNING` → `CANCELED` (`cancel_job`); завершена → 409 `job_not_cancelable` |
+| `POST /jobs/{id}/restart` | `FAILED` → `QUEUED` того самого рядка (`restart_failed_job`, `attempt` + 1); 409 `job_not_failed`, `job_kind_not_restartable` (backfill: його ставить `POST /data/backfill`), `job_dedup_active` |
+
+`cancel`/`restart` пишуть `audit_log` (`job.cancel`, `job.restart`, `target` = id задачі) у тій самій транзакції; торгівлі
+вони не торкаються, тож підтвердження й lock не потрібні. Створення Optuna-задачі з UI — T6.9.
 
 ## Аудит (`audit.py`)
 
@@ -307,6 +370,13 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 - `tests/api/test_system_control.py` (T6.1): звірка (202, повтор з тим самим ключем не тригерить вдруге, 409/503/422,
   токен і ключ обов'язкові, збій тригера → 500 і повтор не виконується, працює без lock), список і підтвердження
   сповіщень (404, 503, некоректний `alert_id`, підтвердження без ключа).
+- `tests/api/test_groups_api.py` (T6.1, частина 3; без БД): `Idempotency-Key` для нових команд, валідація тіл
+  (`/risk`, `/system/accounts`) і query, відсутність маршрутів небезпечних дій, OpenAPI (маршрути, числа рядками,
+  default і діапазони `RiskLimitsIn`); `test_system_accounts_db.py`, `test_risk_db.py`, `test_data_db.py`,
+  `test_models_db.py`, `test_jobs_db.py` (integration; спільна обв'язка — `tests/api/dbapi.py`, фікстури
+  `api_factory`/`engine`/`real_clock` реекспортує `conftest.py`): створення акаунта з `HOST_ID`, дублікати,
+  гонка за режим; посилення й послаблення лімітів, гонка версій, статус і похідні; прогалини й курсор, постановка
+  backfill без дублів; метрики моделей, відсутність approve; скасування, перезапуск і його відмови.
 - `tests/api/test_common.py` (T6.1, частина 2; без БД): `DecimalStr`, курсор, мапінг відмов, 503 без БД, lock і
   `Idempotency-Key` для команд, валідація тіла й query, повнота OpenAPI (маршрути, числа рядками, коди помилок, ліміт
   сторінки); `tests/api/test_bots_db.py` (integration, `httpx.AsyncClient` + БД): створення, відмови створення, список
@@ -327,6 +397,6 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T0.4 | `[x]` | модель і таблиця `audit_log` (append-only) |
 | T0.7 | `[x]` | каркас FastAPI: `127.0.0.1`, токен, `Host`/`Origin`, CORS, `Idempotency-Key` (таблиця `api_idempotency_keys`), `AuditWriter`, `/system/health` |
 | T3.6 | `[x]` | `GET /system/keys` — статус перевірки ключів без самих ключів |
-| T6.1 | `[~]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders` |
+| T6.1 | `[~]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders`; частина 3/4 — `/system/accounts`, `/risk`, `/data`, `/models` (читання), `/jobs` |
 | T6.2 | `[ ]` | Небезпечні дії в API |
 | T6.3 | `[ ]` | WebSocket-канали для UI |
