@@ -3,16 +3,18 @@ import { useCallback, useState } from "react";
 import { HelpReview } from "./help/HelpReview";
 import type { Session } from "./api/client";
 import { Dashboard } from "./screens/Dashboard";
+import { ChartScreen } from "./screens/Chart";
 import { Decisions } from "./screens/Decisions";
 import { Gate } from "./screens/Gate";
 import { Positions } from "./screens/Positions";
 
 import "./app.css";
 
-type Screen = "dashboard" | "positions" | "decisions" | "help";
+type Screen = "dashboard" | "chart" | "positions" | "decisions" | "help";
 
 const SCREENS: readonly { id: Screen; label: string }[] = [
   { id: "dashboard", label: "Дашборд" },
+  { id: "chart", label: "Графік" },
   { id: "positions", label: "Позиції" },
   { id: "decisions", label: "Журнал" },
   { id: "help", label: "Довідка" },
@@ -51,6 +53,7 @@ export function App() {
         </button>
       </div>
       {screen === "dashboard" ? <Dashboard session={session} onUnauthorized={leave} /> : null}
+      {screen === "chart" ? <ChartScreen session={session} onUnauthorized={leave} /> : null}
       {screen === "positions" ? <Positions session={session} onUnauthorized={leave} /> : null}
       {screen === "decisions" ? <Decisions session={session} onUnauthorized={leave} /> : null}
       {screen === "help" ? <HelpReview /> : null}

@@ -25,6 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import (
     accounts,
     bots,
+    chart,
     data,
     decisions,
     emergency,
@@ -105,6 +106,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.include_router(accounts.router)
     app.include_router(risk.router)
     app.include_router(data.router)
+    app.include_router(chart.router)
     app.include_router(ml_models.router)
     app.include_router(jobs.router)
     app.include_router(bots.router)

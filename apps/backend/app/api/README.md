@@ -8,6 +8,7 @@
 
 > Заплановано: T6.9 (створення Optuna-задачі з UI).
 > T6.7: `GET /system/heartbeat`, `GET /system/data-delay`, `GET /decisions`.
+> T6.8: `GET /data/chart` — закриті свічки й позначки позицій для графіка.
 > T6.3: `/ws`, токен підпротоколом, backpressure (рішення 0055) і джерела каналів (`sources.py`). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
 > `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders`
 > (частина 2), `/system/accounts`, `/risk`, `/data`, `/models` (лише читання), `/jobs` (частина 3); підтвердження
@@ -58,6 +59,7 @@
 | `router`, `AccountCreate`, `AccountOut`, `AccountListItem`, `AccountPage`, `AUDIT_ACTION_ACCOUNT_CREATE` | `accounts.py` | `POST/GET /system/accounts` (розділ «`/system/accounts`») |
 | `router`, `RiskLimitsIn`, `RiskLimitsOut`, `RiskConfigOut`, `RiskConfigSaved`, `RiskStatusOut`, `EquityOut`, `EmergencyStopOut`, `AUDIT_ACTION_RISK_CONFIG_SAVE` | `risk.py` | група `/risk` (розділ «`/risk`»); послаблення — `risk.config.loosen` після `confirm_action` |
 | `router`, `GapOut`, `GapPage`, `BackfillQueued`, `AUDIT_ACTION_DATA_BACKFILL` | `data.py` | `GET /data/gaps`, `POST /data/backfill` |
+| `router`, `ChartOut`, `load_chart`, `entry_candle_open_ms` | `chart.py` | `GET /data/chart`: закриті свічки (старіші першими) і позначки позицій символу |
 | `router`, `ModelOut`, `ModelCard`, `ModelPage`, `TrialInvalidateIn`, `TrialInvalidated` | `ml_models.py` | `GET /models`, `GET /models/{version}`, `POST /models/{version}/approve`, `POST /models/trials/{id}/invalidate` (файл названо `ml_models`: `models.py` — таблиці API) |
 | `router`, `JobOut`, `JobPage`, `AUDIT_ACTION_JOB_CANCEL`, `AUDIT_ACTION_JOB_RESTART` | `jobs.py` | `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/{id}/restart` |
 | `router`, `BotOut`, `BotCard`, `BotPage`, `BotCreate`, `PendingModelRequest`, `ReleasableReason`, `AUDIT_ACTION_BOT_*` | `bots.py` | група `/bots` (розділ нижче) |
@@ -477,6 +479,7 @@ UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — �
 | Ендпоінт | Дія |
 | --- | --- |
 | `GET /data/gaps` | прогалини `data_gaps`; фільтри `state` (`open`/`resolved`), `source`, `symbol`, `timeframe`; пагінація за `detected_at_ms` |
+| `GET /data/chart` | закриті свічки символу й таймфрейму з `candles` (біржа `bybit`, до 1000, за замовчуванням 300, старіші — `before_open_time_ms`) і позиції цього символу. Позначка — на свічці сигналу, без сигналу — на свічці, у яку потрапив `opened_at_ms`. Поза сторінкою свічок позначки немає, крім `from_open_time_ms`: тоді позначки цього вже завантаженого вікна оновлюються без повторної віддачі старих свічок. Відкриті позиції віддають вхід, SL і TP навіть поза вікном. Ціни — рядки. Дірки не заповнюються. Testnet-свічки в таблицю не пишуться (рішення 0044) |
 | `POST /data/backfill` | 202: ставить `backfill_candles` і `backfill_derivatives` для символів налаштувань від `BACKFILL_START_MS` (з API символи й початок не приймаються); активна задача з тим самим `dedup_key` повертається, а не дублюється; `audit_log` `data.backfill` |
 | `GET /models`, `GET /models/{model_version}` | читання: список (фільтри `status`, `trade_symbol`, `label_type`) і картка (`metrics`, `live_corridor`, правило входу, таргет, витрати). Шляху артефакту й `confirmed_audit_id` немає |
 | `POST /models/{model_version}/approve` | `CANDIDATE → APPROVED` (`approve_model`) після `confirm_action` (`model.approve`, фраза `APPROVE MODEL <версія>`, `account_id` порожній). Не `CANDIDATE` чи `direct` — 409 до діалогу (`model_not_candidate`, `direct_not_approvable`). Немає моделі — 404. Lock втрачено — 503 до аудиту. Підтвердження старіше за `CANDIDATE` чи коридор розійшовся — 409 (`approval_not_after_candidate`, `corridor_mismatch`), запис аудиту лишається невикористаним. Відповідь — `ModelCard` без `confirmed_audit_id` |
@@ -556,6 +559,9 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 
 - `tests/api/test_openapi_complete.py` (T6.1, частина 4; без БД): повнота OpenAPI всіх груп (розділ «Повнота
   OpenAPI»).
+- `tests/api/test_chart_db.py` (T6.8, integration): свічки рядками від старішої до новішої, вікно `limit` і
+  `before_open_time_ms`, позначка на свічці сигналу, рівні відкритої позиції поза вікном, позначка без сигналу на
+  свічці, у яку потрапив час відкриття, 422 на поганий запит.
 - `tests/api/test_system_control.py` (T6.1): звірка (202, повтор з тим самим ключем не тригерить вдруге, 409/503/422,
   токен і ключ обов'язкові, збій тригера → 500 і повтор не виконується, працює без lock), список і підтвердження
   сповіщень (404, 503, некоректний `alert_id`, підтвердження без ключа).

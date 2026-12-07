@@ -229,6 +229,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/data/chart": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Свічки й позначки для графіка
+         * @description Останні закриті свічки символу (старіші — через `before_open_time_ms`) і позиції цього символу. Позначка є, якщо її свічка входу ввійшла у відповідь. `from_open_time_ms` додає позначки старіших свічок цього вікна, щоб оновити їх без повторної віддачі самих свічок. Відкриті позиції віддають ціни входу, SL і TP навіть поза вікном. Інтерполяції немає.
+         */
+        get: operations["get_chart_data_chart_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/data/gaps": {
         parameters: {
             query?: never;
@@ -1349,6 +1369,180 @@ export interface components {
              * @description `null` — це остання сторінка.
              */
             next_cursor: string | null;
+        };
+        /** ChartCandleOut */
+        ChartCandleOut: {
+            /**
+             * Close
+             * @description Ціна закриття (рядок).
+             */
+            close: string;
+            /**
+             * High
+             * @description Максимум свічки (рядок).
+             */
+            high: string;
+            /**
+             * Low
+             * @description Мінімум свічки (рядок).
+             */
+            low: string;
+            /**
+             * Open
+             * @description Ціна відкриття (рядок).
+             */
+            open: string;
+            /**
+             * Open Time Ms
+             * @description Час відкриття закритої свічки, мс UTC.
+             */
+            open_time_ms: number;
+            /**
+             * Volume
+             * @description Обсяг (рядок).
+             */
+            volume: string;
+        };
+        /** ChartMarkOut */
+        ChartMarkOut: {
+            /**
+             * Candle Open Time Ms
+             * @description Свічка входу, мс UTC. Збігається з `open_time_ms` однієї зі свічок цієї відповіді.
+             */
+            candle_open_time_ms: number;
+            /**
+             * Entry Price
+             * @description Середня ціна входу з `fills`; `null` — fills ще немає.
+             */
+            entry_price: string | null;
+            /**
+             * Mode
+             * @description Режим позиції: `demo` / `testnet` / `live`.
+             */
+            mode: string;
+            /**
+             * Opened At Ms
+             * @description Час відкриття позиції, мс UTC.
+             */
+            opened_at_ms: number;
+            /**
+             * Position Id
+             * Format: uuid
+             * @description Позиція, якій належить позначка.
+             */
+            position_id: string;
+            /**
+             * Protection Status
+             * @description `PROTECTED` або `ENTRY_FILLED_UNPROTECTED`; `null` — для закритої позиції поле може бути порожнім.
+             */
+            protection_status: string | null;
+            /**
+             * Realized Pnl
+             * @description PnL у USDT із `fills`; `null` — ще не закрита або ще не пораховано.
+             */
+            realized_pnl: string | null;
+            /**
+             * Side
+             * @description `LONG` / `SHORT`.
+             */
+            side: string;
+            /**
+             * Sl Price
+             * @description Біржовий stop-loss; `null` — немає.
+             */
+            sl_price: string | null;
+            /**
+             * Status
+             * @description `OPEN` / `CLOSED` / `CLOSED_EXTERNALLY`.
+             */
+            status: string;
+            /**
+             * Tp Price
+             * @description Take-profit; `null` — не задано.
+             */
+            tp_price: string | null;
+        };
+        /** ChartOpenOut */
+        ChartOpenOut: {
+            /**
+             * Entry Price
+             * @description Середня ціна входу з `fills`; `null` — fills ще немає.
+             */
+            entry_price: string | null;
+            /**
+             * Mode
+             * @description Режим позиції: `demo` / `testnet` / `live`.
+             */
+            mode: string;
+            /**
+             * Opened At Ms
+             * @description Час відкриття позиції, мс UTC.
+             */
+            opened_at_ms: number;
+            /**
+             * Position Id
+             * Format: uuid
+             * @description Відкрита позиція, чиї рівні можна провести на графіку.
+             */
+            position_id: string;
+            /**
+             * Protection Status
+             * @description `PROTECTED` — біржовий SL підтверджено; `ENTRY_FILLED_UNPROTECTED` — позиція без підтвердженого SL.
+             */
+            protection_status: string | null;
+            /**
+             * Realized Pnl
+             * @description PnL у USDT із `fills`; для відкритої позиції зазвичай `null`.
+             */
+            realized_pnl: string | null;
+            /**
+             * Side
+             * @description `LONG` / `SHORT`.
+             */
+            side: string;
+            /**
+             * Sl Price
+             * @description Біржовий stop-loss; `null` — немає.
+             */
+            sl_price: string | null;
+            /**
+             * Status
+             * @description Завжди `OPEN`: закрита позиція рівнів на графік не ставить.
+             */
+            status: string;
+            /**
+             * Tp Price
+             * @description Take-profit; `null` — не задано.
+             */
+            tp_price: string | null;
+        };
+        /** ChartOut */
+        ChartOut: {
+            /**
+             * Candles
+             * @description Закриті свічки від старішої до новішої. Дірок між ними відповідь не заповнює.
+             */
+            candles: components["schemas"]["ChartCandleOut"][];
+            /**
+             * Marks
+             * @description Позиції, чия свічка входу є серед `candles`, або (якщо задано `from_open_time_ms`) у вже завантаженому вікні.
+             */
+            marks: components["schemas"]["ChartMarkOut"][];
+            /**
+             * Open Positions
+             * @description Усі відкриті позиції символу, включно з тими, чий вхід поза вікном свічок.
+             */
+            open_positions: components["schemas"]["ChartOpenOut"][];
+            /**
+             * Symbol
+             * @description Символ ряду.
+             */
+            symbol: string;
+            /**
+             * Timeframe
+             * @description Таймфрейм ряду.
+             */
+            timeframe: string;
         };
         /** DataDelayItem */
         DataDelayItem: {
@@ -4062,6 +4256,73 @@ export interface operations {
                 };
             };
             /** @description Некоректні параметри (VALIDATION_ERROR) або ключ використано для іншого запиту */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_chart_data_chart_get: {
+        parameters: {
+            query: {
+                /** @description Лише свічки, відкриті строго раніше за цей час, мс UTC */
+                before_open_time_ms?: number | null;
+                /** @description Додати позначки зі свічкою входу не раніше за цей час, мс UTC, навіть якщо самої свічки в цій сторінці немає */
+                from_open_time_ms?: number | null;
+                /** @description Скільки останніх свічок віддати (1–1000) */
+                limit?: number;
+                /** @description Символ USDT-perpetual, напр. `BTC/USDT:USDT` */
+                symbol: string;
+                /** @description Таймфрейм свічок */
+                timeframe: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChartOut"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
             422: {
                 headers: {
                     [name: string]: unknown;

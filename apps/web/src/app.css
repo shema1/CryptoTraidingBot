@@ -30,7 +30,8 @@ select {
 
 .nav button,
 .gate button,
-.stack > button {
+.stack > button,
+.row-controls > button {
   border: 1px solid #3d4a5c;
   border-radius: 0.4rem;
   background: #fff;
@@ -138,4 +139,65 @@ th {
   justify-content: space-between;
   align-items: center;
   gap: 1rem;
+}
+
+.row-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  align-items: end;
+}
+
+.row-controls label {
+  min-width: 16rem;
+}
+
+.label-line {
+  display: flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+
+.chart-host {
+  width: 100%;
+  height: 28rem;
+  background: #fff;
+  border: 1px solid #d5dbe3;
+  border-radius: 0.5rem;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem 1.25rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.swatch {
+  display: inline-block;
+  width: 1.1rem;
+  height: 0.35rem;
+  margin-right: 0.35rem;
+  vertical-align: middle;
+  border-radius: 0.1rem;
+}
+
+.swatch--trade {
+  width: 0.55rem;
+  height: 0.55rem;
+  background: #1b7f4a;
+}
+
+.swatch--entry {
+  background: #3d4a5c;
+}
+
+.swatch--sl {
+  background: #b42318;
+}
+
+.swatch--tp {
+  background: #1b7f4a;
 }

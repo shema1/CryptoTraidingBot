@@ -277,6 +277,9 @@ class TestOpenApi:
         for name, fields in {
             "PositionOut": ("qty", "entry_price", "sl_price", "tp_price", "realized_pnl", "entry_atr"),
             "OrderOut": ("qty", "price", "sl_price", "tp_price", "filled_qty"),
+            "ChartCandleOut": ("open", "high", "low", "close", "volume"),
+            "ChartMarkOut": ("entry_price", "sl_price", "tp_price", "realized_pnl"),
+            "ChartOpenOut": ("entry_price", "sl_price", "tp_price", "realized_pnl"),
         }.items():
             properties = schemas[name]["properties"]
             for field in fields:

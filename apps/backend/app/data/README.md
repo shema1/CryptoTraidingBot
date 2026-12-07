@@ -9,6 +9,7 @@
 > Backfill свічок 1h і funding — T1.4 (`backfill.py`). Backfill деривативів — T1.9 (`derivatives.py`; хвіст за
 > розкладом — колектор, T1.10; довга історія — воркер).
 > Прогалини й постановка backfill через API — `GET /data/gaps`, `POST /data/backfill` (T6.1 3/4, `app/api/data.py`).
+> Читання свічок для графіка — `GET /data/chart` (T6.8, `app/api/chart.py`): лише закриті рядки `candles`, без інтерполяції.
 > Колектор ліквідацій — T1.10 (`collector.py`): процес запущено, добова перевірка `data_gaps` ще відкрита.
 > Прогалини — T1.5 (`gaps.py`).
 > Контроль часу — T1.6 (`time_sync.py`); запуск у торговому процесі (`guard_clock`, `app/trading/runtime.py`) і перехід ботів у `RECONCILING` — T5.1 (є).
