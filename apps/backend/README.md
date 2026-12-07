@@ -28,6 +28,7 @@ uv run pytest -q                                  # послідовний ет�
 uv run pytest -q -m testnet                       # лише Testnet; публічні дані T1.3 ключів не потребують (приватні виклики — T3.x, ключі в .env); тест остаточності kline — ще й slow (до ~85 с), без нього: -m "testnet and not slow"
 uv run pytest -q -m integration                   # схема БД, міграції, lock на ctb_test (потрібна docker compose БД)
 uv run python -m app                              # торговий процес: lock + локальний API на 127.0.0.1:API_PORT
+uv run python -m app.api.schema_export           # OpenAPI JSON на stdout без сервера і без .env (для npm run gen:api)
 uv run python -m app.jobs.worker                  # воркер задач (backfill, далі Optuna); без торгових ключів і без API_TOKEN
 uv run python -m app.data.collector               # колектор ліквідацій і деривативів; без торгових ключів і без API_TOKEN
 uv run python -m app.jobs.enqueue market-data     # поставити воркеру кеш інструментів і історію ринку (лише БД, без мережі)

@@ -47,6 +47,8 @@ uv run python -m app.ml.slippage_calibration      # звіт slippage за fills
 uv run python -m app.jobs.backup dump|verify|status   # резервна копія БД, перевірка відновлення, стан копій (docs/runbooks/backup-restore.md)
 
 # веб (з apps/web)
+npm run gen:api                                   # TS-типи з OpenAPI → src/api/schema.ts
+npm run gen:api -- --check                        # код 1, якщо файл відстав (також pre-commit)
 npm run typecheck
 npm test
 npm run dev                                       # http://127.0.0.1:5173
@@ -79,13 +81,13 @@ uv run alembic -x db=test upgrade head           # тестова БД ctb_test 
 uv run pytest -q -m integration                  # тести схеми й міграцій (без запущеної БД — skip; CTB_REQUIRE_DB=1 — помилка)
 ```
 
-> Заплановано: `npm run gen:api` — генерація типів з OpenAPI (T6.4, зараз заглушка).
+Типи фронтенду беруться з OpenAPI (`cd apps/web && npm run gen:api`), а не пишуться вручну.
 
 ## Pre-commit
 
 Хуки (`.pre-commit-config.yaml`): заборона комітів `.env*` / `*.pem` / `*.key` (крім `.env.example`), `ruff check`,
 `ruff format --check`, `mypy`, `scripts/sync_ai_rules.py --check` (правила Cursor відповідають `.claude/rules/`),
-`tsc --noEmit` для вебу.
+`npm run gen:api -- --check` (закомічені TS-типи збігаються з OpenAPI). `npm run typecheck` запускається окремо з `apps/web`.
 
 ## Безпека
 

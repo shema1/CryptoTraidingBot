@@ -12,7 +12,7 @@
 7. роутер і обробники помилок (`app/api/errors.py`).
 
 Swagger UI і ReDoc вимкнені (вантажать JS з CDN в origin API); `/openapi.json` — лише з токеном. Схему для
-TS-типів UI (T6.4) можна отримати офлайн: `create_app(ctx).openapi()`.
+TS-типів UI (T6.4) віддає `python -m app.api.schema_export` (`create_app(ctx).openapi()` без сервера і без `.env`).
 """
 
 from __future__ import annotations

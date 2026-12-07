@@ -10,13 +10,16 @@ React + Vite + TypeScript. Лише відображення й команди: 
 | `npm install` | встановити залежності (перший раз; створює `package-lock.json` — комітиться) |
 | `npm ci` | встановити рівно за `package-lock.json` |
 | `npm run dev` | dev-сервер на `http://127.0.0.1:5173` |
-| `npm run typecheck` | перевірка типів (`tsc --noEmit`) — обов'язкова перевірка фронтенду |
+| `npm run typecheck` | перевірка типів (`tsc --noEmit`) — обов'язкова перевірка фронтенду, включно з `src/api/schema.ts` |
 | `npm test` | vitest; поки тестів немає. Єдиний плановий тест — покриття підказок (T6.5) |
-| `npm run gen:api` | генерація TS-типів з OpenAPI — **поки заглушка** |
+| `npm run gen:api` | згенерувати `src/api/schema.ts` з OpenAPI бекенду (`openapi-typescript`; схема — `python -m app.api.schema_export`, без сервера і без `.env`) |
+| `npm run gen:api -- --check` | код 1, якщо `src/api/schema.ts` відстав від схеми (ту саму перевірку робить pre-commit) |
 | `npm run build` | перевірка типів + production-збірка в `dist/` |
 
-> Заплановано: T6.4 — `gen:api` через openapi-typescript; T6.5 — `<FieldHelp>` і тест покриття довідки;
-> T6.7–T6.10 — екрани; T6.8 — Lightweight Charts.
+`src/api/schema.ts` згенерований. Його не редагують вручну: після зміни API — `npm run gen:api` і коміт файлу.
+Ручних копій типів API в `src/` немає.
+
+> Заплановано: T6.5 — `<FieldHelp>` і тест покриття довідки; T6.7–T6.10 — екрани; T6.8 — Lightweight Charts.
 
 ## Тести
 

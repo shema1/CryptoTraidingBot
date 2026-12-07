@@ -31,3 +31,9 @@ repos:
         name: заборона комітів .env / ключів
         entry: uv run --project apps/backend python scripts/check_no_env_files.py
         language: system
+      - id: gen-api-check
+        name: gen:api --check (TS-типи з OpenAPI)
+        entry: npm --prefix apps/web run gen:api -- --check
+        language: system
+        pass_filenames: false
+        files: ^apps/(backend/app/.*\.py|web/(scripts/gen-api\.mjs|src/api/.*|package\.json|package-lock\.json))$

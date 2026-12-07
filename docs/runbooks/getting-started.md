@@ -304,7 +304,9 @@ printf 'Authorization: Bearer %s\n' "$API_TOKEN" | curl -H @- http://127.0.0.1:8
 ```
 
 Кожна змінююча команда (`POST`/`PUT`/`DELETE`) потребує заголовка `Idempotency-Key` (унікальний UUID). Без запущеного
-процесу ту саму схему дає `create_app(ctx).openapi()` — так її бере генерація типів UI (T6.4).
+процесу ту саму схему друкує `cd apps/backend && uv run python -m app.api.schema_export` (без `.env` і без токена).
+Типи UI з неї: `cd apps/web && npm run gen:api` → `src/api/schema.ts`. `npm run gen:api -- --check` завершується
+з кодом 1, якщо закомічений файл відстав від схеми (ту саму перевірку робить pre-commit).
 
 Якщо `key_check_result` = `UNVERIFIABLE` (біржа не дала однозначно перевірити право виводу), відкрийте в кабінеті
 Bybit (API Management) цей ключ, переконайтеся, що Withdraw вимкнено, і підтвердьте це з терміналу (команда покаже
@@ -518,10 +520,14 @@ uv run pytest -q                          # послідовний еталон,
 ## 6. Веб-інтерфейс (поки каркас)
 
 ```bash
-cd apps/web && npm run dev    # http://127.0.0.1:5173
+cd apps/web
+npm ci
+npm run gen:api       # src/api/schema.ts з OpenAPI; повторно — після зміни API
+npm run typecheck
+npm run dev           # http://127.0.0.1:5173
 ```
 
-> Заплановано: екрани й введення `API_TOKEN` в UI — T6.7; зараз UI до API не звертається.
+> Заплановано: екрани й введення `API_TOKEN` в UI — T6.7; зараз UI до API не звертається. Типи API вже генеруються (T6.4).
 
 ## 7. Якщо щось не так
 

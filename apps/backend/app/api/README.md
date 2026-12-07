@@ -29,6 +29,7 @@
 | `bind_api_socket(port)`, `ApiBindError`, `ApiStoppedUnexpectedly` | `server.py` | слухаючий сокет лише на `API_BIND_HOST`; порт зайнятий → `ApiBindError` (`port`, `reason`); сервер зупинився без сигналу → помилка процесу |
 | `uvicorn_config(app, settings)`, `GRACEFUL_SHUTDOWN_S`, `SERVER_STOP_TIMEOUT_MS`, `SERVER_FORCE_STOP_MS`, `DISPOSE_TIMEOUT_MS`, `DB_*_TIMEOUT_S` | `server.py` | конфіг uvicorn і таймінги зупинки/БД (розділ «Сервер») |
 | `create_app(ctx)`, `LocalApi` | `app.py` | застосунок FastAPI з middleware безпеки і OpenAPI, що описує токен і `Idempotency-Key`; без `API_TOKEN` → `ValueError` |
+| `dump_openapi()`, `schema_context()`, `python -m app.api.schema_export` | `schema_export.py` | OpenAPI JSON на stdout без сервера і без `.env` (джерело `npm run gen:api`, T6.4). Фіктивний bearer лише щоб `create_app` прийняв контекст; у схемі його немає |
 | `ApiContext`, `LockState`, `DbPing`, `context(request)`, `db_sessions(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче), `hub` (`ChannelHub`, T6.3), `sessions` (фабрика сесій БД; `None` → `db_sessions` дає 503 `DATABASE_UNAVAILABLE`) і `model_loader` (завантаження артефакту моделі для команд бота; підміна — лише в тестах) |
 | `TradingControl`, `AlertsControl`, `require_assembled_adapter` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1, T6.2): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled`, `process_started_at_ms`, `adapter` (зібраний акаунт, інакше `KeyError`) і `emergency_waker` (задача Emergency Stop або `None`). У процесі — `TradingRuntime` і `AlertCenter`, які `app/__main__.py` передає в `serve_api(trading=, alerts=)`. `None` — їх немає: ендпоінти, яким потрібен процес, відповідають 503 `TRADING_UNAVAILABLE` |
 | `require_instance_lock` | `context.py` | залежність для ендпоінтів, що збільшують експозицію: lock втрачено → 503 `INSTANCE_LOCK_LOST` |
@@ -278,7 +279,7 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 
 ## Повнота OpenAPI (T6.1, частина 4)
 
-Схема `create_app(ctx).openapi()` — єдине джерело для TS-типів UI (T6.4) і довідки полів (T6.5), тож її повноту
+Схема `create_app(ctx).openapi()` — єдине джерело для TS-типів UI (`python -m app.api.schema_export`, далі `npm run gen:api`) і довідки полів (T6.5), тож її повноту
 перевіряє `tests/api/test_openapi_complete.py` для всіх груп (допоміжні `/test/*` фікстури не рахуються):
 
 - кожна операція має `summary`; 401/403/503 — завжди, 400/409/413/422 — для змінюючих, 404 — для шляху з `{id}` (крім
