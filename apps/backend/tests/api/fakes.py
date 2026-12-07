@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.api.app import create_app
 from app.api.audit import AuditWriter
 from app.api.confirm_guard import ConfirmationGuard
-from app.api.context import ApiContext
+from app.api.context import ApiContext, HeartbeatView
 from app.api.idempotency import IdempotencyRecord, IdempotencyStatus, IdempotencyStore, StoredResponse
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
@@ -112,6 +112,13 @@ class FakeTrading:
     # Адаптери зібраних акаунтів (вихід з Emergency Stop, `HALTED`, якорі). Немає ключа — `KeyError`.
     adapters: dict[uuid.UUID, Any] = field(default_factory=dict)
     wakes: list[tuple[uuid.UUID, uuid.UUID]] = field(default_factory=list)
+    problems: tuple[str, ...] = ()
+    liveness_error: BaseException | None = None
+
+    def liveness_problems(self) -> tuple[str, ...]:
+        if self.liveness_error is not None:
+            raise self.liveness_error
+        return self.problems
 
     async def request_reconcile(self, account_id: uuid.UUID, reason: str) -> None:
         if account_id not in self.assembled:
@@ -263,6 +270,7 @@ def make_app(
     key_statuses: FakeKeyStatuses | None = None,
     trading: FakeTrading | None = None,
     alerts: FakeAlerts | None = None,
+    heartbeat: HeartbeatView | None = None,
     sessions: async_sessionmaker[AsyncSession] | None = None,
     model_loader: ModelLoader | None = None,
     confirm_guard: ConfirmationGuard | None = None,
@@ -278,6 +286,7 @@ def make_app(
         instance_id=instance_id,
         trading=trading,
         alerts=alerts,
+        heartbeat=heartbeat,
         sessions=sessions,
         model_loader=model_loader or load_registered_model,
         confirm_guard=confirm_guard or ConfirmationGuard(),

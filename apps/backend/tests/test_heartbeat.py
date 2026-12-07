@@ -12,6 +12,7 @@ from structlog.testing import capture_logs
 from app.core.clock import FakeClock
 from app.core.healthchecks import HeartbeatError
 from app.core.heartbeat import HEARTBEAT_ESCALATION_MS, HEARTBEAT_INTERVAL_MS, Heartbeat
+from tests.conftest import FAKE_NOW_MS
 
 pytestmark = pytest.mark.asyncio
 
@@ -62,8 +63,27 @@ async def test_interval_is_the_one_from_the_spec() -> None:
 
 async def test_alive_loop_pings_every_step(fake_clock: FakeClock) -> None:
     client, probe = _Client(), _Probe()
-    await _steps(Heartbeat(client, probe), fake_clock, 3)
+    beat = Heartbeat(client, probe)
+    await _steps(beat, fake_clock, 3)
     assert client.pings == 3
+    assert beat.last_delivered_at_ms == FAKE_NOW_MS + 2 * HEARTBEAT_INTERVAL_MS
+
+
+async def test_a_skipped_or_failed_ping_keeps_the_last_delivery(fake_clock: FakeClock) -> None:
+    client, probe = _Client(), _Probe()
+    beat = Heartbeat(client, probe)
+    await beat.step()
+    delivered = beat.last_delivered_at_ms
+    assert delivered == FAKE_NOW_MS
+    probe.problems = ("reconcile_stalled:x",)
+    fake_clock.advance(HEARTBEAT_INTERVAL_MS)
+    await beat.step()
+    client.fail = True
+    probe.problems = ()
+    fake_clock.advance(HEARTBEAT_INTERVAL_MS)
+    await beat.step()
+    assert client.pings == 1
+    assert beat.last_delivered_at_ms == delivered
 
 
 async def test_stalled_loop_is_silent_and_escalates_once(fake_clock: FakeClock) -> None:

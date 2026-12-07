@@ -1,0 +1,54 @@
+// Help ids for values the API already named. Unknown codes stay as text, without a guessed hint.
+
+const BOT_STATUSES = [
+  "STOPPED",
+  "STARTING",
+  "RUNNING",
+  "PAUSED",
+  "RECONCILING",
+  "ERROR",
+  "EMERGENCY_STOP",
+] as const;
+
+const PAUSE_REASONS = [
+  "DAILY_LOSS",
+  "COOLDOWN",
+  "DATA_GAP",
+  "INSTRUMENT_NOT_TRADING",
+  "MODEL_SWAP",
+  "DRIFT",
+  "MODEL_UNDERPERFORMS",
+  "UNKNOWN_POSITION",
+  "FOREIGN_HOST_ORDERS",
+  "LEVERAGE_MISMATCH",
+  "MANUAL",
+] as const;
+
+const RISK_STATUSES = ["NORMAL", "RESTRICTED", "HALTED"] as const;
+const POSITION_STATUSES = ["OPEN", "CLOSED", "CLOSED_EXTERNALLY"] as const;
+
+function known(value: string, allowed: readonly string[]): boolean {
+  return allowed.includes(value);
+}
+
+export function botStatusHelp(status: string): string | undefined {
+  return known(status, BOT_STATUSES) ? `status.${status}` : undefined;
+}
+
+export function pauseHelp(reason: string): string | undefined {
+  return known(reason, PAUSE_REASONS) ? `status.pause.${reason}` : undefined;
+}
+
+export function riskStatusHelp(status: string): string | undefined {
+  return known(status, RISK_STATUSES) ? `status.risk.${status}` : undefined;
+}
+
+export function positionStatusHelp(status: string): string | undefined {
+  return known(status, POSITION_STATUSES) ? `status.position.${status}` : undefined;
+}
+
+export function protectionHelp(status: string | null): string | undefined {
+  if (status === "PROTECTED") return "status.protection.PROTECTED";
+  if (status === "ENTRY_FILLED_UNPROTECTED") return "status.ENTRY_FILLED_UNPROTECTED";
+  return undefined;
+}

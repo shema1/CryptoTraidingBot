@@ -26,7 +26,7 @@ from sqlalchemy import text
 
 from app.api.app import create_app as create_app
 from app.api.audit import AuditWriter
-from app.api.context import ApiContext, LockState
+from app.api.context import ApiContext, HeartbeatView, LockState
 from app.api.control import AlertsControl, TradingControl
 from app.api.idempotency import DbIdempotencyStore
 from app.api.realtime import WS_INCOMING_QUEUE as WS_INCOMING_QUEUE
@@ -123,6 +123,7 @@ async def serve_api(
     trading: TradingControl | None = None,
     alerts: AlertsControl | None = None,
     hub: ChannelHub | None = None,
+    heartbeat: HeartbeatView | None = None,
 ) -> None:
     """Обслуговувати API до скасування. `sock` — уже зайнятий сокет (тести); інакше — `API_PORT`.
 
@@ -130,6 +131,8 @@ async def serve_api(
     `GET /system/keys` показує як `KEY_NOT_CHECKED` (за замовчуванням — момент виклику). `trading` і `alerts` —
     торговий процес і центр сповіщень, яких торкаються ендпоінти (T6.1); без них ті відповідають 503.
     `hub` — спільний з рештою процесу (`UiFeed`, T6.3); без нього API тримає власний.
+    `heartbeat` — об'єкт dead-man's switch, якщо задачу запущено (`HEARTBEAT_URL`); без нього
+    `GET /system/heartbeat` каже, що ping вимкнено. URL у контекст не кладеться.
     """
     checked_since_ms = now_ms() if keys_checked_since_ms is None else keys_checked_since_ms
     try:
@@ -171,6 +174,7 @@ async def serve_api(
             key_statuses=read_key_statuses,
             trading=trading,
             alerts=alerts,
+            heartbeat=heartbeat,
             sessions=sessions,
             hub=hub if hub is not None else ChannelHub(),
         )

@@ -40,6 +40,14 @@ class TradingControl(Protocol):
         підставити не можна: рев'ю T4.2, T6.2)."""
         ...
 
+    def liveness_problems(self) -> tuple[str, ...]:
+        """Why the trading loop is not alive (`TradingRuntime.liveness_problems`). Empty means alive.
+
+        A raised error is not alive: the caller records `liveness_check_failed:<type>` and does not send the
+        exception text (it may contain a host or a URL).
+        """
+        ...
+
     def emergency_waker(self, account_id: uuid.UUID) -> EmergencyWaker | None:
         """Задача Emergency Stop зібраного акаунта в мить виклику (після коміту запуску). Не зібраний — `None`:
         запуск усе одно записується, але позиції закриває лише задача, коли акаунт зберуть, або людина на біржі."""

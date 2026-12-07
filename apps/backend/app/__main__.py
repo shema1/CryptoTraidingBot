@@ -228,6 +228,9 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
         notifications = _start_notifications(settings, sessions, router, work_started_ms, emergency)
         feed.set_alerts(None if notifications is None else notifications.center)
         trading = asyncio.create_task(runtime.run(), name="trading_runtime")
+        heartbeat_task, heartbeat_view = _start_heartbeat(settings, runtime)
+        if heartbeat_task is not None:
+            tasks.append(heartbeat_task)  # зупиняється разом із роботою; її кінець роботу не завершує
         api = asyncio.create_task(
             serve_api(
                 settings,
@@ -236,15 +239,13 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
                 trading=runtime,
                 alerts=None if notifications is None else notifications.center,
                 hub=hub,
+                heartbeat=heartbeat_view,
             ),
             name="api",
         )
         ui_feed = asyncio.create_task(feed.run(), name="ui_feed")
         ui_feed.add_done_callback(_ui_feed_done)
         tasks += (api, trading, ui_feed)
-        heartbeat = _start_heartbeat(settings, runtime)
-        if heartbeat is not None:
-            tasks.append(heartbeat)  # зупиняється разом із роботою; її кінець роботу не завершує
         await asyncio.wait((api, trading), return_when=asyncio.FIRST_COMPLETED)
         if api.done():
             api.result()
@@ -287,21 +288,25 @@ def _start_notifications(
         return None
 
 
-def _start_heartbeat(settings: Settings, runtime: TradingRuntime) -> asyncio.Task[None] | None:
+def _start_heartbeat(settings: Settings, runtime: TradingRuntime) -> tuple[asyncio.Task[None] | None, Heartbeat | None]:
     """Dead-man's switch (T5.7): без `HEARTBEAT_URL` — не запускається. Не умова торгівлі: збій запуску чи смерть
-    задачі лише в лозі (сервіс без ping-ів сам підніме тривогу)."""
+    задачі лише в лозі (сервіс без ping-ів сам підніме тривогу).
+
+    Друге значення — той самий об'єкт, що й задача: `GET /system/heartbeat` читає з нього час останнього
+    доставленого ping. URL у це значення не входить.
+    """
     url = settings.heartbeat_url
     if url is None:
         _log.info("heartbeat_disabled", hint="задайте HEARTBEAT_URL, щоб увімкнути dead-man's switch")
-        return None
+        return None, None
     try:
         beat = Heartbeat(HeartbeatClient(url=url), runtime.liveness_problems)
         task = asyncio.create_task(beat.run(), name="heartbeat")
         task.add_done_callback(_heartbeat_done)
-        return task
+        return task, beat
     except Exception as exc:  # noqa: BLE001 — fail-open лише для heartbeat: захист і торгівля важливіші
         _log.critical("heartbeat_start_failed", error_type=type(exc).__name__)
-        return None
+        return None, None
 
 
 def _ui_feed_done(task: asyncio.Task[None]) -> None:

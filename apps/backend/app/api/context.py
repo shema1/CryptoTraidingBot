@@ -38,6 +38,13 @@ class LockState(Protocol):
     def ensure_held(self) -> None: ...
 
 
+class HeartbeatView(Protocol):
+    """Last delivered dead-man's ping (`app.core.heartbeat.Heartbeat`). No URL and no secrets."""
+
+    @property
+    def last_delivered_at_ms(self) -> int | None: ...
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ApiContext:
     """Усе, що API отримує від процесу. Створює `serve_api()` (`app/api/server.py`), у тестах — фейки."""
@@ -52,6 +59,8 @@ class ApiContext:
     # потребують, відповідають 503 `TRADING_UNAVAILABLE` / `ALERTS_UNAVAILABLE`.
     trading: TradingControl | None = None
     alerts: AlertsControl | None = None
+    # Dead-man's switch object, when `HEARTBEAT_URL` started the task. `None` — ping is off.
+    heartbeat: HeartbeatView | None = None
     # Сесії БД обробників (T6.1, група `/bots` і далі). `None` — БД немає (тести без БД): ендпоінти з БД → 503.
     sessions: async_sessionmaker[AsyncSession] | None = None
     # Завантаження артефакту моделі для команд бота (`start_bot`, `set_pending_model`); підміна — лише в тестах,

@@ -13,8 +13,9 @@ from fastapi.responses import JSONResponse
 
 from app.api.base import ApiModel
 from app.api.common import AccountIdPath
-from app.api.context import DbPing, context
+from app.api.context import DbPing, context, db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
+from app.api.freshness import DataDelayResponse, load_data_delay
 from app.core.clock import monotonic_ms, now_ms
 from app.core.logging import get_logger
 from app.exchange.accounts import AccountKeyStatus, TradingBlock
@@ -256,6 +257,69 @@ async def acknowledge_alert(alert_id: AlertId, request: Request) -> AlertAcknowl
         raise ApiError(404, ErrorCode.ALERT_NOT_FOUND, "Такого сповіщення немає (минуло або було до рестарту)")
     _log.info("api_alert_acknowledged", alert_id=alert_id, idempotency_key=_key(request))
     return AlertAcknowledged(alert_id=alert_id, acknowledged=True)
+
+
+class HeartbeatResponse(ApiModel):
+    enabled: bool
+    """`true` — задано `HEARTBEAT_URL` і задачу ping запущено. Самого URL у відповіді немає."""
+    last_delivered_at_ms: int | None
+    """Час останнього ping, який прийняв зовнішній сервіс, мс UTC. `null` — ще не було або ping вимкнено."""
+    problems: list[str] | None
+    """Чинні причини, чому ping не надсилається (`TradingRuntime.liveness_problems`). Порожній список — цикл живий.
+    `null` — торгового процесу немає, живість невідома (це не «живий»)."""
+
+
+@router.get(
+    "/heartbeat",
+    response_model=HeartbeatResponse,
+    summary="Останній heartbeat і живість циклу",
+    description=(
+        "Час останнього доставленого ping і чинні причини пропуску (ТЗ §12). Причини читаються зараз, "
+        "а не з пам'яті про минулий ping. URL сервісу не віддається."
+    ),
+)
+async def heartbeat_status(request: Request) -> HeartbeatResponse:
+    ctx = context(request)
+    view = ctx.heartbeat
+    return HeartbeatResponse(
+        enabled=view is not None,
+        last_delivered_at_ms=None if view is None else view.last_delivered_at_ms,
+        problems=_liveness(ctx.trading),
+    )
+
+
+def _liveness(trading: object) -> list[str] | None:
+    if trading is None:
+        return None
+    probe = getattr(trading, "liveness_problems", None)
+    if not callable(probe):
+        return None
+    try:
+        found = probe()
+    except Exception as exc:  # noqa: BLE001 — текст винятку може містити адресу; назовні лише тип
+        _log.warning("api_liveness_failed", error_type=type(exc).__name__)
+        return [f"liveness_check_failed:{type(exc).__name__}"]
+    if not isinstance(found, tuple) or not all(type(item) is str for item in found):
+        _log.error("api_liveness_shape")
+        return ["liveness_check_failed:shape"]
+    return list(found)
+
+
+@router.get(
+    "/data-delay",
+    response_model=DataDelayResponse,
+    summary="Затримка ринкових даних",
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
+    description=(
+        "Наскільки остання закрита свічка торгового символу і кожного бота відстає від свічки, "
+        "яка вже мала закритися (ТЗ §12). Число рахує API; екран його не перераховує."
+    ),
+)
+async def data_delay(request: Request) -> DataDelayResponse:
+    ctx = context(request)
+    sessions = db_sessions(request)
+    async with sessions() as session:
+        return await load_data_delay(session, now_ms=now_ms(), trading_symbol=ctx.settings.trading_symbol)
 
 
 def _key(request: Request) -> str | None:

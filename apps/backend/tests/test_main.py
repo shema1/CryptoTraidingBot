@@ -570,7 +570,7 @@ def test_heartbeat_runs_beside_the_trading_runtime_and_never_stops_it(
 def test_heartbeat_is_off_without_url(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HEARTBEAT_URL")
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
-    assert _REAL_START_HEARTBEAT(settings, None) is None  # type: ignore[arg-type]
+    assert _REAL_START_HEARTBEAT(settings, None) == (None, None)  # type: ignore[arg-type]
 
 
 def _reader(answer: str | BaseException) -> Callable[[], Coroutine[Any, Any, str]]:

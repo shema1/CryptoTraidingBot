@@ -12,7 +12,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Final, Protocol
 
-from app.core.clock import monotonic_ms
+from app.core.clock import monotonic_ms, now_ms
 from app.core.healthchecks import HeartbeatError
 from app.core.logging import get_logger
 
@@ -77,6 +77,12 @@ class Heartbeat:
         self._sleep = sleep
         self._started = False
         self._silence = _Silence()
+        self._last_delivered_at_ms: int | None = None
+
+    @property
+    def last_delivered_at_ms(self) -> int | None:
+        """UTC ms of the last ping the external service accepted. Unchanged when a ping is skipped or fails."""
+        return self._last_delivered_at_ms
 
     async def run(self) -> None:
         """Ping одразу й далі кожні `HEARTBEAT_INTERVAL_MS`, до скасування."""
@@ -118,6 +124,7 @@ class Heartbeat:
             _log.info("heartbeat_started")
         self._started = True
         self._silence.reset()
+        self._last_delivered_at_ms = now_ms()
 
     async def _close(self) -> None:
         try:

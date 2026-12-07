@@ -249,6 +249,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/decisions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Журнал рішень
+         * @description Нові першими. Сторінки за курсором `next_cursor`. Екран показує рядки як є.
+         */
+        get: operations["list_decisions_decisions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/jobs": {
         parameters: {
             query?: never;
@@ -725,6 +745,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/system/data-delay": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Затримка ринкових даних
+         * @description Наскільки остання закрита свічка торгового символу і кожного бота відстає від свічки, яка вже мала закритися (ТЗ §12). Число рахує API; екран його не перераховує.
+         */
+        get: operations["data_delay_system_data_delay_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/system/emergency-stop": {
         parameters: {
             query?: never;
@@ -774,6 +814,26 @@ export interface paths {
         };
         /** Стан торгового процесу */
         get: operations["health_system_health_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/system/heartbeat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Останній heartbeat і живість циклу
+         * @description Час останнього доставленого ping і чинні причини пропуску (ТЗ §12). Причини читаються зараз, а не з пам'яті про минулий ping. URL сервісу не віддається.
+         */
+        get: operations["heartbeat_status_system_heartbeat_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1290,6 +1350,127 @@ export interface components {
              */
             next_cursor: string | null;
         };
+        /** DataDelayItem */
+        DataDelayItem: {
+            /**
+             * Delay Ms
+             * @description Відставання останньої закритої свічки від тієї, що вже мала закритися, мс. `0` — дані встигли.
+             *     Додатне — ряд відстає. Від'ємне — свічка новіша за очікувану. `null` — свічок немає або таймфрейм невідомий.
+             */
+            delay_ms: number | null;
+            /**
+             * Last Open Time Ms
+             * @description `open_time_ms` останньої закритої свічки в БД; `null` — ряду ще немає.
+             */
+            last_open_time_ms: number | null;
+            /**
+             * Symbol
+             * @description Символ ряду свічок.
+             */
+            symbol: string;
+            /**
+             * Timeframe
+             * @description Таймфрейм ряду (`1h` для торгового символу без бота).
+             */
+            timeframe: string;
+        };
+        /** DataDelayResponse */
+        DataDelayResponse: {
+            /**
+             * As Of Ms
+             * @description Час, на який пораховано затримку, мс UTC.
+             */
+            as_of_ms: number;
+            /**
+             * Items
+             * @description Торговий символ (`1h`) і кожен бот (його символ і таймфрейм), без повторів.
+             */
+            items: components["schemas"]["DataDelayItem"][];
+        };
+        /** DecisionOut */
+        DecisionOut: {
+            /**
+             * Bot Id
+             * Format: uuid
+             * @description Бот, якого стосується рішення.
+             */
+            bot_id: string;
+            /**
+             * Decision
+             * @description Рішення цього етапу (`ENTER`, `SKIP`, `APPROVE`, `REJECT`, …).
+             */
+            decision: string;
+            /**
+             * Details
+             * @description Деталі, як їх записав торговий процес. Секретів там немає.
+             */
+            details: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Expected Edge Atr
+             * @description Очікувана вигода в ATR, якщо її записано; рядок.
+             */
+            expected_edge_atr: string | null;
+            /**
+             * Id
+             * @description Ідентифікатор рядка журналу.
+             */
+            id: number;
+            /**
+             * Order Id
+             * @description Ордер, якщо рядок до нього прив'язаний.
+             */
+            order_id: string | null;
+            /**
+             * Probability
+             * @description Ймовірність моделі, якщо її записано; рядок.
+             */
+            probability: string | null;
+            /**
+             * Reason Code
+             * @description Код причини; `null` — причини немає.
+             */
+            reason_code: string | null;
+            /**
+             * Signal Id
+             * @description Сигнал, якщо рядок до нього прив'язаний.
+             */
+            signal_id: string | null;
+            /**
+             * Slippage Atr
+             * @description Фактичний slippage в ATR для рядка результату; рядок. `null` — не цей рядок.
+             */
+            slippage_atr: string | null;
+            /**
+             * Stage
+             * @description `SIGNAL` / `RISK` / `ORDER` / `RESULT`.
+             */
+            stage: string;
+            /**
+             * Symbol
+             * @description Символ бота.
+             */
+            symbol: string;
+            /**
+             * Ts Ms
+             * @description Час запису, мс UTC.
+             */
+            ts_ms: number;
+        };
+        /** DecisionPage */
+        DecisionPage: {
+            /**
+             * Items
+             * @description Рядки сторінки, нові першими.
+             */
+            items: components["schemas"]["DecisionOut"][];
+            /**
+             * Next Cursor
+             * @description `null` — це остання сторінка.
+             */
+            next_cursor: string | null;
+        };
         /** EmergencyReleaseAllResult */
         EmergencyReleaseAllResult: {
             /**
@@ -1589,6 +1770,25 @@ export interface components {
              * @description Скільки працює API, мс (монотонний годинник).
              */
             uptime_ms: number;
+        };
+        /** HeartbeatResponse */
+        HeartbeatResponse: {
+            /**
+             * Enabled
+             * @description `true` — задано `HEARTBEAT_URL` і задачу ping запущено. Самого URL у відповіді немає.
+             */
+            enabled: boolean;
+            /**
+             * Last Delivered At Ms
+             * @description Час останнього ping, який прийняв зовнішній сервіс, мс UTC. `null` — ще не було або ping вимкнено.
+             */
+            last_delivered_at_ms: number | null;
+            /**
+             * Problems
+             * @description Чинні причини, чому ping не надсилається (`TradingRuntime.liveness_problems`). Порожній список — цикл живий.
+             *     `null` — торгового процесу немає, живість невідома (це не «живий»).
+             */
+            problems: string[] | null;
         };
         /** JobOut */
         JobOut: {
@@ -3950,6 +4150,71 @@ export interface operations {
             };
         };
     };
+    list_decisions_decisions_get: {
+        parameters: {
+            query?: {
+                /** @description Лише цього бота */
+                bot_id?: string | null;
+                /** @description `next_cursor` попередньої сторінки; без нього — з початку */
+                cursor?: string | null;
+                /** @description Розмір сторінки (1–500) */
+                limit?: number;
+                /** @description Лише цей етап журналу */
+                stage?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DecisionPage"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_jobs_jobs_get: {
         parameters: {
             query?: {
@@ -6134,6 +6399,53 @@ export interface operations {
             };
         };
     };
+    data_delay_system_data_delay_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DataDelayResponse"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     start_emergency_stop_all_system_emergency_stop_post: {
         parameters: {
             query?: never;
@@ -6362,6 +6674,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthResponse"];
+                };
+            };
+        };
+    };
+    heartbeat_status_system_heartbeat_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HeartbeatResponse"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

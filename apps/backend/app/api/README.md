@@ -7,6 +7,7 @@
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
 > Заплановано: T6.9 (створення Optuna-задачі з UI).
+> T6.7: `GET /system/heartbeat`, `GET /system/data-delay`, `GET /decisions`.
 > T6.3: `/ws`, токен підпротоколом, backpressure (рішення 0055) і джерела каналів (`sources.py`). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
 > `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders`
 > (частина 2), `/system/accounts`, `/risk`, `/data`, `/models` (лише читання), `/jobs` (частина 3); підтвердження
@@ -30,8 +31,8 @@
 | `uvicorn_config(app, settings)`, `GRACEFUL_SHUTDOWN_S`, `SERVER_STOP_TIMEOUT_MS`, `SERVER_FORCE_STOP_MS`, `DISPOSE_TIMEOUT_MS`, `DB_*_TIMEOUT_S` | `server.py` | конфіг uvicorn і таймінги зупинки/БД (розділ «Сервер») |
 | `create_app(ctx)`, `LocalApi` | `app.py` | застосунок FastAPI з middleware безпеки і OpenAPI, що описує токен і `Idempotency-Key`; без `API_TOKEN` → `ValueError` |
 | `dump_openapi()`, `schema_context()`, `python -m app.api.schema_export` | `schema_export.py` | OpenAPI JSON на stdout без сервера і без `.env` (джерело `npm run gen:api`, T6.4). Фіктивний bearer лише щоб `create_app` прийняв контекст; у схемі його немає |
-| `ApiContext`, `LockState`, `DbPing`, `context(request)`, `db_sessions(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче), `hub` (`ChannelHub`, T6.3), `sessions` (фабрика сесій БД; `None` → `db_sessions` дає 503 `DATABASE_UNAVAILABLE`) і `model_loader` (завантаження артефакту моделі для команд бота; підміна — лише в тестах) |
-| `TradingControl`, `AlertsControl`, `require_assembled_adapter` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1, T6.2): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled`, `process_started_at_ms`, `adapter` (зібраний акаунт, інакше `KeyError`) і `emergency_waker` (задача Emergency Stop або `None`). У процесі — `TradingRuntime` і `AlertCenter`, які `app/__main__.py` передає в `serve_api(trading=, alerts=)`. `None` — їх немає: ендпоінти, яким потрібен процес, відповідають 503 `TRADING_UNAVAILABLE` |
+| `ApiContext`, `LockState`, `HeartbeatView`, `DbPing`, `context(request)`, `db_sessions(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче), `heartbeat` (час останнього ping або `None`), `hub` (`ChannelHub`, T6.3), `sessions` (фабрика сесій БД; `None` → `db_sessions` дає 503 `DATABASE_UNAVAILABLE`) і `model_loader` (завантаження артефакту моделі для команд бота; підміна — лише в тестах) |
+| `TradingControl`, `AlertsControl`, `require_assembled_adapter` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1, T6.2): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled`, `process_started_at_ms`, `liveness_problems` (порожньо — цикл живий), `adapter` (зібраний акаунт, інакше `KeyError`) і `emergency_waker` (задача Emergency Stop або `None`). У процесі — `TradingRuntime` і `AlertCenter`, які `app/__main__.py` передає в `serve_api(trading=, alerts=, heartbeat=)`. `None` — їх немає: ендпоінти, яким потрібен процес, відповідають 503 `TRADING_UNAVAILABLE`; heartbeat без процесу лишає `problems: null` |
 | `require_instance_lock` | `context.py` | залежність для ендпоінтів, що збільшують експозицію: lock втрачено → 503 `INSTANCE_LOCK_LOST` |
 | `LocalOriginGuard`, `BearerAuth`, `allowed_hosts(port)`, `is_cors_preflight`, `header_values` | `security.py` | ASGI-middleware `Host`/`Origin` (403) і токена (401) |
 | `WS_PROTOCOL`, `WS_AUTH_PREFIX`, `ws_token_protocol`, `websocket_auth_reason`, `redact_websocket_token`, `bearer_status` | `security.py` | токен WebSocket підпротоколом; у відповіді handshake його немає (рішення 0055) |
@@ -46,7 +47,8 @@
 | `ErrorCode`, `ErrorResponse`, `ApiError`, `install_error_handlers` | `errors.py` | єдиний формат помилок |
 | `confirm_action`, `confirmation_headers`, `Confirmation`, `CONFIRM_TOKEN_HEADER`, `CONFIRM_PHRASE_HEADER`, `MAX_CONFIRM_TOKEN_LEN`, `MAX_CONFIRM_PHRASE_LEN`, `start_live_phrase`, `swap_live_phrase`, `rollback_live_phrase`, `resume_live_phrase`, `loosen_risk_phrase`, `approve_model_phrase`, `invalidate_trial_phrase`, `release_emergency_phrase`, `release_emergency_all_phrase`, `release_halt_phrase`, `reset_anchors_phrase` | `confirm.py` | підтвердження небезпечної дії людиною (T6.2, рішення 0054; розділ «Підтвердження людини») |
 | `ConfirmationGuard`, `GuardVerdict`, `CONFIRM_MAX_FAILURES`, `CONFIRM_LOCKOUT_MS` | `confirm_guard.py` | захист `CONFIRM_TOKEN` від перебору (рев'ю T6.2): 5 невдалих токенів поспіль — блок підтверджень на 900 000 мс (15 хв) за монотонним годинником; об'єкт — `ApiContext.confirm_guard`, лише в пам'яті процесу |
-| `router`, `HealthResponse`, `HEALTH_DB_TIMEOUT_MS` | `system.py` | `GET /system/health` |
+| `router`, `HealthResponse`, `HEALTH_DB_TIMEOUT_MS`, `HeartbeatResponse` | `system.py` | `GET /system/health`, `GET /system/heartbeat` (час останнього доставленого ping і `liveness_problems`; URL не віддається) |
+| `DataDelayResponse`, `DataDelayItem`, `candle_delay_ms`, `load_data_delay` | `freshness.py` | `GET /system/data-delay`: відставання останньої закритої свічки торгового символу (`1h`) і кожного бота |
 | `router`, `EmergencyStopStarted`, `EmergencyStopAllResult`, `EmergencyReleased`, `EmergencyReleaseAllResult` | `emergency.py` | запуск і вихід Emergency Stop (T6.2 3/4, розділ «Emergency Stop») |
 | `ReconcileRequested`, `AlertsResponse`, `AlertItem`, `AlertAcknowledged`, `RECONCILE_REASON` | `system.py` | `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack` (T6.1, розділи нижче) |
 | `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
@@ -61,6 +63,7 @@
 | `router`, `BotOut`, `BotCard`, `BotPage`, `BotCreate`, `PendingModelRequest`, `ReleasableReason`, `AUDIT_ACTION_BOT_*` | `bots.py` | група `/bots` (розділ нижче) |
 | `router`, `PositionOut`, `PositionPage` | `positions.py` | `GET /positions`, `GET /positions/{id}` |
 | `router`, `OrderOut`, `OrderPage` | `orders.py` | `GET /orders`, `GET /orders/{id}` |
+| `router`, `DecisionOut`, `DecisionPage` | `decisions.py` | `GET /decisions` — журнал `decision_log`, нові першими |
 | `AuditLog`, `ApiIdempotencyKey` | `models.py` | таблиці `audit_log`, `api_idempotency_keys` |
 | `AUDIT_ACTION_RISK_LOOSEN`, `AUDIT_ACTION_EMERGENCY_RELEASE`, `AUDIT_ACTION_MODEL_APPROVE`, `AUDIT_ACTION_TRIAL_INVALIDATE` | `models.py` | дії, що підтверджують небезпечні зміни (`risk.config.loosen`, `emergency.release`, `model.approve`, `trial.invalidate`) |
 | `AUDIT_ACTION_EMERGENCY_STOP`, `AUDIT_ACTION_EMERGENCY_STOP_ALL` | `models.py` | запуск Emergency Stop з API без `confirmed` (`emergency.stop`, `emergency.stop_all`); на них ніхто не посилається |

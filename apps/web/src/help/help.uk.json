@@ -526,5 +526,121 @@
   "chart.entry": {
     "short": "Ціна входу. Середня з угод біржі, не ціна, яку бот хотів на момент сигналу.",
     "level": "tooltip"
+  },
+  "session.api_token": {
+    "short": "Секрет API з файлу налаштувань. Вводьте його тут. Він лишається лише в пам'яті цієї вкладки: не в адресі, не в сховищі браузера і не в журналі сторінки.",
+    "level": "tooltip"
+  },
+  "session.api_port": {
+    "short": "Порт локального API на цьому комп'ютері. За замовчуванням 8000, якщо ви його не змінили.",
+    "level": "tooltip"
+  },
+  "metric.heartbeat": {
+    "short": "Час останнього ping, який прийняв зовнішній сервіс. Якщо ping довго немає, тривогу надсилає той сервіс, бо сам бот тоді мовчить.",
+    "level": "tooltip"
+  },
+  "metric.data_delay": {
+    "short": "Наскільки остання закрита свічка відстає від свічки, яка вже мала закритися. 0 — дані встигли. Число рахує API.",
+    "level": "tooltip"
+  },
+  "metric.equity": {
+    "short": "Капітал акаунта з останнього знімка біржі, USDT. Екран його не перераховує.",
+    "level": "tooltip"
+  },
+  "metric.wallet_balance": {
+    "short": "Баланс гаманця з того самого знімка біржі, USDT.",
+    "level": "tooltip"
+  },
+  "metric.unrealized_pnl": {
+    "short": "Нереалізований результат відкритих позицій зі знімка біржі, USDT.",
+    "level": "tooltip"
+  },
+  "column.bot.status": {
+    "short": "Стан бота. Що означає конкретний стан — підказка біля значення в рядку.",
+    "level": "tooltip"
+  },
+  "column.bot.pause_reasons": {
+    "short": "Чому бот на паузі. Порожньо — причин немає. Пояснення кожного коду — біля нього.",
+    "level": "tooltip"
+  },
+  "column.bot.updated": {
+    "short": "Коли рядок бота востаннє змінився. Час показано в UTC.",
+    "level": "tooltip"
+  },
+  "column.position.side": {
+    "short": "Напрям позиції, як його записано: LONG або SHORT.",
+    "level": "tooltip"
+  },
+  "column.position.status": {
+    "short": "Стан позиції: відкрита, закрита ботом або закрита поза ботом. Що означає конкретний стан — підказка біля значення.",
+    "level": "tooltip"
+  },
+  "column.position.qty": {
+    "short": "Кількість у базовій монеті з запису позиції.",
+    "level": "tooltip"
+  },
+  "column.position.entry": {
+    "short": "Середня ціна входу з угод біржі. Порожньо — угод ще немає.",
+    "level": "tooltip"
+  },
+  "column.position.sl": {
+    "short": "Ціна стоп-лоса на біржі. Порожньо — стопа ще немає.",
+    "level": "tooltip"
+  },
+  "column.position.tp": {
+    "short": "Ціна цілі на біржі. Порожньо — ціль не задана.",
+    "level": "tooltip"
+  },
+  "column.position.protection": {
+    "short": "Чи підтверджено біржовий стоп. PROTECTED — так. ENTRY_FILLED_UNPROTECTED — позиція вже є, а стоп ще ні.",
+    "level": "tooltip"
+  },
+  "column.position.pnl": {
+    "short": "Реалізований результат у USDT після закриття, лише з угод біржі. У відкритої позиції порожньо.",
+    "level": "tooltip"
+  },
+  "column.position.opened": {
+    "short": "Коли позицію відкрито. Час показано в UTC.",
+    "level": "tooltip"
+  },
+  "column.decision.stage": {
+    "short": "Етап журналу: сигнал, перевірка ризику, ордер або результат.",
+    "level": "tooltip"
+  },
+  "column.decision.decision": {
+    "short": "Що вирішив цей етап: увійти, пропустити, дозволити чи відхилити.",
+    "level": "tooltip"
+  },
+  "column.decision.reason": {
+    "short": "Код причини відмови або виходу. Порожньо — окремої причини немає.",
+    "level": "tooltip"
+  },
+  "column.decision.slippage": {
+    "short": "Фактичне прослизання в частках ATR. Заповнене в рядку результату. Порожньо — цей рядок не про прослизання.",
+    "level": "tooltip"
+  },
+  "column.decision.time": {
+    "short": "Коли рядок журналу записано. Час показано в UTC.",
+    "level": "tooltip"
+  },
+  "column.risk.status": {
+    "short": "Стан Risk Engine акаунта. Що означає конкретний стан — підказка біля значення.",
+    "level": "tooltip"
+  },
+  "column.risk.reconcile": {
+    "short": "Коли звірка акаунта востаннє пройшла успішно. Порожньо — ще не було, нові входи заблоковані.",
+    "level": "tooltip"
+  },
+  "status.heartbeat.disabled": {
+    "short": "Зовнішній ping не запущено: у налаштуваннях немає адреси сервісу. Про вимкнений комп'ютер тоді ніхто не попередить.",
+    "level": "tooltip"
+  },
+  "status.heartbeat.alive": {
+    "short": "Торговий цикл зараз живий: причин не надсилати ping немає.",
+    "level": "tooltip"
+  },
+  "status.heartbeat.unknown": {
+    "short": "Живість циклу невідома, бо торгового процесу для цього API немає. Це не те саме, що живий цикл.",
+    "level": "tooltip"
   }
 }
