@@ -20,6 +20,7 @@ from structlog.testing import capture_logs
 from app.core.clock import FakeClock
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import OrderAck, PlaceOrderRequest, PositionSide
+from app.risk.gate import ManualEntryRequest
 from app.risk.models import EmergencyRun
 from app.risk.permit import RISK_PERMIT_TTL_MS, EntryPermit, PermitError
 from app.trading.models import DecisionLog, Order, Signal
@@ -60,6 +61,10 @@ def entry_from(world: World, permit: EntryPermit, **overrides: Any) -> NewOrder:
 
 
 async def sleep(_ms: int) -> None:
+    return None
+
+
+async def sleep_reason(_reason: str) -> None:
     return None
 
 
@@ -295,6 +300,87 @@ async def test_exit_ignores_a_stray_permit_and_is_not_blocked(world: World) -> N
     assert ref.state == "CREATED"
     assert any(entry["event"] == "exit_with_risk_permit_ignored" for entry in logs)
     assert permit.bound_order_id is None
+
+
+@pytest.mark.asyncio
+async def test_manual_test_permit_has_no_signal_and_no_target(world: World) -> None:
+    gate = world.gate()
+    async with gate.admit_manual(ManualEntryRequest(bot_id=world.bot, side=PositionSide.LONG)) as permit:
+        assert isinstance(permit, EntryPermit)
+        assert permit.signal_id is None
+        assert permit.take_profit_price is None
+        assert permit.stop_price is not None
+        assert permit.qty > 0
+        order = NewOrder(
+            account_id=permit.account_id,
+            mode=world.mode,
+            bot_id=permit.bot_id,
+            origin="MANUAL_TEST",
+            symbol=permit.symbol,
+            side="BUY",
+            order_type="MARKET",
+            reduce_only=False,
+            qty=permit.qty,
+            sl_price=permit.stop_price,
+            tp_price=None,
+        )
+        ref = await create(world, order, permit)
+    assert ref.state == "CREATED"
+    assert await orders_of(world) == 1
+
+
+@pytest.mark.asyncio
+async def test_manual_test_permit_refuses_live(gate_engine: AsyncEngine) -> None:
+    from app.risk.gate import EntryRejection
+
+    live = await build_world(gate_engine, mode="live")
+    async with live.gate().admit_manual(ManualEntryRequest(bot_id=live.bot, side=PositionSide.SHORT)) as outcome:
+        assert isinstance(outcome, EntryRejection)
+        assert outcome.details.get("problem") == "manual_test_live"
+    assert await orders_of(live) == 0
+
+
+@pytest.mark.asyncio
+async def test_manual_test_rejects_a_foreign_or_stale_confirmation(world: World) -> None:
+    from app.api.models import AuditLog
+    from app.core.clock import now_ms
+    from app.trading.manual import ManualRefused, place_manual_test
+
+    async def place(audit_id: int) -> None:
+        await place_manual_test(
+            world.sessions,
+            world.gate(),
+            world.fake,
+            reconcile=sleep_reason,
+            host_id=HOST,
+            policy=POLICY,
+            sleeper=sleep,
+            bot_id=world.bot,
+            side=PositionSide.LONG,
+            sl_pct=D("0.01"),
+            confirm_audit_id=audit_id,
+        )
+
+    with pytest.raises(ManualRefused) as foreign:
+        await place(9_999_999)
+    assert foreign.value.reason == "confirmation_rejected"
+    async with world.sessions() as session, session.begin():
+        stale = AuditLog(
+            actor="ui",
+            action="bot.manual_test",
+            account_id=world.account,
+            bot_id=world.bot,
+            target="LONG",
+            confirmed=True,
+            ts_ms=now_ms() - 700_000,
+        )
+        session.add(stale)
+        await session.flush()
+        stale_id = stale.id
+    with pytest.raises(ManualRefused) as expired:
+        await place(stale_id)
+    assert expired.value.reason == "confirmation_rejected"
+    assert await orders_of(world) == 0
 
 
 @pytest.mark.asyncio

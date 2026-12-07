@@ -83,6 +83,7 @@ import random
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Final, Protocol
 
@@ -108,7 +109,7 @@ from app.exchange.instruments import InstrumentCache
 from app.exchange.key_check import KeyCheckResult
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import AccountRateLimiter, PublicRateLimiter, RateLimiter
-from app.exchange.types import Candle, FundingRate, Instrument, Timeframe
+from app.exchange.types import Candle, FundingRate, Instrument, PositionSide, Timeframe
 from app.protection.emergency import EmergencyPolicy, EmergencyStop, EmergencyWaker
 from app.protection.manager import ProtectionManager, ProtectionPolicy
 from app.reconcile.common import AccountConfigCheck, ReconcileFailure
@@ -121,6 +122,9 @@ from app.trading.bot_data import stores_candles
 from app.trading.bot_loop import ACTIVE_BOT_STATUSES, BotContext, MarketSource, run_bot
 from app.trading.bot_status import mark_error, mark_process_start
 from app.trading.liveness import AccountPulse, BotPulse, liveness_problems
+from app.trading.manual import ManualOrderResult
+from app.trading.manual import close_position as close_manual_position
+from app.trading.manual import place_manual_test as place_manual_test_order
 from app.trading.models import Bot
 from app.trading.submission import SubmissionPolicy
 from app.trading.time_stop import TimeStopExecutor
@@ -431,6 +435,47 @@ class TradingRuntime:
         """Задача Emergency Stop зібраного акаунта; не зібраний — `None` (API пише запуск і будить, коли задача є)."""
         runtime = self._accounts.get(account_id)
         return None if runtime is None else runtime.emergency
+
+    async def place_manual_test(
+        self,
+        *,
+        account_id: uuid.UUID,
+        bot_id: uuid.UUID,
+        side: PositionSide,
+        sl_pct: Decimal,
+        confirm_audit_id: int,
+    ) -> ManualOrderResult:
+        """Ручний тестовий вхід зібраного акаунта (gate і адаптер саме його). Не зібраний — `KeyError`."""
+        runtime = self._accounts[account_id]
+        return await place_manual_test_order(
+            self._sessions,
+            runtime.gate,
+            runtime.adapter,
+            reconcile=runtime.stream.trigger,
+            host_id=self._host_id,
+            policy=SubmissionPolicy.from_settings(self._settings),
+            sleeper=self._sleep,
+            bot_id=bot_id,
+            side=side,
+            sl_pct=sl_pct,
+            confirm_audit_id=confirm_audit_id,
+        )
+
+    async def close_position(
+        self, *, account_id: uuid.UUID, position_id: uuid.UUID, confirm_audit_id: int
+    ) -> ManualOrderResult:
+        """Закриття позиції адаптером зібраного акаунта. Не зібраний — `KeyError`."""
+        runtime = self._accounts[account_id]
+        return await close_manual_position(
+            self._sessions,
+            runtime.adapter,
+            reconcile=runtime.stream.trigger,
+            host_id=self._host_id,
+            policy=SubmissionPolicy.from_settings(self._settings),
+            sleeper=self._sleep,
+            position_id=position_id,
+            confirm_audit_id=confirm_audit_id,
+        )
 
     def liveness_problems(self) -> tuple[str, ...]:
         """Чому торговий цикл не вважається живим (dead-man's switch, T5.7); порожньо — живий. Правила —

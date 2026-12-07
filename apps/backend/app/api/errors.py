@@ -15,6 +15,8 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as SaTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -144,6 +146,32 @@ _HTTP_CODES: dict[int, tuple[ErrorCode, str]] = {
 }
 
 INTERNAL_ERROR_MESSAGE = "Внутрішня помилка сервера"
+DATABASE_UNAVAILABLE_MESSAGE = "База даних недоступна"
+
+
+def is_database_unavailable(exc: BaseException) -> bool:
+    """Збій з'єднання чи таймаут БД (рев'ю T6.1): клієнт бачить 503, а не 500.
+
+    `TimeoutError` asyncio сюди не входить: ним користується й біржа. Ланцюжок `cause`/`context` — до 5 рівнів.
+    """
+    current: BaseException | None = exc
+    for _ in range(5):
+        if current is None:
+            return False
+        if isinstance(current, (OperationalError, InterfaceError, SaTimeoutError)):
+            return True
+        module = type(current).__module__
+        if module.startswith("asyncpg") and type(current).__name__ in {
+            "PostgresConnectionError",
+            "InterfaceError",
+            "ConnectionDoesNotExistError",
+            "CannotConnectNowError",
+            "TooManyConnectionsError",
+            "ConnectionFailureError",
+        }:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 def install_error_handlers(app: FastAPI) -> None:
@@ -171,6 +199,14 @@ def install_error_handlers(app: FastAPI) -> None:
     async def on_unhandled(request: Request, exc: Exception) -> JSONResponse:
         # Запасний шлях для збою в зовнішніх middleware (основний — `CatchUnhandled`). Трасування — у маскований лог;
         # клієнт бачить лише код. ServerErrorMiddleware далі перекидає виняток серверу.
+        if is_database_unavailable(exc):
+            _log.error(
+                "api_database_unavailable",
+                method=request.method,
+                path=request.url.path,
+                error_type=type(exc).__name__,
+            )
+            return error_json_response(503, ErrorCode.DATABASE_UNAVAILABLE, DATABASE_UNAVAILABLE_MESSAGE)
         _log.error(
             "api_unhandled_exception",
             method=request.method,
@@ -211,9 +247,10 @@ class CatchUnhandled:
 
         try:
             await self._app(scope, receive, tracking_send)
-        except Exception as exc:  # noqa: BLE001 — записується маскованим логом із трасуванням, клієнту — 500
+        except Exception as exc:  # noqa: BLE001 — записується маскованим логом із трасуванням, клієнту — код
+            database = is_database_unavailable(exc)
             _log.error(
-                "api_unhandled_exception",
+                "api_database_unavailable" if database else "api_unhandled_exception",
                 method=scope.get("method"),
                 path=scope.get("path"),
                 error_type=type(exc).__name__,
@@ -221,4 +258,7 @@ class CatchUnhandled:
                 exc_info=exc,
             )
             if not started:
-                await send_error(send, 500, ErrorCode.INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE)
+                if database:
+                    await send_error(send, 503, ErrorCode.DATABASE_UNAVAILABLE, DATABASE_UNAVAILABLE_MESSAGE)
+                else:
+                    await send_error(send, 500, ErrorCode.INTERNAL_ERROR, INTERNAL_ERROR_MESSAGE)

@@ -234,7 +234,9 @@ class NewOrder:
     sl_price: Decimal | None = None
     tp_price: Decimal | None = None
     # Ознака виходу (`ORDER_EXIT_REASONS`): `TIME_STOP` — вихід за time-stop (b2 §6). Повтор виходу її переносить.
+    # `MANUAL_CLOSE` — кнопка закриття (T6.2). Повтор виходу ознаку переносить, а `confirmed_audit_id` — ні.
     exit_reason: str | None = None
+    confirmed_audit_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -504,6 +506,7 @@ async def _insert_order(session: AsyncSession, order: NewOrder, *, client_order_
                 sl_price=order.sl_price,
                 tp_price=order.tp_price,
                 exit_reason=order.exit_reason,
+                confirmed_audit_id=order.confirmed_audit_id,
                 state="CREATED",
                 version=1,
                 created_at_ms=now,

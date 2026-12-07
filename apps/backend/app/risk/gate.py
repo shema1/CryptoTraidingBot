@@ -77,7 +77,7 @@ from app.ml.artifacts import (
 )
 from app.ml.features import FEATURE_LOOKBACK_BARS
 from app.risk.config import RiskConfigMissing, RiskConfigVersion, load_risk_limits
-from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
+from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, CostModel, entry_is_stale
 from app.risk.equity import utc_day_start_ms
 from app.risk.limits import RiskLimits, check_entry_slippage, loss_streak
 from app.risk.models import EquitySnapshot, RiskEvent, SystemState
@@ -167,6 +167,35 @@ class EntryRequest:
                 raise ValueError(f"{name} має бути додатний скінченний Decimal")
 
 
+# Частка стопа `[Test Long]`/`[Test Short]` за замовчуванням (рішення власника T6.2 A4): 1% від котирування.
+DEFAULT_MANUAL_SL_PCT: Final = Decimal("0.01")
+
+
+@dataclass(frozen=True, slots=True)
+class ManualEntryRequest:
+    """Ручний тестовий вхід без сигналу (Demo/Testnet, T6.2, рішення 0036 п. 6).
+
+    `sl_pct` — відстань стопа від котирування (0 < частка < 1). Take-profit і time-stop цей вхід не має.
+    """
+
+    bot_id: uuid.UUID
+    side: PositionSide
+    sl_pct: Decimal = DEFAULT_MANUAL_SL_PCT
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.bot_id, uuid.UUID):
+            raise TypeError("bot_id має бути UUID")
+        if type(self.side) is not PositionSide:
+            raise ValueError("side має бути PositionSide")
+        if type(self.sl_pct) is not Decimal or not self.sl_pct.is_finite() or not (0 < self.sl_pct < 1):
+            raise ValueError("sl_pct має бути Decimal строго між 0 і 1")
+
+    @property
+    def signal_id(self) -> None:
+        """Допуск без сигналу: журнал відмови пише `signal_id = NULL`."""
+        return None
+
+
 @dataclass(frozen=True, slots=True)
 class EntryRejection:
     """Відмова gate: код причини і деталі (у `risk_events` / `decision_log`)."""
@@ -243,6 +272,11 @@ class RiskGate:
     def account_id(self) -> uuid.UUID:
         return self._account_id
 
+    @property
+    def entries_confirmed(self) -> bool:
+        """Покоління звірки цього процесу ще підтверджене (перед write-ahead ручного входу)."""
+        return self._stream.entries_confirmed
+
     @asynccontextmanager
     async def admit(self, request: EntryRequest) -> AsyncIterator[EntryPermit | EntryRejection]:
         """Рішення про вхід під локом входів акаунта. Див. docstring модуля."""
@@ -266,10 +300,33 @@ class RiskGate:
                 outcome.revoke()
             release()
 
+    @asynccontextmanager
+    async def admit_manual(self, request: ManualEntryRequest) -> AsyncIterator[EntryPermit | EntryRejection]:
+        """Допуск `[Test Long]`/`[Test Short]` без сигналу. Той самий лок входів, що й `admit`."""
+        if type(request) is not ManualEntryRequest:
+            raise TypeError("request має бути ManualEntryRequest")
+        await self._entries.acquire()
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                self._entries.release()
+
+        outcome: EntryPermit | EntryRejection | None = None
+        try:
+            outcome = await self._decide_manual(request, release)
+            yield outcome
+        finally:
+            if isinstance(outcome, EntryPermit):
+                outcome.revoke()
+            release()
+
     async def _decide(self, request: EntryRequest, release: Callable[[], None]) -> EntryPermit | EntryRejection:
         try:
             permit_fields = await self._evaluate(request)
-            permit = issue_entry_permit(**permit_fields, decided_at_ms=now_ms(), release=release)
+            permit = _issue_permit(permit_fields, release)
         except _Reject as reject:
             await self._record_rejection(request, reject)
             return EntryRejection(reason=reject.reason, details=dict(reject.details))
@@ -298,6 +355,41 @@ class RiskGate:
         )
         return permit
 
+    async def _decide_manual(
+        self, request: ManualEntryRequest, release: Callable[[], None]
+    ) -> EntryPermit | EntryRejection:
+        try:
+            permit_fields = await self._evaluate_manual(request)
+            permit = _issue_permit(permit_fields, release)
+        except _Reject as reject:
+            await self._record_rejection(request, reject)
+            return EntryRejection(reason=reject.reason, details=dict(reject.details))
+        except Exception as exc:  # noqa: BLE001 — будь-який збій рішення = відмова входу (fail-closed)
+            _LOG.error(
+                "risk_gate_error",
+                account_id=str(self._account_id),
+                bot_id=str(request.bot_id),
+                signal_id=None,
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            failure = _Reject(RiskReason.RISK_ERROR, {"error_type": type(exc).__name__})
+            await self._record_rejection(request, failure)
+            return EntryRejection(reason=failure.reason, details=dict(failure.details))
+        _LOG.info(
+            "risk_gate_approved",
+            account_id=str(self._account_id),
+            bot_id=str(permit.bot_id),
+            signal_id=None,
+            symbol=permit.symbol,
+            side=str(permit.side),
+            qty=str(permit.qty),
+            leverage=str(permit.leverage),
+            risk_config_version=permit.risk_config_version,
+            manual_test=True,
+        )
+        return permit
+
     # ------------------------------------------------------------------ рішення
 
     async def _evaluate(self, request: EntryRequest) -> dict[str, Any]:
@@ -321,6 +413,31 @@ class RiskGate:
         now = now_ms()
         async with self._sessions() as session:
             return await self._decide_with_db(session, request, now, market)
+
+    async def _evaluate_manual(self, request: ManualEntryRequest) -> dict[str, Any]:
+        """Ті самі перевірки експозиції, що й у входу бота, без сигналу, моделі, прогалин і slippage проти свічки.
+
+        Стоп — `sl_pct` від котирування, take-profit немає. Витрати — `CostModel()` (дефолт ТЗ §5.4): у ручного
+        входу немає артефакту моделі. ATR для запасу slippage — 0 (відстань уже задана часткою ціни).
+        """
+        self._check_process_lock()
+        if not self._stream.entries_confirmed:
+            raise _Reject(RiskReason.RISK_RECONCILE_PENDING)
+        async with self._sessions() as session:
+            bot = await session.get(Bot, request.bot_id, populate_existing=True)
+            db_symbols = await self._db_symbols(session) if bot is not None else set()
+        if bot is None:
+            raise _Reject(RiskReason.RISK_BOT_NOT_RUNNING, {"problem": "bot_missing"})
+        if bot.account_id != self._account_id:
+            raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "bot_of_other_account"})
+        if bot.mode == "live":
+            raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "manual_test_live"})
+        market = await asyncio.wait_for(
+            self._read_market(bot.symbol, db_symbols), timeout=self._max_signal_age_ms / 1_000
+        )
+        now = now_ms()
+        async with self._sessions() as session:
+            return await self._decide_manual_with_db(session, request, now, market)
 
     def _check_process_lock(self) -> None:
         try:
@@ -376,27 +493,8 @@ class RiskGate:
         bot = await session.get(Bot, request.bot_id, populate_existing=True)
         if bot is None:
             raise _Reject(RiskReason.RISK_BOT_NOT_RUNNING, {"problem": "bot_missing"})
-        # ---- 0
-        self._check_process_lock()
-        # ---- 1
-        if bot.status != "RUNNING":
-            raise _Reject(RiskReason.RISK_BOT_NOT_RUNNING, {"bot_status": bot.status})
-        state = await session.get(SystemState, account_id, populate_existing=True)
-        if state is None:
-            raise _Reject(RiskReason.RISK_CONFIG, {"problem": "system_state_missing"})
-        if state.emergency_run_id is not None:
-            raise _Reject(RiskReason.RISK_EMERGENCY_STOP, {"emergency_run_id": str(state.emergency_run_id)})
-        if state.risk_status == "HALTED":
-            raise _Reject(RiskReason.RISK_HALTED)
-        if state.risk_status != "NORMAL":
-            raise _Reject(RiskReason.RISK_RESTRICTED, {"risk_status": state.risk_status})
-        allowed_host = await session.scalar(
-            select(ExchangeAccount.allowed_host_id).where(ExchangeAccount.id == account_id)
-        )
-        if self._host_id is None or allowed_host != self._host_id:
-            raise _Reject(RiskReason.RISK_HOST_MISMATCH, {"allowed_host_id": allowed_host, "host_id": self._host_id})
-        if not self._stream.entries_confirmed:
-            raise _Reject(RiskReason.RISK_RECONCILE_PENDING)
+        # ---- 0 і 1
+        state = await self._require_account(session, bot)
         # ---- 2
         signal = await session.get(Signal, request.signal_id, populate_existing=True)
         if signal is None or signal.bot_id != bot.id:
@@ -429,7 +527,7 @@ class RiskGate:
             )
         exposure = await self._exposure(session, bot, market)
         trades_today = await self._trades_today(session, now)
-        streak, bars_since = await self._loss_streak(session, bot, signal)
+        streak, bars_since = await self._loss_streak(session, bot, at_bar_open_ms=signal.entry_candle_open_time_ms)
         params = target_params_of(metadata)
         costs = cost_model_of(metadata)
         ticker = market.tickers[bot.symbol]
@@ -509,6 +607,130 @@ class RiskGate:
             "entry_price": size.entry_price,
             "stop_price": size.stop_price,
             "take_profit_price": size.take_profit_price,
+            "leverage": size.leverage,
+            "liq_price": size.liq_price,
+            "risk_usd": size.risk_usd,
+            "loss_per_unit": size.loss_per_unit,
+            "risk_config_version": config.version,
+        }
+
+    async def _require_account(self, session: AsyncSession, bot: Bot) -> SystemState:
+        """Перевірки 0 і 1 (lock, бот `RUNNING`, Emergency Stop, `NORMAL`, `HOST_ID`, підтверджена звірка)."""
+        self._check_process_lock()
+        if bot.status != "RUNNING":
+            raise _Reject(RiskReason.RISK_BOT_NOT_RUNNING, {"bot_status": bot.status})
+        state = await session.get(SystemState, self._account_id, populate_existing=True)
+        if state is None:
+            raise _Reject(RiskReason.RISK_CONFIG, {"problem": "system_state_missing"})
+        if state.emergency_run_id is not None:
+            raise _Reject(RiskReason.RISK_EMERGENCY_STOP, {"emergency_run_id": str(state.emergency_run_id)})
+        if state.risk_status == "HALTED":
+            raise _Reject(RiskReason.RISK_HALTED)
+        if state.risk_status != "NORMAL":
+            raise _Reject(RiskReason.RISK_RESTRICTED, {"risk_status": state.risk_status})
+        allowed_host = await session.scalar(
+            select(ExchangeAccount.allowed_host_id).where(ExchangeAccount.id == self._account_id)
+        )
+        if self._host_id is None or allowed_host != self._host_id:
+            raise _Reject(RiskReason.RISK_HOST_MISMATCH, {"allowed_host_id": allowed_host, "host_id": self._host_id})
+        if not self._stream.entries_confirmed:
+            raise _Reject(RiskReason.RISK_RECONCILE_PENDING)
+        return state
+
+    async def _decide_manual_with_db(
+        self, session: AsyncSession, request: ManualEntryRequest, now: int, market: _Market
+    ) -> dict[str, Any]:
+        account_id = self._account_id
+        bot = await session.get(Bot, request.bot_id, populate_existing=True)
+        if bot is None:
+            raise _Reject(RiskReason.RISK_BOT_NOT_RUNNING, {"problem": "bot_missing"})
+        if bot.account_id != account_id:
+            raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "bot_of_other_account"})
+        if bot.mode == "live":
+            raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "manual_test_live"})
+        state = await self._require_account(session, bot)
+        if not self._clock.state(str(account_id)).entries_allowed:
+            raise _Reject(RiskReason.RISK_CLOCK)
+        instrument = await self._instrument(session, bot.mode, bot.symbol, now)
+        await self._check_protection(session, market)
+        config = await self._risk_config(session)
+        snapshot = await self._snapshot(session, now)
+        if market.balance_wallet != snapshot.wallet_balance:
+            raise _Reject(
+                RiskReason.RISK_EQUITY_STALE,
+                {
+                    "problem": "wallet_moved_since_snapshot",
+                    "snapshot_ts_ms": snapshot.ts_ms,
+                    "wallet_balance": market.balance_wallet,
+                    "snapshot_wallet_balance": snapshot.wallet_balance,
+                },
+            )
+        exposure = await self._exposure(session, bot, market)
+        trades_today = await self._trades_today(session, now)
+        bar_ms = Timeframe(bot.timeframe).duration_ms
+        streak, bars_since = await self._loss_streak(session, bot, at_bar_open_ms=now - now % bar_ms)
+        ticker = market.tickers[bot.symbol]
+        entry = ticker.ask if request.side is PositionSide.LONG else ticker.bid
+        sign = Decimal(1) if request.side is PositionSide.LONG else Decimal(-1)
+        stop = entry - sign * entry * request.sl_pct
+        if stop <= 0:
+            raise _Reject(RiskReason.RISK_STOP_INVALID, {"stop": str(stop)})
+        tier = market.tier
+        limits = config.limits
+        if limits.max_notional_per_symbol_usd > tier.risk_limit_value:
+            limits = limits.model_copy(update={"max_notional_per_symbol_usd": tier.risk_limit_value})
+        decision = assess_entry(
+            side=request.side,
+            entry_price=entry,
+            stop_price=stop,
+            take_profit_price=None,
+            atr=Decimal(0),
+            wallet_balance=market.balance_wallet,
+            total_equity=market.balance_equity,
+            peak_equity=snapshot.peak_equity,
+            day_start_equity=snapshot.day_start_equity,
+            current_notional=exposure.current_notional,
+            bot_open_positions=exposure.bot_open_positions,
+            open_positions=exposure.open_positions,
+            trades_today=trades_today,
+            consecutive_losses=streak,
+            bars_since_last_loss=bars_since,
+            instrument=instrument,
+            limits=limits,
+            costs=CostModel(),
+            maintenance_margin_rate=tier.maintenance_margin_rate,
+            mm_deduction=tier.mm_deduction,
+            entry_is_maker=False,
+            funding_rate=ticker.funding_rate if limits.max_funding_rate_abs is not None else None,
+        )
+        if decision.reason is not None or decision.size is None:
+            reason = decision.reason if decision.reason is not None else RiskReason.RISK_ERROR
+            raise _Reject(reason, {"open_positions": exposure.open_positions})
+        size = decision.size
+        notional = size.qty * max(size.entry_price, size.entry_fill)
+        if notional > tier.risk_limit_value:
+            raise _Reject(RiskReason.RISK_RISK_LIMIT_TIER, {"notional": str(notional)})
+        unresolved = await session.scalar(
+            select(func.count())
+            .select_from(Order)
+            .where(Order.account_id == account_id, Order.state.in_(UNRESOLVED_STATES))
+        )
+        if unresolved:
+            raise _Reject(RiskReason.RISK_UNRESOLVED_ORDER, {"orders": int(unresolved)})
+        if state.last_reconcile_at_ms is None or now - state.last_reconcile_at_ms > self._max_reconcile_age_ms:
+            raise _Reject(RiskReason.RISK_RECONCILE_STALE, {"last_reconcile_at_ms": state.last_reconcile_at_ms})
+        if now - snapshot.ts_ms > self._equity_max_age_ms:
+            raise _Reject(RiskReason.RISK_EQUITY_STALE, {"snapshot_ts_ms": snapshot.ts_ms})
+        return {
+            "account_id": account_id,
+            "bot_id": bot.id,
+            "signal_id": None,
+            "symbol": bot.symbol,
+            "side": request.side,
+            "qty": size.qty,
+            "entry_price": size.entry_price,
+            "stop_price": size.stop_price,
+            "take_profit_price": None,
             "leverage": size.leverage,
             "liq_price": size.liq_price,
             "risk_usd": size.risk_usd,
@@ -717,7 +939,7 @@ class RiskGate:
         )
         return int(count or 0)
 
-    async def _loss_streak(self, session: AsyncSession, bot: Bot, signal: Signal) -> tuple[int, int]:
+    async def _loss_streak(self, session: AsyncSession, bot: Bot, *, at_bar_open_ms: int) -> tuple[int, int]:
         """Серія збитків і бари від бару виходу останнього збитку — `loss_streak`, як монітор лімітів (T4.2)."""
         rows = await session.execute(
             select(PositionRow.realized_pnl, PositionRow.closed_at_ms, PositionRow.status)
@@ -730,14 +952,12 @@ class RiskGate:
                 raise ValueError("закрита позиція бота без PnL або часу закриття")
             # `CLOSED_EXTERNALLY` — завжди збиток (рішення власника 2026-11-25, `loss_streak`).
             closed.append((pnl, closed_at, status == "CLOSED_EXTERNALLY"))
-        streak = loss_streak(
-            closed, bar_ms=Timeframe(bot.timeframe).duration_ms, at_bar_open_ms=signal.entry_candle_open_time_ms
-        )
+        streak = loss_streak(closed, bar_ms=Timeframe(bot.timeframe).duration_ms, at_bar_open_ms=at_bar_open_ms)
         return streak.consecutive_losses, streak.bars_since_last_loss
 
     # ------------------------------------------------------------------ журнал
 
-    async def _record_rejection(self, request: EntryRequest, reject: _Reject) -> None:
+    async def _record_rejection(self, request: EntryRequest | ManualEntryRequest, reject: _Reject) -> None:
         details = {key: _jsonable(value) for key, value in reject.details.items()}
         _LOG.warning(
             "risk_gate_rejected",
@@ -820,6 +1040,11 @@ def _minimum_size(
     if distance < required:
         raise _Reject(RiskReason.RISK_LIQ_DISTANCE, {"problem": "rule_only_minimum"}, signal_ok=True)
     return size.model_copy(update={"qty": minimum, "liq_price": liq})
+
+
+def _issue_permit(fields: dict[str, Any], release: Callable[[], None]) -> EntryPermit:
+    """Єдиний виклик `issue_entry_permit` у процесі (статичний тест: лише цей файл)."""
+    return issue_entry_permit(**fields, decided_at_ms=now_ms(), release=release)
 
 
 def _jsonable(value: object) -> object:

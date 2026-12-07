@@ -56,6 +56,11 @@ AUDIT_ACTION_BOT_MODEL_SWAP_LIVE = "bot.model.swap.live"
 # у мить підтвердження. Перевіряє `bot_control.release_pause_reason` (не тригер БД): не старший за
 # `LIVE_START_CONFIRM_MAX_AGE_MS`; одноразовий, бо зняття змінює `bots.version`.
 AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE = "bot.pause_reason.release.live"
+# Ручний тестовий вхід Demo/Testnet (T6.2 4/4): `bot_id` — бот, `target` — `LONG`/`SHORT`.
+# `orders.confirmed_audit_id`; не старший за 10 хв і одноразовий (тригер міграції 0018).
+AUDIT_ACTION_BOT_MANUAL_TEST = "bot.manual_test"
+# Закриття позиції з API (T6.2 4/4): `target` — id позиції. Той самий `orders.confirmed_audit_id`.
+AUDIT_ACTION_POSITION_CLOSE = "position.close"
 
 
 class AuditLog(Base):

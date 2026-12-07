@@ -1,12 +1,16 @@
-"""Група `/positions` (ТЗ §16, T6.1 2/4): позиції ботів, лише читання. Розмір, ціни й PnL — кеш `positions`
-(істина — `fills` і біржа, ТЗ §9); числа — рядками (`DecimalStr`)."""
+"""Група `/positions` (ТЗ §16, T6.1 2/4, T6.2 4/4): позиції ботів і закриття `reduceOnly`.
+
+Читання: розмір, ціни й PnL — кеш `positions` (істина — `fills` і біржа, ТЗ §9); числа — рядками (`DecimalStr`).
+`POST /{id}/close` — ринкове закриття відкритої позиції після підтвердження `CLOSE <symbol>`. Допуск RiskGate
+не потрібен. Сховище ключів ідемпотентності це закриття використовує, як інші змінюючі запити.
+"""
 
 from __future__ import annotations
 
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import ConfigDict
 from sqlalchemy import select
 
@@ -23,8 +27,12 @@ from app.api.common import (
     fetch_page,
     one_of,
 )
-from app.api.context import db_sessions
+from app.api.confirm import Confirmation, close_position_phrase, confirm_action, confirmation_headers
+from app.api.context import context, db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
+from app.api.manual_http import ManualOrderOut, manual_out, manual_refusal
+from app.api.models import AUDIT_ACTION_POSITION_CLOSE
+from app.trading.manual import ManualRefused
 from app.trading.models import POSITION_STATUSES, Position
 
 router = APIRouter(prefix="/positions", tags=["positions"])
@@ -137,3 +145,63 @@ async def get_position(position_id: PositionIdPath, request: Request) -> Positio
     if row is None:
         raise ApiError(404, ErrorCode.POSITION_NOT_FOUND, "Позиції немає")
     return PositionOut.model_validate(row)
+
+
+ConfirmationHeaders = Annotated[Confirmation, Depends(confirmation_headers)]
+
+
+@router.post(
+    "/{position_id}/close",
+    response_model=ManualOrderOut,
+    summary="Закрити позицію",
+    responses={
+        404: {"model": ErrorResponse, "description": "Позиції немає (POSITION_NOT_FOUND)"},
+        409: {"model": ErrorResponse, "description": "Команду відхилено (COMMAND_REFUSED, `details.reason`)"},
+        503: {"model": ErrorResponse, "description": "БД або торговий процес недоступні"},
+    },
+    description=(
+        "Ринковий `reduceOnly` на розмір позиції в БД, якщо біржа бачить ту саму сторону й кількість. "
+        "Потребує підтвердження: `X-Confirm-Phrase` = `CLOSE <symbol>`. Закрита позиція і розбіжність розміру — "
+        "відмова до діалогу немає: розмір читається з біржі вже після підтвердження."
+    ),
+)
+async def close(position_id: PositionIdPath, request: Request, confirmation: ConfirmationHeaders) -> ManualOrderOut:
+    sessions = db_sessions(request)
+    async with sessions() as session:
+        row = await session.get(Position, position_id)
+    if row is None:
+        raise ApiError(404, ErrorCode.POSITION_NOT_FOUND, "Позиції немає")
+    if row.status != "OPEN":
+        raise ApiError(
+            409,
+            ErrorCode.COMMAND_REFUSED,
+            "Команду відхилено: position_not_open",
+            details={"command": "close_position", "reason": "position_not_open", "status": row.status},
+        )
+    trading = context(request).trading
+    if trading is None:
+        raise ApiError(503, ErrorCode.TRADING_UNAVAILABLE, "Торговий процес недоступний")
+    if row.account_id not in trading.assembled:
+        raise ApiError(
+            409,
+            ErrorCode.ACCOUNT_NOT_ASSEMBLED,
+            "Акаунт не зібраний цим процесом",
+            details={"command": "close_position", "reason": "account_not_assembled"},
+        )
+    audit_id = await confirm_action(
+        request,
+        sessions,
+        confirmation,
+        action=AUDIT_ACTION_POSITION_CLOSE,
+        phrase=close_position_phrase(row.symbol),
+        account_id=row.account_id,
+        bot_id=row.bot_id,
+        target=str(row.id),
+    )
+    try:
+        result = await trading.close_position(account_id=row.account_id, position_id=row.id, confirm_audit_id=audit_id)
+    except KeyError as exc:
+        raise ApiError(409, ErrorCode.ACCOUNT_NOT_ASSEMBLED, "Акаунт не зібраний цим процесом") from exc
+    except ManualRefused as exc:
+        raise manual_refusal(exc, command="close_position") from exc
+    return manual_out(result)

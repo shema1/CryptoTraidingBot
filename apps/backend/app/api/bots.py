@@ -55,6 +55,7 @@ from app.api.confirm import (
     Confirmation,
     confirm_action,
     confirmation_headers,
+    manual_test_phrase,
     resume_live_phrase,
     rollback_live_phrase,
     start_live_phrase,
@@ -62,7 +63,9 @@ from app.api.confirm import (
 )
 from app.api.context import ApiContext, context, db_sessions, require_instance_lock
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
+from app.api.manual_http import ManualOrderOut, ManualTestIn, manual_out, manual_refusal
 from app.api.models import (
+    AUDIT_ACTION_BOT_MANUAL_TEST,
     AUDIT_ACTION_BOT_MODEL_SWAP_LIVE,
     AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE,
     AUDIT_ACTION_BOT_START_LIVE,
@@ -72,6 +75,7 @@ from app.core.config import Settings
 from app.core.db import MODES, SYMBOL_RE
 from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
+from app.exchange.types import PositionSide
 from app.ml.models import ModelArtifact
 from app.trading.bot_control import (
     NO_PENDING_STATUSES,
@@ -88,6 +92,7 @@ from app.trading.bot_control import (
 )
 from app.trading.bot_data import BOT_TIMEFRAME
 from app.trading.bot_status import insert_stopped_bot
+from app.trading.manual import ManualRefused
 from app.trading.models import BOT_STATUSES, ORDER_TERMINAL_STATES, Bot, Order, Position
 
 _log = get_logger("app.api")
@@ -758,6 +763,77 @@ async def release_reason(
     if change is not None:
         await _record(request, sessions, action=AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE, bot=bot, target=reason)
     return bot
+
+
+@router.post(
+    "/{bot_id}/test",
+    response_model=ManualOrderOut,
+    summary="Тестовий вхід [Test Long] / [Test Short]",
+    dependencies=[Depends(require_instance_lock)],
+    responses={
+        **_BOT_ERRORS,
+        403: {
+            "model": ErrorResponse,
+            "description": "Немає підтвердження (CONFIRMATION_REQUIRED) або воно не збіглося (CONFIRMATION_INVALID)",
+        },
+    },
+    description=(
+        "Лише Demo і Testnet. Розмір — `calc_position_size` за `risk_config` акаунта, стоп — `sl_pct` від "
+        "котирування (за замовчуванням 1%), без take-profit і time-stop. Вхід іде через `RiskGate` (допуск без "
+        "сигналу). Потребує підтвердження: `X-Confirm-Phrase` = `TEST LONG <symbol>` або `TEST SHORT <symbol>`. "
+        "Live — 409 `manual_test_live` ще до діалогу."
+    ),
+)
+async def manual_test(
+    bot_id: BotIdPath, body: ManualTestIn, request: Request, confirmation: ConfirmationHeaders
+) -> ManualOrderOut:
+    sessions = db_sessions(request)
+    bot = await _read_bot(sessions, bot_id)
+    if bot.mode == "live":
+        raise ApiError(
+            409,
+            ErrorCode.COMMAND_REFUSED,
+            "Команду відхилено: manual_test_live",
+            details={"command": "manual_test", "reason": "manual_test_live"},
+        )
+    if bot.status != "RUNNING":
+        raise ApiError(
+            409,
+            ErrorCode.COMMAND_REFUSED,
+            "Команду відхилено: bot_not_running",
+            details={"command": "manual_test", "reason": "bot_not_running", "status": bot.status},
+        )
+    trading = _trading_of(context(request))
+    if bot.account_id not in trading.assembled:
+        raise ApiError(
+            409,
+            ErrorCode.ACCOUNT_NOT_ASSEMBLED,
+            "Акаунт не зібраний цим процесом",
+            details={"command": "manual_test", "reason": "account_not_assembled"},
+        )
+    audit_id = await confirm_action(
+        request,
+        sessions,
+        confirmation,
+        action=AUDIT_ACTION_BOT_MANUAL_TEST,
+        phrase=manual_test_phrase(body.side, bot.symbol),
+        account_id=bot.account_id,
+        bot_id=bot.id,
+        target=body.side,
+    )
+    try:
+        result = await trading.place_manual_test(
+            account_id=bot.account_id,
+            bot_id=bot.id,
+            side=PositionSide(body.side),
+            sl_pct=body.sl_pct,
+            confirm_audit_id=audit_id,
+        )
+    except KeyError as exc:
+        raise ApiError(409, ErrorCode.ACCOUNT_NOT_ASSEMBLED, "Акаунт не зібраний цим процесом") from exc
+    except ManualRefused as exc:
+        raise manual_refusal(exc, command="manual_test") from exc
+    return manual_out(result)
 
 
 def _swap_needs_confirmation(bot: BotOut, target: str) -> bool:

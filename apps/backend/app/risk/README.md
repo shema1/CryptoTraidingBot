@@ -129,7 +129,7 @@ CRITICAL `equity_snapshots_stalled`, не частіше ніж раз на це
 супервізор потоку (`AccountStream`), `ClockGuard` (область звірки — `str(account_id)`), single-instance lock,
 стан PPM (`ProtectionState.degraded` — `app/protection/manager.ProtectionManager`, T4.3), `HOST_ID`, `max_reconcile_age_s`, `equity_snapshot_max_age_s`.
 
-`async with gate.admit(EntryRequest(bot_id, signal_id, atr, reference_price)) as outcome:` — `EntryPermit` або
+`async with gate.admit(EntryRequest(...)) as outcome:` і `admit_manual(ManualEntryRequest(bot_id, side, sl_pct))` (T6.2, без сигналу, не Live) — `EntryPermit` або
 `EntryRejection`. Поки блок відкритий, gate тримає лок входів акаунта (`AccountStream.entry_lock`: один на акаунт, тож
 його ділять і кілька екземплярів gate); `permit.consume()` (його кличе
 `begin_submission` після коміту write-ahead) звільняє лок до `place_order`; вихід з блоку відкликає невикористаний

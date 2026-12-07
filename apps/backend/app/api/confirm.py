@@ -140,6 +140,18 @@ def reset_anchors_phrase(account_name: str) -> str:
     return _normalized(f"RESET ANCHORS {account_name}")
 
 
+def manual_test_phrase(side: str, symbol: str) -> str:
+    """Ручний тестовий вхід: `TEST LONG <символ>` або `TEST SHORT <символ>`."""
+    if side not in ("LONG", "SHORT"):
+        raise ValueError("side має бути LONG або SHORT")
+    return _normalized(f"TEST {side} {symbol}")
+
+
+def close_position_phrase(symbol: str) -> str:
+    """Закриття позиції: `CLOSE <символ>`."""
+    return _normalized(f"CLOSE {symbol}")
+
+
 def _normalized(phrase: str) -> str:
     return " ".join(phrase.split())
 

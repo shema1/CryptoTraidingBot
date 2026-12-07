@@ -48,6 +48,7 @@ FUNCTIONS = {
     "ctb_equity_reanchor_guard",
     "ctb_bot_start_guard",
     "ctb_bot_model_guard",
+    "ctb_order_confirmed_audit",
 }
 # CHECK `premium_index` про діапазон години. 0001: open теж у [low, high]; 0004 (T1.9): open — close попередньої
 # години (так рахує Bybit), обмежені лише high, low і close.
@@ -202,6 +203,12 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0018 (T6.2 4/4): відкат прибирає підтвердження ручного ордера і повертає CHECK лише на TIME_STOP.
+    assert "ctb_order_confirmed_audit" in await _functions(migrated_db)
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0017"]
+    assert "ctb_order_confirmed_audit" not in await _functions(migrated_db)
 
     # 0017 (T5.8 2/3): відкат прибирає журнал перевірок drift разом із тригерами append-only.
     assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
@@ -380,7 +387,8 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
         "bot_trade_results",
         "drift_checks",
     }
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0017"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0018"]
+    assert "ctb_order_confirmed_audit" in await _functions(migrated_db)
     assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
     assert await _scalars(migrated_db, TRADE_RESULTS_0016_SQL) == [
         "trg_bot_trade_results_append_only",

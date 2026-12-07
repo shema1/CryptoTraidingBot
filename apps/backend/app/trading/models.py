@@ -90,7 +90,9 @@ ORDER_STATES: tuple[str, ...] = (
 )
 ORDER_TERMINAL_STATES: tuple[str, ...] = ("FILLED", "CANCELED", "REJECTED", "EXPIRED")
 # Ознака виходу, для якої БД тримає «один нетермінальний на позицію» (T5.3, b2 §6).
-ORDER_EXIT_REASONS: tuple[str, ...] = ("TIME_STOP",)
+# `TIME_STOP` — вихід за часом (один нетермінальний на позицію). `MANUAL_CLOSE` — кнопка закриття позиції
+# (T6.2): теж `reduceOnly`, індекс time-stop його не чіпає.
+ORDER_EXIT_REASONS: tuple[str, ...] = ("TIME_STOP", "MANUAL_CLOSE")
 ORDER_SIDES: tuple[str, ...] = ("BUY", "SELL")
 ORDER_TYPES: tuple[str, ...] = ("MARKET", "LIMIT")
 EVENT_SOURCES: tuple[str, ...] = ("WS", "REST", "LOCAL")
@@ -423,6 +425,14 @@ class Order(Base):
             unique=True,
             postgresql_where=text(f"exit_reason = 'TIME_STOP' AND state NOT IN {sql_list(ORDER_TERMINAL_STATES)}"),
         ),
+        # Один підтверджений запис аудиту — один ордер людини (тест-вхід або закриття). Порожнє — ордери бота,
+        # повтори виходу і тестові вставки без API.
+        Index(
+            "uq_orders_confirmed_audit_id",
+            "confirmed_audit_id",
+            unique=True,
+            postgresql_where=text("confirmed_audit_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -450,6 +460,8 @@ class Order(Base):
     reject_code: Mapped[str | None] = mapped_column(Text)
     reject_reason: Mapped[str | None] = mapped_column(Text)
     exit_reason: Mapped[str | None] = mapped_column(Text)
+    # Підтвердження людини для ордера з API (T6.2): `bot.manual_test` або `position.close`. Порожнє — не з діалогу.
+    confirmed_audit_id: Mapped[int | None] = mapped_column(ForeignKey("audit_log.id"))
     version: Mapped[int] = mapped_column(default=1, server_default=text("1"))
     created_at_ms: Mapped[CreatedMs]
     updated_at_ms: Mapped[CreatedMs]

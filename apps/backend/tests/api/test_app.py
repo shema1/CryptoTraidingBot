@@ -149,6 +149,31 @@ def test_unhandled_exception_is_logged_once(client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
+async def test_database_failure_during_a_request_is_503() -> None:
+    import json
+
+    from sqlalchemy.exc import OperationalError
+
+    from app.api.errors import CatchUnhandled
+
+    async def broken(scope: Any, receive: Any, send: Any) -> None:
+        raise OperationalError("SELECT 1", {}, Exception("connection closed"))
+
+    sent: list[MutableMapping[str, Any]] = []
+
+    async def send(message: MutableMapping[str, Any]) -> None:
+        sent.append(message)
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    await CatchUnhandled(broken)({"type": "http", "method": "GET", "path": "/jobs"}, receive, send)
+    assert sent[0]["status"] == 503
+    body = json.loads(sent[1]["body"])
+    assert body["error"]["code"] == "DATABASE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
 async def test_catcher_after_response_started_does_not_send_second_start() -> None:
     from structlog.testing import capture_logs
 

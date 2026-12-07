@@ -6,14 +6,13 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.2 частина 4/4 (`[Test Long]`/`[Test Short]`, закриття позиції),
-> T6.3 (WebSocket-канали, центр сповіщень без Telegram),
+> Заплановано: T6.3 (WebSocket-канали, центр сповіщень без Telegram),
 > T6.9 (створення Optuna-задачі з UI). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
 > `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders`
 > (частина 2), `/system/accounts`, `/risk`, `/data`, `/models` (лише читання), `/jobs` (частина 3); підтвердження
 > людини (`confirm.py`) для Live-старту, pending-моделі Live, ручного зняття причин паузи (T6.2 1/4), послаблення
 > лімітів, approve моделі і позначки спроби (T6.2 2/4), Emergency Stop, вихід, `HALTED` і перезакріплення якорів
-> (T6.2 3/4). Групи `/jobs` і `/system/accounts` ТЗ §16 описує після рішення 0053.
+> (T6.2 3/4), тестовий вхід і закриття позиції (T6.2 4/4). Групи `/jobs` і `/system/accounts` ТЗ §16 описує після рішення 0053.
 
 ## Розділи ТЗ
 
@@ -335,6 +334,7 @@ DSR/PBO (T6.2 2/4). Вихід з Emergency Stop, з `HALTED` і перезак�
 | `POST /bots/{id}/pause` | ручна пауза `MANUAL` (`pause_bot`) | `BotOut` |
 | `POST /bots/{id}/resume` | зняти `MANUAL` (`resume_bot`) | `BotOut` |
 | `POST /bots/{id}/stop` | у `STOPPED` (`stop_bot`); позицію не закриває: відкрита позиція чи живий ордер — 409 | `BotOut` |
+| `POST /bots/{id}/test` | `[Test Long]`/`[Test Short]`: `{side, sl_pct?=0.01}` лише Demo/Testnet, бот `RUNNING`, зібраний акаунт; фраза `TEST LONG`/`TEST SHORT <symbol>` (`bot.manual_test`). Live — 409 `manual_test_live` до діалогу. Розмір — `calc_position_size`, без TP і time-stop | `ManualOrderOut` |
 | `PUT /bots/{id}/pending-model` | `{model_version}` → pending (`set_pending_model`); модель на паузі дрейфу — 409 `drift_paused` (T6.2) | `BotOut` |
 | `POST /bots/{id}/pending-model/rollback` | pending ← попередня модель (`rollback_model`); вона на паузі дрейфу — 409 `drift_paused` | `BotOut` |
 | `DELETE /bots/{id}/pending-model` | скасувати pending (`clear_pending_model`); pending немає — без змін | `BotOut` |
@@ -358,13 +358,17 @@ DSR/PBO (T6.2 2/4). Вихід з Emergency Stop, з `HALTED` і перезак�
   `bot_command_refused`).
 - Повтор запиту з тим самим `Idempotency-Key` повертає збережену відповідь і команду не повторює (напр., один старт).
 
-## `/positions` і `/orders` (T6.1, частина 2)
+## `/positions` і `/orders` (T6.1, частина 2; закриття — T6.2 4/4)
 
-Лише читання (ордери й позиції веде торговий процес). `GET /positions` — фільтри `status`, `bot_id`, `account_id`,
+`GET /positions` і `GET /orders` лише читають (ордери й позиції веде торговий процес). `GET /positions` — фільтри `status`, `bot_id`, `account_id`,
 `symbol`; порядок за `opened_at_ms`. `GET /orders` — фільтри `state`, `bot_id`, `account_id`, `position_id`, `symbol`;
 порядок за `created_at_ms`. `GET /…/{id}` — картка (404 `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND`). Кількості й ціни —
 рядки (`DecimalStr`). Позиція показує `protection_status` і `unprotected_since_ms` (ТЗ §9.2), ордер — `state`
 (зокрема `SUBMISSION_UNKNOWN`), `reject_code`, `exit_reason`.
+
+`POST /positions/{id}/close` — ринковий `reduceOnly` відкритої позиції після `CLOSE <symbol>` (`position.close`,
+`orders.exit_reason = MANUAL_CLOSE`). Розмір і сторона мають збігтися з біржею; інакше 409 і ордера немає. Допуск
+RiskGate не потрібен. Сховище ключів ідемпотентності закриття використовує.
 
 ## `/system/accounts` (T6.1, частина 3)
 
@@ -424,7 +428,7 @@ UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — �
 | `POST /models/{model_version}/approve` | `CANDIDATE → APPROVED` (`approve_model`) після `confirm_action` (`model.approve`, фраза `APPROVE MODEL <версія>`, `account_id` порожній). Не `CANDIDATE` чи `direct` — 409 до діалогу (`model_not_candidate`, `direct_not_approvable`). Немає моделі — 404. Lock втрачено — 503 до аудиту. Підтвердження старіше за `CANDIDATE` чи коридор розійшовся — 409 (`approval_not_after_candidate`, `corridor_mismatch`), запис аудиту лишається невикористаним. Відповідь — `ModelCard` без `confirmed_audit_id` |
 | `POST /models/trials/{trial_id}/invalidate` | `{reason}` → `invalidate_trial` після `confirm_action` (`trial.invalidate`, фраза `INVALIDATE TRIAL <id> <причина>`, `target` = id). Немає спроби — 404 `TRIAL_NOT_FOUND` до діалогу; уже позначена — 409 `already_invalidated` до діалогу. Порожня причина — 422. Відповідь — `trial_id`, `invalidation_id`, `reason`. Lock не потрібен: дія не збільшує експозицію |
 | `GET /jobs`, `GET /jobs/{id}` | задачі воркера; фільтри `status`, `kind`; `progress` — рядок |
-| `POST /jobs/{id}/cancel` | `QUEUED`/`RUNNING` → `CANCELED` (`cancel_job`); завершена → 409 `job_not_cancelable` |
+| `POST /jobs/{id}/cancel` | `QUEUED`/`RUNNING` → `CANCELED` (`cancel_job`); завершена → 409 `job_not_cancelable`; `drift_check` → 409 `drift_check_not_cancelable` (добова перевірка не губиться) |
 | `POST /jobs/{id}/restart` | `FAILED` → `QUEUED` того самого рядка (`restart_failed_job`, `attempt` + 1); 409 `job_not_failed`, `job_kind_not_restartable` (backfill: його ставить `POST /data/backfill`), `job_dedup_active` |
 
 `cancel`/`restart` пишуть `audit_log` (`job.cancel`, `job.restart`, `target` = id задачі) у тій самій транзакції; торгівлі

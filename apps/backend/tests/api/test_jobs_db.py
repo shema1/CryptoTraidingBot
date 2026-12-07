@@ -12,6 +12,7 @@ from sqlalchemy import insert, select
 from app.core.clock import now_ms
 from app.data.backfill import JOB_KIND_BACKFILL
 from app.data.derivatives import JOB_KIND_DERIVATIVES
+from app.jobs.drift import JOB_KIND_DRIFT
 from app.jobs.models import Job
 from tests.api.dbapi import Api, error_of
 
@@ -128,6 +129,20 @@ async def test_cancel_finished_job_is_refused_and_not_changed(api_factory: Any, 
     error = error_of(response)
     assert error["code"] == "COMMAND_REFUSED"
     assert (error["details"]["reason"], error["details"]["status"]) == ("job_not_cancelable", status)
+    assert tuple(await _row(api, job)) == tuple(before)
+    assert await api.audit("job.cancel", target=str(job)) == []
+
+
+@pytest.mark.parametrize("status", ["QUEUED", "RUNNING", "FAILED"])
+async def test_drift_check_cannot_be_canceled(api_factory: Any, status: str) -> None:
+    api: Api = await api_factory()
+    job = await _job(api, status, kind=JOB_KIND_DRIFT, dedup_key=f"drift_check:{uuid.uuid4().hex}")
+    before = await _row(api, job)
+    response = await api.call("POST", f"/jobs/{job}/cancel")
+    assert response.status_code == 409
+    error = error_of(response)
+    assert error["code"] == "COMMAND_REFUSED"
+    assert error["details"]["reason"] == "drift_check_not_cancelable"
     assert tuple(await _row(api, job)) == tuple(before)
     assert await api.audit("job.cancel", target=str(job)) == []
 

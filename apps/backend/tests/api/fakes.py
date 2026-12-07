@@ -7,6 +7,7 @@ import secrets
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any
 
 from fastapi import FastAPI, Request, WebSocket
@@ -22,9 +23,11 @@ from app.api.idempotency import IdempotencyRecord, IdempotencyStatus, Idempotenc
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
 from app.exchange.accounts import AccountKeyStatus
+from app.exchange.types import PositionSide
 from app.ml.artifacts import load_registered_model
 from app.notify.center import ActiveAlert
 from app.trading.bot_control import ModelLoader
+from app.trading.manual import ManualOrderResult
 
 # Токен генерується на кожен запуск тестів: у коді немає жодного «секрету»-літерала.
 API_TOKEN = secrets.token_urlsafe(32)
@@ -127,6 +130,60 @@ class FakeTrading:
         if account_id not in self.assembled:
             return None
         return _RecordingWaker(self)
+
+    manual_tests: list[dict[str, Any]] = field(default_factory=list)
+    closes: list[dict[str, Any]] = field(default_factory=list)
+    manual_error: BaseException | None = None
+
+    async def place_manual_test(
+        self,
+        *,
+        account_id: uuid.UUID,
+        bot_id: uuid.UUID,
+        side: PositionSide,
+        sl_pct: Decimal,
+        confirm_audit_id: int,
+    ) -> ManualOrderResult:
+        if account_id not in self.assembled:
+            raise KeyError(account_id)
+        if self.manual_error is not None:
+            raise self.manual_error
+        self.manual_tests.append(
+            {
+                "account_id": account_id,
+                "bot_id": bot_id,
+                "side": side,
+                "sl_pct": sl_pct,
+                "confirm_audit_id": confirm_audit_id,
+            }
+        )
+        return ManualOrderResult(
+            order_id=uuid.uuid4(),
+            client_order_id="tbfake" + uuid.uuid4().hex[:30],
+            state="OPEN",
+            symbol="BTC/USDT:USDT",
+            side="BUY" if side is PositionSide.LONG else "SELL",
+            qty=Decimal("0.001"),
+            sl_price=Decimal("100"),
+        )
+
+    async def close_position(
+        self, *, account_id: uuid.UUID, position_id: uuid.UUID, confirm_audit_id: int
+    ) -> ManualOrderResult:
+        if account_id not in self.assembled:
+            raise KeyError(account_id)
+        if self.manual_error is not None:
+            raise self.manual_error
+        self.closes.append({"account_id": account_id, "position_id": position_id, "confirm_audit_id": confirm_audit_id})
+        return ManualOrderResult(
+            order_id=uuid.uuid4(),
+            client_order_id="tbfake" + uuid.uuid4().hex[:30],
+            state="OPEN",
+            symbol="BTC/USDT:USDT",
+            side="SELL",
+            qty=Decimal("0.001"),
+            sl_price=None,
+        )
 
 
 @dataclass

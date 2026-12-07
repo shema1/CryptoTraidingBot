@@ -32,6 +32,7 @@ from app.api.common import (
 from app.api.context import context, db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
 from app.core.logging import get_logger
+from app.jobs.drift import JOB_KIND_DRIFT
 from app.jobs.models import JOB_STATUSES, Job
 from app.jobs.worker import JobRestartRefused, cancel_job, restart_failed_job
 
@@ -173,7 +174,9 @@ async def get_job(job_id: JobIdPath, request: Request) -> JobOut:
     responses=_JOB_ERRORS,
     description=(
         "`QUEUED` чи `RUNNING` → `CANCELED`. Воркер бачить зміну за ≤ 5 с і знімає обробник; перервана спроба Optuna "
-        "в журнал не пишеться. Завершену задачу скасувати не можна (`job_not_cancelable`)."
+        "в журнал не пишеться. Завершену задачу скасувати не можна (`job_not_cancelable`). "
+        "`drift_check` скасувати не можна (`drift_check_not_cancelable`): інакше добова перевірка губиться, "
+        "а `dedup_key` доби не дає поставити нову."
     ),
 )
 async def cancel(job_id: JobIdPath, request: Request) -> JobOut:
@@ -183,6 +186,8 @@ async def cancel(job_id: JobIdPath, request: Request) -> JobOut:
         if job is None:
             raise _not_found()
         previous = job.status
+        if job.kind == JOB_KIND_DRIFT:
+            raise _refused("cancel_job", "drift_check_not_cancelable", {"kind": job.kind, "status": previous})
         if not await cancel_job(session, job_id):
             raise _refused("cancel_job", "job_not_cancelable", {"status": previous})
         await session.refresh(job)

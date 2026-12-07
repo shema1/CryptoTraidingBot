@@ -6,12 +6,15 @@
 from __future__ import annotations
 
 import uuid
+from decimal import Decimal
 from typing import Protocol
 
 from app.api.errors import ApiError, ErrorCode
 from app.exchange.adapter import ExchangeAdapter
+from app.exchange.types import PositionSide
 from app.notify.center import ActiveAlert
 from app.protection.emergency import EmergencyWaker
+from app.trading.manual import ManualOrderResult
 
 
 class TradingControl(Protocol):
@@ -40,6 +43,24 @@ class TradingControl(Protocol):
     def emergency_waker(self, account_id: uuid.UUID) -> EmergencyWaker | None:
         """Задача Emergency Stop зібраного акаунта в мить виклику (після коміту запуску). Не зібраний — `None`:
         запуск усе одно записується, але позиції закриває лише задача, коли акаунт зберуть, або людина на біржі."""
+        ...
+
+    async def place_manual_test(
+        self,
+        *,
+        account_id: uuid.UUID,
+        bot_id: uuid.UUID,
+        side: PositionSide,
+        sl_pct: Decimal,
+        confirm_audit_id: int,
+    ) -> ManualOrderResult:
+        """`[Test Long]`/`[Test Short]` через `RiskGate` зібраного акаунта. Не зібраний — `KeyError`."""
+        ...
+
+    async def close_position(
+        self, *, account_id: uuid.UUID, position_id: uuid.UUID, confirm_audit_id: int
+    ) -> ManualOrderResult:
+        """Закрити позицію `reduceOnly` адаптером зібраного акаунта. Не зібраний — `KeyError`."""
         ...
 
 

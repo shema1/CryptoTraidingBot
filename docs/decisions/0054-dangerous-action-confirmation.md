@@ -24,8 +24,8 @@
 2. **Фраза дії**, яку людина набирає дослівно: `START LIVE <symbol> <model_version>`, `SWAP LIVE <symbol> <model>`,
    `ROLLBACK LIVE <symbol> <previous_model>`, `RESUME LIVE <symbol> <reason>`, `LOOSEN RISK <назва акаунта>` (T6.2 2/4),
    `APPROVE MODEL <model_version>`, `INVALIDATE TRIAL <id> <причина>`, `RELEASE EMERGENCY <назва>`,
-   `RELEASE EMERGENCY ALL`, `RELEASE HALT <назва>`, `RESET ANCHORS <назва>` (T6.2 3/4); частина 4/4 додає фрази
-   своїх дій.
+   `RELEASE EMERGENCY ALL`, `RELEASE HALT <назва>`, `RESET ANCHORS <назва>` (T6.2 3/4), `TEST LONG <symbol>` /
+   `TEST SHORT <symbol>` і `CLOSE <symbol>` (T6.2 4/4).
    Пробіли нормалізуються, регістр — ні. Фраза каже людині, що саме вона підтверджує (символ, модель, причина).
 3. **Один запит.** Заголовки `X-Confirm-Token` і `X-Confirm-Phrase` (percent-кодування UTF-8, як `encodeURIComponent`:
    версія моделі — довільний текст, а значення заголовка — лише latin-1) ідуть разом із самою дією. Обробник
@@ -54,6 +54,8 @@
    будь-якому режимі — ліміти діють у тому самому коді, `APPROVED` відкриває Live, позначка змінює DSR/PBO. Вихід з
    Emergency Stop (T6.2 3/4) теж не прив'язаний до режиму: вихід, зняття `HALTED` і перезакріплення якорів потребують
    підтвердження завжди (вони знову відкривають входи). Запуск Emergency Stop підтвердження не потребує.
+   **T6.2 4/4:** тестовий вхід збільшує експозицію, тож потребує підтвердження і в Demo/Testnet (у Live його немає);
+   закриття позиції теж потребує підтвердження (людина бачить символ), але RiskGate його не блокує.
 8. **Ручне зняття причини паузи Live-бота** (`DRIFT`, `MODEL_UNDERPERFORMS`, `UNKNOWN_POSITION`,
    `FOREIGN_HOST_ORDERS`; `DELETE /bots/{id}/pause-reasons/{reason}`) — `audit_log` `bot.pause_reason.release.live` з
    `target = <причина>@<bots.version>`. Перевіряє `bot_control.release_pause_reason` (тригера БД немає): той самий бот і
