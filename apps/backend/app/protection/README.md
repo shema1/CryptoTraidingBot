@@ -9,8 +9,8 @@
 > `reopen_completed_run`, його кличе періодична звірка; ручний вихід — `release_emergency_stop`).
 > T5.1: PPM і `EmergencyStop` кожного акаунта цього `HOST_ID` збирає торговий процес (`app/trading/runtime.py`); смерть
 > задачі Emergency Stop (`on_task_died`) чи воркера символу PPM (`on_worker_died`) — CRITICAL, знімний блок входів
-> акаунта і перезапуск з backoff (`docs/architecture/b2-bot.md`, розділ 4). Заплановано: T6.2 (API виходу з
-> підтвердженням). Стартова й періодична звірка (T4.4, T4.5) кличуть `check_symbol` і `close_externally`.
+> акаунта і перезапуск з backoff (`docs/architecture/b2-bot.md`, розділ 4). T6.2 3/4: API запуску без підтвердження
+> і виходу з підтвердженням (`app/api/emergency.py`). Стартова й періодична звірка (T4.4, T4.5) кличуть `check_symbol` і `close_externally`.
 
 Архітектура блоку Б1 (T4.3, T4.6): `docs/architecture/b1-trading-loop.md`.
 
@@ -205,7 +205,7 @@ chaos-сценарії ТЗ §18.2 — `tests/chaos` (звіт `docs/chaos/2026-
   акаунта в БД — їх фіналізують PPM / звірка), `exchange_not_flat` (свіже читання біржі `RECONCILE` на символах
   цілі), `exchange_unavailable` (те читання не вдалося), `run_changed` (звірка чи новий тригер повернули запуск на
   крок 2 між перевіркою й записом), `system_state_missing`, `integrity_error`. `host_id` — `Settings.host_id` цього
-  процесу, `adapter` — адаптер цього акаунта (інакше перевірка «біржа порожня» хибна; T6.2).
+  процесу, `adapter` — адаптер цього акаунта (інакше перевірка «біржа порожня» хибна). З API — `POST /system/accounts/{id}/emergency-stop/release` після `RELEASE EMERGENCY <назва>` (T6.2 3/4); запуск — `POST …/emergency-stop` без підтвердження.
   Невідправлені `CREATED`-ордери акаунта (і виходи, які «kill -9» залишив у кроці 3 між `create_order` і
   `begin_submission`) старші за `RELEASE_CREATED_MAX_AGE_MS` (15 с, = `CREATED_ENTRY_MAX_AGE_MS` звірки) —
   `submission.abandon_created` → `REJECTED` (`NOT_SENT`) без запиту до біржі; молодші — `orders_in_flight`. Запис —

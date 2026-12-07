@@ -6,14 +6,14 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.2 частини 3/4–4/4 (Emergency Stop і вихід, `HALTED`, `[Test Long]`/`[Test Short]`, закриття позиції),
+> Заплановано: T6.2 частина 4/4 (`[Test Long]`/`[Test Short]`, закриття позиції),
 > T6.3 (WebSocket-канали, центр сповіщень без Telegram),
 > T6.9 (створення Optuna-задачі з UI). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
 > `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders`
 > (частина 2), `/system/accounts`, `/risk`, `/data`, `/models` (лише читання), `/jobs` (частина 3); підтвердження
 > людини (`confirm.py`) для Live-старту, pending-моделі Live, ручного зняття причин паузи (T6.2 1/4), послаблення
-> лімітів, approve моделі і позначки спроби (T6.2 2/4). Групи `/jobs` і
-> `/system/accounts` ТЗ §16 описує після рішення 0053.
+> лімітів, approve моделі і позначки спроби (T6.2 2/4), Emergency Stop, вихід, `HALTED` і перезакріплення якорів
+> (T6.2 3/4). Групи `/jobs` і `/system/accounts` ТЗ §16 описує після рішення 0053.
 
 ## Розділи ТЗ
 
@@ -31,18 +31,19 @@
 | `uvicorn_config(app, settings)`, `GRACEFUL_SHUTDOWN_S`, `SERVER_STOP_TIMEOUT_MS`, `SERVER_FORCE_STOP_MS`, `DISPOSE_TIMEOUT_MS`, `DB_*_TIMEOUT_S` | `server.py` | конфіг uvicorn і таймінги зупинки/БД (розділ «Сервер») |
 | `create_app(ctx)`, `LocalApi` | `app.py` | застосунок FastAPI з middleware безпеки і OpenAPI, що описує токен і `Idempotency-Key`; без `API_TOKEN` → `ValueError` |
 | `ApiContext`, `LockState`, `DbPing`, `context(request)`, `db_sessions(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче), `sessions` (фабрика сесій БД; `None` → `db_sessions` дає 503 `DATABASE_UNAVAILABLE`) і `model_loader` (завантаження артефакту моделі для команд бота; підміна — лише в тестах) |
-| `TradingControl`, `AlertsControl` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled` (зібрані акаунти) і `process_started_at_ms` (межа «ключ перевірено цим процесом») — вони потрібні `start_bot`/`resume_bot`. У процесі — `TradingRuntime` і `AlertCenter` (`active_critical`, `acknowledge`), які `app/__main__.py` передає в `serve_api(trading=, alerts=)`. `None` — їх немає: ендпоінти відповідають 503 `TRADING_UNAVAILABLE` / `ALERTS_UNAVAILABLE` |
+| `TradingControl`, `AlertsControl`, `require_assembled_adapter` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1, T6.2): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled`, `process_started_at_ms`, `adapter` (зібраний акаунт, інакше `KeyError`) і `emergency_waker` (задача Emergency Stop або `None`). У процесі — `TradingRuntime` і `AlertCenter`, які `app/__main__.py` передає в `serve_api(trading=, alerts=)`. `None` — їх немає: ендпоінти, яким потрібен процес, відповідають 503 `TRADING_UNAVAILABLE` |
 | `require_instance_lock` | `context.py` | залежність для ендпоінтів, що збільшують експозицію: lock втрачено → 503 `INSTANCE_LOCK_LOST` |
 | `LocalOriginGuard`, `BearerAuth`, `allowed_hosts(port)`, `is_cors_preflight`, `header_values` | `security.py` | ASGI-middleware `Host`/`Origin` (403) і токена (401) |
 | `RejectionLog`, `REJECTION_LOG_BURST`, `REJECTION_LOG_WINDOW_MS` | `security.py` | обмежений лог відмов (спільний для обох middleware) |
 | `CatchUnhandled` | `errors.py` | 500 `INTERNAL_ERROR` усередині CORS для необробленого винятку обробника |
-| `IdempotencyMiddleware`, `SAFE_METHODS`, `IdempotencyStore`, `DbIdempotencyStore`, `IdempotencyRecord`, `StoredResponse`, `IdempotencyStatus`, `request_fingerprint` | `idempotency.py` | обов'язковий `Idempotency-Key` і повтор відповіді |
+| `IdempotencyMiddleware`, `SAFE_METHODS`, `IdempotencyStore`, `DbIdempotencyStore`, `IdempotencyRecord`, `StoredResponse`, `IdempotencyStatus`, `request_fingerprint`, `skips_idempotency_store` | `idempotency.py` | обов'язковий `Idempotency-Key` і повтор відповіді; запуск Emergency Stop ключ вимагає, але в сховище не пише |
 | `MAX_REQUEST_BODY_BYTES`, `MAX_STORED_RESPONSE_BYTES`, `KEY_MIN_LEN`, `KEY_MAX_LEN`, `IDEMPOTENCY_HEADER`, `REPLAYED_HEADER` | `idempotency.py` | межі: тіло запиту й збережена відповідь — по 1 MiB; ключ 16–128 символів |
 | `AuditWriter`, `AuditWriter.from_settings(settings)`, `API_ACTOR` | `audit.py` | запис `audit_log` у транзакції викликача з маскуванням секретів |
 | `ErrorCode`, `ErrorResponse`, `ApiError`, `install_error_handlers` | `errors.py` | єдиний формат помилок |
-| `confirm_action`, `confirmation_headers`, `Confirmation`, `CONFIRM_TOKEN_HEADER`, `CONFIRM_PHRASE_HEADER`, `MAX_CONFIRM_TOKEN_LEN`, `MAX_CONFIRM_PHRASE_LEN`, `start_live_phrase`, `swap_live_phrase`, `rollback_live_phrase`, `resume_live_phrase`, `loosen_risk_phrase`, `approve_model_phrase`, `invalidate_trial_phrase` | `confirm.py` | підтвердження небезпечної дії людиною (T6.2, рішення 0054; розділ «Підтвердження людини») |
+| `confirm_action`, `confirmation_headers`, `Confirmation`, `CONFIRM_TOKEN_HEADER`, `CONFIRM_PHRASE_HEADER`, `MAX_CONFIRM_TOKEN_LEN`, `MAX_CONFIRM_PHRASE_LEN`, `start_live_phrase`, `swap_live_phrase`, `rollback_live_phrase`, `resume_live_phrase`, `loosen_risk_phrase`, `approve_model_phrase`, `invalidate_trial_phrase`, `release_emergency_phrase`, `release_emergency_all_phrase`, `release_halt_phrase`, `reset_anchors_phrase` | `confirm.py` | підтвердження небезпечної дії людиною (T6.2, рішення 0054; розділ «Підтвердження людини») |
 | `ConfirmationGuard`, `GuardVerdict`, `CONFIRM_MAX_FAILURES`, `CONFIRM_LOCKOUT_MS` | `confirm_guard.py` | захист `CONFIRM_TOKEN` від перебору (рев'ю T6.2): 5 невдалих токенів поспіль — блок підтверджень на 900 000 мс (15 хв) за монотонним годинником; об'єкт — `ApiContext.confirm_guard`, лише в пам'яті процесу |
 | `router`, `HealthResponse`, `HEALTH_DB_TIMEOUT_MS` | `system.py` | `GET /system/health` |
+| `router`, `EmergencyStopStarted`, `EmergencyStopAllResult`, `EmergencyReleased`, `EmergencyReleaseAllResult` | `emergency.py` | запуск і вихід Emergency Stop (T6.2 3/4, розділ «Emergency Stop») |
 | `ReconcileRequested`, `AlertsResponse`, `AlertItem`, `AlertAcknowledged`, `RECONCILE_REASON` | `system.py` | `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack` (T6.1, розділи нижче) |
 | `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
 | `ApiContext.key_statuses` (`KeyStatusReader`) | `context.py` | читач стану ключів: у процесі — `app.exchange.accounts.key_statuses` з `HOST_ID` і межею `keys_checked_since_ms` (старт роботи процесу, `serve_api`); у тестах — фейк |
@@ -58,6 +59,7 @@
 | `router`, `OrderOut`, `OrderPage` | `orders.py` | `GET /orders`, `GET /orders/{id}` |
 | `AuditLog`, `ApiIdempotencyKey` | `models.py` | таблиці `audit_log`, `api_idempotency_keys` |
 | `AUDIT_ACTION_RISK_LOOSEN`, `AUDIT_ACTION_EMERGENCY_RELEASE`, `AUDIT_ACTION_MODEL_APPROVE`, `AUDIT_ACTION_TRIAL_INVALIDATE` | `models.py` | дії, що підтверджують небезпечні зміни (`risk.config.loosen`, `emergency.release`, `model.approve`, `trial.invalidate`) |
+| `AUDIT_ACTION_EMERGENCY_STOP`, `AUDIT_ACTION_EMERGENCY_STOP_ALL` | `models.py` | запуск Emergency Stop з API без `confirmed` (`emergency.stop`, `emergency.stop_all`); на них ніхто не посилається |
 | `UNVERIFIABLE_CONFIRM_ACTION` | `app/exchange/accounts.py` | `keys.unverifiable_confirmed` — людина з терміналу підтвердила, що в ключа з результатом `UNVERIFIABLE` немає права виводу (`app/keys.py`, `actor = cli`, `confirmed = true`, `target` = відбиток ключа й набору дозволів; запис іншого `actor` допуску не дає; рішення 0032). Через API не пишеться |
 | `AUDIT_ACTION_BOT_START_LIVE` | `models.py` | `bot.start.live` — підтвердження старту Live-бота людиною (T5.1, рішення 0045): `bot_id` — бот, `target` — `model_version`; `bot_starts.confirmed_audit_id` (`UNIQUE`), не старший 10 хв (тригер `ctb_require_confirmed_audit('bot.start.live', 'bot_start')`, міграція 0012; перевіряє й `bot_control.start_bot`). Пише `POST /bots/{id}/start` Live після `confirm_action` (T6.2) |
 | `AUDIT_ACTION_BOT_MODEL_SWAP_LIVE` | `models.py` | `bot.model.swap.live` — підтвердження призначення pending-моделі Live-бота або відкату (T5.4, рішення 0047): `bot_id` — бот, `target` — нова `model_version`; `bot_model_swaps.confirmed_audit_id` (`UNIQUE`), не старший 10 хв (тригер `ctb_require_confirmed_audit('bot.model.swap.live', 'bot_start')`, міграція 0014; перевіряє й `bot_control.set_pending_model` / `rollback_model`). Пише `PUT /bots/{id}/pending-model` і `POST …/rollback` Live після `confirm_action` (T6.2); `request.kind` — `SET` / `ROLLBACK` |
@@ -124,6 +126,10 @@
 - Збій запису підсумку → ERROR `idempotency_result_not_stored`, клієнт отримує відповідь, запис лишається
   `IN_PROGRESS` → повтор отримає 409 `IDEMPOTENCY_RESULT_UNKNOWN` (fail-closed).
 - Ключі не протухають і не видаляються (обсяг команд UI мізерний).
+- **Виняток (T6.2 3/4, рішення 0054 п. 10):** `POST /system/emergency-stop` і
+  `POST /system/accounts/{id}/emergency-stop` ключ вимагають, але рядок у сховище не пишуть (`skips_idempotency_store`).
+  Повтор продовжує активний запуск; недоступне сховище зупинку не блокує. Вихід (`…/release`) сховище використовує
+  як усі інші змінюючі запити. Лог — `idempotency_store_skipped`.
 - Події логу: `idempotency_key_missing`, `idempotency_key_invalid`, `idempotency_request_too_large`,
   `idempotency_client_disconnected`, `idempotency_store_unavailable`, `idempotency_key_reused`, `idempotency_replayed`,
   `idempotency_request_in_progress`, `idempotency_result_unknown`, `idempotency_response_not_storable`,
@@ -201,6 +207,26 @@
 сповіщення — 404 `ALERT_NOT_FOUND`, `alert_id` поза `^[A-Za-z0-9]{1,64}$` — 422. Без центру (немає `TELEGRAM_*`) обидва
 ендпоінти — 503 `ALERTS_UNAVAILABLE`. `audit_log` не пишеться (дія не небезпечна), лог `api_alert_acknowledged`.
 
+## Emergency Stop (T6.2, частина 3)
+
+Запуск лише зменшує ризик: підтвердження людини немає, `audit_log` без `confirmed` (`emergency.stop` /
+`emergency.stop_all`). Вихід знову відкриває входи — лише з фразою і токеном. Акаунти — цього `HOST_ID`
+(інший комп'ютер — 409 `foreign_host`).
+
+| Ендпоінт | Дія | Відповідь |
+| --- | --- | --- |
+| `POST /system/accounts/{id}/emergency-stop` | крок 1, тригер `UI`; повтор продовжує той самий запуск | 202 `EmergencyStopStarted` |
+| `POST /system/emergency-stop` | те саме для кожного акаунта цього комп'ютера; цикл під `asyncio.shield` | 202 `EmergencyStopAllResult` (`started`, `failed`) |
+| `POST /system/accounts/{id}/emergency-stop/release` | `release_emergency_stop` після `RELEASE EMERGENCY <назва>` | `EmergencyReleased` (`stopped`, `left`, `abandoned`) |
+| `POST /system/emergency-stop/release` | вихід кожного активного запуску цього комп'ютера, свій аудит на акаунт, фраза `RELEASE EMERGENCY ALL` | `EmergencyReleaseAllResult`; частково — 409 `partial` |
+
+Запуск не вимагає зібраного акаунта. Задачу шукає `_LateWaker` у мить `wake`. Немає задачі — запуск записано,
+у відповіді `unattended` (позиції закрити на біржі; входи вже заблоковано). Сховище ключів ідемпотентності для запуску не використовується (розділ «Ідемпотентність»). Вихід
+і ручні дії ризику читають біржу лише адаптером зібраного акаунта; не зібраний — 409 `ACCOUNT_NOT_ASSEMBLED` до
+діалогу. Lock втрачено — 503 до запису аудиту виходу. `EmergencyReleaseRefused.problem` → `details.reason`;
+`confirmation_rejected` → 403 `CONFIRMATION_INVALID`. `left` — боти, що лишились `EMERGENCY_STOP`. `HALTED` вихід
+не знімає.
+
 ## Повнота OpenAPI (T6.1, частина 4)
 
 Схема `create_app(ctx).openapi()` — єдине джерело для TS-типів UI (T6.4) і довідки полів (T6.5), тож її повноту
@@ -258,6 +284,10 @@
 | послаблення лімітів (будь-який режим) | `LOOSEN RISK <назва акаунта>` | `risk.config.loosen`, `account_id` акаунта, `target` = послаблювані поля |
 | approve моделі | `APPROVE MODEL <model_version>` | `model.approve`, `account_id` порожній, `target` = версія |
 | позначка спроби недійсною | `INVALIDATE TRIAL <id> <причина>` | `trial.invalidate`, `account_id` порожній, `target` = id спроби |
+| вихід з Emergency Stop | `RELEASE EMERGENCY <назва>` | `emergency.release`, `account_id` акаунта |
+| вихід усіх акаунтів цього комп'ютера | `RELEASE EMERGENCY ALL` | окремий `emergency.release` на кожен акаунт |
+| вихід з `HALTED` | `RELEASE HALT <назва>` | `risk.halted.release` |
+| перезакріплення якорів | `RESET ANCHORS <назва>` | `risk.anchors.reset` |
 
 `confirm_action(request, sessions, confirmation, *, action, phrase, account_id, bot_id, target, payload)`:
 `CONFIRM_TOKEN` не задано — 503 `CONFIRMATION_UNAVAILABLE`; заголовків немає — 403 `CONFIRMATION_REQUIRED` з
@@ -278,7 +308,8 @@
 `CONFIRMATION_REQUIRED` з `details.action`/`details.phrase` за свіжим рядком (`refusal_error(confirm=)`). Demo і
 Testnet заголовки ігнорують **для команд бота**. Послаблення лімітів, approve моделі і позначка спроби потребують
 підтвердження в будь-якому режимі: ліміти діють у коді одного адаптера, `APPROVED` відкриває Live, а позначка змінює
-DSR/PBO (T6.2 2/4). `confirm_action(..., account_id=None)` — для дій без акаунта (approve, позначка). Відповіді
+DSR/PBO (T6.2 2/4). Вихід з Emergency Stop, з `HALTED` і перезакріплення якорів теж потребують підтвердження в
+будь-якому режимі (T6.2 3/4): вони знову відкривають входи. Запуск Emergency Stop підтвердження не потребує. `confirm_action(..., account_id=None)` — для дій без акаунта (approve, позначка). Відповіді
 403/429 зберігаються middleware ідемпотентності: підтверджений повтор — новий `Idempotency-Key`.
 
 **Перебір токена** (`confirm_guard.py`, рев'ю T6.2). `CONFIRM_MAX_FAILURES` (5) невдалих токенів поспіль (будь-яких
@@ -359,6 +390,8 @@ DSR/PBO (T6.2 2/4). `confirm_action(..., account_id=None)` — для дій б�
 | `PUT …/config` | повний набір лімітів → нова версія; посилення без підтвердження, послаблення — з ним | `RiskConfigSaved` (`changed`, `loosening`) |
 | `GET …/status` | `risk_status`, Emergency Stop, звірка, `config_version`, останній знімок капіталу | `RiskStatusOut` |
 | `GET /risk/status` | те саме для всіх акаунтів | `RiskStatusList` |
+| `POST …/halt/release` | вихід із `HALTED` після `RELEASED` Emergency Stop (`release_halted`) | `RiskAnchorsOut` |
+| `POST …/anchors/reset` | перезакріплення якорів (`reanchor_equity`); статус не змінюється | `RiskAnchorsOut` |
 
 `PUT`: схеми `limits` будуються з полів `RiskLimits` (діапазони й значення за замовчуванням в OpenAPI — одне джерело;
 поля без значення за замовчуванням, `max_notional_per_symbol_usd` і `min_equity_usd`, обов'язкові). Значення —
@@ -373,6 +406,13 @@ DSR/PBO (T6.2 2/4). `confirm_action(..., account_id=None)` — для дій б�
 → 200 `changed = false` без нової версії й аудиту. Паралельна зміна → 409 `COMMAND_REFUSED` (`risk_config_conflict`,
 UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — довідкові похідні останнього знімка (частка від 1, шість знаків),
 рішення про ліміти приймає лише `RiskGate`/монітор (`app/risk`); без стану `system_state` — 500, `NORMAL` не вигадується.
+
+`POST …/halt/release` і `POST …/anchors/reset` (T6.2 3/4): лише акаунт цього `HOST_ID` і лише його адаптер із реєстру
+(`require_assembled_adapter`; інакше 503 `TRADING_UNAVAILABLE` або 409 `ACCOUNT_NOT_ASSEMBLED` — до діалогу). Далі
+`require_instance_lock` і `confirm_action`. Відмова домену — 409 `COMMAND_REFUSED` з `details.reason`
+(`RiskReleaseRefused.problem`; `journal_behind` і збій біржі — повторити пізніше, `reason` = `exchange_unavailable`).
+Запис аудиту, який тригер БД не прийняв, — 403 `CONFIRMATION_INVALID` (`confirmation_rejected`). Якорі у відповіді —
+рядки USDT.
 
 ## `/data`, `/models`, `/jobs` (T6.1, частина 3)
 

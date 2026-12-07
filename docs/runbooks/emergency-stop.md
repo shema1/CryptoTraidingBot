@@ -26,7 +26,26 @@ Emergency Stop акаунта закриває все на символах йо
 (`emergency_stop_started`) і біржу, за потреби закрийте позиції вручну в кабінеті біржі. Акаунти інших комп'ютерів
 команда не чіпає. Вихід з Emergency Stop з Telegram неможливий.
 
-> Заплановано: T6.2 — кнопки «Emergency Stop», «Зупинити все» і «Вийти з Emergency Stop» в API/UI.
+**З API** (лише `127.0.0.1`, bearer `API_TOKEN`; UI — T6.7). Запуск підтвердження людини не потребує. Вихід —
+фраза і `CONFIRM_TOKEN` у тому самому запиті (`X-Confirm-Token`, `X-Confirm-Phrase`).
+
+| Дія | Запит | Фраза |
+| --- | --- | --- |
+| Emergency Stop акаунта | `POST /system/accounts/{id}/emergency-stop` | немає |
+| Зупинити все (акаунти цього `HOST_ID`) | `POST /system/emergency-stop` | немає |
+| Вийти | `POST /system/accounts/{id}/emergency-stop/release` | `RELEASE EMERGENCY <назва акаунта>` |
+| Вийти для всіх активних запусків цього комп'ютера | `POST /system/emergency-stop/release` | `RELEASE EMERGENCY ALL` |
+
+Кожен змінюючий запит має `Idempotency-Key`. Запуск ключ не зберігає: повтор продовжує той самий запуск, і збій
+сховища ключів зупинку не блокує. Якщо БД недоступна, запуск не записати — закрийте позиції вручну в кабінеті
+Bybit; біржовий SL лишається. Акаунт, який процес зараз не веде, отримає запис запуску, але позиції звідси не
+закриються (`emergency_stop_requested` у лозі) — закрийте їх на біржі. «Зупинити все» не чіпає акаунти інших
+комп'ютерів. Часткове «Зупинити все» — у відповіді `failed` поряд із `started`.
+
+Вихід читає біржу адаптером зібраного акаунта. Відмова приходить кодом у `details.reason` (таблиця нижче).
+`left` у відповіді — боти, що лишились `EMERGENCY_STOP`. `HALTED` вихід не знімає: окремо
+`POST /risk/accounts/{id}/halt/release` з фразою `RELEASE HALT <назва>`. Перезакріплення якорів при завислих
+знімках — `POST /risk/accounts/{id}/anchors/reset`, фраза `RESET ANCHORS <назва>`.
 
 ## Що запускає
 
@@ -85,8 +104,9 @@ fills і комісії від початку запуску, закриті п�
 
 Вихід переводить запуск у `RELEASED`, знімає `emergency_run_id` і ботів акаунта — у `STOPPED`. Бот після цього
 стартує лише вручну, через `STARTING` і стартову звірку (рішення 0031 п. 9). Функція —
-`emergency.release_emergency_stop` (API з підтвердженням — T6.2; запис `audit_log` `emergency.release` з
-`confirmed = true` для цього акаунта, один запис — один вихід).
+`emergency.release_emergency_stop`. З API — `POST /system/accounts/{id}/emergency-stop/release` (фраза
+`RELEASE EMERGENCY <назва>`, запис `audit_log` `emergency.release` з `confirmed = true` для цього акаунта,
+один запис — один вихід).
 
 Підтвердження має бути зроблене **після** `COMPLETED`: запис для попереднього циклу (до повернення на крок 2) не
 підходить. Вихід дозволений лише коли **все** нижче правда; інакше відмова з кодом, і запуск не змінюється (застарілі

@@ -516,8 +516,9 @@
 > «Зупинити все» (`request_emergency_stop_all`). Частина 3/3: повернення `COMPLETED` → крок 2 у періодичній звірці
 > (`reopen_completed_run`, розділ 6.3), ручний вихід (`release_emergency_stop`, `stop_released_bots`), runbook
 > `docs/runbooks/emergency-stop.md`. Запуск задачі в процесі й передача її монітору лімітів, PPM і
-> періодичній звірці — T5.1 (є; смерть задачі — хук `on_task_died`, перезапуск нагляду). Сповіщення в Telegram і команда «Зупинити все» з підтвердженням — `app/notify/` (T5.6). Заплановано: T6.2 — API
-> виходу з підтвердженням.
+> періодичній звірці — T5.1 (є; смерть задачі — хук `on_task_died`, перезапуск нагляду). Сповіщення в Telegram і команда «Зупинити все» з підтвердженням — `app/notify/` (T5.6). API запуску (без підтвердження) і виходу
+> (з підтвердженням) — T6.2 частина 3/4: `POST /system/accounts/{id}/emergency-stop`, `POST /system/emergency-stop`,
+> `…/release` (runbook `docs/runbooks/emergency-stop.md`).
 
 - **Запуск і тригери.** Запуск `emergency_runs` — на акаунт; «Зупинити все» — по запуску на кожен, зі спільним
   `group_id`.

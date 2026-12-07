@@ -18,7 +18,15 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.api.models import AuditLog
 from app.core.clock import FakeClock, SystemClock, use_clock
 from app.exchange.models import ExchangeAccount
-from tests.api.fakes import API_TOKEN, BASE_URL, FakeLockState, FakeTrading, make_app, make_settings
+from tests.api.fakes import (
+    API_TOKEN,
+    BASE_URL,
+    FakeLockState,
+    FakeTrading,
+    MemoryIdempotencyStore,
+    make_app,
+    make_settings,
+)
 from tests.db.dbutil import make_engine
 
 HOST = "t6"
@@ -83,10 +91,16 @@ async def api_factory(engine: AsyncEngine) -> AsyncIterator[Any]:
     clients: list[httpx.AsyncClient] = []
 
     async def build(
-        *, host_id: str | None = HOST, trading: FakeTrading | None = None, lock: FakeLockState | None = None
+        *,
+        host_id: str | None = HOST,
+        trading: FakeTrading | None = None,
+        lock: FakeLockState | None = None,
+        store: MemoryIdempotencyStore | None = None,
     ) -> Api:
         sessions = async_sessionmaker(engine, expire_on_commit=False)
-        app = make_app(settings=make_settings(host_id=host_id), sessions=sessions, trading=trading, lock=lock)
+        app = make_app(
+            settings=make_settings(host_id=host_id), sessions=sessions, trading=trading, lock=lock, store=store
+        )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
         clients.append(client)
         return Api(engine=engine, sessions=sessions, client=client)

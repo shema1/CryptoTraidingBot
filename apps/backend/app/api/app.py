@@ -22,7 +22,7 @@ from typing import Any, Final
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import accounts, bots, data, jobs, ml_models, orders, positions, risk, system
+from app.api import accounts, bots, data, emergency, jobs, ml_models, orders, positions, risk, system
 from app.api.confirm import CONFIRM_PHRASE_HEADER, CONFIRM_TOKEN_HEADER
 from app.api.context import ApiContext
 from app.api.errors import CatchUnhandled, install_error_handlers
@@ -88,6 +88,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.state.ctx = ctx
     install_error_handlers(app)
     app.include_router(system.router)
+    app.include_router(emergency.router)
     app.include_router(accounts.router)
     app.include_router(risk.router)
     app.include_router(data.router)

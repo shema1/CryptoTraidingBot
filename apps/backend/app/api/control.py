@@ -1,6 +1,6 @@
-"""Порти між API і торговим процесом (T6.1): API не імпортує `TradingRuntime` і центр сповіщень, а бачить лише ці
-протоколи. У процесі їх виконують `TradingRuntime` (`app/trading/runtime.py`) і `AlertCenter` (`app/notify/center.py`),
-у тестах — фейки (`tests/api/fakes.py`).
+"""Порти між API і торговим процесом (T6.1, T6.2): API не імпортує `TradingRuntime` і центр сповіщень, а бачить
+лише ці протоколи. У процесі їх виконують `TradingRuntime` (`app/trading/runtime.py`) і `AlertCenter`
+(`app/notify/center.py`), у тестах — фейки (`tests/api/fakes.py`).
 """
 
 from __future__ import annotations
@@ -8,7 +8,10 @@ from __future__ import annotations
 import uuid
 from typing import Protocol
 
+from app.api.errors import ApiError, ErrorCode
+from app.exchange.adapter import ExchangeAdapter
 from app.notify.center import ActiveAlert
+from app.protection.emergency import EmergencyWaker
 
 
 class TradingControl(Protocol):
@@ -28,6 +31,33 @@ class TradingControl(Protocol):
         """Тригер звірки акаунта (`AccountStream.trigger`): боти акаунта → `RECONCILING`, входи заблоковані до
         підтвердженої звірки. Не зібраний цим процесом акаунт — `KeyError`."""
         ...
+
+    def adapter(self, account_id: uuid.UUID) -> ExchangeAdapter:
+        """Адаптер зібраного акаунта. Не зібраний — `KeyError` (чужий адаптер у `ledger` і звірку «біржа порожня»
+        підставити не можна: рев'ю T4.2, T6.2)."""
+        ...
+
+    def emergency_waker(self, account_id: uuid.UUID) -> EmergencyWaker | None:
+        """Задача Emergency Stop зібраного акаунта в мить виклику (після коміту запуску). Не зібраний — `None`:
+        запуск усе одно записується, але позиції закриває лише задача, коли акаунт зберуть, або людина на біржі."""
+        ...
+
+
+def require_assembled_adapter(trading: TradingControl | None, account_id: uuid.UUID) -> ExchangeAdapter:
+    """Адаптер зібраного акаунта для виходу з Emergency Stop, `HALTED` і перезакріплення якорів.
+
+    Без торгового процесу — 503. Акаунт не зібраний — 409 до підтвердження: інакше перевірка біржі була б хибною.
+    """
+    if trading is None:
+        raise ApiError(503, ErrorCode.TRADING_UNAVAILABLE, "Торговий процес недоступний")
+    try:
+        return trading.adapter(account_id)
+    except KeyError as exc:
+        raise ApiError(
+            409,
+            ErrorCode.ACCOUNT_NOT_ASSEMBLED,
+            "Акаунт не зібраний цим процесом: вихід і перезакріплення читають біржу лише його адаптером",
+        ) from exc
 
 
 class AlertsControl(Protocol):

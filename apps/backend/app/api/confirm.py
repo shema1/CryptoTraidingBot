@@ -120,6 +120,26 @@ def invalidate_trial_phrase(trial_id: int, reason: str) -> str:
     return _normalized(f"INVALIDATE TRIAL {trial_id} {reason}")
 
 
+def release_emergency_phrase(account_name: str) -> str:
+    """Вихід акаунта з Emergency Stop: `RELEASE EMERGENCY <назва акаунта>`."""
+    return _normalized(f"RELEASE EMERGENCY {account_name}")
+
+
+def release_emergency_all_phrase() -> str:
+    """Вихід усіх акаунтів цього комп'ютера з Emergency Stop: `RELEASE EMERGENCY ALL`."""
+    return "RELEASE EMERGENCY ALL"
+
+
+def release_halt_phrase(account_name: str) -> str:
+    """Вихід акаунта з `HALTED`: `RELEASE HALT <назва акаунта>`."""
+    return _normalized(f"RELEASE HALT {account_name}")
+
+
+def reset_anchors_phrase(account_name: str) -> str:
+    """Перезакріплення якорів капіталу: `RESET ANCHORS <назва акаунта>`."""
+    return _normalized(f"RESET ANCHORS {account_name}")
+
+
 def _normalized(phrase: str) -> str:
     return " ".join(phrase.split())
 

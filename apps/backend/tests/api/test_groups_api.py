@@ -142,18 +142,23 @@ class TestUnavailable:
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "DATABASE_UNAVAILABLE"
 
-    def test_emergency_stop_routes_do_not_exist_yet(self) -> None:
-        """Emergency Stop і вихід з HALTED — T6.2 3/4: цих маршрутів ще немає. Approve — `POST /models/{v}/approve`."""
+    def test_emergency_stop_without_database_is_unavailable(self) -> None:
+        """Запуск і вихід є (T6.2 3/4); без БД — 503, а не «маршруту немає»."""
+        paths = (
+            "/system/emergency-stop",
+            f"/system/accounts/{ID}/emergency-stop",
+            f"/system/accounts/{ID}/emergency-stop/release",
+            "/system/emergency-stop/release",
+            f"/risk/accounts/{ID}/halt/release",
+            f"/risk/accounts/{ID}/anchors/reset",
+        )
         with _client() as client:
-            for index, (method, path) in enumerate(
-                [
-                    ("POST", f"/risk/accounts/{ID}/loosen"),
-                    ("POST", "/system/emergency-stop"),
-                    ("POST", f"/system/accounts/{ID}/emergency-stop"),
-                ]
-            ):
-                response = client.request(method, path, headers={**AUTH, "Idempotency-Key": f"{KEY}-{index}"})
-                assert response.status_code in (404, 405), (method, path)
+            for index, path in enumerate(paths):
+                response = client.post(path, headers={**AUTH, "Idempotency-Key": f"{KEY}-{index}"})
+                assert response.status_code == 503, path
+                assert response.json()["error"]["code"] == "DATABASE_UNAVAILABLE"
+            missing = client.post(f"/risk/accounts/{ID}/loosen", headers={**AUTH, "Idempotency-Key": f"{KEY}-missing"})
+        assert missing.status_code in (404, 405)
 
 
 class TestOpenApi:

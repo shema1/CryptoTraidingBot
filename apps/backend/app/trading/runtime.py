@@ -109,7 +109,7 @@ from app.exchange.key_check import KeyCheckResult
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import AccountRateLimiter, PublicRateLimiter, RateLimiter
 from app.exchange.types import Candle, FundingRate, Instrument, Timeframe
-from app.protection.emergency import EmergencyPolicy, EmergencyStop
+from app.protection.emergency import EmergencyPolicy, EmergencyStop, EmergencyWaker
 from app.protection.manager import ProtectionManager, ProtectionPolicy
 from app.reconcile.common import AccountConfigCheck, ReconcileFailure
 from app.reconcile.periodic import PeriodicReconcile
@@ -426,6 +426,11 @@ class TradingRuntime:
     def adapter(self, account_id: uuid.UUID) -> AccountAdapter:
         """Адаптер зібраного акаунта. Не зібраний — `KeyError` (адаптера іншого акаунта чи режиму не підставляємо)."""
         return self._accounts[account_id].adapter
+
+    def emergency_waker(self, account_id: uuid.UUID) -> EmergencyWaker | None:
+        """Задача Emergency Stop зібраного акаунта; не зібраний — `None` (API пише запуск і будить, коли задача є)."""
+        runtime = self._accounts.get(account_id)
+        return None if runtime is None else runtime.emergency
 
     def liveness_problems(self) -> tuple[str, ...]:
         """Чому торговий цикл не вважається живим (dead-man's switch, T5.7); порожньо — живий. Правила —

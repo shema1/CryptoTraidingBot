@@ -30,6 +30,10 @@ from app.core.db import Base, CreatedMs, TimeMs, enum_check
 # Дії, які підтверджують небезпечні зміни стану. Ті самі літерали — в аргументах тригерів міграції 0001.
 AUDIT_ACTION_RISK_LOOSEN = "risk.config.loosen"
 AUDIT_ACTION_EMERGENCY_RELEASE = "emergency.release"
+# Запуск Emergency Stop з API (T6.2, рішення 0054 п. 9): без `confirmed` — зупинка лише зменшує ризик.
+# На ці записи ніхто не посилається (`confirmed_audit_id` виходу — окремий `emergency.release`).
+AUDIT_ACTION_EMERGENCY_STOP = "emergency.stop"
+AUDIT_ACTION_EMERGENCY_STOP_ALL = "emergency.stop_all"
 AUDIT_ACTION_MODEL_APPROVE = "model.approve"
 # Позначка спроби лінії недійсною (T2.6, рішення 0015): лишається в N для DSR, не входить у розкид Sharpe і PBO.
 AUDIT_ACTION_TRIAL_INVALIDATE = "trial.invalidate"

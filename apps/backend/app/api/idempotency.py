@@ -15,6 +15,11 @@ UI ставить UUID на кожну дію людини). Запис ключ
 Невідомий результат **ніколи** не виконується повторно з тим самим ключем: людина перевіряє стан і робить нову
 дію (новий ключ). Fail-closed: сховище недоступне до виконання → 503 без виконання; результат не вдалося
 записати → клієнт отримує відповідь, а повтор — 409.
+
+Виняток (рішення 0054 п. 10, 0007 п. 2): `POST /system/emergency-stop` і
+`POST /system/accounts/{id}/emergency-stop` ключ вимагають, але **не пишуть** його в сховище. Повтор лише
+продовжує активний запуск, а недоступне сховище не має блокувати зупинку. Шляху без БД немає: сам запуск
+пишеться в `emergency_runs`. Вихід із Emergency Stop цей виняток не має.
 """
 
 from __future__ import annotations
@@ -61,6 +66,17 @@ _MAX_STORED_PATH_CHARS: Final = 1024
 
 _KEY_REQUIRED_MESSAGE: Final = "Змінюючий запит потребує заголовка Idempotency-Key (UUID на кожну дію)"
 _KEY_INVALID_MESSAGE: Final = "Idempotency-Key: один заголовок, 16–128 символів [A-Za-z0-9_.:-]"
+# Запуск Emergency Stop: ключ є, рядок сховища — ні (повтор продовжує активний запуск).
+_EMERGENCY_START_ACCOUNT: Final = re.compile(
+    r"^/system/accounts/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/emergency-stop$"
+)
+
+
+def skips_idempotency_store(method: str, path: str) -> bool:
+    """Запуск Emergency Stop не залежить від сховища ключів (рішення 0054 п. 10). Вихід (`…/release`) — ні."""
+    if method != "POST":
+        return False
+    return path == "/system/emergency-stop" or _EMERGENCY_START_ACCOUNT.fullmatch(path) is not None
 
 
 class IdempotencyStatus(StrEnum):
@@ -255,6 +271,14 @@ class IdempotencyMiddleware:
             return
         except _ClientDisconnected:
             log.info("idempotency_client_disconnected")
+            return
+
+        if skips_idempotency_store(method, path):
+            # Зупинка не чекає сховища: повтор безпечний (активний запуск продовжується), а 503 сховища
+            # заблокував би єдину кнопку, що зменшує ризик (рішення 0007 п. 2, 0054 п. 10).
+            log.info("idempotency_store_skipped")
+            scope.setdefault("state", {})["idempotency_key"] = key
+            await self._app(scope, _replay_body(body, receive), send)
             return
 
         record = IdempotencyRecord(

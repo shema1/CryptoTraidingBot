@@ -89,6 +89,16 @@ class FakeKeyStatuses:
 
 
 @dataclass
+class _RecordingWaker:
+    """Задача Emergency Stop у фейку: запам'ятовує `wake` після коміту запуску."""
+
+    owner: Any
+
+    def wake(self, *, account_id: uuid.UUID, run_id: uuid.UUID) -> None:
+        self.owner.wakes.append((account_id, run_id))
+
+
+@dataclass
 class FakeTrading:
     """Торговий процес для `/system/accounts/{id}/reconcile` без реальних акаунтів."""
 
@@ -96,6 +106,9 @@ class FakeTrading:
     process_started_at_ms: int = 0
     requests: list[tuple[uuid.UUID, str]] = field(default_factory=list)
     error: BaseException | None = None
+    # Адаптери зібраних акаунтів (вихід з Emergency Stop, `HALTED`, якорі). Немає ключа — `KeyError`.
+    adapters: dict[uuid.UUID, Any] = field(default_factory=dict)
+    wakes: list[tuple[uuid.UUID, uuid.UUID]] = field(default_factory=list)
 
     async def request_reconcile(self, account_id: uuid.UUID, reason: str) -> None:
         if account_id not in self.assembled:
@@ -103,6 +116,17 @@ class FakeTrading:
         if self.error is not None:
             raise self.error
         self.requests.append((account_id, reason))
+
+    def adapter(self, account_id: uuid.UUID) -> Any:
+        try:
+            return self.adapters[account_id]
+        except KeyError:
+            raise KeyError(account_id) from None
+
+    def emergency_waker(self, account_id: uuid.UUID) -> _RecordingWaker | None:
+        if account_id not in self.assembled:
+            return None
+        return _RecordingWaker(self)
 
 
 @dataclass

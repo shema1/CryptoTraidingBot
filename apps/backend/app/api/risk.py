@@ -41,11 +41,15 @@ from app.api.confirm import (
     confirm_action,
     confirmation_headers,
     loosen_risk_phrase,
+    release_halt_phrase,
+    reset_anchors_phrase,
 )
 from app.api.context import context, db_sessions, require_instance_lock
+from app.api.control import require_assembled_adapter
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
-from app.api.models import AUDIT_ACTION_RISK_LOOSEN
+from app.api.models import AUDIT_ACTION_RISK_ANCHORS_RESET, AUDIT_ACTION_RISK_HALTED_RELEASE, AUDIT_ACTION_RISK_LOOSEN
 from app.core.logging import get_logger
+from app.exchange.errors import ExchangeError
 from app.exchange.models import ExchangeAccount
 from app.risk.config import (
     RiskConfigLooseningUnconfirmed,
@@ -54,8 +58,10 @@ from app.risk.config import (
     loosened_fields,
     save_risk_limits,
 )
-from app.risk.limits import RiskLimits
+from app.risk.ledger import LedgerMismatch
+from app.risk.limits import EquityAnchors, RiskLimits
 from app.risk.models import EmergencyRun, EquitySnapshot, RiskConfig, SystemState
+from app.risk.monitor import RiskReleaseRefused, reanchor_equity, release_halted
 
 _log = get_logger("app.api")
 
@@ -539,6 +545,203 @@ async def list_status(request: Request) -> RiskStatusList:
             )
         ).all()
         return RiskStatusList(accounts=[await _status(session, account) for account in accounts])
+
+
+class RiskAnchorsOut(ApiModel):
+    account_id: uuid.UUID
+    """Акаунт, чиї якорі перезакріплено."""
+    peak_equity: DecimalStr
+    """Новий пік капіталу, USDT."""
+    day_start_equity: DecimalStr
+    """Новий початок дня, USDT."""
+    equity: DecimalStr
+    """Equity біржі, на який закріплено якорі, USDT."""
+
+
+def _anchors_out(account_id: uuid.UUID, anchors: EquityAnchors) -> RiskAnchorsOut:
+    return RiskAnchorsOut(
+        account_id=account_id,
+        peak_equity=anchors.peak_equity,
+        day_start_equity=anchors.day_start_equity,
+        equity=anchors.equity,
+    )
+
+
+def _manual_refused(exc: RiskReleaseRefused, *, command: str) -> ApiError:
+    details = {"command": command, "reason": exc.problem}
+    if exc.problem == "confirmation_rejected":
+        return ApiError(
+            403,
+            ErrorCode.CONFIRMATION_INVALID,
+            "Підтвердження не підходить до цієї дії; підтвердіть її ще раз",
+            details=details,
+        )
+    message = f"Дію відхилено: {exc.problem}"
+    if exc.problem == "journal_behind":
+        message = "Журнал біржі відстає від балансу: повторіть пізніше"
+    return ApiError(409, ErrorCode.COMMAND_REFUSED, message, details=details)
+
+
+async def _confirm_risk_manual(
+    request: Request,
+    sessions: async_sessionmaker[AsyncSession],
+    confirmation: Confirmation,
+    *,
+    account_id: uuid.UUID,
+    account_name: str,
+    action: str,
+    phrase: str,
+) -> int:
+    require_instance_lock(request)
+    if len(phrase) > MAX_CONFIRM_PHRASE_LEN:
+        raise ApiError(422, ErrorCode.VALIDATION_ERROR, "Назва акаунта задовга для фрази підтвердження")
+    return await confirm_action(
+        request,
+        sessions,
+        confirmation,
+        action=action,
+        phrase=phrase,
+        account_id=account_id,
+        target=account_name,
+    )
+
+
+@router.post(
+    "/accounts/{account_id}/halt/release",
+    response_model=RiskAnchorsOut,
+    summary="Вийти з HALTED",
+    responses={
+        403: {
+            "model": ErrorResponse,
+            "description": "CONFIRMATION_REQUIRED (`RELEASE HALT <назва>`) або CONFIRMATION_INVALID",
+        },
+        404: {"model": ErrorResponse, "description": "Акаунта немає (ACCOUNT_NOT_FOUND)"},
+        409: {
+            "model": ErrorResponse,
+            "description": ("Відмова RiskReleaseRefused (COMMAND_REFUSED) або акаунт не зібраний / іншого комп'ютера"),
+        },
+        429: {"model": ErrorResponse, "description": "CONFIRMATION_LOCKED"},
+        503: {
+            "model": ErrorResponse,
+            "description": "БД, торговий процес, lock або CONFIRM_TOKEN недоступні",
+        },
+    },
+    description=(
+        "Лише після `RELEASED` Emergency Stop. Підтвердження: `X-Confirm-Phrase` = `RELEASE HALT <назва акаунта>`. "
+        "Якорі капіталу стають поточним equity біржі, статус — `NORMAL`. Адаптер — зібраного акаунта з реєстру."
+    ),
+)
+async def release_account_halt(
+    account_id: AccountIdPath, request: Request, confirmation: ConfirmationHeaders
+) -> RiskAnchorsOut:
+    sessions = db_sessions(request)
+    host_id = context(request).settings.host_id
+    async with sessions() as session:
+        account = await _account(session, account_id)
+        _reject_foreign(account, host_id)
+    adapter = require_assembled_adapter(context(request).trading, account_id)
+    phrase = release_halt_phrase(account.name)
+    audit_id = await _confirm_risk_manual(
+        request,
+        sessions,
+        confirmation,
+        account_id=account_id,
+        account_name=account.name,
+        action=AUDIT_ACTION_RISK_HALTED_RELEASE,
+        phrase=phrase,
+    )
+    try:
+        anchors = await release_halted(sessions, adapter, account_id=account_id, audit_id=audit_id)
+    except RiskReleaseRefused as exc:
+        raise _manual_refused(exc, command="risk_halt_release") from exc
+    except (ExchangeError, TimeoutError, LedgerMismatch) as exc:
+        raise ApiError(
+            409,
+            ErrorCode.COMMAND_REFUSED,
+            "Біржа не відповіла: повторіть пізніше",
+            details={
+                "command": "risk_halt_release",
+                "reason": "exchange_unavailable",
+                "error_type": type(exc).__name__,
+            },
+        ) from exc
+    _log.warning("api_halt_released", account_id=str(account_id), equity=str(anchors.equity))
+    return _anchors_out(account_id, anchors)
+
+
+@router.post(
+    "/accounts/{account_id}/anchors/reset",
+    response_model=RiskAnchorsOut,
+    summary="Перезакріпити якорі капіталу",
+    responses={
+        403: {
+            "model": ErrorResponse,
+            "description": "CONFIRMATION_REQUIRED (`RESET ANCHORS <назва>`) або CONFIRMATION_INVALID",
+        },
+        404: {"model": ErrorResponse, "description": "Акаунта немає (ACCOUNT_NOT_FOUND)"},
+        409: {
+            "model": ErrorResponse,
+            "description": "Відмова RiskReleaseRefused (COMMAND_REFUSED), зокрема journal_behind — повторити пізніше",
+        },
+        429: {"model": ErrorResponse, "description": "CONFIRMATION_LOCKED"},
+        503: {
+            "model": ErrorResponse,
+            "description": "БД, торговий процес, lock або CONFIRM_TOKEN недоступні",
+        },
+    },
+    description=(
+        "Коли знімки капіталу зависли (`equity_snapshots_stalled`). Статус Risk Engine не змінюється. "
+        "Підтвердження: `X-Confirm-Phrase` = `RESET ANCHORS <назва акаунта>`. Адаптер — зібраного акаунта."
+    ),
+)
+async def reset_account_anchors(
+    account_id: AccountIdPath, request: Request, confirmation: ConfirmationHeaders
+) -> RiskAnchorsOut:
+    sessions = db_sessions(request)
+    host_id = context(request).settings.host_id
+    async with sessions() as session:
+        account = await _account(session, account_id)
+        _reject_foreign(account, host_id)
+    adapter = require_assembled_adapter(context(request).trading, account_id)
+    phrase = reset_anchors_phrase(account.name)
+    audit_id = await _confirm_risk_manual(
+        request,
+        sessions,
+        confirmation,
+        account_id=account_id,
+        account_name=account.name,
+        action=AUDIT_ACTION_RISK_ANCHORS_RESET,
+        phrase=phrase,
+    )
+    try:
+        anchors = await reanchor_equity(sessions, adapter, account_id=account_id, audit_id=audit_id)
+    except RiskReleaseRefused as exc:
+        raise _manual_refused(exc, command="risk_anchors_reset") from exc
+    except (ExchangeError, TimeoutError, LedgerMismatch) as exc:
+        raise ApiError(
+            409,
+            ErrorCode.COMMAND_REFUSED,
+            "Біржа не відповіла: повторіть пізніше",
+            details={
+                "command": "risk_anchors_reset",
+                "reason": "exchange_unavailable",
+                "error_type": type(exc).__name__,
+            },
+        ) from exc
+    _log.warning("api_anchors_reset", account_id=str(account_id), equity=str(anchors.equity))
+    return _anchors_out(account_id, anchors)
+
+
+def _reject_foreign(account: ExchangeAccount, host_id: str | None) -> None:
+    if not host_id:
+        raise ApiError(409, ErrorCode.HOST_ID_NOT_CONFIGURED, "HOST_ID не задано на цьому комп'ютері (ТЗ §6.4)")
+    if account.allowed_host_id != host_id:
+        raise ApiError(
+            409,
+            ErrorCode.COMMAND_REFUSED,
+            "Акаунт іншого комп'ютера цей процес не змінює (ТЗ §6.4)",
+            details={"command": "risk_manual", "reason": "foreign_host"},
+        )
 
 
 __all__: tuple[str, ...] = ("AUDIT_ACTION_RISK_CONFIG_SAVE", "RiskLimitsIn", "RiskLimitsOut", "router")

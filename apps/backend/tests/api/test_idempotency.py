@@ -20,6 +20,7 @@ from app.api.idempotency import (
     IdempotencyRecord,
     IdempotencyStatus,
     request_fingerprint,
+    skips_idempotency_store,
 )
 from app.core.logging import configure_logging, shutdown_logging
 from tests.api.fakes import AUTH, BASE_URL, MemoryIdempotencyStore, asgi_call, make_settings, routes_of
@@ -459,3 +460,13 @@ async def test_retry_between_commit_and_begin_return_is_in_progress(
     assert retry.status_code == 409
     assert _code(retry) == "IDEMPOTENCY_REQUEST_IN_PROGRESS"
     assert routes_of(api).calls["actions"] == 1
+
+
+def test_emergency_stop_start_does_not_use_the_idempotency_store() -> None:
+    account = "11111111-1111-1111-1111-111111111111"
+    assert skips_idempotency_store("POST", "/system/emergency-stop") is True
+    assert skips_idempotency_store("POST", f"/system/accounts/{account}/emergency-stop") is True
+    assert skips_idempotency_store("POST", f"/system/accounts/{account}/emergency-stop/release") is False
+    assert skips_idempotency_store("POST", "/system/emergency-stop/release") is False
+    assert skips_idempotency_store("GET", "/system/emergency-stop") is False
+    assert skips_idempotency_store("POST", "/risk/accounts/" + account + "/halt/release") is False

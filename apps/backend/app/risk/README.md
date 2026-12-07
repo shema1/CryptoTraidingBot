@@ -181,8 +181,8 @@ Testnet і mainnet різні.
 | `COOLDOWN` | `loss_streak` закритих позицій бота + `check_cooldown` на відкритті поточного бару; ставиться (`LIMIT_TRIGGERED` `RISK_COOLDOWN`) або знімається на кожному знімку |
 | Збій даних | `ValueError` / `LookupError` (немає `system_state`, `risk_config`, зіпсовані якорі) — статус не змінюється, знімок пишеться, `block_entries` + CRITICAL `risk_monitor_failed`; збій БД — відкат знімка |
 | `JOURNAL_BEHIND` | статус не змінюється; живий drawdown ≥ ліміту — CRITICAL `risk_drawdown_unconfirmed` (раз на 5 хв) |
-| `release_halted` | вихід із `HALTED` у `NORMAL` лише після `RELEASED` Emergency Stop, з `audit_log` `risk.halted.release`; знімок з піком = початком дня = equity біржі (`confirmed_audit_id`) і статус — однією транзакцією |
-| `reanchor_equity` | перезакріплення при `equity_snapshots_stalled`, `audit_log` `risk.anchors.reset`, статус не змінюється |
+| `release_halted` | вихід із `HALTED` у `NORMAL` лише після `RELEASED` Emergency Stop, з `audit_log` `risk.halted.release`; знімок з піком = початком дня = equity біржі (`confirmed_audit_id`) і статус — однією транзакцією. З API — `POST /risk/accounts/{id}/halt/release` після `RELEASE HALT <назва>` (T6.2 3/4) |
+| `reanchor_equity` | перезакріплення при `equity_snapshots_stalled`, `audit_log` `risk.anchors.reset`, статус не змінюється. З API — `POST /risk/accounts/{id}/anchors/reset` після `RESET ANCHORS <назва>` |
 
 Відмови ручних дій — `RiskReleaseRefused` (`not_halted`, `emergency_stop_active`, `confirmation_rejected`,
 `system_state_missing`, `equity_not_positive`, `snapshot_clock`, `journal_behind` — гаманець біржі ≠ `cash_balance`

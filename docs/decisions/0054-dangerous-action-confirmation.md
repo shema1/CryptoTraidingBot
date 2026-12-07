@@ -23,7 +23,9 @@
    відповідають 503 `CONFIRMATION_UNAVAILABLE`, решта API (і Demo/Testnet-дії без підтвердження) працює.
 2. **Фраза дії**, яку людина набирає дослівно: `START LIVE <symbol> <model_version>`, `SWAP LIVE <symbol> <model>`,
    `ROLLBACK LIVE <symbol> <previous_model>`, `RESUME LIVE <symbol> <reason>`, `LOOSEN RISK <назва акаунта>` (T6.2 2/4),
-   `APPROVE MODEL <model_version>`, `INVALIDATE TRIAL <id> <причина>`; частина 3/4–4/4 додає фрази своїх дій.
+   `APPROVE MODEL <model_version>`, `INVALIDATE TRIAL <id> <причина>`, `RELEASE EMERGENCY <назва>`,
+   `RELEASE EMERGENCY ALL`, `RELEASE HALT <назва>`, `RESET ANCHORS <назва>` (T6.2 3/4); частина 4/4 додає фрази
+   своїх дій.
    Пробіли нормалізуються, регістр — ні. Фраза каже людині, що саме вона підтверджує (символ, модель, причина).
 3. **Один запит.** Заголовки `X-Confirm-Token` і `X-Confirm-Phrase` (percent-кодування UTF-8, як `encodeURIComponent`:
    версія моделі — довільний текст, а значення заголовка — лише latin-1) ідуть разом із самою дією. Обробник
@@ -50,7 +52,8 @@
 7. **Demo і Testnet** заголовки підтвердження ігнорують для команд бота (ТЗ §14: підтвердження потребує Live і дії над
    ризиком акаунта). **T6.2 2/4:** послаблення лімітів, approve моделі і позначка спроби потребують підтвердження в
    будь-якому режимі — ліміти діють у тому самому коді, `APPROVED` відкриває Live, позначка змінює DSR/PBO. Вихід з
-   Emergency Stop (частина 3/4) теж не прив'язаний до режиму бота: підтвердження вирішує та частина.
+   Emergency Stop (T6.2 3/4) теж не прив'язаний до режиму: вихід, зняття `HALTED` і перезакріплення якорів потребують
+   підтвердження завжди (вони знову відкривають входи). Запуск Emergency Stop підтвердження не потребує.
 8. **Ручне зняття причини паузи Live-бота** (`DRIFT`, `MODEL_UNDERPERFORMS`, `UNKNOWN_POSITION`,
    `FOREIGN_HOST_ORDERS`; `DELETE /bots/{id}/pause-reasons/{reason}`) — `audit_log` `bot.pause_reason.release.live` з
    `target = <причина>@<bots.version>`. Перевіряє `bot_control.release_pause_reason` (тригера БД немає): той самий бот і
@@ -59,8 +62,10 @@
 9. **Emergency Stop** (рішення A2): запуск для акаунта і «Зупинити все» — без токена (лише `Idempotency-Key` і
    `audit_log`): зупинка лише зменшує ризик, а діалог з токеном у паніці заважав би. Підтвердження — лише для виходу з
    `EMERGENCY_STOP` і `HALTED` (T6.2 3/4).
-10. **Рішення 0007 п. 2** (рішення A3): ендпоінти запуску Emergency Stop не вимагатимуть збереження ключа
-    ідемпотентності (повторний тригер на активний запуск лише продовжує його; T6.2 3/4). Шляху без БД немає
+10. **Рішення 0007 п. 2** (рішення A3, зроблено в T6.2 3/4): `POST /system/emergency-stop` і
+    `POST /system/accounts/{id}/emergency-stop` вимагають заголовок `Idempotency-Key`, але не пишуть його в
+    `api_idempotency_keys` (`skips_idempotency_store`). Повтор продовжує активний запуск, тож недоступне сховище
+    зупинку не блокує. Вихід сховище використовує як інші змінюючі запити. Шляху без БД немає
     (`emergency_runs` у БД): runbook `emergency-stop.md` каже — БД недоступна → закрити позиції вручну в кабінеті
     Bybit, SL на біржі лишається.
 
