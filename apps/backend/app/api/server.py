@@ -29,6 +29,9 @@ from app.api.audit import AuditWriter
 from app.api.context import ApiContext, LockState
 from app.api.control import AlertsControl, TradingControl
 from app.api.idempotency import DbIdempotencyStore
+from app.api.realtime import WS_INCOMING_QUEUE as WS_INCOMING_QUEUE
+from app.api.realtime import WS_MAX_INCOMING_BYTES as WS_MAX_INCOMING_BYTES
+from app.api.realtime import ChannelHub
 from app.core.clock import now_ms
 from app.core.config import API_BIND_HOST, Settings
 from app.core.db import create_engine, session_factory
@@ -98,7 +101,14 @@ def uvicorn_config(app: FastAPI, settings: Settings) -> uvicorn.Config:
         proxy_headers=False,
         server_header=False,
         lifespan="off",
-        ws="none",
+        # `websockets`, не auto і не `websockets-sansio`: без пакета сервер мовчки лишився б без UI-каналів
+        # (T6.3). У uvicorn 0.54 sansio ігнорує `ws_max_queue` (черга вхідних кадрів без межі), тож лишаємо
+        # реалізацію, яка цю межу поважає. Попередження про застарілість — свідоме, доки sansio не обмежить чергу.
+        ws="websockets",
+        ws_max_size=WS_MAX_INCOMING_BYTES,
+        ws_max_queue=WS_INCOMING_QUEUE,
+        # Стиснення кадрів на торговому процесі не потрібне (локальний UI) і розширює пам'ять на розпаковці.
+        ws_per_message_deflate=False,
         interface="asgi3",
         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
     )
@@ -112,12 +122,14 @@ async def serve_api(
     keys_checked_since_ms: int | None = None,
     trading: TradingControl | None = None,
     alerts: AlertsControl | None = None,
+    hub: ChannelHub | None = None,
 ) -> None:
     """Обслуговувати API до скасування. `sock` — уже зайнятий сокет (тести); інакше — `API_PORT`.
 
     `keys_checked_since_ms` — старт роботи процесу: результат перевірки ключа, старший за нього (попередній запуск),
     `GET /system/keys` показує як `KEY_NOT_CHECKED` (за замовчуванням — момент виклику). `trading` і `alerts` —
     торговий процес і центр сповіщень, яких торкаються ендпоінти (T6.1); без них ті відповідають 503.
+    `hub` — спільний з рештою процесу (`UiFeed`, T6.3); без нього API тримає власний.
     """
     checked_since_ms = now_ms() if keys_checked_since_ms is None else keys_checked_since_ms
     try:
@@ -160,6 +172,7 @@ async def serve_api(
             trading=trading,
             alerts=alerts,
             sessions=sessions,
+            hub=hub if hub is not None else ChannelHub(),
         )
         server = _Server(uvicorn_config(create_app(ctx), settings))
         _log.info(

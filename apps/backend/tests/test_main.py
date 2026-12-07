@@ -277,11 +277,13 @@ def test_work_under_lock_is_the_api_server_and_the_trading_runtime(
 ) -> None:
     served: list[tuple[Settings, object]] = []
     since: list[object] = []
+    hubs: list[object] = []
 
     async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
         await asyncio.sleep(0)  # торговий процес іде паралельно з API, а не замість нього
         served.append((settings, lock))
         since.append(kwargs.get("keys_checked_since_ms"))
+        hubs.append(kwargs.get("hub"))
 
     monkeypatch.setattr(backend, "serve_api", fake_serve_api)
     monkeypatch.setattr(backend, "run_exclusive", _run_body)
@@ -295,6 +297,10 @@ def test_work_under_lock_is_the_api_server_and_the_trading_runtime(
     assert runtime.kwargs["instance_lock"] is lock
     assert runtime.kwargs["process_started_at_ms"] == FAKE_NOW_MS
     assert since == [FAKE_NOW_MS]
+    # Той самий хаб, що в API і в стрічці цін (T6.3): runtime отримує `note_mark` цієї стрічки.
+    on_mark = runtime.kwargs["on_mark"]
+    assert getattr(on_mark, "__self__", None) is not None
+    assert on_mark.__self__.hub is hubs[0]
     # API завершився — торговий процес скасовано й дочекано.
     assert runtime.cancelled is True
     # Один лімітер торгового процесу (частка `trading`) на всю роботу; закривається разом із нею (T3.8).

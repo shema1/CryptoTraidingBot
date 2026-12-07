@@ -6,8 +6,8 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.3 (WebSocket-канали, центр сповіщень без Telegram),
-> T6.9 (створення Optuna-задачі з UI). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
+> Заплановано: T6.9 (створення Optuna-задачі з UI).
+> T6.3: `/ws`, токен підпротоколом, backpressure (рішення 0055) і джерела каналів (`sources.py`). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
 > `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders`
 > (частина 2), `/system/accounts`, `/risk`, `/data`, `/models` (лише читання), `/jobs` (частина 3); підтвердження
 > людини (`confirm.py`) для Live-старту, pending-моделі Live, ручного зняття причин паузи (T6.2 1/4), послаблення
@@ -29,10 +29,14 @@
 | `bind_api_socket(port)`, `ApiBindError`, `ApiStoppedUnexpectedly` | `server.py` | слухаючий сокет лише на `API_BIND_HOST`; порт зайнятий → `ApiBindError` (`port`, `reason`); сервер зупинився без сигналу → помилка процесу |
 | `uvicorn_config(app, settings)`, `GRACEFUL_SHUTDOWN_S`, `SERVER_STOP_TIMEOUT_MS`, `SERVER_FORCE_STOP_MS`, `DISPOSE_TIMEOUT_MS`, `DB_*_TIMEOUT_S` | `server.py` | конфіг uvicorn і таймінги зупинки/БД (розділ «Сервер») |
 | `create_app(ctx)`, `LocalApi` | `app.py` | застосунок FastAPI з middleware безпеки і OpenAPI, що описує токен і `Idempotency-Key`; без `API_TOKEN` → `ValueError` |
-| `ApiContext`, `LockState`, `DbPing`, `context(request)`, `db_sessions(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче), `sessions` (фабрика сесій БД; `None` → `db_sessions` дає 503 `DATABASE_UNAVAILABLE`) і `model_loader` (завантаження артефакту моделі для команд бота; підміна — лише в тестах) |
+| `ApiContext`, `LockState`, `DbPing`, `context(request)`, `db_sessions(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче), `hub` (`ChannelHub`, T6.3), `sessions` (фабрика сесій БД; `None` → `db_sessions` дає 503 `DATABASE_UNAVAILABLE`) і `model_loader` (завантаження артефакту моделі для команд бота; підміна — лише в тестах) |
 | `TradingControl`, `AlertsControl`, `require_assembled_adapter` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1, T6.2): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled`, `process_started_at_ms`, `adapter` (зібраний акаунт, інакше `KeyError`) і `emergency_waker` (задача Emergency Stop або `None`). У процесі — `TradingRuntime` і `AlertCenter`, які `app/__main__.py` передає в `serve_api(trading=, alerts=)`. `None` — їх немає: ендпоінти, яким потрібен процес, відповідають 503 `TRADING_UNAVAILABLE` |
 | `require_instance_lock` | `context.py` | залежність для ендпоінтів, що збільшують експозицію: lock втрачено → 503 `INSTANCE_LOCK_LOST` |
 | `LocalOriginGuard`, `BearerAuth`, `allowed_hosts(port)`, `is_cors_preflight`, `header_values` | `security.py` | ASGI-middleware `Host`/`Origin` (403) і токена (401) |
+| `WS_PROTOCOL`, `WS_AUTH_PREFIX`, `ws_token_protocol`, `websocket_auth_reason`, `redact_websocket_token`, `bearer_status` | `security.py` | токен WebSocket підпротоколом; у відповіді handshake його немає (рішення 0055) |
+| `router`, `ChannelHub`, `WsClient`, `serve_ui_socket`, `CHANNELS` | `realtime.py` | `/ws`: підписка, `publish` не чекає сокет клієнта |
+| `UiFeed`, `UI_FEED_POLL_MS`, `UI_FEED_QUERY_TIMEOUT_S` | `sources.py` | джерела каналів: опитування БД і центру сповіщень, `note_mark` з приватного потоку (розділ «Дані каналів») |
+| `CLIENT_QUEUE_MAX`, `MAX_EVENT_BYTES`, `MAX_CLIENT_MESSAGE_CHARS`, `WS_MAX_INCOMING_BYTES`, `WS_INCOMING_QUEUE`, `WS_CLOSE_SLOW`, `WS_CLOSE_BAD_MESSAGE` | `realtime.py` | межі черги, кадру й коди закриття повільного клієнта (4001) та поганого кадру (4002) |
 | `RejectionLog`, `REJECTION_LOG_BURST`, `REJECTION_LOG_WINDOW_MS` | `security.py` | обмежений лог відмов (спільний для обох middleware) |
 | `CatchUnhandled` | `errors.py` | 500 `INTERNAL_ERROR` усередині CORS для необробленого винятку обробника |
 | `IdempotencyMiddleware`, `SAFE_METHODS`, `IdempotencyStore`, `DbIdempotencyStore`, `IdempotencyRecord`, `StoredResponse`, `IdempotencyStatus`, `request_fingerprint`, `skips_idempotency_store` | `idempotency.py` | обов'язковий `Idempotency-Key` і повтор відповіді; запуск Emergency Stop ключ вимагає, але в сховище не пише |
@@ -76,8 +80,7 @@
    - без `Origin`, але `Sec-Fetch-Site` = `cross-site`/`same-site` (браузерний no-cors запит з іншої сторінки) → 403;
      без обох заголовків (curl, скрипти) — далі за токеном;
    - кожна HTTP-відповідь отримує `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`;
-   - WebSocket відхиляється закриттям `1008` до accept (сервер відповідає 403). До T6.3 uvicorn працює з `ws="none"`,
-     тож upgrade не виконується і відмова — звичайна HTTP-відповідь 403/401.
+   - WebSocket відхиляється закриттям `1008` до accept (сервер відповідає 403).
 3. **`CORSMiddleware`** (Starlette): лише `API_ALLOWED_ORIGINS`; методи `GET, POST, PUT, PATCH, DELETE`; заголовки
    `Authorization`, `Content-Type`, `Idempotency-Key`; expose `Idempotency-Replayed`; **без** credentials (кук немає) і без
    Private Network Access; `max-age` 600 с. Відповідає на preflight без токена.
@@ -87,7 +90,10 @@
 5. **`BearerAuth`**: `Authorization: Bearer <API_TOKEN>` (схема без урахування регістру, рівно один пробіл);
    немає → 401 `AUTH_REQUIRED`, інша схема/значення/два заголовки → 401 `AUTH_INVALID`, обидва з
    `WWW-Authenticate: Bearer`. Порівняння SHA-256 дайджестів через `hmac.compare_digest`. Токен у query не приймається.
-   Стоїть усередині CORS, тож UI бачить 401. WebSocket без токена → закриття `1008` (як передати токен із браузера — T6.3).
+   Стоїть усередині CORS, тож UI бачить 401. WebSocket: `Authorization: Bearer`, якщо заголовок є (не браузер),
+   або рівно один підпротокол `tb.token.<base64url>` (браузер). Токен у query — `AUTH_INVALID`, навіть якщо інший
+   спосіб валідний. Підпротокол із токеном зі scope прибирається до обробника і в відповіді не повторюється
+   (рішення 0055, розділ «WebSocket UI»).
 6. **`IdempotencyMiddleware`** — нижче. Стоїть після автентифікації: неавтентифікований запит не займає ключ.
 7. Роутер. Swagger UI / ReDoc вимкнені (вантажать JS з CDN в origin API); `/openapi.json` — лише з токеном.
 
@@ -99,6 +105,50 @@
 мають `Connection: close` — відхилений клієнт не тримає keep-alive сокет. Ліміту з'єднань (`limit_concurrency`)
 **немає** свідомо: uvicorn рахує й простійні з'єднання, тож чужа сторінка могла б вичерпати ліміт і відрізати UI
 (зокрема Emergency Stop) відповіддю 503. Успішні запити — `api_request` (DEBUG: статус, `duration_ms`).
+
+## WebSocket UI (`/ws`, T6.3, рішення 0055)
+
+Браузер не вміє задати `Authorization` на WebSocket і не кладе токен у URL (він потрапив би в логи й історію).
+Клієнт оголошує два підпротоколи: `tb.v1` і `tb.token.` + base64url UTF-8 токена без символів `=` на кінці
+(`/` і `=` у token68 заборонені в імені підпротоколу RFC 6455). Сервер обирає у відповіді лише `tb.v1`, якщо клієнт
+його запропонував; підпротокол із токеном не обирається і зі scope прибирається. `Origin` — як для HTTP
+(`API_ALLOWED_ORIGINS`, за замовчуванням `http://127.0.0.1:5173`). Без токена або з чужим — закриття `1008` до accept.
+
+Кадри — текст, JSON. Клієнт → сервер: `{"op":"subscribe","channel":"prices"}`, `unsubscribe` з тим самим полем,
+`{"op":"ping"}`. Сервер → клієнт: `subscribed` / `unsubscribed` (`channel`, `ts_ms`), `pong` (`ts_ms`),
+`error` (`code` = `UNKNOWN_CHANNEL` або `BAD_MESSAGE`, `message`, `ts_ms`), `event` (`channel`, `ts_ms`, `data`).
+`data` — JSON без `float` (гроші й ціни — рядки). Повторна підписка на той самий канал не дублює події.
+`publish` синхронний і не чекає сокета. Події кладе `UiFeed` (`sources.py`) з циклу подій того самого процесу:
+`serve_api(hub=)` отримує хаб, створений у `app/__main__.py` до старту API. Формат `data` — нижче. OpenAPI
+вебсокет не описує (FastAPI не вміє); HTTP-дзеркала кадрів немає.
+
+Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри, кадр не більший за `MAX_EVENT_BYTES` = 65 536 байт.
+Спалах, поки відправка не застрягла на сокеті, витісняє старі кадри й лишає найновіші. Якщо відправка вже чекає
+сокет, а черга повна — клієнт закривається з кодом `4001` (`slow consumer`) і знімається з підписок; видавець
+на це не чекає. Бінарний кадр або текст довший за `MAX_CLIENT_MESSAGE_CHARS` = 4096 — закриття `4002`.
+Вхід із боку uvicorn: `ws_max_size` = 4096, `ws_max_queue` = 8, без per-message-deflate. Ліміту числа з'єднань
+немає з тієї самої причини, що й `limit_concurrency` (чужа сторінка не повинна відрізати UI).
+
+## Дані каналів (T6.3)
+
+Канал — потік **змін**, не знімок на момент підписки. Рядок, який уже був, коли стрічка стартувала, кадром не
+приходить: його віддає REST. Подія `event.data` — один об'єкт (для `alerts` — знімок списку). Гроші й ціни —
+рядки, як у REST; `float` у кадрі немає (у `jobs.params` / `jobs.result` число з дробовою частиною теж стає
+рядком). Час — мс UTC.
+
+| Канал | Звідки | `data` |
+| --- | --- | --- |
+| `bots` | таблиця `bots` після коміту (`updated_at_ms`, `version`) | ті самі поля, що елемент `GET /bots` (`BotOut`) |
+| `positions` | таблиця `positions` | елемент `GET /positions` (`PositionOut`) |
+| `orders` | таблиця `orders` | елемент `GET /orders` (`OrderOut`) |
+| `jobs` | таблиця `jobs` (воркер — інший процес, хаба не має) | елемент `GET /jobs` (`JobOut`). Активні (`QUEUED`/`RUNNING`) і щойно завершені; повтор того самого стану не шлеться, зміна `progress` чи heartbeat — шлеться |
+| `alerts` | `AlertCenter.active_critical()` (пам'ять, без таблиці) | `{"alerts":[…]}` — повний список активних CRITICAL, поля як `AlertItem`. Порожній список — усі минули. Без `TELEGRAM_*` центру немає, канал мовчить |
+| `prices` | `PositionUpdate` приватного потоку, якщо позиція ненульова (`TradingRuntime.on_mark` → `note_mark`) | `{"mode","symbol","mark","ts_ms"}`: `mark` — рядок, `ts_ms` — час кадру біржі, `mode` — `demo`/`testnet`/`live`. Той самий mark підряд не повторюється. Закрита позиція mark не несе, окремої підписки на котирування немає |
+
+Опитування БД і знімка сповіщень — кожні `UI_FEED_POLL_MS` = 500 мс, один прохід не довше `UI_FEED_QUERY_TIMEOUT_S`
+= 2 с. Mark не чекає цього інтервалу. Збій проходу — `ui_feed_poll_failed`, стрічка і торгівля живуть далі.
+Зіпсований рядок — `ui_row_unreadable` (без тіла) і пропуск, доки рядок не зміниться. Кадр, який не зібрати в JSON
+без `float`, — `ui_event_not_json`, видавець не падає.
 
 ## Ідемпотентність (`Idempotency-Key`)
 
@@ -448,8 +498,10 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 - Сокет `AF_INET` на `127.0.0.1:API_PORT` (`SO_REUSEADDR`, backlog 128) береться **після** lock; зайнятий порт →
   `ApiBindError` → код виходу 16. Без `API_TOKEN` процес не доходить до lock (код 15, `app/__main__.py`).
 - uvicorn: `log_config=None` (записи йдуть до root-хендлерів із маскуванням), `access_log=False`, `proxy_headers=False`
-  (`X-Forwarded-*` не довіряються), `server_header=False`, `lifespan="off"` (ресурси створює `serve_api`), `ws="none"`
-  (до T6.3), `timeout_graceful_shutdown` = `GRACEFUL_SHUTDOWN_S` = 2 с. `capture_signals()` вимкнено: SIGTERM/SIGINT
+  (`X-Forwarded-*` не довіряються), `server_header=False`, `lifespan="off"` (ресурси створює `serve_api`),
+  `ws="websockets"` (T6.3; не `websockets-sansio`: у uvicorn 0.54 ця реалізація не обмежує `ws_max_queue`),
+  `ws_max_size` = 4096, `ws_max_queue` = 8, `ws_per_message_deflate` = false,
+  `timeout_graceful_shutdown` = `GRACEFUL_SHUTDOWN_S` = 2 с. `capture_signals()` вимкнено: SIGTERM/SIGINT
   обробляє `_run` (`app/__main__.py`).
 - Пул БД API: `pool_timeout` 5 с, підключення asyncpg 5 с, `command_timeout` 10 с — запит не висить на недоступній БД.
 - `limit_concurrency` не задано (див. «Безпека запиту»).
@@ -531,11 +583,13 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
   лише з `CANDIDATE` (не `TRAINED`/`direct` — до діалогу), поверх без `approval_audit_after_id` лишається `CANDIDATE`,
   позначка спроби без підтвердження і вдруге — відмова.
 - `tests/api/` (unit, без БД; фейки — `tests/api/fakes.py`): `test_security.py` (`Host`/`Origin` → 403, токен → 401,
-  CORS, preflight, WebSocket, заголовки, логи без токена), `test_idempotency.py` (повтор не виконує дію двічі, 400/409/
+  CORS, preflight, WebSocket, заголовки, логи без токена), `test_realtime.py` (T6.3 частина 1: підпротокол без
+  відлуння токена, відмова query і чужого токена, підписка й відписка, дубль підписки, обрив клієнта, спалах не
+  ростить чергу, повільний клієнт відключається і не блокує `publish`), `test_idempotency.py` (повтор не виконує дію двічі, 400/409/
   413/422/503, збої сховища), `test_health.py`, `test_system_keys.py` (поля, без ключа/секрету/відбитка, 401, збій читання, тайм-аут БД → 503),
   `test_app.py` (OpenAPI, формат помилок, `require_instance_lock`),
   `test_server.py` (реальний uvicorn на ефемерному порту: бінд лише 127.0.0.1, зайнятий порт, зупинка в межах 5 с,
-  сигнали не перехоплено, логи uvicorn через root).
+  сигнали не перехоплено, логи uvicorn через root, handshake `/ws` із підпротоколом).
 - `tests/db/test_api_idempotency_db.py`, `tests/db/test_audit_writer.py` (integration).
 
 ## Стан реалізації
@@ -546,5 +600,5 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T0.7 | `[x]` | каркас FastAPI: `127.0.0.1`, токен, `Host`/`Origin`, CORS, `Idempotency-Key` (таблиця `api_idempotency_keys`), `AuditWriter`, `/system/health` |
 | T3.6 | `[x]` | `GET /system/keys` — статус перевірки ключів без самих ключів |
 | T6.1 | `[x]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders`; частина 3/4 — `/system/accounts`, `/risk`, `/data`, `/models` (читання), `/jobs`; частина 4/4 — повнота OpenAPI (описи полів і параметрів, коди помилок, `$ref`), ТЗ §16, рішення 0053 |
-| T6.2 | `[~]` | Небезпечні дії: частина 1/4 — `CONFIRM_TOKEN`, `confirm.py`, Live-старт, pending-модель і відкат Live, зняття причин паузи, звірка drift (рішення 0054). Частина 2/4 — послаблення `PUT /risk/…/config` (`risk.config.loosen`, будь-який режим), `POST /models/{version}/approve`, `POST /models/trials/{id}/invalidate` |
-| T6.3 | `[ ]` | WebSocket-канали для UI |
+| T6.2 | `[x]` | Небезпечні дії з підтвердженням людини (рішення 0054): Live-старт, pending-модель, зняття причин, послаблення лімітів, approve, позначка спроби, Emergency Stop, вихід, `HALTED`, якорі, тестовий вхід і закриття позиції |
+| T6.3 | `[~]` | WebSocket UI: частина 1/2 — `/ws`, токен підпротоколом (рішення 0055), backpressure. Частина 2 — джерела каналів |

@@ -115,7 +115,7 @@ from app.protection.manager import ProtectionManager, ProtectionPolicy
 from app.reconcile.common import AccountConfigCheck, ReconcileFailure
 from app.reconcile.periodic import PeriodicReconcile
 from app.reconcile.startup import StartupBlock, StartupReconcile, StartupReport
-from app.reconcile.stream import AccountStream, guard_clock
+from app.reconcile.stream import AccountStream, MarkObserver, guard_clock
 from app.risk.gate import ProcessLock, RiskGate
 from app.risk.monitor import RiskMonitor
 from app.trading.bot_data import stores_candles
@@ -225,6 +225,12 @@ AccountAdapterFactory = Callable[[uuid.UUID, ExchangeMode, BybitCredentials, Acc
 PublicAdapterFactory = Callable[[ExchangeMode, PublicRateLimiter], PublicAdapter]
 # Задача одного бота (`bot_loop.run_bot`; у тестах — заглушка).
 BotRunner = Callable[[BotContext], Coroutine[Any, Any, None]]
+
+
+class MarkTap(Protocol):
+    """Mark відкритої позиції для каналу `prices` (T6.3). Режим — акаунта, з якого прийшов кадр."""
+
+    def __call__(self, *, mode: str, symbol: str, mark: Decimal, ts_ms: int) -> None: ...
 
 
 def bybit_account_adapter(settings: Settings) -> AccountAdapterFactory:
@@ -373,6 +379,7 @@ class TradingRuntime:
         bot_runner: BotRunner | None = None,
         sleep: SleepMs | None = None,
         jitter: Jitter | None = None,
+        on_mark: MarkTap | None = None,
     ) -> None:
         if settings.host_id is None:
             raise ValueError("HOST_ID не задано: торговий процес не збирається (ТЗ §6.4)")
@@ -391,6 +398,7 @@ class TradingRuntime:
         self._submission = SubmissionPolicy.from_settings(settings)
         self._sleep = sleep if sleep is not None else _sleep_ms
         self._jitter = jitter if jitter is not None else random.random
+        self._on_mark = on_mark
         self._accounts: dict[uuid.UUID, AccountRuntime] = {}
         self._own: dict[uuid.UUID, _OwnAccount] = {}
         self._keys: dict[uuid.UUID, _KeyWatch] = {}
@@ -640,6 +648,18 @@ class TradingRuntime:
             _LOG.critical("protection_start_failed", account_id=str(account_id), error_type=type(exc).__name__)
             runtime.stream.block_entries("protection_start_failed")
 
+    def _mark_observer(self, mode: ExchangeMode) -> MarkObserver | None:
+        """Замикає режим акаунта: потік знає символ і mark, не режим."""
+        tap = self._on_mark
+        if tap is None:
+            return None
+        mode_name = mode.value
+
+        def observe(symbol: str, mark: Decimal, ts_ms: int) -> None:
+            tap(mode=mode_name, symbol=symbol, mark=mark, ts_ms=ts_ms)
+
+        return observe
+
     def _build(self, account: _OwnAccount, adapter: AccountAdapter) -> AccountRuntime:
         settings = self._settings
         account_id = account.account_id
@@ -680,6 +700,7 @@ class TradingRuntime:
             protection=protection,
             sleep=self._sleep,
             jitter=self._jitter,
+            on_mark=self._mark_observer(account.mode),
         )
         link.stream = stream
         gate = RiskGate(

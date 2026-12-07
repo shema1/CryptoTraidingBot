@@ -7,6 +7,8 @@
   Усі відповіді — `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`.
 - **`BearerAuth`** — `Authorization: Bearer <API_TOKEN>`; браузер не додає цей заголовок сам (на відміну від кук),
   тож чужа сторінка не може «позичити» автентифікацію. Без токена проходить лише CORS-preflight.
+  WebSocket браузера не вміє задати `Authorization`: токен їде підпротоколом `tb.token.<base64url>` і в відповіді
+  не повторюється (рішення 0055). Токен у query не приймається.
 
 Чисті ASGI-middleware (не `BaseHTTPMiddleware`): працюють і для WebSocket, не буферизують відповідь.
 Порядок у застосунку — `app/api/app.py`. Значення заголовків авторизації ніколи не логуються.
@@ -14,11 +16,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 from collections import Counter
 from collections.abc import Collection
 from typing import Final
+from urllib.parse import parse_qsl
 
 from pydantic import SecretStr
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -206,12 +210,160 @@ def is_cors_preflight(scope: Scope) -> bool:
     )
 
 
+# Підпротокол, який сервер обирає у відповіді. Токен у цей список не входить: інакше handshake повторював би його.
+WS_PROTOCOL: Final = "tb.v1"
+# `tb.token.` + base64url без `=` (token68 може містити `/` і `=`, а RFC 6455 у підпротоколі їх забороняє).
+WS_AUTH_PREFIX: Final = "tb.token."
+# Імена query, з якими WebSocket відхиляється: токен у URL потрапляє в логи й історію.
+_URL_TOKEN_KEYS: Final = frozenset({"token", "access_token", "api_token", "authorization"})
+_MAX_WS_QUERY_BYTES: Final = 2048
+_MAX_WS_QUERY_FIELDS: Final = 32
+_MAX_WS_PROTOCOLS: Final = 8
+_MAX_PROTOCOL_CHARS: Final = 8192
+_B64URL: Final = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+
+
+def ws_token_protocol(token: str) -> str:
+    """Підпротокол із токеном: `tb.token.` + base64url без padding. Його сервер не обирає у відповіді."""
+    encoded = base64.urlsafe_b64encode(token.encode("utf-8")).rstrip(b"=").decode("ascii")
+    return f"{WS_AUTH_PREFIX}{encoded}"
+
+
+def bearer_status(scope: Scope, expected: bytes) -> ErrorCode | None:
+    """`None` — заголовок валідний; `AUTH_REQUIRED` — його немає; `AUTH_INVALID` — є, але не підходить."""
+    values = header_values(scope, b"authorization")
+    if not values:
+        return ErrorCode.AUTH_REQUIRED
+    if len(values) != 1:
+        return ErrorCode.AUTH_INVALID
+    parts = values[0].split(b" ")
+    if len(parts) != 2 or parts[0].lower() != b"bearer" or not parts[1]:
+        return ErrorCode.AUTH_INVALID
+    if not hmac.compare_digest(hashlib.sha256(parts[1]).digest(), expected):
+        return ErrorCode.AUTH_INVALID
+    return None
+
+
+def websocket_auth_reason(scope: Scope, expected: bytes) -> ErrorCode | None:
+    """WebSocket: валідний `Authorization` або рівно один підпротокол `tb.token.*`. Query з токеном — завжди ні.
+
+    Обидва способи, якщо присутні, мають збігатися з токеном: хибний заголовок не рятує правильний підпротокол
+    і навпаки. Токен із підпротоколу читається тут і далі зі scope прибирається (`redact_websocket_token`).
+    """
+    if _query_forbids_websocket(scope):
+        return ErrorCode.AUTH_INVALID
+    protocols = _read_protocols(scope)
+    if protocols is None:
+        return ErrorCode.AUTH_INVALID
+    bearer = bearer_status(scope, expected)
+    sub = _subprotocol_status(protocols, expected)
+    if bearer is ErrorCode.AUTH_INVALID or sub is ErrorCode.AUTH_INVALID:
+        return ErrorCode.AUTH_INVALID
+    if bearer is None or sub is None:
+        return None
+    return ErrorCode.AUTH_REQUIRED
+
+
+def redact_websocket_token(scope: Scope) -> None:
+    """Прибрати підпротокол із токеном зі scope, щоб handshake і подальший код не могли його повторити чи залогувати."""
+    advertised = scope.get("subprotocols")
+    if isinstance(advertised, list):
+        scope["subprotocols"] = [
+            item for item in advertised if isinstance(item, str) and not item.startswith(WS_AUTH_PREFIX)
+        ]
+    headers = scope.get("headers")
+    if not isinstance(headers, list | tuple):
+        return
+    cleaned: list[tuple[bytes, bytes]] = []
+    for key, value in headers:
+        if key != b"sec-websocket-protocol":
+            cleaned.append((key, value))
+            continue
+        kept = [
+            part.strip()
+            for part in value.decode("latin-1").split(",")
+            if part.strip() and not part.strip().startswith(WS_AUTH_PREFIX)
+        ]
+        if kept:
+            cleaned.append((key, ", ".join(kept).encode("latin-1")))
+    scope["headers"] = cleaned
+
+
+def _query_forbids_websocket(scope: Scope) -> bool:
+    raw = scope.get("query_string", b"")
+    if not isinstance(raw, bytes | bytearray):
+        return True
+    if not raw:
+        return False
+    if len(raw) > _MAX_WS_QUERY_BYTES:
+        return True
+    try:
+        pairs = parse_qsl(bytes(raw).decode("latin-1"), keep_blank_values=True, max_num_fields=_MAX_WS_QUERY_FIELDS)
+    except ValueError:
+        return True
+    return any(key.lower() in _URL_TOKEN_KEYS for key, _value in pairs)
+
+
+def _read_protocols(scope: Scope) -> list[str] | None:
+    """Список підпротоколів або `None`, якщо оголошення зіпсоване (надто багато, не рядок, надто довге)."""
+    if "subprotocols" in scope:
+        advertised = scope["subprotocols"]
+        if not isinstance(advertised, list):
+            return None
+        protocols: list[str] = []
+        if len(advertised) > _MAX_WS_PROTOCOLS:
+            return None
+        for item in advertised:
+            if not isinstance(item, str) or len(item) > _MAX_PROTOCOL_CHARS:
+                return None
+            protocols.append(item)
+        return protocols
+    values = header_values(scope, b"sec-websocket-protocol")
+    if len(values) > _MAX_WS_PROTOCOLS:
+        return None
+    protocols = []
+    for value in values:
+        for part in value.decode("latin-1").split(","):
+            item = part.strip()
+            if not item:
+                continue
+            if len(protocols) >= _MAX_WS_PROTOCOLS or len(item) > _MAX_PROTOCOL_CHARS:
+                return None
+            protocols.append(item)
+    return protocols
+
+
+def _subprotocol_status(protocols: list[str], expected: bytes) -> ErrorCode | None:
+    tokens = [item[len(WS_AUTH_PREFIX) :] for item in protocols if item.startswith(WS_AUTH_PREFIX)]
+    if not tokens:
+        return ErrorCode.AUTH_REQUIRED
+    if len(tokens) != 1:
+        return ErrorCode.AUTH_INVALID
+    raw = _decode_ws_token(tokens[0])
+    if raw is None or not hmac.compare_digest(hashlib.sha256(raw).digest(), expected):
+        return ErrorCode.AUTH_INVALID
+    return None
+
+
+def _decode_ws_token(encoded: str) -> bytes | None:
+    if not encoded or any(char not in _B64URL for char in encoded):
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
+    except ValueError:
+        return None
+    if not raw:
+        return None
+    return raw
+
+
 class BearerAuth:
     """`Authorization: Bearer <API_TOKEN>` → інакше 401 (`WWW-Authenticate: Bearer`) / закриття WebSocket 1008.
 
     Порівняння — `hmac.compare_digest` SHA-256 дайджестів (стала тривалість, незалежна і від довжини). Токен у query
     не приймається (потрапляв би в історію браузера й логи). Без токена проходить лише CORS-preflight — його
-    `Origin` уже перевірив `LocalOriginGuard`.
+    `Origin` уже перевірив `LocalOriginGuard`. WebSocket браузера автентифікується підпротоколом (`ws_token_protocol`);
+    заголовок `Authorization`, якщо він є (не браузер), теж має бути валідним.
     """
 
     def __init__(self, app: ASGIApp, *, token: SecretStr, rejections: RejectionLog | None = None) -> None:
@@ -231,14 +383,9 @@ class BearerAuth:
         await self._app(scope, receive, send)
 
     def _check(self, scope: Scope) -> ErrorCode | None:
-        values = header_values(scope, b"authorization")
-        if not values:
-            return ErrorCode.AUTH_REQUIRED
-        if len(values) != 1:
-            return ErrorCode.AUTH_INVALID
-        parts = values[0].split(b" ")
-        if len(parts) != 2 or parts[0].lower() != b"bearer" or not parts[1]:
-            return ErrorCode.AUTH_INVALID
-        if not hmac.compare_digest(hashlib.sha256(parts[1]).digest(), self._expected):
-            return ErrorCode.AUTH_INVALID
-        return None
+        if scope["type"] == "websocket":
+            reason = websocket_auth_reason(scope, self._expected)
+            # І після відмови: підпротокол із токеном не лишається у scope, якщо його хтось залогує пізніше.
+            redact_websocket_token(scope)
+            return reason
+        return bearer_status(scope, self._expected)

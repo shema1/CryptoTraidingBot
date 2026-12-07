@@ -3,7 +3,8 @@
 Порядок старту: `Settings` → `configure_logging(process="backend")` → перевірка `API_TOKEN` і `HOST_ID` →
 single-instance lock (`app/core/instance_lock.py`) → робота під lock (`run_exclusive`) до SIGTERM/SIGINT →
 звільнення lock.
-«Робота» — локальний API (`app/api/server.py`, T0.7) на `127.0.0.1:API_PORT` і, паралельно з ним, торговий процес
+«Робота» — локальний API (`app/api/server.py`, T0.7) на `127.0.0.1:API_PORT`, стрічка каналів UI
+(`app/api/sources.py`, T6.3) і, паралельно, торговий процес
 (`app/trading/runtime.py`, T5.1): перевірка дозволів ключів (ТЗ §14, T3.6), акаунти цього комп'ютера з потоком,
 захистом, Emergency Stop і звірками; цикли ботів — T5.2. Сповіщення й команди Telegram (`app/notify/service.py`,
 T5.6) — якщо задано `TELEGRAM_*`: їхній збій торгівлю не зупиняє. Dead-man's switch (`app/core/heartbeat.py`, T5.7) —
@@ -31,7 +32,9 @@ from typing import Any, Final, TextIO
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api.realtime import ChannelHub
 from app.api.server import ApiBindError, serve_api
+from app.api.sources import UiFeed
 from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
@@ -206,12 +209,16 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
     try:
         engine = create_engine(settings.database_url())
         sessions = session_factory(engine)
+        # Хаб створюється до API і до потоків: обидва тримають той самий об'єкт (T6.3).
+        hub = ChannelHub()
+        feed = UiFeed(hub, sessions, None)
         runtime = TradingRuntime(
             settings,
             sessions=sessions,
             limiter=limiter,
             instance_lock=lock,
             process_started_at_ms=work_started_ms,
+            on_mark=feed.note_mark,
         )
 
         def emergency(account_id: uuid.UUID) -> EmergencyWaker | None:
@@ -219,6 +226,7 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
             return None if account is None else account.emergency
 
         notifications = _start_notifications(settings, sessions, router, work_started_ms, emergency)
+        feed.set_alerts(None if notifications is None else notifications.center)
         trading = asyncio.create_task(runtime.run(), name="trading_runtime")
         api = asyncio.create_task(
             serve_api(
@@ -227,10 +235,13 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
                 keys_checked_since_ms=work_started_ms,
                 trading=runtime,
                 alerts=None if notifications is None else notifications.center,
+                hub=hub,
             ),
             name="api",
         )
-        tasks += (api, trading)
+        ui_feed = asyncio.create_task(feed.run(), name="ui_feed")
+        ui_feed.add_done_callback(_ui_feed_done)
+        tasks += (api, trading, ui_feed)
         heartbeat = _start_heartbeat(settings, runtime)
         if heartbeat is not None:
             tasks.append(heartbeat)  # зупиняється разом із роботою; її кінець роботу не завершує
@@ -291,6 +302,20 @@ def _start_heartbeat(settings: Settings, runtime: TradingRuntime) -> asyncio.Tas
     except Exception as exc:  # noqa: BLE001 — fail-open лише для heartbeat: захист і торгівля важливіші
         _log.critical("heartbeat_start_failed", error_type=type(exc).__name__)
         return None
+
+
+def _ui_feed_done(task: asyncio.Task[None]) -> None:
+    """Стрічка UI не є умовою торгівлі: її смерть лише в лозі, процес працює далі."""
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is None:
+        return
+    _log.error(
+        "ui_feed_stopped",
+        error_type=type(error).__name__,
+        hint="канали UI мовчать до перезапуску процесу; торгівля й захист не зачеплені",
+    )
 
 
 def _heartbeat_done(task: asyncio.Task[None]) -> None:

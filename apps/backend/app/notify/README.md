@@ -26,7 +26,7 @@
 Збирає й зупиняє все `service.py` (`Notifications`): `app/__main__.py::_work` створює його перед торговим процесом і
 зупиняє після нього. Без `TELEGRAM_*` нічого не підключається (`telegram_disabled`). Збій підключення —
 `telegram_start_failed`, смерть задачі — `telegram_task_died`: торгівля працює далі, нагляду й перезапуску задач
-сповіщень немає. `Notifications.center` віддає центр в API (`serve_api(alerts=)`, T6.1): `GET /system/alerts` і «Підтвердити» з UI; без `TELEGRAM_*` центру немає, і ці ендпоінти відповідають 503.
+сповіщень немає. `Notifications.center` віддає центр в API (`serve_api(alerts=)`, T6.1): `GET /system/alerts` і «Підтвердити» з UI; без `TELEGRAM_*` центру немає, і ці ендпоінти відповідають 503. Той самий знімок `active_critical()` читає канал `alerts` (`UiFeed`, T6.3): таблиці `alerts` немає, після рестарту список порожній, доки стан не сповістять знову.
 
 Зупинка: після торгового процесу, паралельно з API. Спершу припиняється прийом команд і чекається вже підтверджене
 «Зупинити все» (щонайменше `CLOSE_TIMEOUT_MS`; не встигло — CRITICAL `emergency_stop_command_interrupted` у лог,

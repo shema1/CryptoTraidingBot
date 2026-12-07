@@ -15,6 +15,7 @@ from app.api.confirm_guard import ConfirmationGuard
 from app.api.control import AlertsControl, TradingControl
 from app.api.errors import ApiError, ErrorCode
 from app.api.idempotency import IdempotencyStore
+from app.api.realtime import ChannelHub
 from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
@@ -58,6 +59,8 @@ class ApiContext:
     model_loader: ModelLoader = load_registered_model
     # Лік невдалих токенів підтвердження і блокування після перебору (`app/api/confirm_guard.py`): один на процес.
     confirm_guard: ConfirmationGuard = field(default_factory=ConfirmationGuard)
+    # Канали UI (T6.3): підписки й черга на клієнта. Події кладе `UiFeed` (`sources.py`) через `hub.publish`.
+    hub: ChannelHub = field(default_factory=ChannelHub)
     # Власник записів `api_idempotency_keys`: новий на кожен запуск процесу.
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_ms: int = field(default_factory=now_ms)

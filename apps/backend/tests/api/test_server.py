@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import signal
 import socket
@@ -17,10 +18,14 @@ from typing import Any
 
 import httpx
 import pytest
+import websockets
 from pydantic import SecretStr
 from structlog.testing import capture_logs
+from websockets.exceptions import InvalidStatus
+from websockets.typing import Origin, Subprotocol
 
 from app.api import server as api_server
+from app.api.security import WS_PROTOCOL, ws_token_protocol
 from app.api.server import ApiBindError, bind_api_socket, serve_api
 from app.core.config import API_BIND_HOST, Settings
 from app.core.instance_lock import BODY_STOP_TIMEOUT_MS
@@ -165,7 +170,10 @@ async def test_uvicorn_config_is_hardened(monkeypatch: pytest.MonkeyPatch) -> No
     assert config.proxy_headers is False
     assert config.server_header is False
     assert config.lifespan == "off"
-    assert config.ws == "none"
+    assert config.ws == "websockets"
+    assert config.ws_max_size == api_server.WS_MAX_INCOMING_BYTES
+    assert config.ws_max_queue == api_server.WS_INCOMING_QUEUE
+    assert config.ws_per_message_deflate is False
     assert config.host == "127.0.0.1"
     assert config.timeout_graceful_shutdown == api_server.GRACEFUL_SHUTDOWN_S
     # Рев'ю T0.7: ліміт з'єднань дав би чужій сторінці відрізати UI (і Emergency Stop) — 503 до застосунку.
@@ -309,3 +317,33 @@ async def test_rejected_requests_do_not_keep_connections_open() -> None:
         assert response.headers["connection"] == "close"
         unauthorized = await _get(settings, Authorization="")
         assert unauthorized.headers["connection"] == "close"
+
+
+async def test_uvicorn_serves_ui_websocket_and_rejects_without_a_token() -> None:
+    # Реальний стек `ws="websockets"`: TestClient не піднімає цей протокол. Токен — у підпротоколі, не у відповіді.
+    async with _running() as (_, settings):
+        assert (await _get(settings)).status_code == 503
+        secret = settings.api_token
+        assert secret is not None
+        token = secret.get_secret_value()
+        uri = f"ws://127.0.0.1:{settings.api_port}/ws"
+        with pytest.raises(InvalidStatus) as exc:
+            async with websockets.connect(uri, proxy=None, open_timeout=5, compression=None):
+                pass
+        assert exc.value.response.status_code == 403
+        carried = ws_token_protocol(token)
+        async with websockets.connect(
+            uri,
+            proxy=None,
+            open_timeout=5,
+            compression=None,
+            origin=Origin("http://127.0.0.1:5173"),
+            subprotocols=[Subprotocol(WS_PROTOCOL), Subprotocol(carried)],
+        ) as ws:
+            assert ws.subprotocol == WS_PROTOCOL
+            assert carried not in (ws.subprotocol or "")
+            await ws.send('{"op":"ping"}')
+            raw = await ws.recv()
+            reply = json.loads(raw)
+            assert reply["type"] == "pong"
+            assert isinstance(reply["ts_ms"], int)

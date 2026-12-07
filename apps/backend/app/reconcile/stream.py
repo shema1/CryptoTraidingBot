@@ -46,7 +46,8 @@
     ліквідація) — після вже чергових подій адресне дозавантаження за символом; лаг лишився — тригер;
   - невідомий ордер з префіксом `tb`, розбіжність символу/сторони/`reduceOnly`/id, статус `UNKNOWN`, факт біржі про
     ордер у `CREATED`/`REJECTED` — CRITICAL і тригер; ручний ордер з власним id — пропуск (звірка, §11.4);
-- `PositionUpdate` — PPM символу (T4.3); `BalanceUpdate` — лише знімок капіталу (значення кадру wallet не
+- `PositionUpdate` — PPM символу (T4.3); якщо передано `on_mark` і позиція ненульова — ще й mark для UI
+  (T6.3). Виняток `on_mark` не зупиняє PPM. `BalanceUpdate` — лише знімок капіталу (значення кадру wallet не
   використовується: кадр несе лише змінені монети — Demo 2026-11-19, T3.7).
 
 `ProtectionHooks` реалізує `app/protection/manager.ProtectionManager` (T4.3); без переданого (тести) — нічого;
@@ -164,6 +165,12 @@ class ProtectionHooks(Protocol):
     def position_updated(self, *, account_id: uuid.UUID, update: PositionUpdate) -> None: ...
 
 
+class MarkObserver(Protocol):
+    """Mark відкритої позиції для UI (T6.3). Синхронний: не чекає сокет і не кидає в потік."""
+
+    def __call__(self, symbol: str, mark: Decimal, ts_ms: int) -> None: ...
+
+
 class _NoProtection:
     """PPM не передано (тести; торговий процес підключає `ProtectionManager`, T5.1): подій нікому обробляти."""
 
@@ -254,6 +261,7 @@ class AccountStream:
         protection: ProtectionHooks | None = None,
         sleep: SleepMs | None = None,
         jitter: Jitter | None = None,
+        on_mark: MarkObserver | None = None,
     ) -> None:
         if not isinstance(account_id, uuid.UUID):
             raise TypeError("account_id має бути UUID")
@@ -277,6 +285,7 @@ class AccountStream:
             # Без монітора просадка не дасть HALTED і Emergency Stop (Б1 §6.1); у торговому процесі він обов'язковий.
             _LOG.warning("risk_monitor_absent", account_id=str(account_id))
         self._protection: ProtectionHooks = protection if protection is not None else _NoProtection()
+        self._on_mark = on_mark
         self._sleep = sleep if sleep is not None else _sleep_ms
         self._jitter = jitter if jitter is not None else random.random
         self._queue: asyncio.Queue[_QueueItem] = asyncio.Queue()
@@ -621,6 +630,17 @@ class AccountStream:
 
     # --- обробники ---
 
+    def _note_mark(self, item: PositionUpdate) -> None:
+        """Mark для UI. Порожня позиція mark не несе. Збій спостерігача захист не чіпає."""
+        observer = self._on_mark
+        position = item.position
+        if observer is None or position is None:
+            return
+        try:
+            observer(position.symbol, position.mark_price, position.updated_at_ms)
+        except Exception as exc:  # noqa: BLE001 — UI не зупиняє диспетчер і PPM
+            _LOG.error("ui_mark_failed", account_id=str(self._account_id), error_type=type(exc).__name__)
+
     async def handle(self, item: _QueueItem) -> None:
         """Обробити одну подію (диспетчер кличе по черзі; тести — напряму)."""
         if isinstance(item, _Connected):
@@ -636,6 +656,7 @@ class AccountStream:
             await self._order(item.order)
         elif isinstance(item, PositionUpdate):
             self._protection.position_updated(account_id=self._account_id, update=item)
+            self._note_mark(item)
         elif isinstance(item, BalanceUpdate):
             self._equity.request()
         elif isinstance(item, _FillCheck):
