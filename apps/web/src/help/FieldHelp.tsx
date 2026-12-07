@@ -1,17 +1,23 @@
 import { useEffect, useId, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 
+import { formatLiveRisk, type LiveBasis } from "./live";
 import { resolveFieldHelp } from "./resolve";
 
 import "./field-help.css";
 
 type Props = {
   id: string;
+  // Current field value and equity figures already loaded by the screen.
+  // Omitted: the popover stays static. Empty string is a real value (funding off).
+  value?: string;
+  basis?: LiveBasis;
 };
 
 // Tooltip: hover, keyboard focus, touch. Popover: click, Enter, touch.
 // Both stay open while the pointer is over them and close on Escape (TZ §16A.1, §16A.4).
-export function FieldHelp({ id }: Props) {
+export function FieldHelp({ id, value, basis }: Props) {
   const help = resolveFieldHelp(id);
+  const live = help?.level === "popover" ? formatLiveRisk(id, value, basis) : undefined;
   const descId = useId();
   const rootRef = useRef<HTMLSpanElement>(null);
   const fromPointer = useRef(false);
@@ -135,6 +141,12 @@ export function FieldHelp({ id }: Props) {
       >
         <p className="field-help__short">{help.short}</p>
         {popover && help.long !== undefined ? <p>{help.long}</p> : null}
+        {popover && live !== undefined ? (
+          <p>
+            <span className="field-help__label">Зараз. </span>
+            {live}
+          </p>
+        ) : null}
         {popover && help.example !== undefined ? (
           <p>
             <span className="field-help__label">Приклад. </span>

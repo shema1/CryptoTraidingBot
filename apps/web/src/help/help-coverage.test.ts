@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 
+import { REQUIRED_HELP_IDS } from "./catalog";
+import { formatLiveRisk, multiplyDecimal } from "./live";
 import {
   fieldConstraints,
   formatDefault,
@@ -57,5 +59,101 @@ describe("help coverage", () => {
     expect(resolved?.level).toBe("tooltip");
     expect(resolved?.defaultLabel).toBeUndefined();
     expect(resolved?.short.length).toBeGreaterThan(0);
+  });
+
+  it("covers every place listed for hints", () => {
+    expect([...REQUIRED_HELP_IDS].sort()).toEqual(Object.keys(helpEntries).sort());
+    expect(Object.keys(fieldConstraints).sort()).toEqual(
+      REQUIRED_HELP_IDS.filter((id) => id.startsWith("risk.")).sort(),
+    );
+  });
+
+  it("gives risk popovers the five parts and schema bounds", () => {
+    for (const id of REQUIRED_HELP_IDS.filter((item) => item.startsWith("risk."))) {
+      const entry = helpEntries[id];
+      const resolved = resolveFieldHelp(id);
+      expect(entry?.level, id).toBe("popover");
+      expect(entry?.long, id).toBeTruthy();
+      expect(entry?.example, id).toBeTruthy();
+      expect(entry?.warning, id).toMatch(/підтвердж/);
+      expect(entry?.default, id).toBe("from-openapi");
+      expect(entry?.range, id).toBe("from-openapi");
+      expect(resolved?.defaultLabel, id).toBeTruthy();
+      expect(resolved?.rangeLabel, id).toBeTruthy();
+    }
+  });
+
+  it("keeps settings and dangerous actions as popovers, statuses as tooltips", () => {
+    for (const id of REQUIRED_HELP_IDS) {
+      const entry = helpEntries[id];
+      expect(entry, id).toBeDefined();
+      if (entry === undefined) continue;
+      const popover =
+        id.startsWith("risk.") ||
+        id.startsWith("bot.") ||
+        id.startsWith("ml.") ||
+        id.startsWith("action.") ||
+        id.startsWith("keys.check") ||
+        id.startsWith("keys.rights") ||
+        id.startsWith("keys.no_withdraw") ||
+        id.startsWith("keys.replace");
+      expect(entry.level, id).toBe(popover ? "popover" : "tooltip");
+      if (popover && !id.startsWith("risk.")) {
+        expect(entry.long, id).toBeTruthy();
+        expect(entry.example, id).toBeTruthy();
+        expect(entry.default, id).toBeUndefined();
+      }
+      if (id.startsWith("action.")) expect(entry.warning, id).toMatch(/підтвердж|Реальні|всі режими|не пауза/);
+    }
+  });
+
+  it("states the risk boundaries the engine actually uses", () => {
+    expect(helpEntries["risk.daily_loss_limit_pct"]?.long).toMatch(/00:00 UTC/);
+    expect(helpEntries["risk.daily_loss_limit_pct"]?.long).toMatch(/або нижче/);
+    expect(helpEntries["risk.max_drawdown_pct"]?.long).toMatch(/HALTED/);
+    expect(helpEntries["risk.min_equity_usd"]?.long).toMatch(/Рівно/);
+    expect(helpEntries["risk.max_slippage_bps"]?.long).toMatch(/строго більше/);
+    expect(helpEntries["risk.max_funding_rate_abs"]?.short).toMatch(/Порожньо/);
+    expect(helpEntries["risk.cooldown_bars"]?.long).toMatch(/посилення/);
+    expect(helpEntries["status.ENTRY_FILLED_UNPROTECTED"]?.short).toMatch(/примусово/);
+    expect(helpEntries["status.SUBMISSION_UNKNOWN"]?.short).toMatch(/не повторюється/);
+  });
+});
+
+const sampleBasis = { sizingEquityUsd: "1000", dayStartEquityUsd: "1000", peakEquityUsd: "1000" };
+
+describe("live risk illustration", () => {
+  it("multiplies decimal strings without binary float residue", () => {
+    expect(multiplyDecimal("0.1", "0.2")).toBe("0.02");
+    expect(multiplyDecimal("1000", "0.005")).toBe("5");
+    expect(multiplyDecimal("1e-3", "1")).toBeUndefined();
+    expect(multiplyDecimal("-1", "1000")).toBe("-1000");
+  });
+
+  it("shows the stop-loss cap, the daily floor and the drawdown floor", () => {
+    expect(formatLiveRisk("risk.risk_per_trade_pct", "0.005", sampleBasis)).toBe(
+      "За капіталом для розміру 1000 USDT стеля збитку на стопі — 5 USDT. Це не розмір ордера: його рахує Risk Engine.",
+    );
+    expect(formatLiveRisk("risk.daily_loss_limit_pct", "0.02", sampleBasis)).toContain("980");
+    expect(formatLiveRisk("risk.daily_loss_limit_pct", "0.02", sampleBasis)).toContain("або нижче");
+    expect(formatLiveRisk("risk.max_drawdown_pct", "0.10", sampleBasis)).toContain("900");
+    expect(formatLiveRisk("risk.max_total_exposure_pct", "1.5", sampleBasis)).toContain("1500");
+    expect(formatLiveRisk("risk.max_leverage", "3", sampleBasis)).toContain("3000");
+  });
+
+  it("keeps the engine's equality rules", () => {
+    expect(formatLiveRisk("risk.max_slippage_bps", "15", sampleBasis)).toContain("0.15%");
+    expect(formatLiveRisk("risk.max_slippage_bps", "15", sampleBasis)).toContain("рівно стільки ще проходить");
+    expect(formatLiveRisk("risk.max_funding_rate_abs", "0.0001", sampleBasis)).toContain("0.01%");
+    expect(formatLiveRisk("risk.max_funding_rate_abs", "", sampleBasis)).toContain("вимкнено");
+    expect(formatLiveRisk("risk.min_equity_usd", "200", sampleBasis)).toContain("Рівно 200 USDT ще дозволено");
+    expect(formatLiveRisk("risk.max_open_positions", "3", sampleBasis)).toContain("або більше");
+  });
+
+  it("stays quiet without a value or a usable basis", () => {
+    expect(formatLiveRisk("risk.risk_per_trade_pct", undefined, sampleBasis)).toBeUndefined();
+    expect(formatLiveRisk("risk.risk_per_trade_pct", "0.005", {})).toBeUndefined();
+    expect(formatLiveRisk("risk.max_open_positions", "3.5", sampleBasis)).toBeUndefined();
+    expect(formatLiveRisk("status.PAUSED", "1", sampleBasis)).toBeUndefined();
   });
 });
