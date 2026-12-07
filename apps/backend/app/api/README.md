@@ -279,7 +279,7 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 
 ## Повнота OpenAPI (T6.1, частина 4)
 
-Схема `create_app(ctx).openapi()` — єдине джерело для TS-типів UI (`python -m app.api.schema_export`, далі `npm run gen:api`) і довідки полів (T6.5), тож її повноту
+Схема `create_app(ctx).openapi()` — єдине джерело для TS-типів UI (`python -m app.api.schema_export`, далі `npm run gen:api` → `src/api/schema.ts` і `src/help/openapi-fields.json`) і довідки полів (`<FieldHelp>` читає default і діапазон з цього файлу, не з тексту), тож її повноту
 перевіряє `tests/api/test_openapi_complete.py` для всіх груп (допоміжні `/test/*` фікстури не рахуються):
 
 - кожна операція має `summary`; 401/403/503 — завжди, 400/409/413/422 — для змінюючих, 404 — для шляху з `{id}` (крім

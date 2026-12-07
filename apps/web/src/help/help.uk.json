@@ -1,0 +1,93 @@
+{
+  "risk.cooldown_bars": {
+    "short": "Скільки барів триває пауза після серії збиткових угод.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.daily_loss_limit_pct": {
+    "short": "Денний збиток від капіталу на 00:00 UTC, разом реалізований і нереалізований. Частка від 1: 0.02 означає 2%.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_consecutive_losses": {
+    "short": "Скільки збиткових угод поспіль дозволено, перш ніж почнеться пауза.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_drawdown_pct": {
+    "short": "Просадка від піку капіталу, частка від 1. 0.1 означає 10%.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_funding_rate_abs": {
+    "short": "Не входити, коли модуль ставки фінансування вищий за це значення (частка від 1). Не задано — перевірку вимкнено.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_leverage": {
+    "short": "Верхня межа ефективного плеча: у скільки разів номінал позиції може перевищувати капітал.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_notional_per_symbol_usd": {
+    "short": "Найбільший номінал однієї позиції на символ, у USDT. Значення задає людина.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_open_positions": {
+    "short": "Скільки позицій акаунт може тримати одночасно.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_slippage_bps": {
+    "short": "Наскільки ціна входу може відхилитися від очікуваної, у базисних пунктах. 100 bps дорівнює 1%.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_total_exposure_pct": {
+    "short": "Сумарний номінал усіх позицій як частка капіталу. 1.5 означає 150%.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.max_trades_per_day": {
+    "short": "Скільки угод можна відкрити за добу UTC.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.min_equity_usd": {
+    "short": "Нижче цього капіталу, у USDT, нові входи заборонені. Значення задає людина.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.min_liq_distance_sl_multiple": {
+    "short": "Ціна ліквідації має бути далі від входу, ніж стоп-лос, щонайменше в стільки разів.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "risk.risk_per_trade_pct": {
+    "short": "Частка капіталу, яку можна втратити в одній угоді, якщо спрацює стоп-лос.",
+    "long": "Яку частину капіталу ви готові втратити в одній угоді, якщо спрацює стоп-лос.",
+    "example": "Капітал 1000 USDT і значення 0.005 (0,5%) дають максимальний збиток 5 USDT.",
+    "warning": "Значення вище 2% (0.02) небезпечне.",
+    "level": "popover",
+    "default": "from-openapi",
+    "range": "from-openapi"
+  },
+  "status.PAUSED": {
+    "short": "Бот не відкриває нові угоди. Закриття позицій і стоп-лос лишаються. Пауза знімається, коли не лишиться жодної причини, або вручну.",
+    "level": "tooltip"
+  }
+}

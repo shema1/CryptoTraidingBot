@@ -47,7 +47,7 @@ uv run python -m app.ml.slippage_calibration      # звіт slippage за fills
 uv run python -m app.jobs.backup dump|verify|status   # резервна копія БД, перевірка відновлення, стан копій (docs/runbooks/backup-restore.md)
 
 # веб (з apps/web)
-npm run gen:api                                   # TS-типи з OpenAPI → src/api/schema.ts
+npm run gen:api                                   # TS-типи → src/api/schema.ts; межі полів → src/help/openapi-fields.json
 npm run gen:api -- --check                        # код 1, якщо файл відстав (також pre-commit)
 npm run typecheck
 npm test

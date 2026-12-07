@@ -1,0 +1,95 @@
+{
+  "risk.cooldown_bars": {
+    "required": false,
+    "defaultPresent": true,
+    "default": 8,
+    "minimum": 1,
+    "maximum": 10000
+  },
+  "risk.daily_loss_limit_pct": {
+    "required": false,
+    "defaultPresent": true,
+    "default": "0.02",
+    "exclusiveMinimum": 0,
+    "maximum": 1
+  },
+  "risk.max_consecutive_losses": {
+    "required": false,
+    "defaultPresent": true,
+    "default": 4,
+    "minimum": 1,
+    "maximum": 100
+  },
+  "risk.max_drawdown_pct": {
+    "required": false,
+    "defaultPresent": true,
+    "default": "0.10",
+    "exclusiveMinimum": 0,
+    "maximum": 1
+  },
+  "risk.max_funding_rate_abs": {
+    "required": false,
+    "defaultPresent": false,
+    "exclusiveMinimum": 0,
+    "exclusiveMaximum": 1
+  },
+  "risk.max_leverage": {
+    "required": false,
+    "defaultPresent": true,
+    "default": "3",
+    "minimum": 1,
+    "maximum": 100
+  },
+  "risk.max_notional_per_symbol_usd": {
+    "required": true,
+    "defaultPresent": false,
+    "exclusiveMinimum": 0
+  },
+  "risk.max_open_positions": {
+    "required": false,
+    "defaultPresent": true,
+    "default": 3,
+    "minimum": 1,
+    "maximum": 100
+  },
+  "risk.max_slippage_bps": {
+    "required": false,
+    "defaultPresent": true,
+    "default": "15",
+    "exclusiveMinimum": 0,
+    "maximum": 10000
+  },
+  "risk.max_total_exposure_pct": {
+    "required": false,
+    "defaultPresent": true,
+    "default": "1.5",
+    "exclusiveMinimum": 0,
+    "maximum": 10
+  },
+  "risk.max_trades_per_day": {
+    "required": false,
+    "defaultPresent": true,
+    "default": 10,
+    "minimum": 1,
+    "maximum": 10000
+  },
+  "risk.min_equity_usd": {
+    "required": true,
+    "defaultPresent": false,
+    "exclusiveMinimum": 0
+  },
+  "risk.min_liq_distance_sl_multiple": {
+    "required": false,
+    "defaultPresent": true,
+    "default": "2",
+    "exclusiveMinimum": 1,
+    "maximum": 20
+  },
+  "risk.risk_per_trade_pct": {
+    "required": false,
+    "defaultPresent": true,
+    "default": "0.005",
+    "exclusiveMinimum": 0,
+    "maximum": 0.02
+  }
+}
