@@ -105,6 +105,21 @@ def resume_live_phrase(symbol: str, reason: str) -> str:
     return f"RESUME LIVE {symbol} {reason}"
 
 
+def loosen_risk_phrase(account_name: str) -> str:
+    """Послаблення лімітів будь-якого режиму: `LOOSEN RISK <назва акаунта>`."""
+    return _normalized(f"LOOSEN RISK {account_name}")
+
+
+def approve_model_phrase(model_version: str) -> str:
+    """Затвердження моделі (`CANDIDATE → APPROVED`): `APPROVE MODEL <model_version>`."""
+    return _normalized(f"APPROVE MODEL {model_version}")
+
+
+def invalidate_trial_phrase(trial_id: int, reason: str) -> str:
+    """Позначка спроби недійсною: `INVALIDATE TRIAL <id> <причина>`."""
+    return _normalized(f"INVALIDATE TRIAL {trial_id} {reason}")
+
+
 def _normalized(phrase: str) -> str:
     return " ".join(phrase.split())
 
@@ -135,7 +150,7 @@ async def confirm_action(
     *,
     action: str,
     phrase: str,
-    account_id: uuid.UUID,
+    account_id: uuid.UUID | None,
     bot_id: uuid.UUID | None = None,
     target: str | None = None,
     payload: Mapping[str, Any] | None = None,
@@ -143,12 +158,17 @@ async def confirm_action(
     """Перевірити підтвердження людини і записати його в `audit_log` (`confirmed = true`, закомічено).
 
     Повертає `id` запису — його бере доменна операція (`confirm_audit_id`). Відмова — `ApiError` 403/503, нічого
-    не записано. `phrase` — очікувана фраза цієї дії (`*_phrase()` вище).
+    не записано. `phrase` — очікувана фраза цієї дії (`*_phrase()` вище). `account_id is None` — дія без акаунта
+    (approve моделі, позначка спроби).
     """
     ctx = context(request)
     expected_phrase = _normalized(phrase)
     expected_token = ctx.settings.confirm_token
-    log = _log.bind(action=action, account_id=str(account_id), bot_id=None if bot_id is None else str(bot_id))
+    log = _log.bind(
+        action=action,
+        account_id=None if account_id is None else str(account_id),
+        bot_id=None if bot_id is None else str(bot_id),
+    )
     if expected_token is None:
         log.warning("api_confirmation_unavailable")
         raise ApiError(

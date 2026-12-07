@@ -39,7 +39,7 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `label_diagnostics` | `validation.py` | частка SL за last і `both_reached_tp` по мітках фолду |
 | `create_experiment`, `record_trial`, `line_trial_count`, `journal_trial_count`, `program_sealed_holdout` | `validation.py` | журнал кожної спроби і лічильник лінії, який не скидається (нумерація); N для DSR — `journal_trial_count`, усі лінії (рішення 0026); запечатаний відрізок спільний для всіх ліній; зсув hold-out — новий експеримент з новішим вікном |
 | `split_from_payload` | `validation.py` | та сама розбивка зі збереженого `params.validation`; повторний `build_split` після догрузки свічок розбивку не змінює |
-| `invalidate_trial` | `validation.py` | позначка спроби недійсною — лише з підтвердженим `audit_log` `trial.invalidate` (рішення 0015) |
+| `invalidate_trial` | `validation.py` | позначка спроби недійсною — лише з підтвердженим `audit_log` `trial.invalidate` (рішення 0015); з API — `POST /models/trials/{id}/invalidate` (T6.2 2/4) |
 | `deflated_sharpe_ratio`, `probability_of_backtest_overfitting`, `_worse_scope` | `statistics.py` | DSR із R угоди і спроб; PBO методом CSCV за часом; у G1 — гірша з двох оцінок, за лінією і за всім журналом (рішення 0026) |
 | `deflated_sharpe`, `DsrEstimate`, `pbo_estimate`, `PboEstimate` | `statistics.py` | те саме з деталями: рядів у розкиді, нижня межа розкиду, SR*, стратегій, розбиттів і відрізок PBO |
 | `TrialSeries`, `trial_series_from_journal` | `statistics.py` | ряд спроби для PBO: R, час входу, відрізок walk-forward |
@@ -84,7 +84,7 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `DecisionRule`, `DecisionFit`, `ProbabilityCalibrator`, `OosObservation` | `decision.py` | правило, навчений калібратор, рядок із імовірністю фолду, який його не вчив |
 | `ProbabilityCalibrator.payload`, `calibrator_from_payload` | `decision.py` | калібратор у JSON (hex float), без pickle і без нового fit |
 | `build_metadata`, `write_artifact`, `load_model`, `load_registered_model`, `allocate_version`, `hash_inputs`, `decision_payload` | `artifacts.py` | каталог `models/<version>/` і `model_metadata.json`; модель для торгівлі — лише звірена з БД |
-| `register_model`, `promote_to_candidate`, `approve_model`, `retire_model` | `artifacts.py` | `TRAINED → CANDIDATE → APPROVED → RETIRED` |
+| `register_model`, `promote_to_candidate`, `approve_model`, `retire_model` | `artifacts.py` | `TRAINED → CANDIDATE → APPROVED → RETIRED`; `approve_model` з API — `POST /models/{version}/approve` (T6.2 2/4) |
 | `require_model_for_start` | `artifacts.py` | Live — лише `APPROVED`; Demo і Testnet — ще й `CANDIDATE` |
 | `target_params_of`, `cost_model_of` | `artifacts.py` | таргет (множники SL/TP, горизонт) і модель витрат з метаданих артефакту: з ними `RiskGate` рахує SL/TP і розмір live-входу (T4.1) |
 | `assess_holdout`, `record_holdout_admission`, `rows_for_opened_holdout` | `artifacts.py` | пороги §5.3 п. 2–4 на звітах запечатаного вікна (`assess_holdout` — чиста функція); допуск сам рахує звіти з даних і відтвореної моделі допуску, один допуск (T2.18, рішення 0030); рядки hold-out лише за відкриттям експерименту |

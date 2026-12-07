@@ -8,7 +8,7 @@
 
 Монітор і `RiskGate` кожного акаунта збирає торговий процес (`app/trading/runtime.py`, T5.1): монітор з `emergency=` задачі Emergency Stop акаунта (T4.6), gate — з PPM і потоком того самого акаунта.
 
-> `RiskGate` викликає цикл бота (`app/trading/bot_loop.py`, T5.2). API ліміти — `PUT /risk/accounts/{id}/config` (лише посилення, T6.1 3/4, `app/api/risk.py`); послаблення й решта ручних дій — T6.2.
+> `RiskGate` викликає цикл бота (`app/trading/bot_loop.py`, T5.2). API ліміти — `PUT /risk/accounts/{id}/config` (`app/api/risk.py`): посилення без підтвердження (T6.1 3/4), послаблення — `confirm_action` і `risk.config.loosen` (T6.2 2/4). Вихід з `HALTED` і Emergency Stop — T6.2 3/4.
 
 ## Розділи ТЗ
 

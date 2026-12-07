@@ -1,18 +1,21 @@
-"""Група `/models` (ТЗ §5.4, §16, T6.1 3/4): список моделей і метрики (лише читання).
+"""Група `/models` (ТЗ §5.4, §16, T6.1 3/4, T6.2 2/4): список, метрики, approve і позначка спроби.
 
 Файл групи названо `ml_models`, бо `app/api/models.py` — таблиці API (`audit_log`, ключі ідемпотентності).
 Джерело істини для статусу — БД (`models`); метрики, правило входу й рецепт — з `models.metadata_json`
 (копія `model_metadata.json`, ТЗ §5.4). Шляху до файлу артефакту, хешів і `confirmed_audit_id` відповіді не містять.
-**Approve моделі (`APPROVED`) і зміна статусу — T6.2**: тут їх немає, а `APPROVED` ставить лише людина з
-підтвердженим `audit_log` `model.approve`. Числа в `metrics` / `live_corridor` — статистика дослідження (JSON як у
-метаданих), а не гроші чи кількості торгового шару.
+`APPROVED` ставить лише людина: `POST /models/{version}/approve` після `confirm_action` (`model.approve`, фраза
+`APPROVE MODEL <версія>`), і лише з `CANDIDATE` (`approve_model`). Позначка спроби недійсною —
+`POST /models/trials/{id}/invalidate` (`trial.invalidate`, фраза з причиною, `invalidate_trial`, рішення 0015).
+Числа в `metrics` / `live_corridor` — статистика дослідження (JSON як у метаданих), а не гроші чи кількості
+торгового шару.
 """
 
 from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Path, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
+from pydantic import ConfigDict, Field, field_validator
 from sqlalchemy import select
 
 from app.api.base import ApiModel
@@ -24,13 +27,53 @@ from app.api.common import (
     fetch_page,
     one_of,
 )
-from app.api.context import db_sessions
+from app.api.confirm import (
+    Confirmation,
+    approve_model_phrase,
+    confirm_action,
+    confirmation_headers,
+    invalidate_trial_phrase,
+)
+from app.api.context import db_sessions, require_instance_lock
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
-from app.ml.models import LABEL_TYPES, MODEL_STATUSES, ModelArtifact
+from app.api.models import AUDIT_ACTION_MODEL_APPROVE, AUDIT_ACTION_TRIAL_INVALIDATE
+from app.core.logging import get_logger
+from app.ml.artifacts import ArtifactError, approve_model
+from app.ml.models import LABEL_TYPES, MODEL_STATUSES, ExperimentTrial, ModelArtifact, TrialInvalidation
+from app.ml.validation import invalidate_trial
+
+_log = get_logger("app.api")
 
 router = APIRouter(prefix="/models", tags=["models"])
 
 ModelVersion = Annotated[str, Path(min_length=1, max_length=200, description="Версія моделі (`model_version`)")]
+TrialIdPath = Annotated[
+    int, Path(ge=1, le=2**63 - 1, description="Ідентифікатор спроби журналу (`experiment_trials.id`)")
+]
+ConfirmationHeaders = Annotated[Confirmation, Depends(confirmation_headers)]
+# Причина входить у фразу підтвердження (межа заголовка — 1024); 400 лишає запас на префікс і id.
+MAX_INVALIDATION_REASON_LEN = 400
+
+_CONFIRM_ERRORS: dict[int | str, dict[str, Any]] = {
+    403: {
+        "model": ErrorResponse,
+        "description": (
+            "Немає заголовків — CONFIRMATION_REQUIRED (`details.phrase`); токен чи фраза не збіглися або "
+            "підтвердження не підходить до дії — CONFIRMATION_INVALID"
+        ),
+    },
+    429: {
+        "model": ErrorResponse,
+        "description": "CONFIRMATION_LOCKED: підтвердження заблоковані після невдалих токенів поспіль",
+    },
+    503: {
+        "model": ErrorResponse,
+        "description": (
+            "БД не підключено (DATABASE_UNAVAILABLE), процес втратив lock (INSTANCE_LOCK_LOST, лише approve) "
+            "або CONFIRM_TOKEN не задано (CONFIRMATION_UNAVAILABLE)"
+        ),
+    },
+}
 
 
 class ModelOut(ApiModel):
@@ -172,4 +215,191 @@ async def get_model(model_version: ModelVersion, request: Request) -> ModelCard:
         cost_model=_dict(metadata, "cost_model"),
         primary_strategy=_dict(metadata, "primary_strategy"),
         n_trials_total=n_trials if type(n_trials) is int else None,
+    )
+
+
+class TrialInvalidateIn(ApiModel):
+    model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)
+
+    reason: str = Field(min_length=1, max_length=MAX_INVALIDATION_REASON_LEN)
+    """Чому спроба недійсна: витік або помилка конвеєра. Та сама причина входить у фразу підтвердження."""
+
+    @field_validator("reason")
+    @classmethod
+    def _normalize_reason(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if not normalized:
+            raise ValueError("причина порожня")
+        return normalized
+
+
+class TrialInvalidated(ApiModel):
+    trial_id: int
+    """Спроба, яку позначено."""
+    invalidation_id: int
+    """Ідентифікатор позначки (`trial_invalidations.id`)."""
+    reason: str
+    """Причина, яку підтвердила людина."""
+
+
+def _approve_refused(exc: ArtifactError) -> ApiError:
+    text = str(exc)
+    if "старіше" in text:
+        reason, message = (
+            "approval_not_after_candidate",
+            "Затвердження відхилено: підтвердження має бути після переходу моделі в CANDIDATE",
+        )
+    elif "коридор" in text:
+        reason, message = ("corridor_mismatch", "Коридор моделі розійшовся: затвердження відхилено")
+    elif "model.approve" in text:
+        return ApiError(
+            403,
+            ErrorCode.CONFIRMATION_INVALID,
+            "Підтвердження не підходить до цієї дії; підтвердіть її ще раз",
+            details={"command": "model_approve", "reason": "confirmation_rejected"},
+        )
+    elif "direct" in text:
+        reason, message = ("direct_not_approvable", "Модель direct не затверджується")
+    else:
+        reason, message = ("model_not_candidate", "Затвердити можна лише модель у статусі CANDIDATE")
+    return ApiError(409, ErrorCode.COMMAND_REFUSED, message, details={"command": "model_approve", "reason": reason})
+
+
+def _not_approvable(row: ModelArtifact) -> ApiError | None:
+    """Відмова, видна з рядка моделі, — до діалогу підтвердження (нічого не записуємо)."""
+    if row.label_type == "direct":
+        return _approve_refused(ArtifactError("direct не стає APPROVED"))
+    if row.status != "CANDIDATE":
+        return _approve_refused(ArtifactError("APPROVED ставиться лише з CANDIDATE"))
+    return None
+
+
+@router.post(
+    "/{model_version}/approve",
+    response_model=ModelCard,
+    summary="Затвердити модель (CANDIDATE → APPROVED)",
+    responses={
+        **_CONFIRM_ERRORS,
+        404: {"model": ErrorResponse, "description": "Моделі немає (MODEL_NOT_FOUND)"},
+        409: {
+            "model": ErrorResponse,
+            "description": (
+                "COMMAND_REFUSED: не CANDIDATE (`model_not_candidate`), direct (`direct_not_approvable`), "
+                "коридор розійшовся (`corridor_mismatch`) або підтвердження старіше за CANDIDATE "
+                "(`approval_not_after_candidate`)"
+            ),
+        },
+    },
+    description=(
+        "Лише з `CANDIDATE` і лише з підтвердженням людини в тому самому запиті (будь-який режим, бо `APPROVED` "
+        "відкриває Live): `X-Confirm-Token` і `X-Confirm-Phrase` = `APPROVE MODEL <model_version>`. "
+        "Умова 7 днів Testnet — на людині, що підтверджує (ТЗ §5.3). `direct` не затверджується."
+    ),
+)
+async def approve(model_version: ModelVersion, request: Request, confirmation: ConfirmationHeaders) -> ModelCard:
+    sessions = db_sessions(request)
+    async with sessions() as session:
+        row = await session.get(ModelArtifact, model_version)
+    if row is None:
+        raise ApiError(404, ErrorCode.MODEL_NOT_FOUND, "Моделі немає")
+    refused = _not_approvable(row)
+    if refused is not None:
+        raise refused
+    # Затвердження відкриває моделі шлях у Live: процес, що втратив lock, його не ставить.
+    require_instance_lock(request)
+    audit_id = await confirm_action(
+        request,
+        sessions,
+        confirmation,
+        action=AUDIT_ACTION_MODEL_APPROVE,
+        phrase=approve_model_phrase(model_version),
+        account_id=None,
+        target=model_version,
+    )
+    try:
+        async with sessions() as session, session.begin():
+            await approve_model(session, model_version=model_version, confirmed_audit_id=audit_id)
+    except ArtifactError as exc:
+        raise _approve_refused(exc) from exc
+    _log.info("api_model_approved", model_version=model_version, audit_id=audit_id)
+    return await get_model(model_version, request)
+
+
+@router.post(
+    "/trials/{trial_id}/invalidate",
+    response_model=TrialInvalidated,
+    summary="Позначити спробу журналу недійсною",
+    responses={
+        **_CONFIRM_ERRORS,
+        404: {"model": ErrorResponse, "description": "Спроби немає (TRIAL_NOT_FOUND)"},
+        409: {
+            "model": ErrorResponse,
+            "description": "Спробу вже позначено (COMMAND_REFUSED, `already_invalidated`)",
+        },
+    },
+    description=(
+        "Назавжди виключає спробу з розкиду DSR і з PBO (у N вона лишається). Лише з підтвердженням людини: "
+        "`X-Confirm-Token` і `X-Confirm-Phrase` = `INVALIDATE TRIAL <id> <причина>` — причина та сама, що в тілі. "
+        "Лише для витоку чи помилки конвеєра (рішення 0015)."
+    ),
+)
+async def invalidate(
+    trial_id: TrialIdPath, body: TrialInvalidateIn, request: Request, confirmation: ConfirmationHeaders
+) -> TrialInvalidated:
+    sessions = db_sessions(request)
+    async with sessions() as session:
+        trial = await session.get(ExperimentTrial, trial_id)
+        if trial is None:
+            raise ApiError(404, ErrorCode.TRIAL_NOT_FOUND, "Спроби немає в журналі")
+        marked = await session.scalar(select(TrialInvalidation.id).where(TrialInvalidation.trial_id == trial_id))
+    if marked is not None:
+        raise ApiError(
+            409,
+            ErrorCode.COMMAND_REFUSED,
+            "Спробу вже позначено недійсною",
+            details={"command": "trial_invalidate", "reason": "already_invalidated"},
+        )
+    phrase = invalidate_trial_phrase(trial_id, body.reason)
+    audit_id = await confirm_action(
+        request,
+        sessions,
+        confirmation,
+        action=AUDIT_ACTION_TRIAL_INVALIDATE,
+        phrase=phrase,
+        account_id=None,
+        target=str(trial_id),
+        payload={"reason": body.reason},
+    )
+    try:
+        async with sessions() as session, session.begin():
+            invalidation_id = await invalidate_trial(session, trial_id=trial_id, audit_id=audit_id, reason=body.reason)
+    except ValueError as exc:
+        raise _invalidate_refused(exc) from exc
+    _log.info("api_trial_invalidated", trial_id=trial_id, invalidation_id=invalidation_id, audit_id=audit_id)
+    return TrialInvalidated(trial_id=trial_id, invalidation_id=invalidation_id, reason=body.reason)
+
+
+def _invalidate_refused(exc: ValueError) -> ApiError:
+    text = str(exc)
+    if text == "спроби немає в журналі":
+        return ApiError(404, ErrorCode.TRIAL_NOT_FOUND, "Спроби немає в журналі")
+    if text == "спробу вже позначено недійсною":
+        return ApiError(
+            409,
+            ErrorCode.COMMAND_REFUSED,
+            "Спробу вже позначено недійсною",
+            details={"command": "trial_invalidate", "reason": "already_invalidated"},
+        )
+    if "audit_log" in text:
+        return ApiError(
+            403,
+            ErrorCode.CONFIRMATION_INVALID,
+            "Підтвердження не підходить до цієї дії; підтвердіть її ще раз",
+            details={"command": "trial_invalidate", "reason": "confirmation_rejected"},
+        )
+    return ApiError(
+        409,
+        ErrorCode.COMMAND_REFUSED,
+        "Позначку спроби відхилено",
+        details={"command": "trial_invalidate", "reason": "invalidate_refused"},
     )

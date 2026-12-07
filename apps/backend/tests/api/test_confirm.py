@@ -24,7 +24,10 @@ from app.api.confirm import (
     Confirmation,
     _decoded_phrase,
     _token_matches,
+    approve_model_phrase,
     confirm_action,
+    invalidate_trial_phrase,
+    loosen_risk_phrase,
     resume_live_phrase,
     rollback_live_phrase,
     start_live_phrase,
@@ -72,6 +75,9 @@ def test_phrases_name_the_action_symbol_and_target() -> None:
     assert swap_live_phrase(SYMBOL, "m-2") == "SWAP LIVE BTC/USDT:USDT m-2"
     assert rollback_live_phrase(SYMBOL, "m-1") == "ROLLBACK LIVE BTC/USDT:USDT m-1"
     assert resume_live_phrase(SYMBOL, "DRIFT") == "RESUME LIVE BTC/USDT:USDT DRIFT"
+    assert loosen_risk_phrase("  main   live ") == "LOOSEN RISK main live"
+    assert approve_model_phrase("m-2026-01") == "APPROVE MODEL m-2026-01"
+    assert invalidate_trial_phrase(7, " витік   у фічах ") == "INVALIDATE TRIAL 7 витік у фічах"
 
 
 @pytest.mark.parametrize(

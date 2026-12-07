@@ -142,12 +142,11 @@ class TestUnavailable:
         assert response.status_code == 503
         assert response.json()["error"]["code"] == "DATABASE_UNAVAILABLE"
 
-    def test_approve_and_other_unsafe_actions_do_not_exist_yet(self) -> None:
-        """Approve моделі, Emergency Stop, вихід з HALTED — T6.2: у T6.1 цих маршрутів немає."""
+    def test_emergency_stop_routes_do_not_exist_yet(self) -> None:
+        """Emergency Stop і вихід з HALTED — T6.2 3/4: цих маршрутів ще немає. Approve — `POST /models/{v}/approve`."""
         with _client() as client:
             for index, (method, path) in enumerate(
                 [
-                    ("POST", "/models/m-1/approve"),
                     ("POST", f"/risk/accounts/{ID}/loosen"),
                     ("POST", "/system/emergency-stop"),
                     ("POST", f"/system/accounts/{ID}/emergency-stop"),
@@ -174,6 +173,8 @@ class TestOpenApi:
             ("/data/backfill", "post"),
             ("/models", "get"),
             ("/models/{model_version}", "get"),
+            ("/models/{model_version}/approve", "post"),
+            ("/models/trials/{trial_id}/invalidate", "post"),
             ("/jobs", "get"),
             ("/jobs/{job_id}", "get"),
             ("/jobs/{job_id}/cancel", "post"),

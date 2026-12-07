@@ -131,12 +131,19 @@ async def test_unknown_model_is_404(api_factory: Any) -> None:
     assert error_of(response)["code"] == "MODEL_NOT_FOUND"
 
 
-async def test_approve_is_not_available_and_status_is_unchanged(api_factory: Any) -> None:
+async def test_approve_without_confirmation_does_not_change_status(api_factory: Any) -> None:
     api: Api = await api_factory()
     version = await _model(api, status="CANDIDATE")
-    for method in ("POST", "PUT", "PATCH"):
-        response = await api.call(method, f"/models/{version}/approve", json={"confirm": True})
-        assert response.status_code in (404, 405)
+    response = await api.call("POST", f"/models/{version}/approve")
+    assert response.status_code == 403
+    error = error_of(response)
+    assert error["code"] == "CONFIRMATION_REQUIRED"
+    assert error["details"]["action"] == "model.approve"
+    assert error["details"]["phrase"] == f"APPROVE MODEL {version}"
+    for method in ("PUT", "PATCH"):
+        other = await api.call(method, f"/models/{version}/approve", json={"confirm": True})
+        assert other.status_code in (404, 405)
     response = await api.call("PATCH", f"/models/{version}", json={"status": "APPROVED"})
     assert response.status_code in (404, 405)
     assert (await api.get(f"/models/{version}")).json()["status"] == "CANDIDATE"
+    assert await api.audit("model.approve", target=version) == []
