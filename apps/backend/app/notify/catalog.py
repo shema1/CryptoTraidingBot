@@ -127,6 +127,10 @@ RULES: Final[Mapping[str, EventRule]] = {
     "model_underperforms": EventRule("Модель нижче коридору: бот на паузі (MODEL_UNDERPERFORMS)", ("bot_id",)),
     "corridor_trade_unmeasurable": EventRule("Угоду не виміряти для коридору моделі", ("position_id",)),
     "corridor_evaluation_failed": EventRule("Коридор моделі не оцінено: входи бота заблоковано", ("bot_id",)),
+    # --- локальний API (ТЗ §14, T6.2): інцидент безпеки — повтори CRITICAL, доки людина не підтвердить ---
+    "api_confirmation_bruteforce_suspected": EventRule(
+        "Підозра на перебір токена підтвердження: підтвердження небезпечних дій тимчасово заблоковано"
+    ),
 }
 
 _SUBMISSION_TARGETS: Final = (

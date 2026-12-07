@@ -16,6 +16,7 @@ from app.trading.bot_status import (
     ALLOWED_STATUS_TRANSITIONS,
     AUTO_EXIT_REASONS,
     BOT_STATUS_STRENGTH,
+    MANUAL_RELEASE_REASONS,
     BotState,
     BotStatusViolation,
     check_status_transition,
@@ -24,6 +25,7 @@ from app.trading.bot_status import (
     escalate_error,
     process_start,
     reconcile_trigger,
+    release_manual_reason,
     resume_after_reconcile,
     stopped_bot_has_position,
     with_pause_reason,
@@ -394,3 +396,49 @@ def test_only_the_status_module_writes_bot_status() -> None:
         and writes.search(path.read_text(encoding="utf-8"))
     ]
     assert offenders == []
+
+
+# --- ручне зняття причин «лише вручну» (T6.2) ---
+
+
+def test_manual_release_is_called_only_by_the_human_command() -> None:
+    """Рев'ю T6.2: причину «лише вручну» знімає лише `bot_control.release_pause_reason` (умови: підтвердження Live,
+    допуск акаунта, серія drift). Виклик `release_manual_reason` / `mark_reason_released` деінде — автоматичний вихід
+    повз ці умови (ТЗ §6.1)."""
+    app = Path(__file__).resolve().parents[2] / "app"
+    calls = re.compile(r"\b(release_manual_reason|mark_reason_released)\(")
+    callers = sorted(
+        path.relative_to(app).as_posix() for path in app.rglob("*.py") if calls.search(path.read_text(encoding="utf-8"))
+    )
+    assert callers == ["trading/bot_control.py", "trading/bot_status.py"]
+
+
+@pytest.mark.parametrize("reason", sorted(MANUAL_RELEASE_REASONS))
+def test_release_manual_reason_drops_it_and_resumes_when_none_left(reason: str) -> None:
+    assert release_manual_reason(BotState("PAUSED", (reason,)), reason) == BotState("RUNNING", ())
+    assert release_manual_reason(BotState("PAUSED", (reason, "COOLDOWN")), reason) == BotState("PAUSED", ("COOLDOWN",))
+
+
+def test_manual_release_reasons_are_the_manual_only_ones_of_tz_6_1() -> None:
+    """ТЗ §6.1: «лише вручну» — усе, що не знімається автоматично, крім `MANUAL` (його знімає `manual_resume`)."""
+    assert frozenset({"DRIFT", "MODEL_UNDERPERFORMS", "UNKNOWN_POSITION", "FOREIGN_HOST_ORDERS"}) == (
+        MANUAL_RELEASE_REASONS
+    )
+    assert frozenset(PAUSE_REASONS) - AUTO_EXIT_REASONS - {"MANUAL"} == MANUAL_RELEASE_REASONS
+
+
+@pytest.mark.parametrize("reason", ["MANUAL", "DAILY_LOSS", "COOLDOWN", "DATA_GAP", "MODEL_SWAP", "LEVERAGE_MISMATCH"])
+def test_release_manual_reason_refuses_other_reasons(reason: str) -> None:
+    with pytest.raises(ValueError, match="не знімає"):
+        release_manual_reason(BotState("PAUSED", (reason,)), reason)
+
+
+@pytest.mark.parametrize("status", ["STOPPED", "STARTING", "RECONCILING", "ERROR", "EMERGENCY_STOP"])
+def test_release_manual_reason_keeps_any_other_status(status: str) -> None:
+    after = release_manual_reason(BotState(status, ("UNKNOWN_POSITION", "MANUAL")), "UNKNOWN_POSITION")
+    assert after == BotState(status, ("MANUAL",))
+
+
+def test_release_of_an_absent_reason_changes_nothing() -> None:
+    state = BotState("PAUSED", ("MANUAL",))
+    assert release_manual_reason(state, "DRIFT") == state

@@ -8,7 +8,8 @@ from typing import Annotated
 import pytest
 from pydantic import BaseModel, Field, SecretBytes, SecretStr, ValidationError
 
-from app.core.config import REPO_ROOT, Settings
+from app.api.confirm import MAX_CONFIRM_TOKEN_LEN
+from app.core.config import CONFIRM_TOKEN_MAX_LEN, REPO_ROOT, Settings
 
 DB_PASSWORD = "db-Pa55word-for-tests"
 RO_PASSWORD = "ro-Pa55word-for-tests"
@@ -251,6 +252,46 @@ def test_valid_api_tokens_are_accepted(token: str) -> None:
     settings = _settings(api_token=token)
     assert settings.api_token is not None
     assert settings.api_token.get_secret_value() == token
+
+
+# ---------------------------------------------------------------- токен підтвердження (T6.2, рішення 0054)
+
+CONFIRM_TOKEN = "c0nf1rm-for-config-tests_9876543210-XYZ"
+
+
+def test_confirm_token_is_optional_secret_and_masked() -> None:
+    assert _settings().confirm_token is None  # без нього небезпечні дії відповідають 503
+    settings = _settings(api_token=API_TOKEN, confirm_token=CONFIRM_TOKEN)
+    assert isinstance(settings.confirm_token, SecretStr)
+    assert CONFIRM_TOKEN not in repr(settings)
+    assert CONFIRM_TOKEN in settings.secret_values()
+
+
+@pytest.mark.parametrize("token", ["x" * 31, "a" * 40, "token with spaces 0123456789abcdef", "=" + "b" * 40])
+def test_weak_confirm_token_is_rejected_without_echo(token: str) -> None:
+    with pytest.raises(ValidationError) as exc:
+        _settings(confirm_token=token)
+    assert token not in str(exc.value)
+    assert "CONFIRM_TOKEN" in str(exc.value)
+
+
+def test_confirm_token_longer_than_the_header_limit_is_rejected() -> None:
+    """Рев'ю T6.2: довший токен не пройшов би межу заголовка `X-Confirm-Token` — кожне підтвердження давало б 422."""
+    longest = (CONFIRM_TOKEN * 20)[:CONFIRM_TOKEN_MAX_LEN]
+    assert _settings(confirm_token=longest).confirm_token is not None
+    too_long = longest + "Q"
+    with pytest.raises(ValidationError) as exc:
+        _settings(confirm_token=too_long)
+    assert too_long not in str(exc.value)
+    assert "CONFIRM_TOKEN" in str(exc.value)
+    assert CONFIRM_TOKEN_MAX_LEN == MAX_CONFIRM_TOKEN_LEN == 512
+
+
+def test_confirm_token_must_differ_from_api_token() -> None:
+    with pytest.raises(ValidationError) as exc:
+        _settings(api_token=API_TOKEN, confirm_token=API_TOKEN)
+    assert API_TOKEN not in str(exc.value)
+    assert "CONFIRM_TOKEN" in str(exc.value)
 
 
 def test_api_origins_from_environment_are_split_normalized_and_deduplicated(monkeypatch: pytest.MonkeyPatch) -> None:

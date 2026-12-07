@@ -24,6 +24,7 @@ from app.jobs.drift import (
     DRIFT_UNMEASURABLE_PAUSE_STREAK,
     JOB_KIND_DRIFT,
     drift_day,
+    models_to_check,
     parse_drift_job_params,
     record_drift_check,
     run_drift_checks,
@@ -52,7 +53,7 @@ from app.ml.features import (
     SOURCE_OPEN_INTEREST,
     SOURCE_PREMIUM,
 )
-from app.ml.models import DriftCheck
+from app.ml.models import DriftCheck, ModelArtifact
 from app.trading.models import Bot
 from tests.db.factories import SYMBOL, T0, make_account, make_bot, make_model
 
@@ -329,6 +330,48 @@ async def test_one_broken_model_does_not_stop_the_others_and_fails_the_job(conn:
     calls.clear()
     await run_drift_checks(_sessions(conn), day_ms=DAY0, measure=Script("0.02", only=broken), now_ms_value=NOW)
     assert [row.max_psi for row in await _rows(conn, broken)] == [D("0.02")]
+
+
+async def test_paused_model_without_active_bots_is_checked_until_the_series_breaks(conn: AsyncConnection) -> None:
+    """Рев'ю T6.2: модель на паузі drift, чиї боти всі зупинені, перевіряється далі — інакше серію нічому розірвати, і
+    старт чи перемикання на модель заборонені назавжди (`app/trading/drift_guard.py`). Після перерваної серії модель
+    без активних ботів більше не перевіряється. `RETIRED` не перевіряється навіть на паузі."""
+    model, bot = await _world(conn)
+    for offset in range(3):
+        await _check(conn, DAY0 + offset * DAY_MS, Script("0.4"))
+    assert await _bot(conn, bot) == ("PAUSED", [DRIFT])
+    await conn.execute(
+        update(Bot).where(Bot.id == bot).values(status="STOPPED", pause_reasons=[], version=Bot.version + 1)
+    )
+    retired, retired_bot = await _world(conn)
+    for offset in range(3):
+        await _check(conn, DAY0 + offset * DAY_MS, Script("0.4", only=retired))
+    await conn.execute(
+        update(Bot).where(Bot.id == retired_bot).values(status="STOPPED", pause_reasons=[], version=Bot.version + 1)
+    )
+    await conn.execute(update(ModelArtifact).where(ModelArtifact.model_version == retired).values(status="RETIRED"))
+    # Членство, а не рівність: закомічені рядки інших модулів тієї самої БД воркера теж видно.
+    async with _sessions(conn)() as session:
+        checked, _skipped = await models_to_check(session)
+    assert model in checked
+    assert retired not in checked
+    [still] = [
+        item for item in await _check(conn, DAY0 + 3 * DAY_MS, Script("0.4", only=model)) if item.model_version == model
+    ]
+    assert (still.paused, still.paused_bots) == (True, ())
+    assert await _bot(conn, bot) == ("STOPPED", [])
+    [broken] = [
+        item
+        for item in await _check(conn, DAY0 + 4 * DAY_MS, Script("0.01", only=model))
+        if item.model_version == model
+    ]
+    assert (broken.breach_streak, broken.paused) == (0, False)
+    async with _sessions(conn)() as session:
+        checked, _skipped = await models_to_check(session)
+    assert model not in checked
+    script = Script(only=model)
+    await _check(conn, DAY0 + 5 * DAY_MS, script)
+    assert model not in {called for called, _day in script.calls}
 
 
 async def test_rule_only_models_are_not_checked(conn: AsyncConnection) -> None:

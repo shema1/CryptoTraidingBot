@@ -12,7 +12,8 @@
 Події рівня `critical` (лог `logs/backend/`) надходять і в Telegram, якщо задано `TELEGRAM_*`
 (`apps/backend/app/notify/README.md`).
 
-> Заплановано: T6.2 — кнопки в UI.
+> Заплановано: кнопки в UI — T6.7/T6.10. Зняття причин «лише вручну» вже є в API: `DELETE /bots/{id}/pause-reasons/{reason}`
+> (T6.2 1/4, абзац «Рішення людини через API» в [`startup-reconcile.md`](startup-reconcile.md)).
 
 Закриття за time-stop веде виконавець time-stop акаунта (`app/trading/time_stop.py`, T5.3 2/3), а не звірка: крок 7а
 лише будить його (розділ «Time-stop» нижче).

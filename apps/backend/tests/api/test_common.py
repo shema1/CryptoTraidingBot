@@ -97,10 +97,35 @@ class TestRefusalMapping:
         error = refusal_error(BotControlRefused("start", "bot_not_found"))
         assert (error.status, error.code) == (404, ErrorCode.BOT_NOT_FOUND)
 
-    @pytest.mark.parametrize("reason", ["confirmation_required", "confirmation_rejected"])
-    def test_confirmation_is_403(self, reason: str) -> None:
+    @pytest.mark.parametrize(
+        ("reason", "code"),
+        [
+            ("confirmation_required", ErrorCode.CONFIRMATION_REQUIRED),
+            # Підтвердження є, але не підходить (чуже, застаріле, використане) — T6.2.
+            ("confirmation_rejected", ErrorCode.CONFIRMATION_INVALID),
+        ],
+    )
+    def test_confirmation_is_403(self, reason: str, code: ErrorCode) -> None:
         error = refusal_error(BotControlRefused("start", reason, {"audit_id": 7}))
+        assert (error.status, error.code) == (403, code)
+        assert error.details == {"audit_id": 7, "command": "start", "reason": reason}
+
+    def test_confirmation_required_from_the_operation_carries_the_phrase(self) -> None:
+        """Рев'ю T6.2: обробник не попросив підтвердження (стан бота змінився між читанням і операцією), а операція
+        його вимагає — відповідь та сама, що з `confirm_action()`: з `action` і `phrase` для діалогу."""
+        refused = BotControlRefused("start", "confirmation_required", {"phrase": "x"})
+        error = refusal_error(refused, confirm={"action": "bot.start.live", "phrase": "START LIVE S m"})
         assert (error.status, error.code) == (403, ErrorCode.CONFIRMATION_REQUIRED)
+        assert error.details == {
+            "action": "bot.start.live",
+            "phrase": "START LIVE S m",
+            "command": "start",
+            "reason": "confirmation_required",
+        }
+        # Для інших відмов підказка не додається.
+        rejected = BotControlRefused("start", "confirmation_rejected")
+        other = refusal_error(rejected, confirm={"action": "a", "phrase": "p"})
+        assert other.details == {"command": "start", "reason": "confirmation_rejected"}
 
     @pytest.mark.parametrize("reason", ["not_stopped", "symbol_busy", "locked", "position_open", "new_unknown_reason"])
     def test_everything_else_is_409_with_reason(self, reason: str) -> None:

@@ -48,6 +48,10 @@ AUDIT_ACTION_BOT_START_LIVE = "bot.start.live"
 # `model_version`. `bot_model_swaps.confirmed_audit_id`; не старший за `bot_control.LIVE_START_CONFIRM_MAX_AGE_MS` і
 # одноразовий.
 AUDIT_ACTION_BOT_MODEL_SWAP_LIVE = "bot.model.swap.live"
+# Ручне зняття причини паузи «лише вручну» з Live-бота (T6.2): `bot_id` — бот, `target` — `<причина>@<bots.version>`
+# у мить підтвердження. Перевіряє `bot_control.release_pause_reason` (не тригер БД): не старший за
+# `LIVE_START_CONFIRM_MAX_AGE_MS`; одноразовий, бо зняття змінює `bots.version`.
+AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE = "bot.pause_reason.release.live"
 
 
 class AuditLog(Base):

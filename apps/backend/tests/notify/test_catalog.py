@@ -50,6 +50,8 @@ HANDED_OVER_CRITICAL = (
     "model_underperforms",
     "corridor_trade_unmeasurable",
     "corridor_evaluation_failed",
+    # ТЗ §14 (T6.2): перебір токена підтвердження.
+    "api_confirmation_bruteforce_suspected",
 )
 HANDED_OVER_WARNING = (
     "clock_drift_exceeded",

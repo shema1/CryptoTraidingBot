@@ -22,7 +22,11 @@ version` (OCC). Програна гонка — перечитати рядок 
   `mark_stopped_position_error`, стартова звірка T4.4): `STOPPED` → `ERROR`, інші статуси не змінюються;
 - причина паузи (`with_pause_reason` / `add_pause_reason`): дописується за будь-якого статусу, `RUNNING` → `PAUSED`;
 - зняття причини (`without_pause_reason` / `remove_pause_reason`): лише причини з автоматичним виходом
-  (`AUTO_EXIT_REASONS`, ТЗ §6.1); `PAUSED` без причин, що лишились, → `RUNNING`. Решту знімає людина (T6.2).
+  (`AUTO_EXIT_REASONS`, ТЗ §6.1); `PAUSED` без причин, що лишились, → `RUNNING`;
+- ручне зняття причини «лише вручну» (`release_manual_reason` / `mark_reason_released`, T6.2): лише
+  `MANUAL_RELEASE_REASONS` за будь-якого статусу; `PAUSED` без причин, що лишились, → `RUNNING`. Умови (підтвердження
+  Live, допуск акаунта, серія drift) перевіряє `app/trading/bot_control.release_pause_reason`. `MANUAL` знімає
+  `manual_resume`.
 
 **Сила статусів:** `EMERGENCY_STOP` > `ERROR` > `STARTING` = `RECONCILING` > `PAUSED` > `RUNNING`. Тригер (звірка,
 `ERROR`, пауза) ніколи не послаблює статус. `STOPPED` тригери не змінюють (інакше порушився б
@@ -71,6 +75,7 @@ __all__ = [
     "ALLOWED_STATUS_TRANSITIONS",
     "AUTO_EXIT_REASONS",
     "BOT_STATUS_STRENGTH",
+    "MANUAL_RELEASE_REASONS",
     "MODEL_SWAP_REASON",
     "STATUS_WRITE_ATTEMPTS",
     "BotCommandRefused",
@@ -98,10 +103,12 @@ __all__ = [
     "mark_manual_pause",
     "mark_manual_resume",
     "mark_process_start",
+    "mark_reason_released",
     "mark_reconciling",
     "mark_stopped_position_error",
     "process_start",
     "reconcile_trigger",
+    "release_manual_reason",
     "remove_pause_reason",
     "resume_after_reconcile",
     "resume_from_reconcile",
@@ -152,6 +159,11 @@ BOT_STATUS_STRENGTH: Final = {
 # `FOREIGN_HOST_ORDERS`, `MANUAL`) — лише вручну, після рішення людини.
 AUTO_EXIT_REASONS: Final[frozenset[str]] = frozenset(
     {"DAILY_LOSS", "COOLDOWN", "DATA_GAP", "INSTRUMENT_NOT_TRADING", "MODEL_SWAP", "LEVERAGE_MISMATCH"}
+)
+# ТЗ §6.1: причини «лише вручну, після рішення людини», які людина знімає окремою дією (T6.2). `MANUAL` знімає
+# `manual_resume`.
+MANUAL_RELEASE_REASONS: Final[frozenset[str]] = frozenset(
+    {"DRIFT", "MODEL_UNDERPERFORMS", "UNKNOWN_POSITION", "FOREIGN_HOST_ORDERS"}
 )
 
 STATUS_WRITE_ATTEMPTS: Final = 5
@@ -319,6 +331,20 @@ def manual_resume(state: BotState) -> BotState:
     if "MANUAL" not in state.pause_reasons:
         return state
     reasons = tuple(r for r in state.pause_reasons if r != "MANUAL")
+    status = "RUNNING" if state.status == "PAUSED" and not reasons else state.status
+    return BotState(status=status, pause_reasons=reasons)
+
+
+def release_manual_reason(state: BotState, reason: str) -> BotState:
+    """Людина знімає причину «лише вручну» (`MANUAL_RELEASE_REASONS`) за будь-якого статусу; `PAUSED` без причин, що
+    лишились, → `RUNNING`. Інші статуси не змінюються (з `ERROR`/`EMERGENCY_STOP` — лише в `STOPPED`, а причина,
+    що лишилась на `STOPPED`-боті, інакше поставила б його в `PAUSED` після старту). Інша причина — `ValueError`."""
+    reason = _known_reason(reason)
+    if reason not in MANUAL_RELEASE_REASONS:
+        raise ValueError(f"причину {reason} ця операція не знімає (ТЗ §6.1)")
+    if reason not in state.pause_reasons:
+        return state
+    reasons = tuple(r for r in state.pause_reasons if r != reason)
     status = "RUNNING" if state.status == "PAUSED" and not reasons else state.status
     return BotState(status=status, pause_reasons=reasons)
 
@@ -581,6 +607,26 @@ async def mark_manual_resume(
 ) -> BotStatusChange | None:
     """Зняти `MANUAL` (`manual_resume`). Що допуск акаунта порожній перед `RUNNING`, перевіряє викликач."""
     return await _change(session, bot_id, manual_resume, attempts=attempts, now_ms_value=now_ms_value)
+
+
+async def mark_reason_released(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    reason: str,
+    *,
+    attempts: int = STATUS_WRITE_ATTEMPTS,
+    now_ms_value: int | None = None,
+) -> BotStatusChange | None:
+    """Зняти причину «лише вручну» (`release_manual_reason`). Умови — `bot_control.release_pause_reason`."""
+    if _known_reason(reason) not in MANUAL_RELEASE_REASONS:
+        raise ValueError(f"причину {reason} ця операція не знімає (ТЗ §6.1)")
+    return await _change(
+        session,
+        bot_id,
+        lambda state: release_manual_reason(state, reason),
+        attempts=attempts,
+        now_ms_value=now_ms_value,
+    )
 
 
 async def mark_bot_stop(

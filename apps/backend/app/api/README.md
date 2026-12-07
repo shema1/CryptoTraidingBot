@@ -6,11 +6,13 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.2 (небезпечні дії з підтвердженням, зокрема Live, послаблення ризику, approve моделі, Emergency
-> Stop), T6.3 (WebSocket-канали, центр сповіщень без Telegram), T6.9 (створення Optuna-задачі з UI). Зараз є
-> `GET /system/health`, `GET /system/keys` (T3.6), `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1,
-> частина 1), `/bots`, `/positions`, `/orders` (частина 2), `/system/accounts`, `/risk`, `/data`, `/models` (лише
-> читання), `/jobs` (частина 3). Групи `/jobs` і `/system/accounts` ТЗ §16 описує після рішення 0053.
+> Заплановано: T6.2 частини 2/4–4/4 (послаблення ризику, approve моделі, `trial.invalidate`, Emergency Stop і вихід,
+> `HALTED`, `[Test Long]`/`[Test Short]`, закриття позиції), T6.3 (WebSocket-канали, центр сповіщень без Telegram),
+> T6.9 (створення Optuna-задачі з UI). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
+> `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1, частина 1), `/bots`, `/positions`, `/orders`
+> (частина 2), `/system/accounts`, `/risk`, `/data`, `/models` (лише читання), `/jobs` (частина 3); підтвердження
+> людини (`confirm.py`) для Live-старту, pending-моделі Live і ручного зняття причин паузи (T6.2 1/4). Групи `/jobs` і
+> `/system/accounts` ТЗ §16 описує після рішення 0053.
 
 ## Розділи ТЗ
 
@@ -37,6 +39,8 @@
 | `MAX_REQUEST_BODY_BYTES`, `MAX_STORED_RESPONSE_BYTES`, `KEY_MIN_LEN`, `KEY_MAX_LEN`, `IDEMPOTENCY_HEADER`, `REPLAYED_HEADER` | `idempotency.py` | межі: тіло запиту й збережена відповідь — по 1 MiB; ключ 16–128 символів |
 | `AuditWriter`, `AuditWriter.from_settings(settings)`, `API_ACTOR` | `audit.py` | запис `audit_log` у транзакції викликача з маскуванням секретів |
 | `ErrorCode`, `ErrorResponse`, `ApiError`, `install_error_handlers` | `errors.py` | єдиний формат помилок |
+| `confirm_action`, `confirmation_headers`, `Confirmation`, `CONFIRM_TOKEN_HEADER`, `CONFIRM_PHRASE_HEADER`, `MAX_CONFIRM_TOKEN_LEN`, `MAX_CONFIRM_PHRASE_LEN`, `start_live_phrase`, `swap_live_phrase`, `rollback_live_phrase`, `resume_live_phrase` | `confirm.py` | підтвердження небезпечної дії людиною (T6.2, рішення 0054; розділ «Підтвердження людини») |
+| `ConfirmationGuard`, `GuardVerdict`, `CONFIRM_MAX_FAILURES`, `CONFIRM_LOCKOUT_MS` | `confirm_guard.py` | захист `CONFIRM_TOKEN` від перебору (рев'ю T6.2): 5 невдалих токенів поспіль — блок підтверджень на 900 000 мс (15 хв) за монотонним годинником; об'єкт — `ApiContext.confirm_guard`, лише в пам'яті процесу |
 | `router`, `HealthResponse`, `HEALTH_DB_TIMEOUT_MS` | `system.py` | `GET /system/health` |
 | `ReconcileRequested`, `AlertsResponse`, `AlertItem`, `AlertAcknowledged`, `RECONCILE_REASON` | `system.py` | `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack` (T6.1, розділи нижче) |
 | `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
@@ -48,14 +52,15 @@
 | `router`, `GapOut`, `GapPage`, `BackfillQueued`, `AUDIT_ACTION_DATA_BACKFILL` | `data.py` | `GET /data/gaps`, `POST /data/backfill` |
 | `router`, `ModelOut`, `ModelCard`, `ModelPage` | `ml_models.py` | `GET /models`, `GET /models/{version}` (файл названо `ml_models`: `models.py` — таблиці API) |
 | `router`, `JobOut`, `JobPage`, `AUDIT_ACTION_JOB_CANCEL`, `AUDIT_ACTION_JOB_RESTART` | `jobs.py` | `GET /jobs`, `GET /jobs/{id}`, `POST /jobs/{id}/cancel`, `POST /jobs/{id}/restart` |
-| `router`, `BotOut`, `BotCard`, `BotPage`, `BotCreate`, `PendingModelRequest`, `AUDIT_ACTION_BOT_*` | `bots.py` | група `/bots` (розділ нижче) |
+| `router`, `BotOut`, `BotCard`, `BotPage`, `BotCreate`, `PendingModelRequest`, `ReleasableReason`, `AUDIT_ACTION_BOT_*` | `bots.py` | група `/bots` (розділ нижче) |
 | `router`, `PositionOut`, `PositionPage` | `positions.py` | `GET /positions`, `GET /positions/{id}` |
 | `router`, `OrderOut`, `OrderPage` | `orders.py` | `GET /orders`, `GET /orders/{id}` |
 | `AuditLog`, `ApiIdempotencyKey` | `models.py` | таблиці `audit_log`, `api_idempotency_keys` |
 | `AUDIT_ACTION_RISK_LOOSEN`, `AUDIT_ACTION_EMERGENCY_RELEASE`, `AUDIT_ACTION_MODEL_APPROVE`, `AUDIT_ACTION_TRIAL_INVALIDATE` | `models.py` | дії, що підтверджують небезпечні зміни (`risk.config.loosen`, `emergency.release`, `model.approve`, `trial.invalidate`) |
 | `UNVERIFIABLE_CONFIRM_ACTION` | `app/exchange/accounts.py` | `keys.unverifiable_confirmed` — людина з терміналу підтвердила, що в ключа з результатом `UNVERIFIABLE` немає права виводу (`app/keys.py`, `actor = cli`, `confirmed = true`, `target` = відбиток ключа й набору дозволів; запис іншого `actor` допуску не дає; рішення 0032). Через API не пишеться |
-| `AUDIT_ACTION_BOT_START_LIVE` | `models.py` | `bot.start.live` — підтвердження старту Live-бота людиною (T5.1, рішення 0045): `bot_id` — бот, `target` — `model_version`; `bot_starts.confirmed_audit_id` (`UNIQUE`), не старший 10 хв (тригер `ctb_require_confirmed_audit('bot.start.live', 'bot_start')`, міграція 0012; перевіряє й `bot_control.start_bot`). Пише API після підтвердження в UI (T6.2) |
-| `AUDIT_ACTION_BOT_MODEL_SWAP_LIVE` | `models.py` | `bot.model.swap.live` — підтвердження призначення pending-моделі Live-бота або відкату (T5.4, рішення 0047): `bot_id` — бот, `target` — нова `model_version`; `bot_model_swaps.confirmed_audit_id` (`UNIQUE`), не старший 10 хв (тригер `ctb_require_confirmed_audit('bot.model.swap.live', 'bot_start')`, міграція 0014; перевіряє й `bot_control.set_pending_model` / `rollback_model`). Пише API після підтвердження в UI (T6.2) |
+| `AUDIT_ACTION_BOT_START_LIVE` | `models.py` | `bot.start.live` — підтвердження старту Live-бота людиною (T5.1, рішення 0045): `bot_id` — бот, `target` — `model_version`; `bot_starts.confirmed_audit_id` (`UNIQUE`), не старший 10 хв (тригер `ctb_require_confirmed_audit('bot.start.live', 'bot_start')`, міграція 0012; перевіряє й `bot_control.start_bot`). Пише `POST /bots/{id}/start` Live після `confirm_action` (T6.2) |
+| `AUDIT_ACTION_BOT_MODEL_SWAP_LIVE` | `models.py` | `bot.model.swap.live` — підтвердження призначення pending-моделі Live-бота або відкату (T5.4, рішення 0047): `bot_id` — бот, `target` — нова `model_version`; `bot_model_swaps.confirmed_audit_id` (`UNIQUE`), не старший 10 хв (тригер `ctb_require_confirmed_audit('bot.model.swap.live', 'bot_start')`, міграція 0014; перевіряє й `bot_control.set_pending_model` / `rollback_model`). Пише `PUT /bots/{id}/pending-model` і `POST …/rollback` Live після `confirm_action` (T6.2); `request.kind` — `SET` / `ROLLBACK` |
+| `AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE` | `models.py` | `bot.pause_reason.release.live` — підтвердження ручного зняття причини паузи Live-бота (T6.2): `bot_id`, `account_id`, `target` = `<причина>@<bots.version>`; перевіряє `bot_control.release_pause_reason` (тригера БД немає), не старший 10 хв, одноразовий (зняття змінює `bots.version`). Пише `DELETE /bots/{id}/pause-reasons/{reason}` Live після `confirm_action` |
 | `AUDIT_ACTION_FORCE_TAKEOVER` | `models.py` | `instance.force_takeover` — ручне перехоплення single-instance lock торгового процесу (пише `app/core/instance_lock.py` до завершення сесії-власника, `actor = cli`, `confirmed = true` після введення `TAKEOVER` у терміналі; ні на що не посилається) |
 
 ## Безпека запиту (порядок middleware, зовні → всередину)
@@ -150,7 +155,10 @@
 | `ALERT_NOT_FOUND` | 404 | сповіщення минуло або було до рестарту |
 | `BOT_NOT_FOUND` / `ACCOUNT_NOT_FOUND` / `MODEL_NOT_FOUND` / `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND` | 404 | сутності немає (`ACCOUNT_*`/`MODEL_*` — у тілі `POST /bots`) |
 | `COMMAND_REFUSED` | 409 | доменна команда відхилена (`BotControlRefused`); `details`: `command`, `reason` (код `app/trading/bot_control.py`: `not_stopped`, `symbol_busy`, `position_open`, `account_not_assembled`, `trading_blocked`, `model_not_tradable`, `locked` …) і деталі відмови (без секретів). Стан не змінено |
-| `CONFIRMATION_REQUIRED` | 403 | дія потребує підтвердження людини (`confirmation_required` / `confirmation_rejected` з домену): Live-старт і Live-pending-модель — T6.2; через `/bots` недоступні |
+| `CONFIRMATION_REQUIRED` | 403 | дія потребує підтвердження людини: немає `X-Confirm-Token`/`X-Confirm-Phrase` (`details`: `action`, `phrase` — фраза, яку набирає людина) або домен відповів `confirmation_required` (стан бота змінився між читанням обробника й операцією; `details.action` і `details.phrase` — за свіжим рядком бота); `PUT /risk/…/config` з послабленням — `details.reason = risk_loosening_unconfirmed` (підтвердження — T6.2 2/4) |
+| `CONFIRMATION_INVALID` | 403 | токен чи фраза не збіглися (без підказки, що саме), або домен відхилив підтвердження (`confirmation_rejected`: чуже, старше 10 хв, використане, стан бота змінився) — підтвердити ще раз з новим `Idempotency-Key` |
+| `CONFIRMATION_UNAVAILABLE` | 503 | `CONFIRM_TOKEN` не задано — небезпечні дії вимкнені (решта API працює) |
+| `CONFIRMATION_LOCKED` | 429 | підтвердження тимчасово заблоковані після `CONFIRM_MAX_FAILURES` (5) невдалих токенів поспіль (`confirm_guard.py`); `details.retry_after_ms` і заголовок `Retry-After` (с); під блокуванням і правильний токен не звіряється |
 | `JOB_NOT_FOUND` / `RISK_CONFIG_NOT_FOUND` | 404 | задачі немає / в акаунта немає жодної версії `risk_config` |
 | `ACCOUNT_EXISTS` / `HOST_ID_NOT_CONFIGURED` | 409 | `POST /system/accounts`: назва чи набір ключів (режим) зайняті / на комп'ютері не задано `HOST_ID` |
 | `INTERNAL_ERROR` | 500 | необроблений виняток |
@@ -220,20 +228,66 @@
   Тип `id` у курсорі (UUID, ціле чи текст — `data_gaps.id`, `models.model_version`) `fetch_page` бере з типу стовпця,
   тож курсор іншого списку відхиляється.
   Фільтри — query-параметри з набором значень зі схеми БД (`pattern`); невідоме значення — 422.
-- **Відмова команди** (`BotControlRefused`) → відповідь: `bot_not_found` → 404 `BOT_NOT_FOUND`, `confirmation_*` → 403
-  `CONFIRMATION_REQUIRED`, решта → 409 `COMMAND_REFUSED` з `details.reason` (`command` і `reason` не перекриваються
-  деталями домену). Стан бота не змінюється.
+- **Відмова команди** (`BotControlRefused`) → відповідь: `bot_not_found` → 404 `BOT_NOT_FOUND`,
+  `confirmation_required` → 403 `CONFIRMATION_REQUIRED`, інші `confirmation_*` → 403 `CONFIRMATION_INVALID`, решта →
+  409 `COMMAND_REFUSED` з `details.reason` (`command` і `reason` не перекриваються деталями домену). Стан бота не
+  змінюється.
 - **Аудит після дії**: `audit_after(request, sessions, action=…)` — окрема транзакція для дій, чия доменна операція
   має власну транзакцію (збій запису лише в лог `api_audit_write_failed`); решта дій пише `AuditWriter` у тій самій
   транзакції, що й зміна.
 - Обробники з БД беруть сесії через `db_sessions(request)` у тілі, після валідації запиту: без БД — 503
   `DATABASE_UNAVAILABLE`.
 
-## `/bots` (T6.1, частина 2)
+## Підтвердження людини (`confirm.py`, T6.2, рішення 0054)
+
+`API_TOKEN` доводить лише, що запит прийшов з UI. Небезпечна дія потребує ще й людини: у діалозі підтвердження вона
+вводить `CONFIRM_TOKEN` (окремий секрет з `.env`, ≠ `API_TOKEN`; UI його не зберігає) і набирає фразу дії. Обидва
+значення йдуть заголовками **в тому самому запиті**, що й дія:
+
+- `X-Confirm-Token` — токен (≤ `MAX_CONFIRM_TOKEN_LEN` = 512 символів, довше — 422 без значення у відповіді);
+- `X-Confirm-Phrase` — фраза в percent-кодуванні UTF-8 (`encodeURIComponent`; версія моделі — довільний текст, а
+  заголовок — лише latin-1), ≤ `MAX_CONFIRM_PHRASE_LEN` = 1024; пробіли нормалізуються, регістр — ні.
+
+| Дія | Фраза | `audit_log` (підтвердження) |
+| --- | --- | --- |
+| старт Live-бота | `START LIVE <symbol> <model_version>` | `bot.start.live`, `target` = модель |
+| pending-модель Live | `SWAP LIVE <symbol> <model_version>` | `bot.model.swap.live`, `target` = нова модель, `request.kind = SET` |
+| відкат моделі Live | `ROLLBACK LIVE <symbol> <previous_model_version>` | `bot.model.swap.live`, `target` = попередня модель, `request.kind = ROLLBACK` |
+| зняття причини паузи Live-бота | `RESUME LIVE <symbol> <reason>` | `bot.pause_reason.release.live`, `target` = `<reason>@<bots.version>` |
+
+`confirm_action(request, sessions, confirmation, *, action, phrase, account_id, bot_id, target, payload)`:
+`CONFIRM_TOKEN` не задано — 503 `CONFIRMATION_UNAVAILABLE`; заголовків немає — 403 `CONFIRMATION_REQUIRED` з
+`details = {action, phrase}`; токен (SHA-256 обох значень і `hmac.compare_digest` — сталий час) чи фраза не збіглися —
+403 `CONFIRMATION_INVALID` і warning-лог `api_confirmation_rejected` (лише `mismatch` = `token` / `phrase` / `both`;
+назва поля — не `token_*`, бо процесор логера маскує ключі зі словом token); інакше — запис
+`audit_log` з `confirmed = true` **окремою закоміченою транзакцією** (`request` — лише фраза, токена ніде немає) і його
+`id` повертається обробнику, а той передає його операції (`confirm_audit_id`). Свіжість (10 хв), одноразовість, бот,
+акаунт і ціль перевіряє операція (і тригер БД, де він є). Підтвердження, чия дія потім відмовила, лишається
+невикористаним: його `id` отримує лише цей обробник.
+
+Чи питати підтвердження, обробник вирішує за рядком бота, прочитаним до операції (Live і стан, у якому дія можлива:
+зупинений бот із моделлю — старт, активний бот з іншою цільовою моделлю — pending, наявна причина — зняття); відмови,
+видні з цього рядка (`stopped`, `same_model` …), дає операція без діалогу (409). Решту умов (допуск акаунта,
+`HOST_ID`, Emergency Stop, пауза дрейфу, придатність моделі, вільний символ) операція перевіряє **після**
+підтвердження: її відмова — 409, а підтверджений запис `audit_log` лишається невикористаним (наступна спроба — новим
+підтвердженням). Змінився бот між читанням і операцією так, що вона вимагає підтвердження, якого не питали, — 403
+`CONFIRMATION_REQUIRED` з `details.action`/`details.phrase` за свіжим рядком (`refusal_error(confirm=)`). Demo і
+Testnet заголовки ігнорують. Відповіді 403/429 зберігаються middleware ідемпотентності: підтверджений повтор — новий
+`Idempotency-Key`.
+
+**Перебір токена** (`confirm_guard.py`, рев'ю T6.2). `CONFIRM_MAX_FAILURES` (5) невдалих токенів поспіль (будь-яких
+дій; невдала фраза з правильним токеном — помилка набору людини, вона серію обриває, а не продовжує) вмикають
+блокування на `CONFIRM_LOCKOUT_MS` (15 хв): CRITICAL `api_confirmation_bruteforce_suspected` (Telegram з повторами до
+«Підтвердити», каталог `app/notify/catalog.py`), далі кожен запит із заголовками підтвердження — 429
+`CONFIRMATION_LOCKED` з `Retry-After` і warning `api_confirmation_locked`, токен не звіряється. Вдалий токен обнуляє
+лік; після блокування — нова серія. Fail-closed: блокуються лише дії з підтвердженням (вони збільшують ризик);
+зупинка, захист і Emergency Stop підтвердження не потребують. Стан — у пам'яті процесу: рестарт (дія людини) його
+обнуляє.
+
+## `/bots` (T6.1, частина 2; T6.2 1/4)
 
 Доменні операції — `app/trading/bot_control.py` (умови безпеки перевіряє сама операція); API додає схеми, коди
-помилок і `audit_log`. **Підтверджень людини тут немає** (T6.2): Live-бот через ці ендпоінти не стартує і не отримує
-pending-модель (403 `CONFIRMATION_REQUIRED`).
+помилок, `audit_log` і підтвердження людини для Live (розділ вище).
 
 | Метод і шлях | Дія | Успіх |
 | --- | --- | --- |
@@ -244,21 +298,24 @@ pending-модель (403 `CONFIRMATION_REQUIRED`).
 | `POST /bots/{id}/pause` | ручна пауза `MANUAL` (`pause_bot`) | `BotOut` |
 | `POST /bots/{id}/resume` | зняти `MANUAL` (`resume_bot`) | `BotOut` |
 | `POST /bots/{id}/stop` | у `STOPPED` (`stop_bot`); позицію не закриває: відкрита позиція чи живий ордер — 409 | `BotOut` |
-| `PUT /bots/{id}/pending-model` | `{model_version}` → pending (`set_pending_model`) | `BotOut` |
-| `POST /bots/{id}/pending-model/rollback` | pending ← попередня модель (`rollback_model`) | `BotOut` |
+| `PUT /bots/{id}/pending-model` | `{model_version}` → pending (`set_pending_model`); модель на паузі дрейфу — 409 `drift_paused` (T6.2) | `BotOut` |
+| `POST /bots/{id}/pending-model/rollback` | pending ← попередня модель (`rollback_model`); вона на паузі дрейфу — 409 `drift_paused` | `BotOut` |
 | `DELETE /bots/{id}/pending-model` | скасувати pending (`clear_pending_model`); pending немає — без змін | `BotOut` |
+| `DELETE /bots/{id}/pause-reasons/{reason}` | зняти причину «лише вручну» (`release_pause_reason`, T6.2): `DRIFT`, `MODEL_UNDERPERFORMS`, `UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS` (інше — 422; `MANUAL` — `/resume`). Інші причини лишаються; у `RUNNING` — лише при порожньому допуску акаунта (`trading_blocked`); `DRIFT` — не поки остання перевірка дрейфу моделі каже «пауза» (`drift_paused`); причини немає — без змін | `BotOut` |
 
 - `BotOut`: `id`, `account_id`, `mode`, `symbol`, `timeframe`, `status`, `pause_reasons`, `model_version`,
   `pending_model_version`, `previous_model_version`, `max_hold_bars` (з `bots.config`), `version`, `created_at_ms`,
   `updated_at_ms`.
-- `start`, `resume`, `PUT`/`rollback` pending мають `Depends(require_instance_lock)`: lock втрачено → 503
-  `INSTANCE_LOCK_LOST` до будь-якої дії. `start` і `resume` без торгового процесу — 503 `TRADING_UNAVAILABLE`;
-  `pause`, `stop`, `DELETE pending-model` працюють лише з БД.
+- `start`, `resume`, зняття причини, `PUT`/`rollback` pending мають `Depends(require_instance_lock)`: lock втрачено →
+  503 `INSTANCE_LOCK_LOST` до будь-якої дії. `start`, `resume` і зняття причини без торгового процесу — 503
+  `TRADING_UNAVAILABLE`; `pause`, `stop`, `DELETE pending-model` працюють лише з БД.
+- Вихід бота з `ERROR` — `stop` (у `STOPPED`, без підтвердження: дія лише зменшує ризик), далі звичайний старт.
 - Створення бота — `bot_status.insert_stopped_bot` (єдине місце запису в `bots`, тест
   `test_only_the_status_module_writes_bot_status`) у тій самій транзакції, що й запис `audit_log` `bot.create`.
 - **`audit_log`:** `bot.create` (та сама транзакція), `bot.start`, `bot.pause`, `bot.resume`, `bot.stop`,
-  `bot.model.set`, `bot.model.rollback`, `bot.model.clear` — з `bot_id`, `account_id`, `idempotency_key`, `confirmed =
-  false`. Доменні операції мають власні транзакції, тож запис команд — окремою транзакцією після успіху; збій запису
+  `bot.model.set`, `bot.model.rollback`, `bot.model.clear`, `bot.pause_reason.release` (`target` = причина) — з
+  `bot_id`, `account_id`, `idempotency_key`, `confirmed = false`; для Live перед дією — ще й підтверджений запис
+  (розділ «Підтвердження людини»). Доменні операції мають власні транзакції, тож запис команд — окремою транзакцією після успіху; збій запису
   не скасовує виконану команду (відповідь 5xx казала б, що бота не запущено) — error-лог `api_audit_write_failed`.
   Відхилені команди й `DELETE pending-model` без pending в `audit_log` не пишуться (причина — лог
   `bot_command_refused`).
@@ -401,8 +458,19 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 - `tests/api/test_common.py` (T6.1, частина 2; без БД): `DecimalStr`, курсор, мапінг відмов, 503 без БД, lock і
   `Idempotency-Key` для команд, валідація тіла й query, повнота OpenAPI (маршрути, числа рядками, коди помилок, ліміт
   сторінки); `tests/api/test_bots_db.py` (integration, `httpx.AsyncClient` + БД): створення, відмови створення, список
-  без втрат і повторів між сторінками, картка, `start`/`pause`/`resume`/`stop`, Live → 403, pending-модель,
-  `audit_log`, позиції й ордери.
+  без втрат і повторів між сторінками, картка, `start`/`pause`/`resume`/`stop`, Live без підтвердження → 403,
+  pending-модель, `audit_log`, позиції й ордери.
+- `tests/api/test_confirm.py` (T6.2 1/4; без БД): фрази, percent-декодування, порівняння токена, 503 без
+  `CONFIRM_TOKEN`, 403 без заголовків / з хибним токеном чи фразою (лог `mismatch` без токена), поля логів
+  підтвердження проходять справжній `SecretMasker`, перебір токена (блок після N невдач, CRITICAL один раз, 429 і
+  `Retry-After`, кінець блокування за монотонним годинником, правильний токен обриває серію, невдала фраза й відсутні
+  заголовки — не невдачі), CORS, задовгий заголовок → 422 без значення; `test_common.py` — `confirmation_required` з
+  домену з `action`/`phrase`; `tests/api/test_bots_confirm_db.py` (integration): Live-старт (фраза у 403,
+  підтверджений запис і `bot_starts.confirmed_audit_id`, повтор з тим самим ключем, хибні токен/фраза, 503, Demo
+  ігнорує заголовки, відмова до діалогу, `drift_paused`, 429 після перебору), pending-модель і відкат Live (хибний
+  токен — нічого не записано; модель на паузі дрейфу — `drift_paused`), зняття причин (Demo, Live з прив'язкою до
+  версії, Live-`DRIFT` з підтвердженням і звіркою серії, 422 для інших причин, `drift_paused`), вихід з `ERROR` через
+  `stop`; без токена в `audit_log`.
 - `tests/api/` (unit, без БД; фейки — `tests/api/fakes.py`): `test_security.py` (`Host`/`Origin` → 403, токен → 401,
   CORS, preflight, WebSocket, заголовки, логи без токена), `test_idempotency.py` (повтор не виконує дію двічі, 400/409/
   413/422/503, збої сховища), `test_health.py`, `test_system_keys.py` (поля, без ключа/секрету/відбитка, 401, збій читання, тайм-аут БД → 503),
@@ -418,6 +486,6 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T0.4 | `[x]` | модель і таблиця `audit_log` (append-only) |
 | T0.7 | `[x]` | каркас FastAPI: `127.0.0.1`, токен, `Host`/`Origin`, CORS, `Idempotency-Key` (таблиця `api_idempotency_keys`), `AuditWriter`, `/system/health` |
 | T3.6 | `[x]` | `GET /system/keys` — статус перевірки ключів без самих ключів |
-| T6.1 | `[~]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders`; частина 3/4 — `/system/accounts`, `/risk`, `/data`, `/models` (читання), `/jobs`; частина 4/4 — повнота OpenAPI (описи полів і параметрів, коди помилок, `$ref`), ТЗ §16, рішення 0053 |
-| T6.2 | `[ ]` | Небезпечні дії в API |
+| T6.1 | `[x]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders`; частина 3/4 — `/system/accounts`, `/risk`, `/data`, `/models` (читання), `/jobs`; частина 4/4 — повнота OpenAPI (описи полів і параметрів, коди помилок, `$ref`), ТЗ §16, рішення 0053 |
+| T6.2 | `[~]` | Небезпечні дії: частина 1/4 — `CONFIRM_TOKEN`, `confirm.py` (токен + фраза в тому самому запиті, підтверджений `audit_log`, коди `CONFIRMATION_INVALID`/`CONFIRMATION_UNAVAILABLE`/`CONFIRMATION_LOCKED`), захист від перебору (`confirm_guard.py`), Live-старт, pending-модель і відкат Live, `DELETE /bots/{id}/pause-reasons/{reason}`, звірка drift у старті, знятті `DRIFT`, pending і `MODEL_SWAP` (рішення 0054) |
 | T6.3 | `[ ]` | WebSocket-канали для UI |

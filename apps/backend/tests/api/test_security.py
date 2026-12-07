@@ -261,13 +261,18 @@ def test_preflight_from_ui_origin_needs_no_token(client: TestClient) -> None:
         headers={
             "Origin": UI_ORIGIN,
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "authorization, content-type, idempotency-key",
+            "Access-Control-Request-Headers": (
+                "authorization, content-type, idempotency-key, x-confirm-token, x-confirm-phrase"
+            ),
         },
     )
     assert response.status_code == 200
     assert response.headers["access-control-allow-origin"] == UI_ORIGIN
     allowed_headers = {h.strip().lower() for h in response.headers["access-control-allow-headers"].split(",")}
-    assert {"authorization", "content-type", "idempotency-key"} <= allowed_headers
+    # Заголовки підтвердження небезпечних дій (T6.2) — у тому самому запиті, що й дія.
+    assert {"authorization", "content-type", "idempotency-key", "x-confirm-token", "x-confirm-phrase"} <= (
+        allowed_headers
+    )
     allowed_methods = {m.strip() for m in response.headers["access-control-allow-methods"].split(",")}
     assert allowed_methods == {"GET", "POST", "PUT", "PATCH", "DELETE"}
     assert "access-control-allow-credentials" not in response.headers

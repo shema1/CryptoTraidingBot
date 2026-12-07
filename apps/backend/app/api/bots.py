@@ -1,28 +1,40 @@
-"""Група `/bots` (ТЗ §6, §16, T6.1 2/4): створення, список, картка, `start` / `pause` / `resume` / `stop`,
-pending-модель (`set` / `rollback` / `clear`).
+"""Група `/bots` (ТЗ §6, §16, T6.1 2/4, T6.2): створення, список, картка, `start` / `pause` / `resume` / `stop`,
+pending-модель (`set` / `rollback` / `clear`), ручне зняття причини паузи «лише вручну».
 
 Доменні операції — `app/trading/bot_control.py`: умови безпеки перевіряє сама операція, тут лише HTTP-межа (схеми,
-коди помилок, `audit_log`). **Без підтверджень людини:** запуск Live, pending-модель Live і решта небезпечних
-дій — T6.2.
-Бот Live без підтвердження відхиляється операцією (`confirmation_required` → 403 `CONFIRMATION_REQUIRED`), тож
-через цю групу Live-бот не стартує і не міняє модель.
+коди помилок, `audit_log`, підтвердження людини).
+
+**Підтвердження Live** (T6.2, `app/api/confirm.py`, рішення 0054): старт Live-бота, призначення й відкат його
+pending-моделі, ручне зняття причини паузи Live-бота потребують `X-Confirm-Token` і `X-Confirm-Phrase` у тому самому
+запиті. Обробник пише підтверджений `audit_log` (`bot.start.live`, `bot.model.swap.live`,
+`bot.pause_reason.release.live`) і передає його `id` операції, а вона звіряє запис сама (бот, акаунт, ціль, не
+старший 10 хв, одноразовий). Чи питати підтвердження, обробник вирішує за рядком бота, прочитаним до операції:
+зупинений Live-бот із моделлю (старт), активний Live-бот з іншою цільовою моделлю (pending), наявна причина (зняття).
+Відмови, видні з цього рядка (`stopped`, `same_model`, …), дає операція без діалогу (409). Решту умов (допуск акаунта,
+`HOST_ID`, Emergency Stop, пауза дрейфу, придатність моделі, вільний символ) операція перевіряє вже **після**
+підтвердження: її відмова — 409, а підтверджений запис `audit_log` лишається невикористаним (наступна спроба — новим
+підтвердженням). Змінився бот між читанням і операцією так, що вона вимагає підтвердження, якого не питали, — 403
+`CONFIRMATION_REQUIRED` з `details.action` і `details.phrase` за свіжим рядком. Demo і Testnet заголовки
+підтвердження ігнорують.
 
 `audit_log`: створення бота пишеться в тій самій транзакції, що й сам бот. Команди над ботом виконують власні
 транзакції доменних операцій, тому запис аудиту — окремою транзакцією після успіху команди; збій запису не скасовує
 виконану команду (відповідь 5xx помилково казала б, що бота не запущено), а лишає error-лог `api_audit_write_failed`.
 Відхилені команди в `audit_log` не пишуться: причина — в логу `bot_command_refused` і у відповіді.
 
-Дії, що можуть збільшити експозицію (`start`, `resume`, призначення й відкат моделі), перед виконанням перевіряють
-single-instance lock (`require_instance_lock`).
+Дії, що можуть збільшити експозицію (`start`, `resume`, зняття причини паузи, призначення й відкат моделі), перед
+виконанням перевіряють single-instance lock (`require_instance_lock`).
+
+Вихід бота з `ERROR` — `stop` (у `STOPPED`, без підтвердження: дія лише зменшує ризик); далі звичайний старт.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Annotated, Any, Final, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -39,8 +51,22 @@ from app.api.common import (
     one_of,
     refusal_error,
 )
+from app.api.confirm import (
+    Confirmation,
+    confirm_action,
+    confirmation_headers,
+    resume_live_phrase,
+    rollback_live_phrase,
+    start_live_phrase,
+    swap_live_phrase,
+)
 from app.api.context import ApiContext, context, db_sessions, require_instance_lock
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
+from app.api.models import (
+    AUDIT_ACTION_BOT_MODEL_SWAP_LIVE,
+    AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE,
+    AUDIT_ACTION_BOT_START_LIVE,
+)
 from app.api.positions import PositionOut
 from app.core.config import Settings
 from app.core.db import MODES, SYMBOL_RE
@@ -48,9 +74,12 @@ from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
 from app.ml.models import ModelArtifact
 from app.trading.bot_control import (
+    NO_PENDING_STATUSES,
     BotControlRefused,
     clear_pending_model,
     pause_bot,
+    release_confirmation_target,
+    release_pause_reason,
     resume_bot,
     rollback_model,
     set_pending_model,
@@ -74,6 +103,7 @@ AUDIT_ACTION_BOT_STOP: Final = "bot.stop"
 AUDIT_ACTION_BOT_MODEL_SET: Final = "bot.model.set"
 AUDIT_ACTION_BOT_MODEL_ROLLBACK: Final = "bot.model.rollback"
 AUDIT_ACTION_BOT_MODEL_CLEAR: Final = "bot.model.clear"
+AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE: Final = "bot.pause_reason.release"
 
 # Моделі, до яких можна прив'язати нового бота: придатні торгувати (ТЗ §5.4). Чи торгує вона в режимі бота, перевіряє
 # старт (Live — лише `APPROVED`).
@@ -89,9 +119,31 @@ _BOT_ERRORS: Final[dict[int | str, dict[str, Any]]] = {
 _LIVE_ERRORS: Final[dict[int | str, dict[str, Any]]] = {
     403: {
         "model": ErrorResponse,
-        "description": "Live потребує підтвердження людини (CONFIRMATION_REQUIRED): підтвердження — T6.2",
+        "description": (
+            "Live потребує підтвердження людини: заголовків немає — CONFIRMATION_REQUIRED (`details.phrase` — фраза "
+            "дії), токен чи фраза не збіглися або підтвердження застаріле — CONFIRMATION_INVALID"
+        ),
+    },
+    429: {
+        "model": ErrorResponse,
+        "description": (
+            "CONFIRMATION_LOCKED: підтвердження тимчасово заблоковані після кількох невдалих токенів поспіль "
+            "(`app/api/confirm_guard.py`); `details.retry_after_ms` — скільки ще чекати"
+        ),
+    },
+    503: {
+        "model": ErrorResponse,
+        "description": (
+            "БД чи торговий процес недоступні, або підтвердження вимкнене (CONFIRMATION_UNAVAILABLE: CONFIRM_TOKEN "
+            "не задано)"
+        ),
     },
 }
+
+# Причини паузи, які знімає лише людина цією дією (ТЗ §6.1; `MANUAL` — `/resume`). Той самий набір —
+# `bot_status.MANUAL_RELEASE_REASONS` (перевіряє тест).
+ReleasableReason = Literal["DRIFT", "MODEL_UNDERPERFORMS", "UNKNOWN_POSITION", "FOREIGN_HOST_ORDERS"]
+ConfirmationHeaders = Annotated[Confirmation, Depends(confirmation_headers)]
 
 
 class BotOut(ApiModel):
@@ -231,8 +283,26 @@ async def _record(
         _log.error("api_audit_write_failed", action=action, bot_id=str(bot.id), error_type=type(exc).__name__)
 
 
-def _refused(refused: BotControlRefused) -> ApiError:
-    return refusal_error(refused)
+def _refused(refused: BotControlRefused, *, confirm: Mapping[str, str] | None = None) -> ApiError:
+    return refusal_error(refused, confirm=confirm)
+
+
+async def _confirm_hint(
+    sessions: async_sessionmaker[AsyncSession],
+    refused: BotControlRefused,
+    bot_id: uuid.UUID,
+    phrase_of: Callable[[BotOut], tuple[str, str] | None],
+) -> dict[str, str] | None:
+    """`{action, phrase}` для відмови `confirmation_required` (стан бота змінився між читанням обробника й операцією,
+    рев'ю T6.2): фраза — за свіжим рядком бота. `phrase_of(bot) -> (action, phrase) | None`."""
+    if refused.reason != "confirmation_required":
+        return None
+    try:
+        fresh = await _read_bot(sessions, bot_id)
+    except ApiError:
+        return None
+    hint = phrase_of(fresh)
+    return None if hint is None else {"action": hint[0], "phrase": hint[1]}
 
 
 # --- створення, список, картка ---
@@ -381,14 +451,28 @@ async def get_bot(bot_id: BotIdPath, request: Request) -> BotCard:
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "`STOPPED → STARTING`: далі в `RUNNING`/`PAUSED` бота виводить звірка. Умови — `app/trading/bot_control.py` "
-        "(допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель, вільний символ, дані моделі на ринку "
-        "режиму). Live без підтвердження відхиляється (403): підтвердження — T6.2."
+        "(допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель, модель не на паузі дрейфу, вільний "
+        "символ, дані моделі на ринку режиму). Live — з підтвердженням людини в тому самому запиті: "
+        "`X-Confirm-Token` і `X-Confirm-Phrase` = `START LIVE <symbol> <model_version>`."
     ),
 )
-async def start(bot_id: BotIdPath, request: Request) -> BotOut:
+async def start(bot_id: BotIdPath, request: Request, confirmation: ConfirmationHeaders) -> BotOut:
     sessions = db_sessions(request)
     ctx = context(request)
     trading = _trading_of(ctx)
+    current = await _read_bot(sessions, bot_id)
+    confirm_audit_id: int | None = None
+    if current.mode == "live" and current.status == "STOPPED" and current.model_version is not None:
+        confirm_audit_id = await confirm_action(
+            request,
+            sessions,
+            confirmation,
+            action=AUDIT_ACTION_BOT_START_LIVE,
+            phrase=start_live_phrase(current.symbol, current.model_version),
+            account_id=current.account_id,
+            bot_id=current.id,
+            target=current.model_version,
+        )
     try:
         await start_bot(
             sessions,
@@ -396,10 +480,21 @@ async def start(bot_id: BotIdPath, request: Request) -> BotOut:
             settings=_settings(ctx),
             checked_since_ms=trading.process_started_at_ms,
             assembled=trading.assembled,
+            confirm_audit_id=confirm_audit_id,
             model_loader=ctx.model_loader,
         )
     except BotControlRefused as refused:
-        raise _refused(refused) from refused
+        hint = await _confirm_hint(
+            sessions,
+            refused,
+            bot_id,
+            lambda fresh: (
+                None
+                if fresh.model_version is None
+                else (AUDIT_ACTION_BOT_START_LIVE, start_live_phrase(fresh.symbol, fresh.model_version))
+            ),
+        )
+        raise _refused(refused, confirm=hint) from refused
     bot = await _read_bot(sessions, bot_id)
     await _record(request, sessions, action=AUDIT_ACTION_BOT_START, bot=bot, target=bot.model_version)
     return bot
@@ -480,16 +575,41 @@ async def stop(bot_id: BotIdPath, request: Request) -> BotOut:
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "Бот перейде на модель на межі свічки без позиції (`MODEL_SWAP`, ТЗ §5.4.1); поточну модель не змінює. "
-        "Попередній pending замінюється. Зупиненому боту не призначається. Live без підтвердження — 403 (T6.2)."
+        "Попередній pending замінюється. Зупиненому боту не призначається. Live — з підтвердженням людини: "
+        "`X-Confirm-Token` і `X-Confirm-Phrase` = `SWAP LIVE <symbol> <model_version>`."
     ),
 )
-async def set_pending(bot_id: BotIdPath, body: PendingModelRequest, request: Request) -> BotOut:
+async def set_pending(
+    bot_id: BotIdPath, body: PendingModelRequest, request: Request, confirmation: ConfirmationHeaders
+) -> BotOut:
     sessions = db_sessions(request)
     ctx = context(request)
+    current = await _read_bot(sessions, bot_id)
+    confirm_audit_id: int | None = None
+    if _swap_needs_confirmation(current, body.model_version):
+        confirm_audit_id = await confirm_action(
+            request,
+            sessions,
+            confirmation,
+            action=AUDIT_ACTION_BOT_MODEL_SWAP_LIVE,
+            phrase=swap_live_phrase(current.symbol, body.model_version),
+            account_id=current.account_id,
+            bot_id=current.id,
+            target=body.model_version,
+            payload={"kind": "SET"},
+        )
     try:
-        await set_pending_model(sessions, bot_id, body.model_version, model_loader=ctx.model_loader)
+        await set_pending_model(
+            sessions, bot_id, body.model_version, confirm_audit_id=confirm_audit_id, model_loader=ctx.model_loader
+        )
     except BotControlRefused as refused:
-        raise _refused(refused) from refused
+        hint = await _confirm_hint(
+            sessions,
+            refused,
+            bot_id,
+            lambda fresh: (AUDIT_ACTION_BOT_MODEL_SWAP_LIVE, swap_live_phrase(fresh.symbol, body.model_version)),
+        )
+        raise _refused(refused, confirm=hint) from refused
     bot = await _read_bot(sessions, bot_id)
     await _record(
         request,
@@ -510,16 +630,45 @@ async def set_pending(bot_id: BotIdPath, body: PendingModelRequest, request: Req
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "Pending ← попередня модель бота (`previous_model_version`); перемикає та сама процедура `MODEL_SWAP`. "
-        "Попередньої моделі немає — 409 (`no_previous_model`). Live без підтвердження — 403 (T6.2)."
+        "Попередньої моделі немає — 409 (`no_previous_model`). Live — з підтвердженням людини: `X-Confirm-Token` і "
+        "`X-Confirm-Phrase` = `ROLLBACK LIVE <symbol> <previous_model_version>`."
     ),
 )
-async def rollback(bot_id: BotIdPath, request: Request) -> BotOut:
+async def rollback(bot_id: BotIdPath, request: Request, confirmation: ConfirmationHeaders) -> BotOut:
     sessions = db_sessions(request)
     ctx = context(request)
+    current = await _read_bot(sessions, bot_id)
+    confirm_audit_id: int | None = None
+    previous = current.previous_model_version
+    if previous is not None and _swap_needs_confirmation(current, previous):
+        confirm_audit_id = await confirm_action(
+            request,
+            sessions,
+            confirmation,
+            action=AUDIT_ACTION_BOT_MODEL_SWAP_LIVE,
+            phrase=rollback_live_phrase(current.symbol, previous),
+            account_id=current.account_id,
+            bot_id=current.id,
+            target=previous,
+            payload={"kind": "ROLLBACK"},
+        )
     try:
-        await rollback_model(sessions, bot_id, model_loader=ctx.model_loader)
+        await rollback_model(sessions, bot_id, confirm_audit_id=confirm_audit_id, model_loader=ctx.model_loader)
     except BotControlRefused as refused:
-        raise _refused(refused) from refused
+        hint = await _confirm_hint(
+            sessions,
+            refused,
+            bot_id,
+            lambda fresh: (
+                None
+                if fresh.previous_model_version is None
+                else (
+                    AUDIT_ACTION_BOT_MODEL_SWAP_LIVE,
+                    rollback_live_phrase(fresh.symbol, fresh.previous_model_version),
+                )
+            ),
+        )
+        raise _refused(refused, confirm=hint) from refused
     bot = await _read_bot(sessions, bot_id)
     await _record(request, sessions, action=AUDIT_ACTION_BOT_MODEL_ROLLBACK, bot=bot, target=bot.pending_model_version)
     return bot
@@ -544,6 +693,82 @@ async def clear_pending(bot_id: BotIdPath, request: Request) -> BotOut:
     if change is not None:
         await _record(request, sessions, action=AUDIT_ACTION_BOT_MODEL_CLEAR, bot=bot)
     return bot
+
+
+# --- ручне зняття причини паузи (T6.2) ---
+
+
+@router.delete(
+    "/{bot_id}/pause-reasons/{reason}",
+    response_model=BotOut,
+    summary="Зняти причину паузи «лише вручну»",
+    dependencies=[Depends(require_instance_lock)],
+    responses={**_BOT_ERRORS, **_LIVE_ERRORS},
+    description=(
+        "Знімає одну причину, яку автоматично не знімає ніщо (ТЗ §6.1): `DRIFT`, `MODEL_UNDERPERFORMS`, "
+        "`UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS` (`MANUAL` — `/resume`). Бот виходить з паузи, коли знято всі "
+        "причини; у `RUNNING` — лише при порожньому допуску акаунта (`trading_blocked`). `DRIFT` не знімається, поки "
+        "остання перевірка дрейфу моделі каже «пауза» (`drift_paused`). Причини немає — без змін. Live — з "
+        "підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `RESUME LIVE <symbol> <reason>`."
+    ),
+)
+async def release_reason(
+    bot_id: BotIdPath,
+    reason: Annotated[ReleasableReason, Path(description="Причина паузи, яку знімає людина")],
+    request: Request,
+    confirmation: ConfirmationHeaders,
+) -> BotOut:
+    sessions = db_sessions(request)
+    ctx = context(request)
+    trading = _trading_of(ctx)
+    current = await _read_bot(sessions, bot_id)
+    confirm_audit_id: int | None = None
+    if current.mode == "live" and reason in current.pause_reasons:
+        confirm_audit_id = await confirm_action(
+            request,
+            sessions,
+            confirmation,
+            action=AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE,
+            phrase=resume_live_phrase(current.symbol, reason),
+            account_id=current.account_id,
+            bot_id=current.id,
+            # Прив'язка до версії рядка, яку прочитав цей запит (а не тієї, що була на екрані людини): підтвердження
+            # діє лише для цього стану бота і лише раз; бот змінився між читанням і операцією — `confirmation_rejected`
+            # (403 `CONFIRMATION_INVALID`), людина підтверджує ще раз.
+            target=release_confirmation_target(reason, current.version),
+        )
+    try:
+        change = await release_pause_reason(
+            sessions,
+            bot_id,
+            reason,
+            settings=_settings(ctx),
+            checked_since_ms=trading.process_started_at_ms,
+            confirm_audit_id=confirm_audit_id,
+        )
+    except BotControlRefused as refused:
+        hint = await _confirm_hint(
+            sessions,
+            refused,
+            bot_id,
+            lambda fresh: (AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE, resume_live_phrase(fresh.symbol, reason)),
+        )
+        raise _refused(refused, confirm=hint) from refused
+    bot = await _read_bot(sessions, bot_id)
+    if change is not None:
+        await _record(request, sessions, action=AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE, bot=bot, target=reason)
+    return bot
+
+
+def _swap_needs_confirmation(bot: BotOut, target: str) -> bool:
+    """Чи дійде призначення pending-моделі до перевірки підтвердження Live (`bot_control._request_swap`): інакше
+    відмову (`stopped`, `not_active`, `no_model`, `same_model`) дає операція без діалогу з людиною."""
+    return (
+        bot.mode == "live"
+        and bot.status not in NO_PENDING_STATUSES
+        and bot.model_version is not None
+        and target != bot.model_version
+    )
 
 
 def _settings(ctx: ApiContext) -> Settings:

@@ -66,7 +66,7 @@ def operations(schema: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
 def test_schema_covers_every_group(operations: list[tuple[str, str, dict[str, Any]]]) -> None:
     groups = {path.split("/")[1] for _, path, _ in operations}
     assert groups == {"system", "risk", "data", "models", "jobs", "bots", "positions", "orders"}
-    assert len(operations) == 33
+    assert len(operations) == 34
 
 
 class TestOperations:

@@ -23,6 +23,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import accounts, bots, data, jobs, ml_models, orders, positions, risk, system
+from app.api.confirm import CONFIRM_PHRASE_HEADER, CONFIRM_TOKEN_HEADER
 from app.api.context import ApiContext
 from app.api.errors import CatchUnhandled, install_error_handlers
 from app.api.idempotency import (
@@ -38,7 +39,13 @@ from app.api.security import BearerAuth, LocalOriginGuard, RejectionLog
 
 API_TITLE: Final = "Crypto Trading Bot — локальний API"
 CORS_METHODS: Final = ("GET", "POST", "PUT", "PATCH", "DELETE")
-CORS_HEADERS: Final = ("Authorization", "Content-Type", IDEMPOTENCY_HEADER)
+CORS_HEADERS: Final = (
+    "Authorization",
+    "Content-Type",
+    IDEMPOTENCY_HEADER,
+    CONFIRM_TOKEN_HEADER,
+    CONFIRM_PHRASE_HEADER,
+)
 CORS_MAX_AGE_S: Final = 600
 
 _ERROR_REF: Final = {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}}}

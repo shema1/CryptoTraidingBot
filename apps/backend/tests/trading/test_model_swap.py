@@ -17,11 +17,12 @@ import pytest
 from sqlalchemy import insert, select, update
 from structlog.testing import capture_logs
 
+from app.core.clock import now_ms
 from app.exchange.fake import Fault
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import PositionSide, Side, StopOrderType
 from app.ml.artifacts import ArtifactError, InferenceBlocked
-from app.ml.models import ModelArtifact
+from app.ml.models import DriftCheck, ModelArtifact
 from app.reconcile.orders import apply_exchange_order
 from app.trading import bot_control
 from app.trading.bot_loop import BotLoop
@@ -421,6 +422,54 @@ async def test_model_retired_between_check_and_write_is_rejected(harness: Harnes
     assert (bot.model_version, bot.pending_model_version) == (harness.world.model, None)
     assert loop.model_version == harness.world.model
     assert new != harness.world.model
+
+
+async def _drift_pause(harness: Harness, model_version: str) -> None:
+    """Рядок щоденної перевірки drift, що поставив модель на паузу (серія триває, рішення 0049 п. 12)."""
+    async with harness.world.engine.begin() as conn:
+        await conn.execute(
+            insert(DriftCheck).values(
+                model_version=model_version,
+                day_ms=20_000 * 86_400_000,
+                outcome="MEASURED",
+                max_psi=D("0.4"),
+                breach=True,
+                breach_streak=3,
+                paused=True,
+                details={"pause_cause": "BREACH_STREAK"},
+                checked_at_ms=now_ms(),
+            )
+        )
+
+
+@pytest.mark.parametrize("when", ["before_the_swap", "after_the_checks"])
+@pytest.mark.asyncio
+async def test_model_paused_by_drift_is_rejected_and_old_model_keeps_trading(harness: Harness, when: str) -> None:
+    """Рев'ю T6.2: модель на паузі drift не стає моделлю бота і через `MODEL_SWAP`. Пауза, закомічена після перевірки
+    `_prepare` (тут — поки вантажиться модель), видна запису кроку 4: він бере лок drift моделі першим."""
+    old = harness.world.model
+    new = await _pending(harness)
+    if when == "before_the_swap":
+        await _drift_pause(harness, new)
+        harness.models[new] = StubModel(new)
+    else:
+
+        async def pause_while_loading(version: str) -> StubModel:
+            await _drift_pause(harness, version)
+            return StubModel(version)
+
+        harness.load_model = pause_while_loading  # type: ignore[method-assign,assignment]
+    loop = harness.loop()
+    with capture_logs() as logs:
+        await loop.on_candle(_candle())
+    [rejected] = _events(logs, "model_swap_rejected")
+    assert rejected["reason"] == "model_drift_paused"
+    assert rejected["pending_cleared"] is True
+    bot = await _bot(harness)
+    assert (bot.status, bot.pause_reasons) == ("RUNNING", [])
+    assert (bot.model_version, bot.pending_model_version, bot.previous_model_version) == (old, None, None)
+    assert loop.model_version == old
+    assert await _signal_models(harness) == [(T, old, "EXECUTING")]
 
 
 @pytest.mark.asyncio

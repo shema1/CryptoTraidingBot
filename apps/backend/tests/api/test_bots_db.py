@@ -138,6 +138,7 @@ async def _make(
     trading: bool = True,
     assembled: bool = True,
     lock: FakeLockState | None = None,
+    settings: Settings | None = None,
 ) -> World:
     checked_at = now_ms()
     async with engine.begin() as conn:
@@ -165,7 +166,7 @@ async def _make(
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     fake = FakeTrading(assembled=frozenset({account}) if assembled else frozenset(), process_started_at_ms=checked_at)
     app = make_app(
-        settings=_settings(),
+        settings=settings or _settings(),
         sessions=sessions,
         trading=fake if trading else None,
         model_loader=_loaded,

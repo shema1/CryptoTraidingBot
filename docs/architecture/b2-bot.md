@@ -25,7 +25,8 @@
   окремим кроком після `FILLED`.
 - **Поза блоком** (немає місця в T5.1–T5.4; дивись розділ 13):
   - Telegram (T5.6), heartbeat (T5.7), drift і коридор (T5.8), бекапи (T5.9), автозапуск ОС (T5.10), Demo-прогін (T5.11);
-  - HTTP небезпечних дій, ручне зняття причин «лише вручну», `MANUAL_TEST` (T6.2);
+  - HTTP небезпечних дій і `MANUAL_TEST` (T6.2). Ручне зняття причин «лише вручну» — `bot_control.release_pause_reason`
+    (T6.2 1/4, рядок «Зняти причину «лише вручну»» нижче);
   - live-інференс `direct`: `require_model_for_start` відмовляє, `infer_entry` — лише meta (рішення 0022). Б2 заборону
     не знімає;
   - знімок git для перенавчання: його читає воркер у момент виклику, не старт торгового процесу.
@@ -68,11 +69,12 @@
 
 | Операція | Перехід | Хто кличе |
 | --- | --- | --- |
-| Старт бота | `STOPPED → STARTING` | людина (операція — T5.1; HTTP — T6.1, Live із підтвердженням — T6.2). Далі в `RUNNING`/`PAUSED` бота виводить **звірка**, не старт |
+| Старт бота | `STOPPED → STARTING` | людина (операція — T5.1; HTTP — T6.1, Live із підтвердженням — T6.2, рішення 0054). Модель на паузі дрейфу (останній `drift_checks` моделі `paused`) — відмова `drift_paused` (T6.2, рішення 0049 п. 12; лок дрейфу моделі — першим у транзакції старту). Далі в `RUNNING`/`PAUSED` бота виводить **звірка**, не старт |
 | Ручна пауза | `RUNNING → PAUSED` + `MANUAL`; у `STARTING`/`PAUSED`/`RECONCILING` причина лише дописується | T5.1. `STOPPED`/`ERROR`/`EMERGENCY_STOP` — відмова (`not_active`) |
 | Зняти лише `MANUAL` | `PAUSED → RUNNING`, якщо причин не лишилось і допуск акаунта порожній; зі `STARTING`/`RECONCILING` статус не змінюється | T5.1. `remove_pause_reason` лишається тільки для `AUTO_EXIT_REASONS` |
+| Зняти причину «лише вручну» | без однієї з `DRIFT`/`MODEL_UNDERPERFORMS`/`UNKNOWN_POSITION`/`FOREIGN_HOST_ORDERS`; `PAUSED → RUNNING`, якщо причин не лишилось і допуск акаунта порожній; інші статуси не змінюються | людина (T6.2 1/4: `release_pause_reason`, HTTP `DELETE /bots/{id}/pause-reasons/{reason}`, Live — з підтвердженням). `DRIFT` — не поки остання перевірка дрейфу моделі `paused` (`drift_paused`) |
 | Зупинка | `STARTING`/`RUNNING`/`PAUSED`/`RECONCILING → STOPPED` | T5.1. Не з `EMERGENCY_STOP` (це лише `mark_emergency_released` після `RELEASED`) |
-| Зупинка з `ERROR` | `ERROR → STOPPED` | T5.1 відмовляє, поки в бота є `SUBMITTING` або `SUBMISSION_UNKNOWN` |
+| Зупинка з `ERROR` | `ERROR → STOPPED` | T5.1 відмовляє, поки в бота є `SUBMITTING` або `SUBMISSION_UNKNOWN`. Це і є вихід людини з `ERROR` (HTTP `POST /bots/{id}/stop`, без підтвердження — дія лише зменшує ризик; T6.2) |
 
 Тригер БД не пускає в `STOPPED`, поки є `OPEN`-позиція або нетермінальний ордер. Операція цю відмову показує, а не
 закриває позицію сама.
@@ -94,9 +96,9 @@
 | `INSTRUMENT_NOT_TRADING` | `instrument_status` | `instrument_status`, коли інструмент знову торгується |
 | `MODEL_SWAP` | T5.4 | T5.4 після процедури або коли крок не вийшов і перемикання відкладене |
 | `LEVERAGE_MISMATCH` | звірка | звірка після виправлення |
-| `MODEL_UNDERPERFORMS` | коридор результатів `app/trading/corridor.py` (T5.8 1/3, Demo/Live) | лише людина (T6.2) |
-| `DRIFT` | поза блоком: задача воркера `drift_check` `app/jobs/drift.py` (T5.8 2/3 і 4/4, усі режими; третє порушення поспіль — PSI фічі вище порогу `max(0.25, p95 нуля)` — або третій `UNMEASURABLE` поспіль, рішення 0049) | лише людина (T6.2) |
-| `UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS` | звірка | лише людина (T6.2) |
+| `MODEL_UNDERPERFORMS` | коридор результатів `app/trading/corridor.py` (T5.8 1/3, Demo/Live) | лише людина (`release_pause_reason`, T6.2) |
+| `DRIFT` | поза блоком: задача воркера `drift_check` `app/jobs/drift.py` (T5.8 2/3 і 4/4, усі режими; третє порушення поспіль — PSI фічі вище порогу `max(0.25, p95 нуля)` — або третій `UNMEASURABLE` поспіль, рішення 0049) | лише людина (`release_pause_reason`, T6.2); не поки остання перевірка моделі `paused` |
+| `UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS` | звірка | лише людина (`release_pause_reason`, T6.2) |
 | `MANUAL` | T5.1 | T5.1 |
 
 `RECONCILING` — не причина паузи. Його вмикають тригери Б1 (розрив WS, `SUBMISSION_UNKNOWN`, стрибок годинника,
@@ -814,6 +816,10 @@ time-stop-виходу — `IntegrityError`; time-stop у дорозі не за
   (`stopped`), не `ERROR` / `EMERGENCY_STOP` (`not_active`) і модель інша. Попередній pending замінюється.
 - **`rollback_model`** — pending ← `previous_model_version` з тими самими умовами; немає попередньої —
   `no_previous_model`.
+- **Пауза дрейфу** (рев'ю T6.2, рішення 0049 п. 12): цільова модель, чий останній рядок `drift_checks` має `paused`,
+  pending не стає (`drift_paused`), а процедура нижче її відхиляє (`model_drift_paused`, pending знімається): інакше
+  перемикання обходило б паузу, яку щоденна перевірка ставить лише ботам, у яких модель уже чинна. Запис pending і
+  запис кроку 4 беруть advisory lock дрейфу цільової моделі першим (`app/trading/drift_guard.py`).
 - **`clear_pending_model`** — за будь-якого статусу, без підтвердження: лише зменшує ризик.
 - **Pending не переживає `STOPPED`** (рішення власника 2026-12-03, доповнення 0047): будь-який перехід у `STOPPED`
   (зупинка, зокрема вихід з `ERROR`, і вихід з `EMERGENCY_STOP`) тим самим записом очищає pending у всіх режимах
@@ -871,9 +877,10 @@ time-stop-виходу — `IntegrityError`; time-stop у дорозі не за
   перемикання — на наступній межі.
 - **Крок 3** — `fetch_open_orders(symbol)` порожній (будь-які ордери, включно з умовними й ручними) і позиції на символі
   немає, пріоритет `RECONCILE`; у БД — жодного нетермінального ордера й позиції бота.
-- **Крок 4** — `require_model_for_start` з БД, завантаження, `mode_data_refusal`; інші джерела — новий буфер;
-  прогрів нової моделі на рядку буфера (`assert_runtime` з його колонками). Запис — одна транзакція з явним
-  `commit()`: рядок бота `FOR NO KEY UPDATE`, потім модель `FOR SHARE` (порядок як у запиту pending: бот → модель)
+- **Крок 4** — `require_model_for_start` з БД, пауза дрейфу нової моделі (`model_drift_paused`, T6.2), завантаження,
+  `mode_data_refusal`; інші джерела — новий буфер; прогрів нової моделі на рядку буфера (`assert_runtime` з його
+  колонками). Запис — одна транзакція з явним `commit()`: advisory lock дрейфу нової моделі першим і пауза дрейфу ще
+  раз, рядок бота `FOR NO KEY UPDATE`, потім модель `FOR SHARE` (порядок як у запиту pending: лок дрейфу → бот → модель)
   і статус ще раз, БД досі пласка, `bot_status.write_model_swap` (OCC: модель і pending ті самі, пауза `MODEL_SWAP`
   стоїть, бот не `STOPPED`/`ERROR`/`EMERGENCY_STOP`). Не пройшло — `bot_changed`, нічого не записано.
   **Невизначений коміт** (рев'ю T5.4 3/3): збій до `commit()` — сесія відкочена, тимчасовий збій; збій самого
@@ -883,7 +890,7 @@ time-stop-виходу — `IntegrityError`; time-stop у дорозі не за
   (`BotMarketData.check`), старий закривається. Та сама свічка йде далі новою моделлю (крок 5 ТЗ повертає `RUNNING`).
   У нового буфера немає свічки, що випала з вікна (розділ 5, крок 7), тож на цій межі правило може не дати кандидата.
 - **Відмови.** Несумісне (статус для режиму, файли ≠ БД чи зіпсований артефакт, `InferenceBlocked`, дані ринку
-  режиму) — pending очищається (ТЗ §5.4.1, доповнення 0047), але лише той, що перевірено (людина могла призначити
+  режиму, пауза дрейфу) — pending очищається (ТЗ §5.4.1, доповнення 0047), але лише той, що перевірено (людина могла призначити
   новий), CRITICAL
   `model_swap_rejected`. Тимчасове (біржа, мережа, БД, буфер не зібрався) — pending лишається, CRITICAL
   `model_swap_failed` раз на серію (той самий pending і крок), далі warning. В обох випадках `MODEL_SWAP` знято, бот

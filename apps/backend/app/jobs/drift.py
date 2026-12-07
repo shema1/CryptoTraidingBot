@@ -6,7 +6,10 @@
 задача (`FAILED`) того самого дня не повторюється — наступна перевірка буде наступної доби, а про збій торговий процес
 попереджає в Telegram (`drift_check_failed`, `app/notify/drift.py`).
 
-**Що перевіряється.** Моделі активних (не `STOPPED`) ботів, крім `rule_only` (ML-фіч немає). Кожна модель — окремо:
+**Що перевіряється.** Моделі активних (не `STOPPED`) ботів, крім `rule_only` (ML-фіч немає), і моделі (не
+`RETIRED`), чия серія триває — останній рядок `drift_checks` має `paused`, навіть якщо всі їхні боти зупинені: інакше
+серію, що забороняє старт і перемикання на модель (`app/trading/drift_guard.py`), нічому було б розірвати (T6.2).
+Кожна модель — окремо:
 вимір (`app/ml/drift.py`) — поза транзакцією, у потоці; запис — короткою транзакцією.
 
 **Запис і пауза однією транзакцією** (`record_drift_check`): рядок `drift_checks` (`UNIQUE (model_version, day_ms)`:
@@ -36,7 +39,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Final
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -63,6 +66,7 @@ from app.ml.drift import (
 from app.ml.features import HOUR_MS, sources_from_columns
 from app.ml.models import DRIFT_MEASURED, DRIFT_UNMEASURABLE, DriftCheck, ModelArtifact
 from app.trading.bot_status import add_pause_reason
+from app.trading.drift_guard import lock_model_drift
 from app.trading.models import Bot
 
 JOB_KIND_DRIFT: Final = "drift_check"
@@ -155,13 +159,29 @@ async def schedule_daily_jobs(sessions: SessionFactory) -> None:
 
 
 async def models_to_check(session: AsyncSession) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """`(перевіряються, rule_only)` — моделі активних ботів у порядку версії."""
+    """`(перевіряються, rule_only)` — моделі активних ботів і моделі, чия серія drift триває, у порядку версії.
+
+    Серія триває, поки останній рядок `drift_checks` моделі має `paused`: старт, зняття `DRIFT`, pending і
+    `MODEL_SWAP` на таку модель заборонені (`app/trading/drift_guard.py`). Якби перевірялися лише моделі активних
+    ботів, модель, усі боти якої зупинені, лишалася б на паузі назавжди — розірвати серію може лише наступна
+    перевірка (рев'ю T6.2). `RETIRED` не перевіряється: на неї не стартують і не перемикаються."""
+    latest = (
+        select(DriftCheck.model_version, DriftCheck.paused)
+        .distinct(DriftCheck.model_version)
+        .order_by(DriftCheck.model_version, DriftCheck.day_ms.desc())
+        .subquery()
+    )
+    active = select(Bot.model_version).where(Bot.status != "STOPPED", Bot.model_version.is_not(None))
+    paused = select(latest.c.model_version).where(latest.c.paused.is_(True))
     rows = (
         await session.execute(
             select(ModelArtifact.model_version, ModelArtifact.label_type)
-            .join(Bot, Bot.model_version == ModelArtifact.model_version)
-            .where(Bot.status != "STOPPED")
-            .distinct()
+            .where(
+                or_(
+                    ModelArtifact.model_version.in_(active),
+                    and_(ModelArtifact.model_version.in_(paused), ModelArtifact.status != "RETIRED"),
+                )
+            )
             .order_by(ModelArtifact.model_version)
         )
     ).all()
@@ -287,6 +307,9 @@ async def record_drift_check(
     `FAILED` (сповіщення `drift_check_failed`).
     """
     async with sessions() as session, session.begin():
+        # Першим блокуванням: старт бота й ручне зняття `DRIFT` беруть той самий лок і після нього перечитують останній
+        # рядок — пауза, записана посеред їхньої транзакції, не губиться (`app/trading/drift_guard.py`, T6.2).
+        await lock_model_drift(session, model_version)
         previous = await _previous_streak(session, model_version, day_ms)
         breach = measurement.breach
         streak = None if breach is None else (previous + 1 if breach else 0)

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hmac
 import re
 from collections.abc import Mapping
 from decimal import Decimal
@@ -17,7 +18,15 @@ from pathlib import Path
 from typing import Annotated, Final, Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field, SecretBytes, SecretStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    SecretBytes,
+    SecretStr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -44,6 +53,9 @@ API_BIND_HOST: Final = "127.0.0.1"
 API_TOKEN_MIN_LEN: Final = 32
 # Захист від очевидно слабких значень (`aaaa…`, `1212…`): згенерований токен має десятки різних символів.
 API_TOKEN_MIN_DISTINCT: Final = 10
+# Верхня межа `CONFIRM_TOKEN`: довший токен не пройде межу заголовка `X-Confirm-Token` (`app/api/confirm.py`), і кожне
+# підтвердження отримало б 422 — краще відмовити на старті з поясненням (рев'ю T6.2).
+CONFIRM_TOKEN_MAX_LEN: Final = 512
 _API_TOKEN_RE: Final = re.compile(r"[A-Za-z0-9._~+/-]+=*")
 # Origin UI: лише loopback, явний порт без провідних нулів, без шляху (так його надсилає браузер).
 _LOOPBACK_ORIGIN_RE: Final = re.compile(r"(?:http|https)://(?:127\.0\.0\.1|localhost|\[::1\]):[1-9][0-9]{0,4}")
@@ -230,6 +242,10 @@ class Settings(BaseSettings):
     api_token: SecretStr | None = None
     # Origins UI, яким дозволено звертатися до API (перевірка `Origin` і CORS); у `.env` — через кому.
     api_allowed_origins: Annotated[tuple[str, ...], NoDecode] = ("http://127.0.0.1:5173",)
+    # Токен підтвердження небезпечних дій людиною (T6.2, рішення 0054): ≥ API_TOKEN_MIN_LEN символів token68 і не
+    # дорівнює API_TOKEN. Людина вводить його в діалозі підтвердження (заголовок `X-Confirm-Token`), UI його не
+    # зберігає. Без нього Live-старт, послаблення ризику, вихід з Emergency Stop та інші такі дії відповідають 503.
+    confirm_token: SecretStr | None = None
 
     # --- Частки спільного IP-ліміту Bybit (app/exchange/rate_limit.py, ТЗ §6.5). Сума трьох — рівно 100. ---
     # Роль процесу тут не задається: `.env` спільний, роль передає точка входу (`RateLimiter.from_settings`).
@@ -382,9 +398,9 @@ class Settings(BaseSettings):
             raise ValueError(f"POSTGRES_HOST має бути loopback-адресою: {sorted(LOOPBACK_HOSTS)}")
         return value
 
-    @field_validator("api_token")
+    @field_validator("api_token", "confirm_token")
     @classmethod
-    def _strong_api_token(cls, value: SecretStr | None) -> SecretStr | None:
+    def _strong_api_token(cls, value: SecretStr | None, info: ValidationInfo) -> SecretStr | None:
         if value is None:
             return None
         token = value.get_secret_value()
@@ -394,9 +410,14 @@ class Settings(BaseSettings):
             or len(set(token)) < API_TOKEN_MIN_DISTINCT
         ):
             # Значення в тексті помилки не повторюється (і `hide_input_in_errors`).
+            name = (info.field_name or "api_token").upper()
             raise ValueError(
-                f"API_TOKEN: щонайменше {API_TOKEN_MIN_LEN} символів [A-Za-z0-9._~+/-] (token68), "
+                f"{name}: щонайменше {API_TOKEN_MIN_LEN} символів [A-Za-z0-9._~+/-] (token68), "
                 f"з них ≥ {API_TOKEN_MIN_DISTINCT} різних — згенеруйте: secrets.token_urlsafe(32)"
+            )
+        if info.field_name == "confirm_token" and len(token) > CONFIRM_TOKEN_MAX_LEN:
+            raise ValueError(
+                f"CONFIRM_TOKEN: не довше {CONFIRM_TOKEN_MAX_LEN} символів (межа заголовка X-Confirm-Token)"
             )
         return value
 
@@ -484,6 +505,19 @@ class Settings(BaseSettings):
         if value % H1_MS != 0:
             raise ValueError("BACKFILL_START_MS має бути вирівняний за 1h (кратний 3600000)")
         return value
+
+    @model_validator(mode="after")
+    def _confirm_token_is_a_second_secret(self) -> Settings:
+        # Підтвердження має доводити більше, ніж володіння токеном UI (T6.2, рішення 0054): той самий рядок — ні.
+        if (
+            self.confirm_token is not None
+            and self.api_token is not None
+            and hmac.compare_digest(
+                self.confirm_token.get_secret_value().encode(), self.api_token.get_secret_value().encode()
+            )
+        ):
+            raise ValueError("CONFIRM_TOKEN має відрізнятися від API_TOKEN")
+        return self
 
     @model_validator(mode="after")
     def _telegram_settings_come_together(self) -> Settings:

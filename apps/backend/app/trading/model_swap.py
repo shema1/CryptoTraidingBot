@@ -23,10 +23,12 @@ Pending призначає людина (`app/trading/bot_control.set_pending_mo
    Невизначений результат — тригер звірки (`reconcile`), як у тайм-ауту входу.
 3. REST (пріоритет `RECONCILE`): на символі немає відкритих ордерів (будь-яких, включно з умовними й ручними) і
    позиції. Те саме в БД: немає `OPEN`-позиції бота і жодного його нетермінального ордера. Інакше — відкласти.
-4. Нова модель: `require_model_for_start` для режиму бота, завантаження (`load_model`: у процесі —
+4. Нова модель: `require_model_for_start` для режиму бота, не на паузі drift (останній рядок `drift_checks` моделі не
+   `paused`, рішення 0049 п. 12, T6.2), завантаження (`load_model`: у процесі —
    `load_bot_model`, файли = БД), дані на ринку режиму (`mode_data_refusal`). Інші `sources` — новий буфер
    (`build_data`: новий `BotMarketData` з `restore()`). Прогрів (`warm_up`: статус, `assert_runtime` з колонками буфера,
-   для meta — бустер). Потім одна транзакція: статус моделі ще раз під `FOR SHARE`, БД досі без позиції й ордерів
+   для meta — бустер). Потім одна транзакція: advisory lock drift нової моделі першим (`drift_guard.lock_model_drift`,
+   як щоденна перевірка) і пауза drift ще раз, статус моделі ще раз під `FOR SHARE`, БД досі без позиції й ордерів
    бота, `bot_status.write_model_swap` (OCC: модель і pending ті самі, пауза `MODEL_SWAP` стоїть). Підміна моделі й
    буфера в пам'яті — у циклі, лише після коміту.
 5. Зняти `MODEL_SWAP` (`finally`, за будь-якого результату). Інші причини тримають `PAUSED`.
@@ -34,7 +36,8 @@ Pending призначає людина (`app/trading/bot_control.set_pending_mo
 **Результат** (`SwapOutcome`): `NONE` — pending немає; `DEFERRED` — передумова чи крок 3 не виконані, або бота
 змінили між перевіркою й записом (стара модель лишається, наступна межа); `DONE`; `REJECTED` — модель не може
 торгувати цим ботом: статус для режиму, файли ≠ БД, зіпсований артефакт, `InferenceBlocked` (схема фіч,
-препроцесинг, бібліотека), даних моделі немає на ринку режиму. Pending очищається (лише той, що перевірено), CRITICAL
+препроцесинг, бібліотека), даних моделі немає на ринку режиму, модель на паузі drift (`model_drift_paused`). Pending
+очищається (лише той, що перевірено), CRITICAL
 `model_swap_rejected`: повторити може лише людина. `FAILED` — тимчасовий збій (біржа, мережа, БД, буфер не зібрався):
 pending лишається, повтор на наступній межі, CRITICAL `model_swap_failed` раз на серію (той самий pending і крок),
 далі warning. В усіх випадках, крім `DONE`, цикл торгує старою моделлю зі старим буфером.
@@ -79,6 +82,7 @@ from app.trading.bot_status import (
     remove_pause_reason,
     write_model_swap,
 )
+from app.trading.drift_guard import latest_drift_pause, lock_model_drift
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, Order, Position
 from app.trading.order_state import OrderConflict
 from app.trading.submission import CancelOutcome
@@ -443,8 +447,11 @@ class ModelSwap(Generic[M, D]):
         try:
             async with self._sessions() as session:
                 await require_model_for_start(session, model_version=target, mode=self._mode.value)
+                drift = await latest_drift_pause(session, target)
         except ArtifactError as exc:  # `ModelNotTradable` — підклас
             raise _Rejected("model_not_tradable", exc) from exc
+        if drift is not None:
+            raise _Rejected("model_drift_paused", pause_cause=drift.cause, day_ms=drift.day_ms)
         try:
             model = await self._load_model(target)
             sources = frozenset(model.sources)
@@ -479,8 +486,15 @@ class ModelSwap(Generic[M, D]):
         try:
             async with self._sessions() as session:
                 xact = await session.scalar(select(cast(func.pg_current_xact_id(), Text)))
-                # Порядок блокувань — як у запиту pending (`bot_control._write_swap`: бот → модель): рядок бота, потім
-                # статус моделі під `FOR SHARE`, щоб `RETIRED` не проскочив між перевіркою і записом.
+                # Порядок блокувань — як у запиту pending (`bot_control._write_swap`: drift моделі → бот → модель).
+                # Лок drift першим: перевірка, що закомітила паузу нової моделі після `_prepare`, видна тут, а та, що
+                # чекає на лок, після нашого коміту побачить бота вже на новій моделі й поставить йому `DRIFT`.
+                await lock_model_drift(session, target)
+                drift = await latest_drift_pause(session, target)
+                if drift is not None:
+                    raise _Rejected("model_drift_paused", pause_cause=drift.cause, day_ms=drift.day_ms)
+                # Далі рядок бота, потім статус моделі під `FOR SHARE`, щоб `RETIRED` не проскочив між перевіркою і
+                # записом.
                 await session.execute(select(Bot.id).where(Bot.id == self._bot_id).with_for_update(key_share=True))
                 await session.execute(
                     select(ModelArtifact.model_version)

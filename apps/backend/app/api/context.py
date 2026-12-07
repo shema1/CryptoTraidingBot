@@ -11,6 +11,7 @@ from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.audit import AuditWriter
+from app.api.confirm_guard import ConfirmationGuard
 from app.api.control import AlertsControl, TradingControl
 from app.api.errors import ApiError, ErrorCode
 from app.api.idempotency import IdempotencyStore
@@ -55,6 +56,8 @@ class ApiContext:
     # Завантаження артефакту моделі для команд бота (`start_bot`, `set_pending_model`); підміна — лише в тестах,
     # на межі файлів артефакту (як `model_loader` в `app/trading/bot_control.py`).
     model_loader: ModelLoader = load_registered_model
+    # Лік невдалих токенів підтвердження і блокування після перебору (`app/api/confirm_guard.py`): один на процес.
+    confirm_guard: ConfirmationGuard = field(default_factory=ConfirmationGuard)
     # Власник записів `api_idempotency_keys`: новий на кожен запуск процесу.
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_ms: int = field(default_factory=now_ms)

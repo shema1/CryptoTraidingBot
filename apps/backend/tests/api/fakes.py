@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.app import create_app
 from app.api.audit import AuditWriter
+from app.api.confirm_guard import ConfirmationGuard
 from app.api.context import ApiContext
 from app.api.idempotency import IdempotencyRecord, IdempotencyStatus, IdempotencyStore, StoredResponse
 from app.core.config import Settings
@@ -28,6 +29,8 @@ from app.trading.bot_control import ModelLoader
 # Токен генерується на кожен запуск тестів: у коді немає жодного «секрету»-літерала.
 API_TOKEN = secrets.token_urlsafe(32)
 AUTH = {"Authorization": f"Bearer {API_TOKEN}"}
+# Токен підтвердження небезпечних дій (T6.2) — теж свій на кожен запуск і ≠ API_TOKEN.
+CONFIRM_TOKEN = secrets.token_urlsafe(32)
 UI_ORIGIN = "http://127.0.0.1:5173"
 API_PORT = 8000
 BASE_URL = f"http://127.0.0.1:{API_PORT}"
@@ -36,6 +39,7 @@ BASE_URL = f"http://127.0.0.1:{API_PORT}"
 def make_settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {
         "api_token": SecretStr(API_TOKEN),
+        "confirm_token": SecretStr(CONFIRM_TOKEN),
         "api_port": API_PORT,
         "api_allowed_origins": (UI_ORIGIN,),
     }
@@ -180,6 +184,7 @@ def make_app(
     alerts: FakeAlerts | None = None,
     sessions: async_sessionmaker[AsyncSession] | None = None,
     model_loader: ModelLoader | None = None,
+    confirm_guard: ConfirmationGuard | None = None,
 ) -> FastAPI:
     settings = settings or make_settings()
     ctx = ApiContext(
@@ -194,6 +199,7 @@ def make_app(
         alerts=alerts,
         sessions=sessions,
         model_loader=model_loader or load_registered_model,
+        confirm_guard=confirm_guard or ConfirmationGuard(),
     )
     app = create_app(ctx)
     routes = Routes()

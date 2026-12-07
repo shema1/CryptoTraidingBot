@@ -1,9 +1,10 @@
-"""Команди людини над ботом: старт, пауза, зняття `MANUAL`, зупинка (T5.1), pending-модель (T5.4). ТЗ §5.4.1, §6, §14.
+"""Команди людини над ботом: старт, пауза, зняття `MANUAL`, зупинка (T5.1), pending-модель (T5.4), ручне зняття причин
+паузи «лише вручну» (T6.2). ТЗ §5.4.1, §6, §14.
 
-Документ блоку — `docs/architecture/b2-bot.md` §3–4. HTTP — `app/api/bots.py` (T6.1, без Live), підтвердження Live
-в UI — T6.2; тут доменні операції, які кличе будь-хто (API, скрипт, тест) — тож умови безпеки перевіряє сама операція,
-а не викликач. Статус пише лише
-`app/trading/bot_status.py` (OCC за `bots.version`). Відмова — `BotControlRefused` з кодом причини: стан не змінено,
+Документ блоку — `docs/architecture/b2-bot.md` §3–4. HTTP — `app/api/bots.py` (T6.1), підтвердження Live людиною —
+`app/api/confirm.py` (T6.2, рішення 0054); тут доменні операції, які кличе будь-хто (API, скрипт, тест) — тож
+умови безпеки перевіряє сама операція, а не викликач. Статус пише лише `app/trading/bot_status.py` (OCC за
+`bots.version`). Відмова — `BotControlRefused` з кодом причини: стан не змінено,
 причина йде в лог і у відповідь.
 
 **Старт** (`start_bot`, `STOPPED → STARTING`; далі в `RUNNING`/`PAUSED` бота виводить лише звірка) — усі умови:
@@ -16,11 +17,14 @@
    поза mainnet модель на ліквідаціях не стартує (`liquidations_unavailable_for_mode`, рішення 0044 — колектор слухає
    лише mainnet, REST історії ліквідацій не віддає);
 5. на символі немає іншого не-`STOPPED` бота (ТЗ §6.2; остаточно — `uq_bots_account_id_symbol_active`);
+5а. модель не на паузі дрейфу: останній рядок `drift_checks` моделі не `paused` (`drift_paused`, рішення 0049 п. 12,
+   T6.2; `app/trading/drift_guard.py`);
 6. Live — `confirm_audit_id`: підтверджений запис `audit_log` `bot.start.live` цього бота (`bot_id`, той самий
    акаунт) і моделі (`target`), не старший `LIVE_START_CONFIRM_MAX_AGE_MS`, ще не використаний (`bot_starts`,
    `UNIQUE (confirmed_audit_id)`; удруге перевіряє тригер БД). Передане чуже підтвердження в Demo/Testnet — теж
    відмова (не мовчазне ігнорування).
-Запис — одна транзакція в порядку Б1 §8 (рядок бота → `system_state`): рядок `bot_starts` (на верхньому рівні
+Запис — одна транзакція в порядку Б1 §8 (рядок бота → `system_state`), перед яким — advisory lock дрейфу моделі
+(`lock_model_drift`, першим, як у щоденній перевірці) і повторна перевірка п. 5а: рядок `bot_starts` (на верхньому рівні
 транзакції) → OCC `STOPPED → STARTING` → повторні перевірки під блокуванням рядка бота (модель бота та сама, у бота
 немає власної `OPEN`-позиції чи живого ордера, статус моделі) → `system_state FOR SHARE` (Emergency Stop і `HALTED`
 могли з'явитися після першого читання) → `RESTRICTED` одразу дописує `DAILY_LOSS` (не чекати знімка; знімає
@@ -39,7 +43,14 @@
 (`bot_model_swaps`); БД — другий рубіж (`ctb_bot_model_guard`, міграція 0014). Зупиненому боту pending не
 призначається (`stopped`), а зупинка (`stop_bot`, як і будь-який перехід у `STOPPED`) його очищає: pending не
 переживає новий старт (рішення власника 2026-12-03, доповнення 0047; CHECK `ck_bots_stopped_has_no_pending`, міграція
-0015).
+0015). Цільова модель на паузі дрейфу pending не стає (`drift_paused`; лок дрейфу цільової моделі — першим у записі,
+рев'ю T6.2): інакше `MODEL_SWAP` обходив би п. 12 рішення 0049.
+
+**Ручне зняття причини «лише вручну»** (T6.2) — `release_pause_reason`: `DRIFT`, `MODEL_UNDERPERFORMS`,
+`UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS` (ТЗ §6.1). `DRIFT` — не поки модель на паузі дрейфу (той самий лок і та сама
+перевірка, що в старті). Live — свіже підтвердження `bot.pause_reason.release.live` з `target` =
+`<причина>@<bots.version>` (тригера БД немає; одноразовість дає `bots.version`). `RUNNING` — лише при порожньому
+допуску акаунта. Вихід з `ERROR` — `stop_bot`.
 
 Лог — після коміту (відкат не лишає запису про статус, якого в БД немає).
 """
@@ -55,7 +66,12 @@ from sqlalchemy import and_, insert, or_, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.api.models import AUDIT_ACTION_BOT_MODEL_SWAP_LIVE, AUDIT_ACTION_BOT_START_LIVE, AuditLog
+from app.api.models import (
+    AUDIT_ACTION_BOT_MODEL_SWAP_LIVE,
+    AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE,
+    AUDIT_ACTION_BOT_START_LIVE,
+    AuditLog,
+)
 from app.core.clock import CLOCK_DRIFT_LIMIT_MS, now_ms
 from app.core.config import Settings
 from app.core.logging import get_logger
@@ -66,6 +82,7 @@ from app.ml.models import ModelArtifact
 from app.risk.models import EmergencyRun, SystemState
 from app.trading.bot_data import mode_data_refusal, model_data_sources
 from app.trading.bot_status import (
+    MANUAL_RELEASE_REASONS,
     BotCommandRefused,
     BotStatusChange,
     add_pause_reason,
@@ -74,20 +91,25 @@ from app.trading.bot_status import (
     mark_bot_stop,
     mark_manual_pause,
     mark_manual_resume,
+    mark_reason_released,
     write_pending_model,
 )
+from app.trading.drift_guard import latest_drift_pause, lock_model_drift
 from app.trading.models import ORDER_TERMINAL_STATES, Bot, BotModelSwap, BotStart, Order, Position
 from app.trading.order_state import UNRESOLVED_SUBMISSION_STATES
 
 __all__ = [
     "COMMAND_LOCK_TIMEOUT_MS",
     "LIVE_START_CONFIRM_MAX_AGE_MS",
+    "NO_PENDING_STATUSES",
     "BotControlRefused",
     "BotStarted",
     "ModelLoader",
     "PendingModelChange",
     "clear_pending_model",
     "pause_bot",
+    "release_confirmation_target",
+    "release_pause_reason",
     "resume_bot",
     "rollback_model",
     "set_pending_model",
@@ -230,6 +252,7 @@ async def start_bot(
         await _check_model(
             session, command=command, bot_id=bot_id, model_version=model_version, mode=bot.mode, loader=model_loader
         )
+        await _check_drift(session, command=command, bot_id=bot_id, model_version=model_version)
     started = await _write_start(
         sessions,
         bot_id,
@@ -301,6 +324,21 @@ async def _check_model(
         raise _refuse(command, bot_id, data_refusal, model_version=model_version, mode=mode)
 
 
+async def _check_drift(session: AsyncSession, *, command: str, bot_id: uuid.UUID, model_version: str) -> None:
+    """Серія drift моделі триває (останній рядок `drift_checks` — `paused`): бот не стартує і `DRIFT` не знімається
+    (рішення 0049 п. 12, `app/trading/drift_guard.py`)."""
+    pause = await latest_drift_pause(session, model_version)
+    if pause is not None:
+        raise _refuse(
+            command,
+            bot_id,
+            "drift_paused",
+            model_version=model_version,
+            pause_cause=pause.cause,
+            day_ms=pause.day_ms,
+        )
+
+
 async def _check_confirmation(
     session: AsyncSession,
     *,
@@ -356,14 +394,18 @@ async def _write_start(
     confirm_audit_id: int | None,
     current_ms: int,
 ) -> BotStarted:
-    """Транзакція старту. Порядок блокувань — Б1 §8 (рядок бота → `system_state`): вставка `bot_starts` (FK бере
-    `KEY SHARE` на бота) → OCC `STOPPED → STARTING` (гард `ctb_bot_start_guard` вимагає рядок `bot_starts` цієї
-    транзакції; вставка — на верхньому рівні, не в savepoint) → повторні перевірки під блокуванням → `system_state
-    FOR SHARE`."""
+    """Транзакція старту. Порядок блокувань — advisory-лок серії drift моделі (першим, як у щоденній перевірці,
+    `drift_guard`) → Б1 §8 (рядок бота → `system_state`): вставка `bot_starts` (FK бере `KEY SHARE` на бота) → OCC
+    `STOPPED → STARTING` (гард `ctb_bot_start_guard` вимагає рядок `bot_starts` цієї транзакції; вставка — на верхньому
+    рівні, не в savepoint) → повторні перевірки під блокуванням → `system_state FOR SHARE`."""
     command = "start"
     try:
         async with sessions() as session, session.begin():
             await _set_lock_timeout(session)
+            # Після локу — свіжий останній рядок `drift_checks`: перевірка, що закомітилась між першим читанням і
+            # цим місцем, тут видна, а та, що почнеться пізніше, чекає коміту старту й побачить бота активним.
+            await lock_model_drift(session, model_version)
+            await _check_drift(session, command=command, bot_id=bot_id, model_version=model_version)
             try:
                 start_id = (
                     await session.execute(
@@ -547,6 +589,145 @@ async def stop_bot(
     return change
 
 
+def release_confirmation_target(reason: str, version: int) -> str:
+    """`audit_log.target` підтвердження ручного зняття причини з Live-бота: причина і `bots.version` у мить
+    підтвердження. Зняття змінює версію, тож підтвердження одноразове; змінений тим часом бот — нове підтвердження."""
+    if type(version) is not int or version < 1:
+        raise ValueError("version має бути int ≥ 1")
+    return f"{reason}@{version}"
+
+
+async def release_pause_reason(
+    sessions: async_sessionmaker[AsyncSession],
+    bot_id: uuid.UUID,
+    reason: str,
+    *,
+    settings: Settings,
+    checked_since_ms: int,
+    confirm_audit_id: int | None = None,
+) -> BotStatusChange | None:
+    """Людина знімає причину паузи «лише вручну» (ТЗ §6.1): `DRIFT`, `MODEL_UNDERPERFORMS`, `UNKNOWN_POSITION`,
+    `FOREIGN_HOST_ORDERS` (`MANUAL` — `resume_bot`, решту знімають їхні власники автоматично). Причини немає —
+    `None`, нічого не змінено.
+
+    Умови, інакше `BotControlRefused` і причина лишається:
+    - причина з цього переліку (`reason_not_releasable`), бот є (`bot_not_found`);
+    - `DRIFT` — останній рядок `drift_checks` моделі бота не `paused` (`drift_paused`, рішення 0049 п. 12; лок серії
+      моделі — першим блокуванням, як у щоденній перевірці, `drift_guard`);
+    - Live — `confirm_audit_id`: підтверджений `audit_log` `bot.pause_reason.release.live` цього бота й акаунта з
+      `target` = `release_confirmation_target(причина, bots.version)` (версія рядка бота під блокуванням), не старший
+      `LIVE_START_CONFIRM_MAX_AGE_MS`; передане в Demo/Testnet чуже — теж відмова;
+    - бот стає `RUNNING` — лише при порожньому допуску акаунта (`trading_blocked`, як `resume_bot`).
+    Перевіряє сама операція (тригера БД для зняття причини немає); запис — під `FOR UPDATE` рядка бота.
+    """
+    if not isinstance(bot_id, uuid.UUID):
+        raise TypeError("bot_id має бути UUID")
+    if confirm_audit_id is not None and (type(confirm_audit_id) is not int or confirm_audit_id <= 0):
+        raise ValueError("confirm_audit_id має бути додатний int")
+    command = "release_reason"
+    if type(reason) is not str or reason not in MANUAL_RELEASE_REASONS:
+        raise _refuse(command, bot_id, "reason_not_releasable", pause_reason=str(reason)[:64])
+    current = now_ms()
+    async with sessions() as session:
+        first = await _bot_row(session, bot_id)
+    if first is None:
+        raise _refuse(command, bot_id, "bot_not_found")
+    try:
+        async with sessions() as session, session.begin():
+            await _set_lock_timeout(session)
+            if reason == "DRIFT" and first.model_version is not None:
+                await lock_model_drift(session, first.model_version)
+            bot = (
+                await session.execute(
+                    select(Bot.account_id, Bot.mode, Bot.model_version, Bot.pause_reasons, Bot.version)
+                    .where(Bot.id == bot_id)
+                    .with_for_update()
+                )
+            ).one_or_none()
+            if bot is None:
+                raise _refuse(command, bot_id, "bot_not_found")
+            if reason not in bot.pause_reasons:
+                return None
+            if reason == "DRIFT" and bot.model_version is not None:
+                if bot.model_version != first.model_version:
+                    # Модель змінилась після першого читання: лок узято на іншу модель.
+                    raise _refuse(command, bot_id, "bot_changed")
+                await _check_drift(session, command=command, bot_id=bot_id, model_version=bot.model_version)
+            await _check_release_confirmation(
+                session,
+                bot_id=bot_id,
+                account_id=bot.account_id,
+                mode=bot.mode,
+                target=release_confirmation_target(reason, int(bot.version)),
+                confirm_audit_id=confirm_audit_id,
+                current_ms=current,
+            )
+            change = await mark_reason_released(session, bot_id, reason, now_ms_value=current)
+            if change is not None and change.status_after == "RUNNING":
+                block = await account_trading_block(
+                    session, change.account_id, settings=settings, checked_since_ms=checked_since_ms
+                )
+                if block is not None:
+                    raise _refuse(
+                        command, bot_id, "trading_blocked", account_id=str(change.account_id), block=block.value
+                    )
+    except DBAPIError as exc:
+        if isinstance(exc, IntegrityError) or not _locked(exc):
+            raise
+        raise _refuse(command, bot_id, "locked") from exc
+    if change is not None:
+        _LOG.info(
+            "bot_pause_reason_released",
+            bot_id=str(bot_id),
+            account_id=str(change.account_id),
+            reason=reason,
+            status_after=change.status_after,
+            pause_reasons=list(change.reasons_after),
+            confirmed_audit_id=confirm_audit_id,
+        )
+    return change
+
+
+async def _check_release_confirmation(
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    account_id: uuid.UUID,
+    mode: str,
+    target: str,
+    confirm_audit_id: int | None,
+    current_ms: int,
+) -> None:
+    command = "release_reason"
+    if confirm_audit_id is None:
+        if mode == "live":
+            raise _refuse(command, bot_id, "confirmation_required")
+        return
+    audit = (
+        await session.execute(
+            select(
+                AuditLog.action,
+                AuditLog.confirmed,
+                AuditLog.bot_id,
+                AuditLog.account_id,
+                AuditLog.target,
+                AuditLog.ts_ms,
+            ).where(AuditLog.id == confirm_audit_id)
+        )
+    ).one_or_none()
+    if (
+        audit is None
+        or audit.action != AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE_LIVE
+        or not audit.confirmed
+        or audit.bot_id != bot_id
+        or audit.account_id != account_id
+        or audit.target != target
+        or audit.ts_ms < current_ms - LIVE_START_CONFIRM_MAX_AGE_MS
+        or audit.ts_ms > current_ms + CLOCK_DRIFT_LIMIT_MS
+    ):
+        raise _refuse(command, bot_id, "confirmation_rejected", audit_id=confirm_audit_id)
+
+
 async def _stop_blocker(sessions: async_sessionmaker[AsyncSession], bot_id: uuid.UUID) -> BotControlRefused:
     async with sessions() as session:
         positions = list(
@@ -589,7 +770,7 @@ _NO_SWAP_STATUSES: Final = frozenset({"ERROR", "EMERGENCY_STOP"})
 # Зупиненому боту pending теж не призначається (рішення власника 2026-12-03, доповнення 0047; CHECK
 # `ck_bots_stopped_has_no_pending`, міграція 0015): інакше pending пережив би новий старт і виконався б за старим
 # підтвердженням Live. Модель, з якою бот стартує, підтверджує старт.
-_NO_PENDING_STATUSES: Final = _NO_SWAP_STATUSES | {"STOPPED"}
+NO_PENDING_STATUSES: Final = _NO_SWAP_STATUSES | {"STOPPED"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -783,6 +964,9 @@ async def _request_swap(
         await _check_model(
             session, command=command, bot_id=bot_id, model_version=target, mode=bot.mode, loader=model_loader
         )
+        # Модель на паузі drift не стає моделлю бота і через pending (рев'ю T6.2: інакше MODEL_SWAP обходив би п. 12
+        # рішення 0049 — щоденна перевірка ставить `DRIFT` лише ботам, у яких модель уже чинна).
+        await _check_drift(session, command=command, bot_id=bot_id, model_version=target)
     swap_id, version = await _write_swap(
         sessions,
         bot_id,
@@ -820,7 +1004,8 @@ async def _write_swap(
     confirm_audit_id: int | None,
     current_ms: int,
 ) -> tuple[int, int]:
-    """Транзакція запиту. Порядок блокувань — як у старту (бот → модель): вставка `bot_model_swaps` на верхньому
+    """Транзакція запиту. Порядок блокувань — як у старту: advisory lock drift цільової моделі (першим, і ще раз
+    `drift_paused`) → бот → модель: вставка `bot_model_swaps` на верхньому
     рівні транзакції (гард `ctb_bot_model_guard` для Live вимагає рядок цієї транзакції) → pending бота, лише якщо
     модель і статус бота ті самі, що перевірені (інакше `bot_changed`) → статус моделі ще раз під `FOR SHARE`
     (`RETIRED` після перевірки — `model_not_tradable`, усе відкочується)."""
@@ -828,6 +1013,8 @@ async def _write_swap(
     try:
         async with sessions() as session, session.begin():
             await _set_lock_timeout(session)
+            await lock_model_drift(session, target)
+            await _check_drift(session, command=command, bot_id=bot_id, model_version=target)
             try:
                 swap_id = (
                     await session.execute(
@@ -855,7 +1042,7 @@ async def _write_swap(
                 target,
                 expect_model=from_model,
                 expect_previous=target if kind == "ROLLBACK" else None,
-                excluded_statuses=_NO_PENDING_STATUSES,
+                excluded_statuses=NO_PENDING_STATUSES,
                 now_ms_value=current_ms,
             )
             if version is None:

@@ -5,7 +5,8 @@
 - **Пагінація** — курсор за `(час створення, id)` у порядку «нові першими»; `limit` ≤ `MAX_PAGE_LIMIT`. Курсор — лише
   позиція в списку, не секрет і не права: непрозорий рядок, який клієнт повертає як є.
 - **Відмова команди бота** (`BotControlRefused`, `app/trading/bot_control.py`) → `ApiError`: `bot_not_found` → 404,
-  `confirmation_*` → 403 (підтвердження Live — T6.2), решта → 409 `COMMAND_REFUSED` з `details.reason`.
+  `confirmation_required` → 403 `CONFIRMATION_REQUIRED`, інші `confirmation_*` → 403 `CONFIRMATION_INVALID`
+  (підтвердження — `app/api/confirm.py`, T6.2), решта → 409 `COMMAND_REFUSED` з `details.reason`.
 """
 
 from __future__ import annotations
@@ -146,15 +147,25 @@ def one_of(values: tuple[str, ...]) -> str:
     return "^(" + "|".join(values) + ")$"
 
 
-def refusal_error(refused: BotControlRefused) -> ApiError:
-    """Відмова доменної команди → відповідь API (стан бота не змінено)."""
+def refusal_error(refused: BotControlRefused, *, confirm: Mapping[str, str] | None = None) -> ApiError:
+    """Відмова доменної команди → відповідь API (стан бота не змінено).
+
+    `confirm` — `{action, phrase}` дії для `confirmation_required`: обробник не попросив підтвердження за станом
+    бота, прочитаним до операції, а операція його вимагає (стан змінився між ними, рев'ю T6.2). З ними відповідь
+    така сама, як 403 `CONFIRMATION_REQUIRED` з `confirm_action()`, і UI показує людині діалог з фразою."""
     if refused.reason == "bot_not_found":
         return ApiError(404, ErrorCode.BOT_NOT_FOUND, "Бота немає")
+    if refused.reason == "confirmation_required":
+        details = _details(refused)
+        if confirm is not None:
+            details = {**refused.details, **confirm, "command": refused.command, "reason": refused.reason}
+        return ApiError(403, ErrorCode.CONFIRMATION_REQUIRED, "Дія потребує підтвердження людини", details=details)
     if refused.reason.startswith("confirmation_"):
+        # Підтвердження не підходить до цієї дії: чуже, застаріле (> 10 хв), уже використане чи для іншого стану.
         return ApiError(
             403,
-            ErrorCode.CONFIRMATION_REQUIRED,
-            "Дія потребує підтвердження людини; підтвердження небезпечних дій — окрема функція API (T6.2)",
+            ErrorCode.CONFIRMATION_INVALID,
+            "Підтвердження не підходить до цієї дії; підтвердіть її ще раз",
             details=_details(refused),
         )
     return ApiError(409, ErrorCode.COMMAND_REFUSED, f"Команду відхилено: {refused.reason}", details=_details(refused))
