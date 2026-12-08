@@ -25,7 +25,7 @@ React + Vite + TypeScript. Лише відображення й команди: 
 `default` і `range` для полів конфігурації — маркер `from-openapi`: число бере `<FieldHelp>` з
 `openapi-fields.json`, а не з тексту. Каталог меж — поля `RiskLimitsIn` (ключі `risk.<поле>`).
 Решта ключів §16А.3 (бот, ML, метрики, статуси, ключі, небезпечні дії, графік) живе в довідці без рядка схеми.
-Повний перелік — `src/help/catalog.ts`. Екрани T6.7–T6.10 ставлять ці самі `id`.
+Повний перелік — `src/help/catalog.ts`. Екрани T6.7–T6.11 ставлять ці самі `id`.
 
 Popover (налаштування і небезпечні дії) має п'ять частин: `short` — що це; `long` — що буде, якщо збільшити або
 зменшити; `example`; default і діапазон зі схеми, де вона є; `warning` — для лімітів ризику і небезпечних дій.
@@ -37,7 +37,7 @@ Popover (налаштування і небезпечні дії) має п'ят
 уже отримав. Тоді popover числового ліміту показує рядок «Зараз»: ілюстрація формули з `risk/limits.py`
 (стеля збитку, поріг дня, поріг просадки), не розмір ордера. Без `value` рядок не з'являється.
 
-## Екрани (T6.7–T6.10)
+## Екрани (T6.7–T6.11)
 
 Дашборд, позиції і журнал рішень. Усі числа й статуси приходять з API або WebSocket: екран їх не рахує.
 
@@ -48,7 +48,7 @@ WebSocket іде на `ws://127.0.0.1:<порт>/ws` з підпротокола
 
 | Екран | Звідки дані |
 | --- | --- |
-| Дашборд | `GET /bots` і канал `bots`; `GET /risk/status`; `GET /system/heartbeat`; `GET /system/data-delay` |
+| Дашборд | `GET /bots` і канал `bots`; `GET /risk/status`; `GET /system/heartbeat`; `GET /system/data-delay`. «Зняти» — `DELETE /bots/{id}/pause-reasons/{reason}` |
 | Графік | `GET /system/data-delay` (список рядів); `GET /data/chart` (закриті свічки, позначки, рівні відкритих позицій) |
 | Позиції | `GET /positions` і канал `positions`. Стан захисту — поле `protection_status` |
 | Журнал | `GET /decisions` |
@@ -56,6 +56,13 @@ WebSocket іде на `ws://127.0.0.1:<порт>/ws` з підпротокола
 | Ризики | `GET /risk/status`, `GET/PUT /risk/accounts/{id}/config`; `POST …/halt/release`, `POST …/anchors/reset`; `POST /system/accounts/{id}/emergency-stop`, `POST /system/emergency-stop` і відповідні `…/release`; `GET …/emergency-stop/steps`; `GET /system/alerts`, `POST /system/alerts/{id}/ack` і канал `alerts` |
 
 Час на екрані — UTC. Вкладка «Довідка» лишає список текстів (`HelpReview`) для перевірки.
+
+Кнопка «Зняти» (T6.11) стоїть у списку ботів лише біля `DRIFT`, `MODEL_UNDERPERFORMS`, `UNKNOWN_POSITION` і
+`FOREIGN_HOST_ORDERS`. Demo і Testnet відправляють `DELETE` без токена. Live спершу йде без заголовків
+підтвердження. Діалог відкривається на `CONFIRMATION_REQUIRED`: фраза з `details.phrase` не підставлена в поле,
+кнопка неактивна, доки введена фраза не збігається і токен непорожній. Заголовки `X-Confirm-Token` і
+`X-Confirm-Phrase` відправляє лише цей другий запит. Токен після команди стирається. `MANUAL` і причини з
+автоматичним виходом кнопки не мають.
 
 Графік (T6.8) — Lightweight Charts (`lightweight-charts` 5.x). Свічки й позначки приходять з `GET /data/chart`;
 екран їх не рахує. Ціна на полотні — число, якого вимагає бібліотека; у таблиці під графіком лишається рядок з API.

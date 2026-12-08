@@ -1,15 +1,25 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 
-import { ApiCallError, apiGet, apiList, type Schemas, type Session } from "../api/client";
+import { ApiCallError, apiGet, apiList, apiSend, confirmationDemand, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
 import { formatDelay, formatText, formatUtc } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
+import { resolveFieldHelp } from "../help/resolve";
 import { botStatusHelp, pauseHelp, riskStatusHelp } from "../labels";
+
+// Reasons the DELETE endpoint accepts. MANUAL is a different command; the rest exit on their own.
+const RELEASABLE_PAUSE_REASONS = new Set(["DRIFT", "MODEL_UNDERPERFORMS", "UNKNOWN_POSITION", "FOREIGN_HOST_ORDERS"]);
 
 type Bot = Schemas["BotOut"];
 type Risk = Schemas["RiskStatusOut"];
 type Heartbeat = Schemas["HeartbeatResponse"];
 type Delay = Schemas["DataDelayResponse"];
+
+type ReleasePrompt = {
+  title: string;
+  phrase: string;
+  run: (headers: Record<string, string>) => Promise<void>;
+};
 
 type Props = {
   session: Session;
@@ -22,6 +32,10 @@ export function Dashboard({ session, onUnauthorized }: Props) {
   const [heartbeat, setHeartbeat] = useState<Heartbeat | null>(null);
   const [delay, setDelay] = useState<Delay | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [release, setRelease] = useState<ReleasePrompt | null>(null);
+  const [busy, setBusy] = useState(false);
+  const inflight = useRef(false);
 
   useEffect(() => {
     let stop = false;
@@ -78,9 +92,59 @@ export function Dashboard({ session, onUnauthorized }: Props) {
     };
   }, [session, onUnauthorized]);
 
+  function applyBot(next: Bot, text: string) {
+    setBots((rows) => merge(rows, next));
+    setNotice(text);
+    setError(null);
+  }
+
+  function releaseReason(bot: Bot, reason: string) {
+    if (inflight.current || release !== null) return;
+    inflight.current = true;
+    setBusy(true);
+    const path = `/bots/${encodeURIComponent(bot.id)}/pause-reasons/${encodeURIComponent(reason)}`;
+    // The first request never carries confirm headers. Demo and Testnet finish here.
+    // Live answers CONFIRMATION_REQUIRED; headers go out only from the dialog.
+    void apiSend<Bot>(session, "DELETE", path)
+      .then((next) => {
+        applyBot(next, `${bot.symbol}: причину ${reason} знято`);
+      })
+      .catch((caught: unknown) => {
+        if (caught instanceof ApiCallError && caught.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
+        if (bot.mode === "live" && demand !== null) {
+          setRelease({
+            title: `Зняти ${reason}: ${bot.symbol}`,
+            phrase: demand.phrase,
+            run: async (headers) => {
+              const next = await apiSend<Bot>(session, "DELETE", path, undefined, headers);
+              applyBot(next, `${bot.symbol}: причину ${reason} знято`);
+            },
+          });
+          return;
+        }
+        setNotice(null);
+        setError(messageOf(caught));
+      })
+      .finally(() => {
+        inflight.current = false;
+        setBusy(false);
+      });
+  }
+
+  const locked = busy || release !== null;
+
   return (
     <div className="stack">
       {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      {notice !== null ? (
+        <p className="banner banner--ok" role="status">
+          {notice}
+        </p>
+      ) : null}
       <section className="cards">
         <HeartbeatCard heartbeat={heartbeat} />
         <DelayCard delay={delay} />
@@ -176,8 +240,24 @@ export function Dashboard({ session, onUnauthorized }: Props) {
                     {bot.pause_reasons.length === 0
                       ? "—"
                       : bot.pause_reasons.map((reason) => (
-                          <span key={reason} className="chip">
-                            {reason} <StatusHelp id={pauseHelp(reason)} />
+                          <span key={reason} className="pause-reason">
+                            <span className="chip">
+                              {reason} <StatusHelp id={pauseHelp(reason)} />
+                            </span>
+                            {RELEASABLE_PAUSE_REASONS.has(reason) ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="release"
+                                  disabled={locked}
+                                  aria-label={`Зняти ${reason} для ${bot.symbol}`}
+                                  onClick={() => releaseReason(bot, reason)}
+                                >
+                                  Зняти
+                                </button>
+                                <FieldHelp id="action.release_pause" />
+                              </>
+                            ) : null}
                           </span>
                         ))}
                   </td>
@@ -189,6 +269,140 @@ export function Dashboard({ session, onUnauthorized }: Props) {
           </table>
         </div>
       </section>
+      {release !== null ? (
+        <ReleaseDialog
+          prompt={release}
+          onClose={() => setRelease(null)}
+          onUnauthorized={onUnauthorized}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function ReleaseDialog({
+  prompt,
+  onClose,
+  onUnauthorized,
+}: {
+  prompt: ReleasePrompt;
+  onClose: () => void;
+  onUnauthorized: () => void;
+}) {
+  const titleId = useId();
+  const help = resolveFieldHelp("action.release_pause");
+  const phraseRef = useRef<HTMLInputElement>(null);
+  const [typed, setTyped] = useState("");
+  const [token, setToken] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [pending, setPending] = useState(false);
+  const sent = useRef(false);
+  const phraseReady = normalizePhrase(typed) === normalizePhrase(prompt.phrase);
+  const ready = phraseReady && token.trim() !== "" && !pending;
+
+  useEffect(() => {
+    phraseRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || pending) return;
+      event.preventDefault();
+      onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose, pending]);
+
+  function submit() {
+    if (!ready || sent.current) return;
+    sent.current = true;
+    setPending(true);
+    setLocalError(null);
+    void prompt
+      .run({
+        "X-Confirm-Token": token.trim(),
+        "X-Confirm-Phrase": encodeURIComponent(normalizePhrase(typed)),
+      })
+      .then(() => onClose())
+      .catch((caught: unknown) => {
+        sent.current = false;
+        if (caught instanceof ApiCallError && caught.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        setLocalError(messageOf(caught));
+        setToken("");
+      })
+      .finally(() => setPending(false));
+  }
+
+  return (
+    <div
+      className="dialog-back"
+      role="presentation"
+      onClick={() => {
+        if (!pending) onClose();
+      }}
+    >
+      <div
+        className="dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <h2 id={titleId}>
+          {prompt.title} <FieldHelp id="action.release_pause" />
+        </h2>
+        {help?.long !== undefined ? <p>{help.long}</p> : null}
+        {help?.warning !== undefined ? <p className="banner banner--warn">{help.warning}</p> : null}
+        {localError !== null ? <p className="banner banner--error">{localError}</p> : null}
+        <p>
+          Введіть фразу точно: <strong>{prompt.phrase}</strong>
+        </p>
+        <label>
+          Фраза
+          <input
+            ref={phraseRef}
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={typed}
+            onChange={(event) => setTyped(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                submit();
+              }
+            }}
+          />
+        </label>
+        <label>
+          Токен підтвердження
+          <input
+            type="password"
+            autoComplete="off"
+            value={token}
+            onChange={(event) => setToken(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                submit();
+              }
+            }}
+          />
+        </label>
+        <p className="muted">Токен лишається лише в цьому вікні і після команди стирається. Поле фрази порожнє, доки ви її не введете.</p>
+        <div className="row-controls">
+          <button type="button" onClick={onClose} disabled={pending}>
+            Скасувати
+          </button>
+          <button type="button" disabled={!ready} onClick={submit}>
+            Підтвердити
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -264,6 +478,19 @@ function isBot(data: unknown): data is Bot {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+function normalizePhrase(value: string): string {
+  return value.trim().split(/\s+/u).filter((part) => part !== "").join(" ");
+}
+
+function messageOf(caught: unknown): string {
+  if (!(caught instanceof ApiCallError)) return "Запит не виконано";
+  if (caught.code === "CONFIRMATION_LOCKED" && isRecord(caught.details)) {
+    const wait = caught.details.retry_after_ms;
+    if (typeof wait === "number") return `${caught.message} Повтор через ${wait} мс.`;
+  }
+  return caught.message;
 }
 
 function merge(rows: Bot[], incoming: Bot): Bot[] {

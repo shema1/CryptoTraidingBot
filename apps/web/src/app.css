@@ -108,6 +108,30 @@ th {
   margin: 0 0.35rem 0.25rem 0;
 }
 
+.pause-reason {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin: 0 0.5rem 0.25rem 0;
+}
+
+.pause-reason .chip {
+  margin: 0;
+}
+
+button.release {
+  border: 1px solid #3d4a5c;
+  border-radius: 0.35rem;
+  background: #fff;
+  padding: 0.1rem 0.45rem;
+  cursor: pointer;
+}
+
+button.release:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
 .gate {
   display: flex;
   flex-direction: column;

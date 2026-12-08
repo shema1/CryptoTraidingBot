@@ -1,4 +1,4 @@
-// Help ids required by TZ §16A.3. Screens in T6.7–T6.10 reuse these ids.
+// Help ids required by TZ §16A.3. Screens in T6.7–T6.11 reuse these ids.
 // Statuses that would collide (OPEN on an order and a position) are prefixed.
 // status.PAUSED, status.SUBMISSION_UNKNOWN and status.ENTRY_FILLED_UNPROTECTED
 // stay flat: they are the names already used in the spec examples.
@@ -172,6 +172,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "action.loosen_limits",
       "action.release_halt",
       "action.reset_anchors",
+      "action.release_pause",
       "action.ack_alert",
     ],
   },
