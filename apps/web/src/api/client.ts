@@ -41,17 +41,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// A hung request must not freeze the screen: after this many ms the UI stops waiting.
+// The server is not cancelled by this (pure ASGI middleware), so a command may still finish there.
+export const REQUEST_TIMEOUT_MS = 30_000;
+
 export async function apiSend<T>(
   session: Session,
   method: "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
   body?: unknown,
   headers?: Record<string, string>,
+  timeoutMs: number = REQUEST_TIMEOUT_MS,
 ): Promise<T> {
-  const url = `http://127.0.0.1:${session.port}${path}`;
-  let response: Response;
-  try {
-    response = await fetch(url, {
+  return request<T>(
+    session,
+    path,
+    {
       method,
       headers: {
         Authorization: `Bearer ${session.token}`,
@@ -61,25 +66,60 @@ export async function apiSend<T>(
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
-    });
-  } catch {
-    throw new ApiCallError(0, "NETWORK", `API на 127.0.0.1:${session.port} не відповідає`);
-  }
-  return readOk<T>(response);
+    },
+    timeoutMs,
+    true,
+  );
 }
 
-export async function apiGet<T>(session: Session, path: string): Promise<T> {
+export async function apiGet<T>(session: Session, path: string, timeoutMs: number = REQUEST_TIMEOUT_MS): Promise<T> {
+  return request<T>(
+    session,
+    path,
+    { headers: { Authorization: `Bearer ${session.token}` }, cache: "no-store" },
+    timeoutMs,
+    false,
+  );
+}
+
+async function request<T>(
+  session: Session,
+  path: string,
+  init: RequestInit,
+  timeoutMs: number,
+  command: boolean,
+): Promise<T> {
   const url = `http://127.0.0.1:${session.port}${path}`;
-  let response: Response;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    response = await fetch(url, {
-      headers: { Authorization: `Bearer ${session.token}` },
-      cache: "no-store",
-    });
-  } catch {
-    throw new ApiCallError(0, "NETWORK", `API на 127.0.0.1:${session.port} не відповідає`);
+    let response: Response;
+    try {
+      response = await fetch(url, { ...init, signal: controller.signal });
+    } catch {
+      if (controller.signal.aborted) throw timeoutError(timeoutMs, command);
+      throw new ApiCallError(0, "NETWORK", `API на 127.0.0.1:${session.port} не відповідає`);
+    }
+    try {
+      return await readOk<T>(response);
+    } catch (caught) {
+      // The body read was cut by the timer (an HTTP error from the API is an ApiCallError and passes through).
+      if (controller.signal.aborted && !(caught instanceof ApiCallError)) {
+        throw timeoutError(timeoutMs, command);
+      }
+      throw caught;
+    }
+  } finally {
+    clearTimeout(timer);
   }
-  return readOk<T>(response);
+}
+
+function timeoutError(timeoutMs: number, command: boolean): ApiCallError {
+  const seconds = Math.round(timeoutMs / 1000);
+  const message = command
+    ? `API не відповів за ${seconds} с. Результат команди невідомий: перевірте стан, перш ніж повторювати.`
+    : `API не відповів за ${seconds} с`;
+  return new ApiCallError(0, "TIMEOUT", message);
 }
 
 async function readOk<T>(response: Response): Promise<T> {

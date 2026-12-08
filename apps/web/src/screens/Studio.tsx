@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { ApiCallError, apiGet, apiList, apiSend, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
@@ -631,51 +631,119 @@ function ApproveDialog({
   onDone: (card: Card) => void;
   onError: (caught: unknown) => void;
 }) {
+  const titleId = useId();
+  const phraseRef = useRef<HTMLInputElement>(null);
+  const sent = useRef(false);
+  const [typed, setTyped] = useState("");
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
-  const phrase = `APPROVE MODEL ${version}`;
+  const [localError, setLocalError] = useState<string | null>(null);
+  // The person types the phrase themselves, as in the other confirmation dialogs (the API checks it again).
+  const phrase = normalizePhrase(`APPROVE MODEL ${version}`);
+  const ready = normalizePhrase(typed) === phrase && token.trim() !== "" && !busy;
+
+  useEffect(() => {
+    phraseRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || busy) return;
+      event.preventDefault();
+      onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose, busy]);
+
   const submit = () => {
+    if (!ready || sent.current) return;
+    sent.current = true;
     setBusy(true);
+    setLocalError(null);
     void apiSend<Card>(session, "POST", `/models/${encodeURIComponent(version)}/approve`, undefined, {
-      "X-Confirm-Token": token,
-      "X-Confirm-Phrase": encodeURIComponent(phrase),
+      "X-Confirm-Token": token.trim(),
+      "X-Confirm-Phrase": encodeURIComponent(normalizePhrase(typed)),
     })
       .then(onDone)
-      .catch(onError)
+      .catch((caught: unknown) => {
+        if (caught instanceof ApiCallError && caught.status === 401) {
+          onError(caught);
+          return;
+        }
+        setLocalError(caught instanceof ApiCallError ? caught.message : "Запит не виконано");
+      })
       .finally(() => {
+        sent.current = false;
         setToken("");
         setBusy(false);
       });
   };
+  const onEnter = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    submit();
+  };
   return (
-    <div className="dialog-back" role="presentation" onClick={onClose}>
+    <div
+      className="dialog-back"
+      role="presentation"
+      onClick={() => {
+        if (!busy) onClose();
+      }}
+    >
       <div
         className="dialog"
         role="dialog"
         aria-modal="true"
-        aria-labelledby="approve-title"
+        aria-labelledby={titleId}
         onClick={(event) => event.stopPropagation()}
       >
-        <h2 id="approve-title">
+        <h2 id={titleId}>
           Затвердити модель <FieldHelp id="action.approve_model" />
         </h2>
-        <p>Фраза підтвердження: {phrase}</p>
-        <p className="muted">Токен підтвердження лишається лише в цьому вікні і після команди стирається.</p>
+        {localError !== null ? <p className="banner banner--error">{localError}</p> : null}
+        <p>
+          Введіть фразу точно: <strong>{phrase}</strong>
+        </p>
+        <label>
+          Фраза
+          <input
+            ref={phraseRef}
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={typed}
+            onChange={(event) => setTyped(event.target.value)}
+            onKeyDown={onEnter}
+          />
+        </label>
         <label>
           Токен підтвердження
-          <input type="password" autoComplete="off" value={token} onChange={(event) => setToken(event.target.value)} />
+          <input
+            type="password"
+            autoComplete="off"
+            value={token}
+            onChange={(event) => setToken(event.target.value)}
+            onKeyDown={onEnter}
+          />
         </label>
+        <p className="muted">Токен підтвердження лишається лише в цьому вікні і після команди стирається.</p>
         <div className="row-controls">
-          <button type="button" disabled={busy || token === ""} onClick={submit}>
-            Підтвердити
+          <button type="button" onClick={onClose} disabled={busy}>
+            Скасувати
           </button>
-          <button type="button" onClick={onClose}>
-            Закрити
+          <button type="button" disabled={!ready} onClick={submit}>
+            Підтвердити
           </button>
         </div>
       </div>
     </div>
   );
+}
+
+function normalizePhrase(value: string): string {
+  return value.trim().split(/\s+/u).filter((part) => part !== "").join(" ");
 }
 
 function StatusHelp({ id }: { id: string | undefined }) {

@@ -99,6 +99,13 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
   const [tick, setTick] = useState(0);
   const [configTick, setConfigTick] = useState(0);
   const inflight = useRef(false);
+  // The open dialog, read synchronously: a slow probe must not replace an Emergency Stop dialog opened meanwhile.
+  const actionRef = useRef<Action | null>(null);
+
+  function openAction(next: Action | null) {
+    actionRef.current = next;
+    setAction(next);
+  }
 
   useEffect(() => {
     const first = risks[0];
@@ -276,7 +283,11 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
         }
         const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
         if (demand !== null && caught instanceof ApiCallError) {
-          setAction({
+          if (actionRef.current !== null) {
+            setError(`${title}: потрібне підтвердження. Закрийте відкрите вікно і повторіть дію.`);
+            return;
+          }
+          openAction({
             mode: "phrase",
             title,
             helpId,
@@ -315,6 +326,9 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
   }
 
   const locked = busy || action !== null;
+  // Emergency Stop waits only for an open dialog (it is modal anyway): not for another command in flight and not for
+  // the risk list, which may fail to load while the stop itself would still work.
+  const stopLocked = action !== null;
 
   return (
     <div className="stack">
@@ -332,9 +346,9 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
           <button
             type="button"
             className="button-danger"
-            disabled={locked || risks.length === 0}
+            disabled={stopLocked}
             onClick={() =>
-              setAction({
+              openAction({
                 mode: "stop",
                 title: "Зупинити все",
                 helpId: "action.stop_all",
@@ -407,8 +421,9 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
             row={selected}
             stalled={stalled}
             locked={locked}
+            stopLocked={stopLocked}
             onStop={() =>
-              setAction({
+              openAction({
                 mode: "stop",
                 title: `Emergency Stop: ${selected.account_name}`,
                 helpId: "action.emergency_stop",
@@ -512,7 +527,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       {action !== null ? (
         <ActionDialog
           action={action}
-          onClose={() => setAction(null)}
+          onClose={() => openAction(null)}
           onUnauthorized={onUnauthorized}
         />
       ) : null}
@@ -524,6 +539,7 @@ function AccountStatus({
   row,
   stalled,
   locked,
+  stopLocked,
   onStop,
   onExit,
   onHalt,
@@ -532,6 +548,7 @@ function AccountStatus({
   row: Risk;
   stalled: boolean;
   locked: boolean;
+  stopLocked: boolean;
   onStop: () => void;
   onExit: () => void;
   onHalt: () => void;
@@ -573,7 +590,7 @@ function AccountStatus({
         <p className="muted">Emergency Stop не активний.</p>
       )}
       <div className="row-controls">
-        <button type="button" className="button-danger" disabled={locked} onClick={onStop}>
+        <button type="button" className="button-danger" disabled={stopLocked} onClick={onStop}>
           Зупинити акаунт
         </button>
         <FieldHelp id="action.emergency_stop" />
