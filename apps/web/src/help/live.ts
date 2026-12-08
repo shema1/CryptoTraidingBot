@@ -56,6 +56,18 @@ function subtractDecimal(a: string, b: string): string | undefined {
   return formatDecimal({ neg: false, digits: leftDigits - rightDigits, scale });
 }
 
+// Illustration input for sizing lines: min(wallet, equity), the same pair the engine uses.
+// Not a position size.
+export function smallerDecimal(a: string, b: string): string | undefined {
+  const left = parseDecimal(a);
+  const right = parseDecimal(b);
+  if (left === undefined || right === undefined || left.neg || right.neg) return undefined;
+  const scale = Math.max(left.scale, right.scale);
+  const leftDigits = left.digits * 10n ** BigInt(scale - left.scale);
+  const rightDigits = right.digits * 10n ** BigInt(scale - right.scale);
+  return formatDecimal(leftDigits <= rightDigits ? left : right);
+}
+
 function positive(raw: string | undefined): string | undefined {
   if (raw === undefined) return undefined;
   const dec = parseDecimal(raw);

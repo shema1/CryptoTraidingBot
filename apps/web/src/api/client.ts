@@ -11,13 +11,34 @@ export type Schemas = components["schemas"];
 export class ApiCallError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly details: unknown;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, details: unknown = null) {
     super(message);
     this.name = "ApiCallError";
     this.status = status;
     this.code = code;
+    this.details = details;
   }
+}
+
+export type ConfirmationDemand = {
+  phrase: string;
+  fields: readonly string[];
+};
+
+// The backend is the authority: a loosening or an exit returns this instead of running.
+export function confirmationDemand(error: ApiCallError): ConfirmationDemand | null {
+  if (error.status !== 403 || error.code !== "CONFIRMATION_REQUIRED" || !isRecord(error.details)) return null;
+  const phrase = error.details.phrase;
+  if (typeof phrase !== "string" || phrase.trim() === "") return null;
+  const raw = error.details.loosened_fields;
+  const fields = Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
+  return { phrase, fields };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export async function apiSend<T>(
@@ -64,7 +85,7 @@ export async function apiGet<T>(session: Session, path: string): Promise<T> {
 async function readOk<T>(response: Response): Promise<T> {
   const body = await readBody(response);
   if (!response.ok) {
-    throw new ApiCallError(response.status, errorCode(body), errorMessage(body, response.status));
+    throw new ApiCallError(response.status, errorCode(body), errorMessage(body, response.status), errorDetails(body));
   }
   if (typeof body !== "object" || body === null) {
     throw new ApiCallError(response.status, "BAD_RESPONSE", "Порожня відповідь API");
@@ -110,7 +131,13 @@ function errorMessage(body: unknown, status: number): string {
   return `Помилка API (${status})`;
 }
 
-function errorRecord(body: unknown): { code?: unknown; message?: unknown } | undefined {
+function errorDetails(body: unknown): unknown {
+  const error = errorRecord(body);
+  if (error === undefined || !("details" in error)) return null;
+  return error.details ?? null;
+}
+
+function errorRecord(body: unknown): { code?: unknown; message?: unknown; details?: unknown } | undefined {
   if (typeof body !== "object" || body === null || !("error" in body)) return undefined;
   const error = body.error;
   if (typeof error !== "object" || error === null) return undefined;

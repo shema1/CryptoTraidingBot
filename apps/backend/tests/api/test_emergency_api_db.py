@@ -12,11 +12,11 @@ from typing import Any
 from urllib.parse import quote
 
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import func, insert, select, update
 
 from app.api.confirm import release_emergency_phrase, release_halt_phrase, reset_anchors_phrase
 from app.exchange.fake import FakeExchangeAdapter
-from app.risk.models import EmergencyRun, EquitySnapshot, SystemState
+from app.risk.models import EmergencyRun, EmergencyStep, EquitySnapshot, SystemState
 from tests.api.dbapi import HOST, Api, error_of
 from tests.api.fakes import API_TOKEN, CONFIRM_TOKEN, FakeLockState, FakeTrading, MemoryIdempotencyStore
 from tests.db.factories import make_account
@@ -340,3 +340,65 @@ async def test_lost_lock_blocks_release_before_the_audit(api_factory: Any, engin
     assert refused.status_code == 503
     assert error_of(refused)["code"] == "INSTANCE_LOCK_LOST"
     assert await api.audit("emergency.release", account_id=account) == []
+
+
+async def test_steps_read_the_active_run_and_hide_long_errors(api_factory: Any, engine: Any) -> None:
+    api: Api = await api_factory()
+    account = await _account(engine)
+    missing = await api.get(f"/system/accounts/{uuid.uuid4()}/emergency-stop/steps")
+    assert missing.status_code == 404
+    assert error_of(missing)["code"] == "ACCOUNT_NOT_FOUND"
+    empty = await api.get(f"/system/accounts/{account}/emergency-stop/steps")
+    assert empty.status_code == 200, empty.text
+    assert empty.json() == {
+        "account_id": str(account),
+        "run_id": None,
+        "status": None,
+        "current_step": None,
+        "truncated": False,
+        "steps": [],
+    }
+    async with engine.begin() as conn:
+        run = (
+            await conn.execute(
+                insert(EmergencyRun).values(account_id=account, trigger="UI", current_step=3).returning(EmergencyRun.id)
+            )
+        ).scalar_one()
+        await conn.execute(
+            insert(EmergencyStep).values(
+                run_id=run,
+                step_no=2,
+                attempt=1,
+                status="FAILED",
+                error="cancel_incomplete",
+                started_at_ms=1_000,
+                finished_at_ms=1_100,
+            )
+        )
+        await conn.execute(
+            insert(EmergencyStep).values(
+                run_id=run,
+                step_no=3,
+                attempt=1,
+                status="FAILED",
+                error="connection reset by peer",
+                started_at_ms=1_200,
+                finished_at_ms=1_300,
+            )
+        )
+        await conn.execute(
+            insert(EmergencyStep).values(
+                run_id=run,
+                step_no=3,
+                attempt=2,
+                status="STARTED",
+                started_at_ms=1_400,
+            )
+        )
+    body = (await api.get(f"/system/accounts/{account}/emergency-stop/steps")).json()
+    assert (body["run_id"], body["status"], body["current_step"], body["truncated"]) == (str(run), "RUNNING", 3, False)
+    assert [(step["step_no"], step["attempt"], step["error"]) for step in body["steps"]] == [
+        (2, 1, "cancel_incomplete"),
+        (3, 1, None),
+        (3, 2, None),
+    ]

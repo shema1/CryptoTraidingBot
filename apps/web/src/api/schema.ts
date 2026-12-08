@@ -845,6 +845,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/system/accounts/{account_id}/emergency-stop/steps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Прогрес кроків Emergency Stop
+         * @description Журнал `emergency_steps` активного (не `RELEASED`) запуску: останні 48 спроб. Читання нічого не змінює. Довгий текст помилки не віддається. Запуску немає — порожній список.
+         */
+        get: operations["list_emergency_steps_system_accounts__account_id__emergency_stop_steps_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/system/accounts/{account_id}/reconcile": {
         parameters: {
             query?: never;
@@ -1852,6 +1872,73 @@ export interface components {
              * @description Боти, що стали `STOPPED`.
              */
             stopped: string[];
+        };
+        /** EmergencyStepOut */
+        EmergencyStepOut: {
+            /**
+             * Attempt
+             * @description Номер спроби цього кроку.
+             */
+            attempt: number;
+            /**
+             * Error
+             * @description Короткий код помилки. Довгий текст винятку не віддається (`null`).
+             */
+            error: string | null;
+            /**
+             * Finished At Ms
+             * @description Кінець спроби, мс UTC. `null`, доки статус `STARTED`.
+             */
+            finished_at_ms: number | null;
+            /**
+             * Started At Ms
+             * @description Початок спроби, мс UTC.
+             */
+            started_at_ms: number;
+            /**
+             * Status
+             * @description `STARTED` — триває; `SUCCEEDED` — крок пройдено; `FAILED` — спроба не вдалась.
+             */
+            status: string;
+            /**
+             * Step No
+             * @description Номер кроку протоколу, від 1 до 6 (ТЗ §10.3).
+             */
+            step_no: number;
+        };
+        /** EmergencyStepsOut */
+        EmergencyStepsOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             * @description Акаунт, чий журнал прочитано.
+             */
+            account_id: string;
+            /**
+             * Current Step
+             * @description Поточний крок активного запуску. `null` — запуску немає.
+             */
+            current_step: number | null;
+            /**
+             * Run Id
+             * @description Активний запуск (не `RELEASED`). `null` — такого немає.
+             */
+            run_id: string | null;
+            /**
+             * Status
+             * @description `RUNNING` або `COMPLETED`. `null` — активного запуску немає.
+             */
+            status: string | null;
+            /**
+             * Steps
+             * @description Спроби активного запуску від старіших до новіших.
+             */
+            steps: components["schemas"]["EmergencyStepOut"][];
+            /**
+             * Truncated
+             * @description `true` — спроб більше за віддані; у списку останні 48.
+             */
+            truncated: boolean;
         };
         /** EmergencyStopAllResult */
         EmergencyStopAllResult: {
@@ -7522,6 +7609,74 @@ export interface operations {
                 };
             };
             /** @description БД не підключено, торговий процес недоступний, lock втрачено або CONFIRM_TOKEN не задано */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_emergency_steps_system_accounts__account_id__emergency_stop_steps_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ідентифікатор акаунта біржі */
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EmergencyStepsOut"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Акаунта немає (ACCOUNT_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
             503: {
                 headers: {
                     [name: string]: unknown;

@@ -270,6 +270,7 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 
 | Ендпоінт | Дія | Відповідь |
 | --- | --- | --- |
+| `GET /system/accounts/{id}/emergency-stop/steps` | журнал `emergency_steps` активного запуску: останні 48 спроб, від старіших до новіших; довгий текст помилки не віддається | `EmergencyStepsOut` (`truncated`, `steps`) |
 | `POST /system/accounts/{id}/emergency-stop` | крок 1, тригер `UI`; повтор продовжує той самий запуск | 202 `EmergencyStopStarted` |
 | `POST /system/emergency-stop` | те саме для кожного акаунта цього комп'ютера; цикл під `asyncio.shield` | 202 `EmergencyStopAllResult` (`started`, `failed`) |
 | `POST /system/accounts/{id}/emergency-stop/release` | `release_emergency_stop` після `RELEASE EMERGENCY <назва>` | `EmergencyReleased` (`stopped`, `left`, `abandoned`) |

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { REQUIRED_HELP_IDS } from "./catalog";
-import { formatLiveRisk, multiplyDecimal } from "./live";
+import { formatLiveRisk, multiplyDecimal, smallerDecimal } from "./live";
 import {
   fieldConstraints,
   formatDefault,
@@ -148,6 +148,12 @@ describe("live risk illustration", () => {
     expect(formatLiveRisk("risk.max_funding_rate_abs", "", sampleBasis)).toContain("вимкнено");
     expect(formatLiveRisk("risk.min_equity_usd", "200", sampleBasis)).toContain("Рівно 200 USDT ще дозволено");
     expect(formatLiveRisk("risk.max_open_positions", "3", sampleBasis)).toContain("або більше");
+  });
+
+  it("picks the smaller equity figure for the sizing illustration", () => {
+    expect(smallerDecimal("1100", "880")).toBe("880");
+    expect(smallerDecimal("100.50", "100.5")).toBe("100.5");
+    expect(smallerDecimal("10", "-1")).toBeUndefined();
   });
 
   it("stays quiet without a value or a usable basis", () => {

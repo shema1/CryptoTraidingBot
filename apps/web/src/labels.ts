@@ -29,6 +29,8 @@ const MODEL_STATUSES = ["TRAINED", "CANDIDATE", "APPROVED", "RETIRED"] as const;
 const JOB_STATUSES = ["QUEUED", "RUNNING", "DONE", "FAILED", "CANCELED"] as const;
 const TRIAL_STATES = ["COMPLETE", "PRUNED", "FAILED"] as const;
 const POSITION_STATUSES = ["OPEN", "CLOSED", "CLOSED_EXTERNALLY"] as const;
+const EMERGENCY_RUN_STATUSES = ["RUNNING", "COMPLETED"] as const;
+const EMERGENCY_STEP_STATUSES = ["STARTED", "SUCCEEDED", "FAILED"] as const;
 
 function known(value: string, allowed: readonly string[]): boolean {
   return allowed.includes(value);
@@ -60,6 +62,14 @@ export function trialStateHelp(state: string): string | undefined {
 
 export function positionStatusHelp(status: string): string | undefined {
   return known(status, POSITION_STATUSES) ? `status.position.${status}` : undefined;
+}
+
+export function emergencyRunHelp(status: string): string | undefined {
+  return known(status, EMERGENCY_RUN_STATUSES) ? `status.emergency.${status}` : undefined;
+}
+
+export function emergencyStepHelp(status: string): string | undefined {
+  return known(status, EMERGENCY_STEP_STATUSES) ? `status.emergency.${status}` : undefined;
 }
 
 export function protectionHelp(status: string | null): string | undefined {

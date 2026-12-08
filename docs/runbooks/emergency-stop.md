@@ -26,11 +26,15 @@ Emergency Stop акаунта закриває все на символах йо
 (`emergency_stop_started`) і біржу, за потреби закрийте позиції вручну в кабінеті біржі. Акаунти інших комп'ютерів
 команда не чіпає. Вихід з Emergency Stop з Telegram неможливий.
 
-**З API** (лише `127.0.0.1`, bearer `API_TOKEN`; UI — T6.7). Запуск підтвердження людини не потребує. Вихід —
+**З API** (лише `127.0.0.1`, bearer `API_TOKEN`). У веб-інтерфейсі — вкладка «Ризики» (T6.10): зупинка акаунта і
+«Зупинити все» йдуть після діалогу з наслідками, але без токена (зупинка лише зменшує ризик). Вихід, послаблення
+лімітів, зняття `HALTED` і перезакріплення якорів без введеної фрази й токена екран не відправляє. Прогрес кроків —
+`GET /system/accounts/{id}/emergency-stop/steps`. Запуск підтвердження людини не потребує. Вихід —
 фраза і `CONFIRM_TOKEN` у тому самому запиті (`X-Confirm-Token`, `X-Confirm-Phrase`).
 
 | Дія | Запит | Фраза |
 | --- | --- | --- |
+| Прогрес кроків | `GET /system/accounts/{id}/emergency-stop/steps` | немає (читання) |
 | Emergency Stop акаунта | `POST /system/accounts/{id}/emergency-stop` | немає |
 | Зупинити все (акаунти цього `HOST_ID`) | `POST /system/emergency-stop` | немає |
 | Вийти | `POST /system/accounts/{id}/emergency-stop/release` | `RELEASE EMERGENCY <назва акаунта>` |

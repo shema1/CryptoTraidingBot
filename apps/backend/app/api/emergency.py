@@ -1,5 +1,7 @@
 """Emergency Stop з API (ТЗ §10, §16, T6.2 3/4, рішення 0054 п. 9–10).
 
+`GET …/emergency-stop/steps` (T6.10) лише читає журнал активного запуску для UI.
+
 Запуск для акаунта і «Зупинити все» підтвердження людини не потребують: зупинка лише зменшує ризик, а діалог
 із токеном у паніці заважав би. Пишуться `Idempotency-Key` (без рядка в сховищі ключів — повтор продовжує
 активний запуск) і `audit_log` без `confirmed`. Акаунти — лише цього `HOST_ID`. Задача протоколу шукається
@@ -14,9 +16,10 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from collections.abc import Mapping
-from typing import Annotated, Any
+from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
@@ -52,7 +55,7 @@ from app.protection.emergency import (
     request_emergency_stop,
     request_emergency_stop_all,
 )
-from app.risk.models import EmergencyRun
+from app.risk.models import EmergencyRun, EmergencyStep
 
 _log = get_logger("app.api")
 
@@ -63,6 +66,10 @@ ConfirmationHeaders = Annotated[Confirmation, Depends(confirmation_headers)]
 _TRIGGER = "UI"
 _STOP_REASON = "ui"
 _STOP_ALL_REASON = "ui_stop_all"
+# The UI shows recent attempts, not the whole journal of a long outage.
+_STEP_LIMIT: Final = 48
+# Stored errors are short codes. Exception text can carry host details, so it stays out of the response.
+_SAFE_STEP_ERROR: Final = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 
 
 class EmergencyStopStarted(ApiModel):
@@ -540,3 +547,101 @@ async def _active_own_accounts(sessions: async_sessionmaker[AsyncSession], host_
             )
         ).all()
     return list(rows)
+
+
+class EmergencyStepOut(ApiModel):
+    step_no: int
+    """Номер кроку протоколу, від 1 до 6 (ТЗ §10.3)."""
+    attempt: int
+    """Номер спроби цього кроку."""
+    status: str
+    """`STARTED` — триває; `SUCCEEDED` — крок пройдено; `FAILED` — спроба не вдалась."""
+    error: str | None
+    """Короткий код помилки. Довгий текст винятку не віддається (`null`)."""
+    started_at_ms: int
+    """Початок спроби, мс UTC."""
+    finished_at_ms: int | None
+    """Кінець спроби, мс UTC. `null`, доки статус `STARTED`."""
+
+
+class EmergencyStepsOut(ApiModel):
+    account_id: uuid.UUID
+    """Акаунт, чий журнал прочитано."""
+    run_id: uuid.UUID | None
+    """Активний запуск (не `RELEASED`). `null` — такого немає."""
+    status: str | None
+    """`RUNNING` або `COMPLETED`. `null` — активного запуску немає."""
+    current_step: int | None
+    """Поточний крок активного запуску. `null` — запуску немає."""
+    truncated: bool
+    """`true` — спроб більше за віддані; у списку останні 48."""
+    steps: list[EmergencyStepOut]
+    """Спроби активного запуску від старіших до новіших."""
+
+
+def _step_error(value: str | None) -> str | None:
+    if value is None or _SAFE_STEP_ERROR.fullmatch(value) is None:
+        return None
+    return value
+
+
+@router.get(
+    "/accounts/{account_id}/emergency-stop/steps",
+    response_model=EmergencyStepsOut,
+    summary="Прогрес кроків Emergency Stop",
+    responses={
+        404: {"model": ErrorResponse, "description": "Акаунта немає (ACCOUNT_NOT_FOUND)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
+    },
+    description=(
+        "Журнал `emergency_steps` активного (не `RELEASED`) запуску: останні 48 спроб. "
+        "Читання нічого не змінює. Довгий текст помилки не віддається. Запуску немає — порожній список."
+    ),
+)
+async def list_emergency_steps(account_id: AccountIdPath, request: Request) -> EmergencyStepsOut:
+    """Read-only progress for the risk screen. Does not wake the protocol or write audit."""
+    sessions = db_sessions(request)
+    async with sessions() as session:
+        account = await session.get(ExchangeAccount, account_id)
+        if account is None:
+            raise ApiError(404, ErrorCode.ACCOUNT_NOT_FOUND, "Акаунта немає")
+        run = await session.scalar(
+            select(EmergencyRun).where(EmergencyRun.account_id == account.id, EmergencyRun.status != "RELEASED")
+        )
+        if run is None:
+            return EmergencyStepsOut(
+                account_id=account.id,
+                run_id=None,
+                status=None,
+                current_step=None,
+                truncated=False,
+                steps=[],
+            )
+        rows = (
+            await session.scalars(
+                select(EmergencyStep)
+                .where(EmergencyStep.run_id == run.id)
+                .order_by(EmergencyStep.id.desc())
+                .limit(_STEP_LIMIT + 1)
+            )
+        ).all()
+        truncated = len(rows) > _STEP_LIMIT
+        shown = list(reversed(rows[:_STEP_LIMIT]))
+        return EmergencyStepsOut(
+            account_id=account.id,
+            run_id=run.id,
+            status=run.status,
+            current_step=run.current_step,
+            truncated=truncated,
+            steps=[
+                EmergencyStepOut(
+                    step_no=row.step_no,
+                    attempt=row.attempt,
+                    status=row.status,
+                    error=_step_error(row.error),
+                    started_at_ms=row.started_at_ms,
+                    finished_at_ms=row.finished_at_ms,
+                )
+                for row in shown
+            ],
+        )
