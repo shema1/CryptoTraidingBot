@@ -1,4 +1,4 @@
-// Help ids required by TZ §16A.3. Screens in T6.7–T6.11 reuse these ids.
+// Help ids required by TZ §16A.3. Screens in T6.7–T6.12 reuse these ids.
 // Statuses that would collide (OPEN on an order and a position) are prefixed.
 // status.PAUSED, status.SUBMISSION_UNKNOWN and status.ENTRY_FILLED_UNPROTECTED
 // stay flat: they are the names already used in the spec examples.
@@ -30,7 +30,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
   },
   {
     title: "Налаштування бота",
-    ids: ["bot.symbol", "bot.timeframe", "bot.mode", "bot.model", "bot.max_hold_bars"],
+    ids: ["bot.account", "bot.symbol", "bot.timeframe", "bot.mode", "bot.model", "bot.max_hold_bars"],
   },
   {
     title: "ML Studio",
@@ -56,6 +56,8 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "column.ml.scored",
       "metric.slippage_report",
       "action.approve_model",
+      "action.invalidate_trial",
+      "ml.invalidation_reason",
       "status.job.QUEUED",
       "status.job.RUNNING",
       "status.job.DONE",
@@ -174,6 +176,26 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "action.reset_anchors",
       "action.release_pause",
       "action.ack_alert",
+    ],
+  },
+  {
+    title: "Команди ботів і позицій",
+    ids: [
+      "action.create_bot",
+      "action.start_bot",
+      "action.pause_bot",
+      "action.resume_bot",
+      "action.stop_bot",
+      "action.swap_model",
+      "action.clear_pending",
+      "action.rollback_model",
+      "action.test_entry",
+      "action.close_position",
+      "column.bot.account",
+      "column.bot.pending_model",
+      "column.bot.previous_model",
+      "column.bot.open_position",
+      "column.bot.active_orders",
     ],
   },
   {

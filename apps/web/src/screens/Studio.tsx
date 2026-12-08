@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboard
 
 import { ApiCallError, apiGet, apiList, apiSend, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
+import { ConfirmDialog } from "../confirm/ConfirmDialog";
+import { useConfirmedCommands } from "../confirm/command";
 import { formatText, formatUtc } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { jobStatusHelp, modelStatusHelp, trialStateHelp } from "../labels";
@@ -15,6 +17,8 @@ type Fold = Schemas["FoldOut"];
 type Model = Schemas["ModelOut"];
 type Card = Schemas["ModelCard"];
 type Slippage = Schemas["SlippageReport"];
+type InvalidateBody = Schemas["TrialInvalidateIn"];
+type Invalidated = Schemas["TrialInvalidated"];
 
 type Props = {
   session: Session;
@@ -47,6 +51,12 @@ export function Studio({ session, onUnauthorized }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [approveOpen, setApproveOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [notice, setNotice] = useState<string | null>(null);
+  const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
+    setNotice(null);
+    setError(text);
+  });
 
   useEffect(() => {
     let stop = false;
@@ -211,9 +221,43 @@ export function Studio({ session, onUnauthorized }: Props) {
 
   const selectedTrial = trials.find((trial) => trial.id === trialId) ?? null;
 
+  // POST /models/trials/{id}/invalidate: the first request carries only the reason. The backend answers
+  // CONFIRMATION_REQUIRED with INVALIDATE TRIAL <id> <reason> (reason normalized by the backend).
+  const invalidate = (trial: Trial) => {
+    if (reason.trim() === "") {
+      setNotice(null);
+      setError("Вкажіть причину: витік даних чи помилка конвеєра");
+      return;
+    }
+    const body: InvalidateBody = { reason };
+    commands.send<Invalidated>({
+      method: "POST",
+      path: `/models/trials/${encodeURIComponent(String(trial.id))}/invalidate`,
+      body,
+      title: `Позначити спробу ${trial.trial_no} недійсною`,
+      helpId: "action.invalidate_trial",
+      facts: [
+        `Експеримент: ${experimentId ?? "—"}`,
+        `Спроба №${trial.trial_no} (id ${trial.id}) · ${trial.state}`,
+        `Причина: ${reason}`,
+      ],
+      done: (result) => {
+        setTrials((rows) => rows.map((row) => (row.id === result.trial_id ? { ...row, invalidated: true } : row)));
+        setReason("");
+        setNotice(`Спробу id ${result.trial_id} позначено недійсною: ${result.reason}`);
+        setError(null);
+      },
+    });
+  };
+
   return (
     <div className="stack">
       {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      {notice !== null ? (
+        <p className="banner banner--ok" role="status">
+          {notice}
+        </p>
+      ) : null}
       <p className="muted">
         Пошук записує спроби в журнал і не відкриває hold-out. Статус CANDIDATE з'являється після допуску й
         перенавчання. Тут його можна переглянути і затвердити.
@@ -428,6 +472,31 @@ export function Studio({ session, onUnauthorized }: Props) {
             </select>
           </label>
         ) : null}
+        {selectedTrial !== null && !selectedTrial.invalidated ? (
+          <div className="row-controls">
+            <label>
+              <span className="label-line">
+                Причина <FieldHelp id="ml.invalidation_reason" />
+              </span>
+              <input value={reason} spellCheck={false} onChange={(event) => setReason(event.target.value)} />
+            </label>
+            <button
+              type="button"
+              className="button-danger"
+              disabled={commands.locked || reason.trim() === ""}
+              onClick={() => invalidate(selectedTrial)}
+            >
+              Позначити недійсною
+            </button>
+            <FieldHelp id="action.invalidate_trial" />
+          </div>
+        ) : null}
+        {selectedTrial !== null && selectedTrial.invalidated ? (
+          <p className="muted">
+            Спробу позначено недійсною: вона лишається в N, але не входить у DSR і PBO.{" "}
+            <FieldHelp id="action.invalidate_trial" />
+          </p>
+        ) : null}
         {selectedTrial !== null ? (
           <div className="table-wrap">
             <table>
@@ -560,6 +629,9 @@ export function Studio({ session, onUnauthorized }: Props) {
           }}
           onError={fail}
         />
+      ) : null}
+      {commands.prompt !== null ? (
+        <ConfirmDialog prompt={commands.prompt} onClose={commands.close} onUnauthorized={onUnauthorized} />
       ) : null}
     </div>
   );

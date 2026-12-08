@@ -109,7 +109,7 @@ advisory lock моделі (`app/trading/drift_guard.py`) першим у сво
 - Нова змінна `CONFIRM_TOKEN` — `.env.example`, `app/core/README.md`, `docs/runbooks/getting-started.md`.
 - Нові коди помилок `CONFIRMATION_INVALID`, `CONFIRMATION_UNAVAILABLE` і `CONFIRMATION_LOCKED` (429); CORS дозволяє
   `X-Confirm-Token` і `X-Confirm-Phrase`.
-- UI (T6.7): діалог підтвердження з полем токена (тип `password`, без збереження) і полем фрази (людина набирає її,
+- UI (діалоги — T6.9–T6.12; команди ботів, позицій і спроб — T6.12, `apps/web/src/confirm/`): діалог підтвердження з полем токена (тип `password`, без збереження) і полем фрази (людина набирає її,
   не вставляє з відповіді); новий `Idempotency-Key` на підтверджений повтор.
 - Ризик, що лишається: хто має доступ до `.env`, має і `CONFIRM_TOKEN`, і ключі біржі. Цей захист — від коду з доступом
   лише до UI, а не від доступу до файлової системи.

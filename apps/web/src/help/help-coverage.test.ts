@@ -14,6 +14,21 @@ import {
 
 const riskPerTrade = "risk.risk_per_trade_pct";
 
+// Screen sources as text: a help id typed on a screen must exist in the help file (T6.12).
+const screenSources = import.meta.glob<string>(["../**/*.tsx"], { query: "?raw", import: "default", eager: true });
+
+function literalHelpIds(sources: Record<string, string>): string[] {
+  const ids = new Set<string>();
+  // Any string literal shaped like a help id: <FieldHelp id="…">, helpId: "…" and ids passed as arguments.
+  const pattern = /"((?:action|bot|ml|column|metric|status|risk|keys|chart|session)\.[A-Za-z0-9_.]+)"/gu;
+  for (const text of Object.values(sources)) {
+    for (const match of text.matchAll(pattern)) {
+      if (match[1] !== undefined) ids.add(match[1]);
+    }
+  }
+  return [...ids].sort();
+}
+
 describe("help coverage", () => {
   it("fails when a config field has no help entry", () => {
     const spec = fieldConstraints["risk.max_leverage"];
@@ -66,6 +81,37 @@ describe("help coverage", () => {
     expect(Object.keys(fieldConstraints).sort()).toEqual(
       REQUIRED_HELP_IDS.filter((id) => id.startsWith("risk.")).sort(),
     );
+  });
+
+  it("knows every help id a screen names", () => {
+    const used = literalHelpIds(screenSources);
+    expect(used).toContain("action.release_pause");
+    // Passed as an argument, not as a prop: the scan must still see it.
+    expect(used).toContain("action.start_bot");
+    expect(used).toContain("action.close_position");
+    expect(used.filter((id) => helpEntries[id] === undefined)).toEqual([]);
+  });
+
+  it("explains the consequences of every bot, position and trial command", () => {
+    for (const id of [
+      "action.create_bot",
+      "action.start_bot",
+      "action.start_live",
+      "action.pause_bot",
+      "action.resume_bot",
+      "action.stop_bot",
+      "action.swap_model",
+      "action.clear_pending",
+      "action.rollback_model",
+      "action.test_entry",
+      "action.close_position",
+      "action.invalidate_trial",
+    ]) {
+      const entry = helpEntries[id];
+      expect(entry?.level, id).toBe("popover");
+      expect(entry?.long, id).toBeTruthy();
+      expect(entry?.warning, id).toBeTruthy();
+    }
   });
 
   it("gives risk popovers the five parts and schema bounds", () => {

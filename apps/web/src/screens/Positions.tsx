@@ -2,11 +2,14 @@ import { useEffect, useState } from "react";
 
 import { ApiCallError, apiList, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
+import { ConfirmDialog } from "../confirm/ConfirmDialog";
+import { useConfirmedCommands } from "../confirm/command";
 import { formatText, formatUtc } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { positionStatusHelp, protectionHelp } from "../labels";
 
 type Position = Schemas["PositionOut"];
+type ManualOrder = Schemas["ManualOrderOut"];
 
 type Props = {
   session: Session;
@@ -17,6 +20,11 @@ export function Positions({ session, onUnauthorized }: Props) {
   const [rows, setRows] = useState<Position[]>([]);
   const [openOnly, setOpenOnly] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
+    setNotice(null);
+    setError(text);
+  });
 
   useEffect(() => {
     let stop = false;
@@ -58,6 +66,29 @@ export function Positions({ session, onUnauthorized }: Props) {
     };
   }, [session, onUnauthorized, openOnly]);
 
+  // POST /positions/{id}/close: market reduceOnly. The first request has no confirm headers; the backend answers
+  // CONFIRMATION_REQUIRED with CLOSE <symbol>, and the dialog sends the phrase and token in a new request.
+  function close(position: Position) {
+    commands.send<ManualOrder>({
+      method: "POST",
+      path: `/positions/${encodeURIComponent(position.id)}/close`,
+      title: `Закрити позицію ${position.symbol}`,
+      helpId: "action.close_position",
+      facts: [
+        `Позиція: ${position.side} ${position.qty} ${position.symbol} (${position.mode})`,
+        `Вхід: ${formatText(position.entry_price)} · SL: ${formatText(position.sl_price)} · TP: ${formatText(position.tp_price)}`,
+        `Захист: ${formatText(position.protection_status)}`,
+      ],
+      done: (order) => {
+        const sl = order.sl_price === null ? "" : `, SL ${order.sl_price}`;
+        setNotice(
+          `Закриття ${order.symbol}: ${order.side} ${order.qty} — ${order.state}${sl} (${order.client_order_id})`,
+        );
+        setError(null);
+      },
+    });
+  }
+
   return (
     <section className="stack">
       <h2>Позиції</h2>
@@ -66,6 +97,11 @@ export function Positions({ session, onUnauthorized }: Props) {
         Лише відкриті
       </label>
       {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      {notice !== null ? (
+        <p className="banner banner--ok" role="status">
+          {notice}
+        </p>
+      ) : null}
       {rows.length === 0 ? <p className="muted">Позицій немає.</p> : null}
       <div className="table-wrap">
         <table>
@@ -101,6 +137,9 @@ export function Positions({ session, onUnauthorized }: Props) {
               <th>
                 Відкрито <FieldHelp id="column.position.opened" />
               </th>
+              <th>
+                Дії <FieldHelp id="action.close_position" />
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -122,11 +161,29 @@ export function Positions({ session, onUnauthorized }: Props) {
                 <td>{formatText(row.tp_price)}</td>
                 <td>{formatText(row.realized_pnl)}</td>
                 <td>{formatUtc(row.opened_at_ms)}</td>
+                <td>
+                  {row.status === "OPEN" ? (
+                    <button
+                      type="button"
+                      className="button-danger"
+                      disabled={commands.locked}
+                      aria-label={`Закрити позицію ${row.side} ${row.symbol}`}
+                      onClick={() => close(row)}
+                    >
+                      Закрити
+                    </button>
+                  ) : (
+                    "—"
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      {commands.prompt !== null ? (
+        <ConfirmDialog prompt={commands.prompt} onClose={commands.close} onUnauthorized={onUnauthorized} />
+      ) : null}
     </section>
   );
 }

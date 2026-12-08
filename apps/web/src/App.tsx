@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 
 import { HelpReview } from "./help/HelpReview";
 import type { Session } from "./api/client";
+import { Bots } from "./screens/Bots";
 import { Dashboard } from "./screens/Dashboard";
 import { ChartScreen } from "./screens/Chart";
 import { Decisions } from "./screens/Decisions";
@@ -12,10 +13,11 @@ import { Studio } from "./screens/Studio";
 
 import "./app.css";
 
-type Screen = "dashboard" | "chart" | "positions" | "decisions" | "studio" | "risk" | "help";
+type Screen = "dashboard" | "bots" | "chart" | "positions" | "decisions" | "studio" | "risk" | "help";
 
 const SCREENS: readonly { id: Screen; label: string }[] = [
   { id: "dashboard", label: "Дашборд" },
+  { id: "bots", label: "Боти" },
   { id: "chart", label: "Графік" },
   { id: "positions", label: "Позиції" },
   { id: "decisions", label: "Журнал" },
@@ -57,6 +59,7 @@ export function App() {
         </button>
       </div>
       {screen === "dashboard" ? <Dashboard session={session} onUnauthorized={leave} /> : null}
+      {screen === "bots" ? <Bots session={session} onUnauthorized={leave} /> : null}
       {screen === "chart" ? <ChartScreen session={session} onUnauthorized={leave} /> : null}
       {screen === "positions" ? <Positions session={session} onUnauthorized={leave} /> : null}
       {screen === "decisions" ? <Decisions session={session} onUnauthorized={leave} /> : null}

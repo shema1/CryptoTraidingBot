@@ -37,9 +37,9 @@ Popover (налаштування і небезпечні дії) має п'ят
 уже отримав. Тоді popover числового ліміту показує рядок «Зараз»: ілюстрація формули з `risk/limits.py`
 (стеля збитку, поріг дня, поріг просадки), не розмір ордера. Без `value` рядок не з'являється.
 
-## Екрани (T6.7–T6.11)
+## Екрани (T6.7–T6.12)
 
-Дашборд, позиції і журнал рішень. Усі числа й статуси приходять з API або WebSocket: екран їх не рахує.
+Дашборд, боти, позиції і журнал рішень. Усі числа й статуси приходять з API або WebSocket: екран їх не рахує.
 
 Вхід: людина вводить `API_TOKEN` і порт (`API_PORT`, за замовчуванням 8000). Токен лишається в пам'яті
 вкладки. Він не пишеться в адресу, у `localStorage` / `sessionStorage` і не потрапляє в `console`.
@@ -53,10 +53,11 @@ WebSocket іде на `ws://127.0.0.1:<порт>/ws` з підпротокола
 | Екран | Звідки дані |
 | --- | --- |
 | Дашборд | `GET /bots` і канал `bots`; `GET /risk/status`; `GET /system/heartbeat`; `GET /system/data-delay`. «Зняти» — `DELETE /bots/{id}/pause-reasons/{reason}` |
+| Боти | `GET /bots` і канал `bots`; `GET /bots/{id}` (картка); `GET /system/accounts`; `GET /models`. Команди — `POST /bots`, `POST /bots/{id}/start`, `…/pause`, `…/resume`, `…/stop`; `PUT` і `DELETE /bots/{id}/pending-model`, `POST …/pending-model/rollback`; `POST /bots/{id}/test` |
 | Графік | `GET /system/data-delay` (список рядів); `GET /data/chart` (закриті свічки, позначки, рівні відкритих позицій) |
-| Позиції | `GET /positions` і канал `positions`. Стан захисту — поле `protection_status` |
+| Позиції | `GET /positions` і канал `positions`. Стан захисту — поле `protection_status`. «Закрити» — `POST /positions/{id}/close` |
 | Журнал | `GET /decisions` |
-| ML Studio | `GET /jobs/optuna/spec`, `POST /jobs/optuna`, `POST /jobs/{id}/resume`, `GET /jobs?kind=optuna_meta` і канал `jobs`; `GET /models/journal`, `GET /models/experiments`, `GET /models/experiments/{id}/trials`; `GET /models`, картка і `GET /models/{version}/slippage`. Затвердження — `POST /models/{version}/approve` з токеном підтвердження |
+| ML Studio | `GET /jobs/optuna/spec`, `POST /jobs/optuna`, `POST /jobs/{id}/resume`, `GET /jobs?kind=optuna_meta` і канал `jobs`; `GET /models/journal`, `GET /models/experiments`, `GET /models/experiments/{id}/trials`; `GET /models`, картка і `GET /models/{version}/slippage`. Затвердження — `POST /models/{version}/approve` з токеном підтвердження. Позначка спроби — `POST /models/trials/{id}/invalidate` |
 | Ризики | `GET /risk/status`, `GET/PUT /risk/accounts/{id}/config`; `POST …/halt/release`, `POST …/anchors/reset`; `POST /system/accounts/{id}/emergency-stop`, `POST /system/emergency-stop` і відповідні `…/release`; `GET …/emergency-stop/steps`; `GET /system/alerts`, `POST /system/alerts/{id}/ack` і канал `alerts` |
 
 Час на екрані — UTC. Вкладка «Довідка» лишає список текстів (`HelpReview`) для перевірки.
@@ -67,6 +68,29 @@ WebSocket іде на `ws://127.0.0.1:<порт>/ws` з підпротокола
 кнопка неактивна, доки введена фраза не збігається і токен непорожній. Заголовки `X-Confirm-Token` і
 `X-Confirm-Phrase` відправляє лише цей другий запит. Токен після команди стирається. `MANUAL` і причини з
 автоматичним виходом кнопки не мають.
+
+Команди ботів, позицій і спроб (T6.12) ідуть через спільний модуль `src/confirm/`: хук `useConfirmedCommands` і
+діалог `ConfirmDialog` з тим самим контрактом, що «Зняти» (T6.11) і «Ризики» (T6.10). Перший запит іде без
+`X-Confirm-Token` і `X-Confirm-Phrase`. Чи потрібне підтвердження, вирішує бекенд, а не режим на екрані: на 403
+`CONFIRMATION_REQUIRED` відкривається діалог із `details.phrase`. Фраза в поле не підставлена, кнопка неактивна, доки
+фраза не збігається і токен непорожній. Повтор із заголовками — окремий запит з новим `Idempotency-Key`. Невірний токен
+лишає помилку в діалозі й стирає токен. Якщо стан змінився між запитами і бекенд назвав іншу фразу, діалог показує нову
+і поле фрази очищується. Esc і клік поза вікном закривають діалог, поки запит не пішов. Над фразою діалог показує
+наслідки з довідки (`short`, `long`, `warning`) і рядки з API: акаунт, символ, модель, позицію. Інша відмова
+(`COMMAND_REFUSED` з `details.reason`, 404, `TIMEOUT`) — текстом над екраном.
+
+Вкладка «Боти»: форма «Новий бот» (акаунт, модель, символ підставляється з моделі і редагується, ТФ — єдине значення
+схеми `1h`, `max_hold_bars` порожньо — горизонт моделі), список ботів і картка вибраного: «Старт», «Пауза»,
+«Продовжити» (знімає лише `MANUAL`), «Зупинити»; pending-модель — «Призначити pending», «Скасувати pending»,
+«Відкотити до …»; `[Test Long]`/`[Test Short]` лише для Demo і Testnet (для Live кнопок немає). Кнопки ховають лише
+те, що вже видно з рядка (старт — у `STOPPED`, продовжити — коли є `MANUAL`, тест — у `RUNNING`). Решту умов
+перевіряє бекенд. Старт Live — фраза `START LIVE <symbol> <model>`, pending і відкат Live — `SWAP LIVE …` /
+`ROLLBACK LIVE …`, тестовий вхід — `TEST LONG|SHORT <symbol>` у будь-якому режимі. Тіло тесту має лише `side`: відстань
+стопа бере бекенд за замовчуванням, а ціну SL показує повідомлення з відповіді. Пауза, продовження, зупинка, скасування
+pending і створення бота підтвердження не потребують (бекенд їх не вимагає). У «Позиціях» відкрита позиція має «Закрити»
+(фраза `CLOSE <symbol>` у будь-якому режимі). Тип ордера закриття вирішує бекенд, екран його не задає. У ML Studio
+вибрана спроба отримує поле причини і «Позначити недійсною» (фраза `INVALIDATE TRIAL <id> <причина>`, причину
+нормалізує бекенд).
 
 Графік (T6.8) — Lightweight Charts (`lightweight-charts` 5.x). Свічки й позначки приходять з `GET /data/chart`;
 екран їх не рахує. Ціна на полотні — число, якого вимагає бібліотека; у таблиці під графіком лишається рядок з API.
@@ -101,7 +125,8 @@ Emergency Stop акаунта і «Зупинити все» спершу пок
 ## Тести
 
 Лише `npm run typecheck` і тест покриття підказок. Тест падає, якщо поля з `openapi-fields.json` немає в довідці,
-якщо `default`/`range` записані числом, а не `from-openapi`, якщо бракує id з `catalog.ts`, або якщо в popover
-ризику немає однієї з п'яти частин. Окремо перевіряються формули рядка «Зараз». E2E, snapshot- і компонентних
+якщо `default`/`range` записані числом, а не `from-openapi`, якщо бракує id з `catalog.ts`, якщо в popover
+ризику немає однієї з п'яти частин, або якщо екран (`*.tsx`) пише рядком id довідки, якого в `help.uk.json` немає
+(T6.12). Команди ботів, позицій і спроб мають popover із поясненням наслідків і попередженням. Окремо перевіряються формули рядка «Зараз». E2E, snapshot- і компонентних
 тестів не пишемо
 (`.claude/rules/testing.md`).
