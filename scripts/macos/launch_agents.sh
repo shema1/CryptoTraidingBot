@@ -9,7 +9,7 @@
 #   scripts/macos/launch_agents.sh uninstall-backend # торговий процес: зупинити (SIGTERM, код 0) і прибрати
 #   scripts/macos/launch_agents.sh install-backup    # копія БД щодня о 04:20, перевірка відновлення 1-го о 05:20
 #   scripts/macos/launch_agents.sh uninstall-backup  # прибрати агенти копій (самі копії лишаються)
-#   scripts/macos/launch_agents.sh status            # стан усіх агентів
+#   scripts/macos/launch_agents.sh status            # стан усіх агентів і що може зупинити збір (живлення, Docker)
 #   scripts/macos/launch_agents.sh render collector|worker|backend|backup-dump|backup-verify  # лише вивести plist
 #
 # Агенти колектора, воркера й торгового процесу тримають заборону сну (`caffeinate -i -s`) і перезапускають процес
@@ -18,6 +18,9 @@
 # команда `python -m app.jobs.backup` (лог і Telegram). Перед install-backup задайте BACKUP_DIR (див. getting-started).
 # Торговий процес торгує ключами, тому вмикається окремою командою install-backend; кожен його старт починається зі
 # звірки (ТЗ §11.1), прапорця перехоплення lock у службі немає (T0.6).
+# `status` також попереджає, що зупинить збір ліквідацій (T1.10): живлення від батареї (`caffeinate -s` не діє) і
+# Docker Desktop без автозапуску при вході (після перезавантаження БД немає, доки його не запустять вручну).
+# CTB_DOCKER_SETTINGS — інший файл налаштувань Docker Desktop (для тестів).
 set -eu
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -164,6 +167,23 @@ status_agents() {
             echo "$(label "$name"): не встановлено"
         fi
     done
+    environment_warnings
+}
+
+# Що зупиняє збір ліквідацій (T1.10): години, пропущені у сні Mac чи без БД, не докачати — лише прогалини.
+environment_warnings() {
+    if command -v pmset >/dev/null 2>&1; then
+        power="$(pmset -g batt 2>/dev/null | sed -n "s/^Now drawing from '\(.*\)'.*/\1/p")"
+        case "$power" in
+            "") ;;
+            "AC Power") echo "живлення: мережа (закрита кришка без зовнішнього монітора однаково присипляє Mac)" ;;
+            *) echo "УВАГА: живлення — $power: caffeinate -s діє лише від мережі; кришка, «Сон» у меню чи низький заряд присплять Mac, і години ліквідацій у сні втрачаються" ;;
+        esac
+    fi
+    docker_settings="${CTB_DOCKER_SETTINGS:-$HOME/Library/Group Containers/group.com.docker/settings-store.json}"
+    if [ -f "$docker_settings" ] && grep -Eq '"[Aa]uto[Ss]tart"[[:space:]]*:[[:space:]]*false' "$docker_settings"; then
+        echo "УВАГА: Docker Desktop не стартує при вході (Settings → General → Start Docker Desktop when you sign in): після перезавантаження колектор і воркер виходять з кодом 11 і чекають БД, доки Docker не запустять вручну"
+    fi
 }
 
 render_one() {

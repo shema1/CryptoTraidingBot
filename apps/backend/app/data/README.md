@@ -58,7 +58,7 @@
 | `CANDLE_SOURCE`, `GAP_SYNC_ATTEMPTS` | `gaps.py`, `backfill.py` | `data_gaps.source` для свічок (`candles`); спроб звести ряд при зіткненні (2) |
 | `ClockGuard` | `time_sync.py` | стан годинника процесу: `state(scope)`, `tick()`, `check_drift()`, `drift_check_due()`, `request_recheck(reason=)`, `begin_reconcile(scope)` / `confirm_reconciled(ticket)`, `run(on_jump=, sleep=)` (розділ «Час» нижче) |
 | `ClockState`, `ClockBlockReason`, `ClockJump`, `ReconcileTicket`, `DriftSample`, `TimeSource` | `time_sync.py` | знімок стану області (`entries_allowed`, `block_reasons`, оцінка зсуву й похибки, епохи); коди `CLOCK_UNVERIFIED` / `CLOCK_DRIFT` / `CLOCK_JUMP_UNRECONCILED`; стрибок; квиток звірки; вимір; протокол `fetch_time` |
-| `CLOCK_JUMP_LIMIT_MS`, `JUMP_CHECK_INTERVAL_MS`, `DRIFT_CHECK_INTERVAL_MS`, `DRIFT_RECHECK_MS`, `DRIFT_CHECK_TIMEOUT_MS`, `DRIFT_RESULT_MAX_AGE_MS`, `DRIFT_SAMPLES`, `MAX_SAMPLE_RTT_MS`, `CLOCK_RATE_TOLERANCE_PPM` | `time_sync.py` | 1000 мс (= `CLOCK_DRIFT_LIMIT_MS`); тік 1 с; перевірка 10 хв; повтор 30 с, поки не підтверджено; дедлайн перевірки 30 с; вимір чинний 20 хв; 3 виміри; RTT ≤ 1000 мс; 100 ppm старіння |
+| `CLOCK_JUMP_LIMIT_MS`, `JUMP_CHECK_INTERVAL_MS`, `DRIFT_CHECK_INTERVAL_MS`, `DRIFT_RECHECK_MS`, `DRIFT_CHECK_TIMEOUT_MS`, `DRIFT_RESULT_MAX_AGE_MS`, `DRIFT_SAMPLES`, `MAX_SAMPLE_RTT_MS`, `CLOCK_RATE_TOLERANCE_PPM` | `time_sync.py` | 1000 мс (= `CLOCK_DRIFT_LIMIT_MS`); тік 1 с; перевірка 10 хв; повтор 30 с, поки не підтверджено або після невдалої перевірки; дедлайн перевірки 30 с; вимір чинний 20 хв; 3 виміри; RTT ≤ 1000 мс; 100 ppm старіння |
 
 Виклик при старті і за розкладом — `MarketDataSync.run_if_due` у торговому процесі (задача `market_data`,
 `app/trading/runtime.py`, T5.2 3/5): лише ринок mainnet, символи ботів Demo/Live цього комп'ютера плюс
@@ -238,7 +238,11 @@ WebSocket Bybit `allLiquidation.{symbol}` для `research_symbols` (хост ma
 запиту. Збій (`clock_drift_check_failed`, warning; не `ExchangeError` і не дедлайн — з трасуванням) або непереконлива
 перевірка лишають попередній вимір, доки йому ≤ `DRIFT_RESULT_MAX_AGE_MS` (20 хв); далі й до першого виміру —
 `CLOCK_UNVERIFIED`. Після першого збою решта вимірів перевірки не робиться. Поки годинник не підтверджено (немає
-виміру, дрейф, збій, після стрибка чи `request_recheck`), перевірка повторюється кожні `DRIFT_RECHECK_MS` (30 с).
+виміру, дрейф, після стрибка чи `request_recheck`) і після кожної невдалої перевірки (збій, лише виміри з завеликим
+RTT, скасування) — навіть коли попередній вимір ще чинний — перевірка повторюється кожні `DRIFT_RECHECK_MS` (30 с).
+Раніше після невдалої планової перевірки з чинним виміром наступна йшла через повний інтервал (10 хв) — рівно тоді,
+коли вимір старів; на час останньої перевірки годинник ставав `CLOCK_UNVERIFIED`, і колектор ліквідацій 2026-12-08
+втратив через це годину 15:00 UTC (T1.10).
 Паралельна перевірка, що завершилась пізніше, старішим виміром новіший не замінює. `fetch_time` іде через rate limiter
 з пріоритетом `RECONCILE` (група `MARKET`, IP-вага 1 на вимір).
 

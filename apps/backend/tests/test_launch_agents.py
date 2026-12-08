@@ -131,3 +131,53 @@ def test_backup_agent_finds_docker(name: str) -> None:
 
 def test_backup_template_exists() -> None:
     assert BACKUP_TEMPLATE.is_file()
+
+
+# ------------------------------------------------------------------- що може зупинити збір ліквідацій (T1.10, T1.12)
+
+
+def _status(tmp_path: Path, *, power: str, docker_settings: str | None) -> str:
+    """`status` з підмінними `launchctl` (агентів немає) і `pmset`, а також налаштуваннями Docker Desktop."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "launchctl").write_text("#!/bin/sh\nexit 1\n")
+    (bin_dir / "pmset").write_text(
+        f"#!/bin/sh\necho \"Now drawing from '{power}'\"\necho ' -InternalBattery-0 (id=1)\t80%; discharging'\n"
+    )
+    for tool in bin_dir.iterdir():
+        tool.chmod(0o755)
+    settings = tmp_path / "settings-store.json"
+    if docker_settings is not None:
+        settings.write_text(docker_settings)
+    result = subprocess.run(  # noqa: S603 — фіксований скрипт репозиторію, аргументи без вводу користувача
+        ["/bin/sh", str(SCRIPT), "status"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "CTB_DOCKER_SETTINGS": str(settings),
+        },
+    )
+    return result.stdout
+
+
+def test_status_warns_about_battery_and_docker_without_autostart(tmp_path: Path) -> None:
+    # 2026-11/12: Mac засинав (батарея, кришка, «Сон»), а після перезавантаження БД не піднімалась без ручного старту
+    # Docker Desktop — години ліквідацій за цей час втрачено назавжди.
+    out = _status(tmp_path, power="Battery Power", docker_settings='{"AutoStart": false, "other": 1}')
+    assert "com.cryptotradingbot.collector: не встановлено" in out
+    assert "УВАГА: живлення — Battery Power" in out
+    assert "УВАГА: Docker Desktop не стартує при вході" in out
+
+
+def test_status_is_quiet_on_ac_power_with_docker_autostart(tmp_path: Path) -> None:
+    out = _status(tmp_path, power="AC Power", docker_settings='{"AutoStart": true}')
+    assert "живлення: мережа" in out
+    assert "УВАГА" not in out
+
+
+def test_status_without_docker_settings_does_not_guess(tmp_path: Path) -> None:
+    out = _status(tmp_path, power="AC Power", docker_settings=None)
+    assert "Docker Desktop" not in out

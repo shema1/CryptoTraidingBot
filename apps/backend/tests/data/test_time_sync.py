@@ -17,7 +17,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 from structlog.testing import capture_logs
 
-from app.core.clock import CLOCK_DRIFT_LIMIT_MS, FakeClock, now_ms, use_clock
+from app.core.clock import CLOCK_DRIFT_LIMIT_MS, FakeClock, monotonic_ms, now_ms, use_clock
 from app.data.gaps import CANDLE_SETTLE_MS
 from app.data.time_sync import (
     CLOCK_JUMP_LIMIT_MS,
@@ -587,6 +587,46 @@ async def test_failed_check_is_retried_after_the_recheck_pause(fake_clock: FakeC
     await guard.check_drift()
     assert guard.drift_check_due() is False
     fake_clock.advance(DRIFT_RECHECK_MS)
+    assert guard.drift_check_due() is True
+
+
+@pytest.mark.asyncio
+async def test_failed_scheduled_check_is_retried_before_the_valid_sample_expires(fake_clock: FakeClock) -> None:
+    # Регресія 2026-12-08 15:15 UTC (колектор): планова перевірка впала на таймаутах, а чинний вимір ще жив — тож
+    # наступна спроба була через повні 10 хв, саме коли вимір старів (`DRIFT_RESULT_MAX_AGE_MS`). Годинник на мить
+    # став `CLOCK_UNVERIFIED`, і колектор відкинув відкриту годину. Після збою — пауза повтору, хоч вимір і чинний.
+    fake = make_fake()
+    guard = _guard(fake)
+    await guard.check_drift()
+    fake_clock.advance(DRIFT_CHECK_INTERVAL_MS)
+    assert guard.drift_check_due() is True
+    fake.fail_next("fetch_time", Fault.timeout())
+    assert (await guard.check_drift()).entries_allowed is True  # попередній вимір ще чинний
+    fake_clock.advance(DRIFT_RECHECK_MS - 1)
+    assert guard.drift_check_due() is False
+    fake_clock.advance(1)
+    assert guard.drift_check_due() is True
+    assert (await guard.check_drift()).entries_allowed is True
+    # Успіх повертає звичайний інтервал.
+    fake_clock.advance(DRIFT_RECHECK_MS)
+    assert guard.drift_check_due() is False
+    fake_clock.advance(DRIFT_CHECK_INTERVAL_MS - DRIFT_RECHECK_MS)
+    assert guard.drift_check_due() is True
+
+
+@pytest.mark.asyncio
+async def test_inconclusive_scheduled_check_is_retried_after_the_recheck_pause(fake_clock: FakeClock) -> None:
+    # Вимір із завеликим RTT нічого не доводить — це теж невдала перевірка, навіть якщо попередній вимір чинний.
+    guard = _guard(ScriptedTime(fake_clock, rtts=(100, MAX_SAMPLE_RTT_MS + 1, 100)), samples=1)
+    await guard.check_drift()
+    fake_clock.advance(DRIFT_CHECK_INTERVAL_MS)
+    started = monotonic_ms()
+    with capture_logs() as logs:
+        assert (await guard.check_drift()).entries_allowed is True
+    assert _events(logs, "clock_drift_check_inconclusive")[0]["reason"] == "high_rtt"
+    fake_clock.advance(started + DRIFT_RECHECK_MS - 1 - monotonic_ms())
+    assert guard.drift_check_due() is False
+    fake_clock.advance(1)
     assert guard.drift_check_due() is True
 
 

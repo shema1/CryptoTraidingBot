@@ -358,7 +358,8 @@ cd apps/backend && uv run python -m app.ml.slippage_calibration
 
 Колектор ліквідацій — теж окремий процес. `API_TOKEN` і ключі біржі йому не потрібні: лише БД з кроку 4.
 Він відкриває публічний WebSocket Bybit (mainnet) для `RESEARCH_SYMBOLS` і пише години в `liquidations_hourly`.
-Ще він раз на 10 хв питає час біржі (публічний REST `fetch_time`, mainnet, без ключів) і раз на
+Ще він раз на 10 хв (після невдалої спроби — через 30 с) питає час біржі (публічний REST `fetch_time`, mainnet, без
+ключів) і раз на
 `BACKFILL_INTERVAL_S` (за замовчуванням 600 с) докачує останні години деривативів (open interest, premium, mark/index,
 long/short) для `RESEARCH_SYMBOLS`. Якщо якогось ряду бракує більше ніж 168 годин, колектор ставить задачу
 `backfill_derivatives` — її виконає воркер (крок вище). Поки розбіжність годинника не перевірена або сягає 1 с, години
@@ -397,6 +398,12 @@ scripts/macos/launch_agents.sh install
 ```bash
 scripts/macos/launch_agents.sh status
 ```
+
+`status` показує стан агентів і рядки `УВАГА`, якщо збір перерветься: Mac живиться від батареї (`caffeinate -s` діє
+лише від мережі, а кришка чи «Сон» у меню присипляють Mac) або Docker Desktop не стартує при вході (після
+перезавантаження БД немає, доки його не запустять вручну; увімкнути — [`autostart.md`](autostart.md), крок 1). Години
+ліквідацій, проспані чи пропущені без БД, не докачати — розбір причин і SQL добової перевірки —
+[`docs/data/liquidations.md`](../data/liquidations.md).
 
 На Windows + WSL2 те саме дають user-служби systemd (`scripts/wsl/systemd_units.sh install`); передумови (systemd у
 WSL, linger, задача Task Scheduler) і автовхід на Mac — [`autostart.md`](autostart.md).
@@ -593,13 +600,13 @@ npm run dev           # http://127.0.0.1:5173
 | `python -m app.data.collector` → код 15, `collector_db_not_configured` | немає `POSTGRES_PASSWORD` | крок 2 |
 | колектор → код 10, `instance_lock_held_by_other` | уже працює інший колектор на тій самій БД | зупинити його; лог показує pid процесу |
 | колектор → код 11, `instance_lock_db_unavailable` | БД не запущена | крок 4 |
-| колектор → код 12, `instance_lock_lost` | БД перезапустилась або обірвалось з'єднання | запустити колектор знову; простій ляже в `data_gaps` |
+| колектор → код 12, `instance_lock_lost` | БД перезапустилась, обірвалось з'єднання або Mac перезавантажився | під агентом (`launch_agents.sh install`) — нічого, перезапуск сам; вручну — запустити знову; простій ляже в `data_gaps` |
 | колектор → `liquidation_topic_rejected` (error) | символ із `RESEARCH_SYMBOLS` біржа не знає (опечатка, знятий з торгів) | виправити `RESEARCH_SYMBOLS` і перезапустити; решта символів збирається, години цього — прогалини |
 | колектор → `liquidation_clock_untrusted`, `clock_drift_exceeded` або `clock_drift_check_failed` | годинник ОС розходиться з біржею на ≥ 1 с, стрибок часу або біржа недоступна по REST | увімкнути синхронізацію часу ОС; поки годиннику не вірять, години стають прогалинами |
 | колектор → `liquidation_save_failed` / `liquidation_gap_sync_failed` (error, `retry_in_ms`) | БД недоступна | крок 4; колектор сам повторює запис з паузою до 60 с, готові години чекають у пам'яті |
 | колектор → `derivatives_sync_failed` (error) або `derivatives_sync_retry` | БД чи біржа недоступні під час проходу деривативів | нічого: повтор після паузи (від 30 с до `BACKFILL_INTERVAL_S`), ліквідації збираються далі; якщо повторюється — дивитися `error_type` |
 | колектор → `derivatives_enqueued`, а дані деривативів не з'являються | історії бракує більше ніж 168 год — її качає воркер | запустити воркер (крок вище) |
-| колектор → `clock_jump_detected` кожні ~15 хв, жодного `liquidations_sealed` | Mac засинає (стрибок ~900 с) | крок 5А.2 (агенти з `caffeinate`), живлення від мережі |
+| колектор → `clock_jump_detected` кожні ~15 хв, жодного `liquidations_sealed` | Mac засинає (стрибок ~900 с): кришка, «Сон» у меню, батарея | крок 5А.2 (агенти з `caffeinate`), живлення від мережі, кришка відкрита; `launch_agents.sh status` без `УВАГА` |
 | `python -m app.jobs.enqueue` → код 11 | БД не запущена | крок 4 |
 | воркер → `instruments_refresh_skipped` (`bots_exist`) | у БД є боти режиму `demo`: кеш оновлює торговий процес | нічого; для досліджень кеш уже є |
 | `python -m app.ml.research` → код 13, `research_data_insufficient` | немає свічок або інструментів для символів | крок 5А.1 і воркер |

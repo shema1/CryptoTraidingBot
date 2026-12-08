@@ -10,10 +10,13 @@
    понад `MAX_SAMPLE_RTT_MS` нічого не доводить і відкидається; уся перевірка — не довше `DRIFT_CHECK_TIMEOUT_MS`.
    Межа розбіжності = |зсув| + похибка; не менше `CLOCK_DRIFT_LIMIT_MS` — `CLOCK_DRIFT` і попередження в лог (ТЗ:
    «більше 1 с» — блок, повернення — лише коли «менша за 1 с»; дрейф міг бути й меншим, але підтвердити це не
-   вдалося). Невдала перевірка лишає попередній результат, доки йому не більше `DRIFT_RESULT_MAX_AGE_MS`; далі —
-   `CLOCK_UNVERIFIED`. Поки годинник не підтверджено (дрейф, збій, після стрибка чи `request_recheck`), перевірка
-   повторюється кожні `DRIFT_RECHECK_MS`. Між перевірками зсув оцінюється безперервно: якщо системний годинник
-   зрушив відносно монотонного (кроки NTP, ручна зміна до 1 с), оцінка це враховує без нового запиту.
+   вдалося). Невдала перевірка (збій, лише виміри з завеликим RTT, скасування) лишає попередній результат, доки йому
+   не більше `DRIFT_RESULT_MAX_AGE_MS`; далі — `CLOCK_UNVERIFIED`. Поки годинник не підтверджено (дрейф, після
+   стрибка чи `request_recheck`) і після кожної невдалої перевірки — навіть коли попередній вимір ще чинний — перевірка
+   повторюється кожні `DRIFT_RECHECK_MS`: інакше наступна спроба через інтервал збігалася б із моментом, коли вимір
+   старіє (так колектор ліквідацій 2026-12-08 втратив годину, T1.10). Між перевірками зсув оцінюється безперервно:
+   якщо системний годинник зрушив відносно монотонного (кроки NTP, ручна зміна до 1 с), оцінка це враховує без нового
+   запиту.
 
 2. **Стрибок годинника** — `tick()` щосекунди: системний годинник між двома тіками пройшов інакше, ніж монотонний,
    більш ніж на `CLOCK_JUMP_LIMIT_MS` (пробудження після сну на macOS / Linux — монотонний годинник ОС у сні стоїть;
@@ -166,6 +169,9 @@ class ClockGuard:
         self._reconciled: dict[str, int] = {}
         self._checks_in_flight = 0
         self._last_check_mono: int | None = None
+        # Остання перевірка не дала чинного виміру (збій, RTT, скасування) — повтор за `DRIFT_RECHECK_MS`, навіть якщо
+        # попередній вимір ще чинний: інакше наступна спроба збігається з моментом, коли він старіє.
+        self._last_check_failed = False
         self._recheck_requested = False
         # Попередній тік детектора стрибків (перший тік порівнюється з моментом створення).
         self._tick_wall = now_ms()
@@ -235,6 +241,8 @@ class ClockGuard:
         self._checks_in_flight += 1
         self._recheck_requested = False
         self._last_check_mono = monotonic_ms()
+        # Скасована перевірка теж невдала: прапорець знімає лише чинний вимір.
+        self._last_check_failed = True
         try:
             samples, rtts, error = await self._measure()
         finally:
@@ -242,6 +250,7 @@ class ClockGuard:
         # Вимір, початий до стрибка чи `request_recheck`, годинник уже не підтверджує.
         fresh = [sample for sample in samples if sample.generation == self._generation]
         if fresh:
+            self._last_check_failed = False
             best = min(fresh, key=lambda sample: sample.rtt_ms)
             # Паралельна перевірка могла вже записати новіший вимір.
             if self._sample is None or best.mono_ms >= self._sample.mono_ms:
@@ -265,14 +274,15 @@ class ClockGuard:
         return self.state()
 
     def drift_check_due(self) -> bool:
-        """Чи пора `check_drift()`: старт, запит повтору, 10 хв після чинного виміру, 30 с — якщо не підтверджено."""
+        """Чи пора `check_drift()`: старт, запит повтору; 10 хв після вдалої перевірки; 30 с — якщо годинник не
+        підтверджено або остання перевірка не дала виміру (попередній вимір при цьому може бути ще чинним)."""
         if self._checks_in_flight:
             return False
         if self._last_check_mono is None or self._recheck_requested:
             return True
         reasons = self.state().block_reasons
         verified = ClockBlockReason.UNVERIFIED not in reasons and ClockBlockReason.DRIFT not in reasons
-        pause = DRIFT_CHECK_INTERVAL_MS if verified else DRIFT_RECHECK_MS
+        pause = DRIFT_CHECK_INTERVAL_MS if verified and not self._last_check_failed else DRIFT_RECHECK_MS
         return monotonic_ms() - self._last_check_mono >= pause
 
     def request_recheck(self, *, reason: str) -> None:

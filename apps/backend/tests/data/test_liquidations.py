@@ -39,7 +39,7 @@ from app.data.liquidations import (
 )
 from app.data.models import DataGap, LiquidationsHourly
 from app.data.time_sync import ClockBlockReason, ClockGuard, ClockState
-from app.exchange.errors import ExchangeUnavailable
+from app.exchange.errors import ExchangeTimeout, ExchangeUnavailable
 from app.exchange.liquidations import (
     MAINNET_LINEAR_WS,
     LiquidationEvent,
@@ -379,6 +379,42 @@ async def test_watch_clock_suspends_the_book_on_the_tick_that_sees_a_jump(fake_c
     ]
     # Тік 3 побачив стрибок — і книга дізналась про нього до сну цього ж тіку.
     assert ticks == [[], [], ["liquidation_clock_untrusted"]]
+
+
+@pytest.mark.asyncio
+async def test_one_failed_scheduled_clock_check_does_not_cost_an_hour(fake_clock: FakeClock) -> None:
+    # Регресія 2026-12-08: планова `fetch_time` о 15:15 UTC впала на таймаутах, наступна спроба була лише о 15:25 —
+    # рівно тоді, коли вимір 15:05 старів. Книга побачила `CLOCK_UNVERIFIED` і втратила годину 15:00 на всіх символах.
+    fake_clock.set_now(FAKE_NOW_MS - 5_000)
+    # Перевірка на старті — три виміри по 300 мс (як на mainnet), перший вимір планової через 10 хв — таймаут.
+    source = ScriptedTime(fake_clock, rtts=(300,), errors=(None, None, None, ExchangeTimeout("fetch_time")))
+    guard = ClockGuard(source)
+    book = LiquidationBook((SYMBOL,), clock=guard)
+    done_at = FAKE_NOW_MS + H1_MS + SEAL_MARGIN_MS + _EARLY_MS
+    subscribed: list[int] = []
+
+    class _Done(Exception):
+        pass
+
+    async def sleep_ms(ms: int) -> None:
+        for _ in range(5):
+            await asyncio.sleep(0)  # дати перевірці `fetch_time` завершитись
+        if not subscribed:  # підписка один раз, після першої перевірки — за кілька секунд до години
+            subscribed.append(now_ms())
+            book.subscribed(SYMBOL, subscribed[0])
+        book.note_alive()  # кадри (pong) ідуть щотіку
+        if now_ms() >= done_at:
+            raise _Done
+        fake_clock.advance(ms)
+
+    with capture_logs() as logs, pytest.raises(ExceptionGroup) as raised:
+        await watch_clock(guard, book, sleep_ms=sleep_ms)
+
+    assert raised.group_contains(_Done)
+    assert subscribed[0] < FAKE_NOW_MS - _EARLY_MS
+    assert len(_events(logs, "clock_drift_check_failed")) == 1
+    assert _events(logs, "liquidation_clock_untrusted") == []
+    assert [row.ts_ms for row in book.capture(now_ms())] == [FAKE_NOW_MS]
 
 
 class _Watch:

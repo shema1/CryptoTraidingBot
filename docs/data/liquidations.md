@@ -112,12 +112,47 @@ BTCUSDT ішли сотнями кадрів на хвилину, а інші с
 прослуханої години лишається відкритим назавжди: докачати його не можна. Це очікувано. Дірка вже всередині зібраного
 хвоста — втрата.
 
+## Чому збір переривався (розбір 2026-12-08, T1.10)
+
+З 2026-10-30 до 2026-12-08 у `liquidations_hourly` лягло лише 16 годин на символ. Причини — за `logs/collector/`,
+`pmset -g log`, `last reboot` і `launchctl print`:
+
+| Причина | Що видно | Що зроблено |
+| --- | --- | --- |
+| Mac засинав. Сон — від користувача чи кришки (`pmset`: `Software Sleep`, `Clamshell Sleep`), далі «темні» пробудження раз на ~15 хв | `clock_jump_detected` зі зсувом ~900 с (системний годинник ішов, монотонний — ні); одразу після нього `liquidation_clock_untrusted` і `liquidation_stream_lost` (`ExchangeUnavailable`, сокет помер у сні). Усі 45 обривів потоку й 51 втрата довіри до годинника — від сну, крім двох нижче | Код поводиться правильно: година, проспана хоч частково, стає прогалиною; після пробудження — новий вимір часу, реконект, відлік з наступної повної години. Запобігти сну код не може: `caffeinate -s` діє лише від мережі живлення (`man caffeinate`), а кришка чи «Сон» у меню присипляють Mac попри `-i`. `launch_agents.sh status` тепер попереджає про живлення від батареї |
+| Не було кому перезапустити процес. Агентів launchd до 2026-12-08 не було (plist створено 2026-12-08), колектор запускали вручну | Двічі `instance_lock_lost` (`connection_closed`) + `liquidation_gap_sync_failed` (`CannotConnectNowError`), код 12 — 06.11 18:35 і 11.11 11:33 UTC. Це рівно моменти перезавантаження Mac без запису про штатне вимкнення (`last reboot`); Docker закрився першим | Агенти встановлено 2026-12-08 (`KeepAlive.SuccessfulExit = false`, `RunAtLoad`): ненульовий код (11 — БД ще не піднялась, 12 — lock утрачено) → перезапуск. Тести кодів виходу — `tests/data/test_collector_serve.py` |
+| Docker Desktop без автозапуску при вході (`AutoStart: false`) | 2026-12-08: Mac перезавантажився о 10:21 UTC, БД піднялась о 12:44 UTC — після ручного старту Docker | Не код: після перезавантаження колектор чекає БД `LOCK_WAIT_S` (60 с), виходить з кодом 11 і стартує знову, доки Docker не запустять. `launch_agents.sh status` попереджає; увімкнути — [`autostart.md`](../runbooks/autostart.md), крок 1 |
+| Один невдалий вимір часу коштував години (помилка коду) | 2026-12-08: перевірка о 15:15 UTC упала на таймаутах `v5/market/time`, наступна була лише о 15:25 — саме тоді вимір 15:05 старів (20 хв). На ~1 с годинник став `CLOCK_UNVERIFIED`, книга відкинула відкриту годину 15:00 на всіх символах | Виправлено в `ClockGuard`: після невдалої перевірки повтор за 30 с (`DRIFT_RECHECK_MS`), навіть коли попередній вимір чинний. Тести: `test_failed_scheduled_check_is_retried_before_the_valid_sample_expires`, `test_inconclusive_scheduled_check_is_retried_after_the_recheck_pause`, `test_one_failed_scheduled_clock_check_does_not_cost_an_hour` |
+
+Окремих обривів WS без сну за весь журнал — два (2026-10-30 до `ClockGuard` і 2026-11-06 12:44 UTC); у прогоні
+2026-12-08 — жодного. Перезапуск Docker чи БД коштує поточної години (і наступної, якщо простій заходить за її початок): lock утрачено →
+код 12 → перезапуск агентом, а година, прослухана не повністю, — прогалина. Тримати потік через утрату lock колектор не стане: один колектор на БД
+(`COLLECTOR_LOCK_ID`).
+
 ## Як перевірити добу
 
-Колектор: `cd apps/backend && uv run python -m app.data.collector`. Логи — `logs/collector/`. На одній БД — один
-процес (lock `COLLECTOR_LOCK_ID` = 3).
+Колектор працює під агентом launchd (`scripts/macos/launch_agents.sh install`, T1.12); вручну —
+`cd apps/backend && uv run python -m app.data.collector`. Логи — `logs/collector/`. На одній БД — один процес
+(lock `COLLECTOR_LOCK_ID` = 3). Перед добовою перевіркою — `scripts/macos/launch_agents.sh status`: агент `running`
+і жодного рядка `УВАГА` (батарея, Docker без автозапуску).
 
-Відкриті прогалини:
+Години й прогалини за останні 24 повні години (має бути 24 рядки на символ і жодної прогалини):
+
+```sql
+WITH w AS (SELECT (extract(epoch FROM date_trunc('hour', now())) * 1000)::bigint AS cur)
+SELECT symbol, count(*) AS hours_24h
+FROM liquidations_hourly, w
+WHERE ts_ms >= cur - 24 * 3600000 AND ts_ms < cur
+GROUP BY symbol ORDER BY symbol;
+
+WITH w AS (SELECT (extract(epoch FROM date_trunc('hour', now())) * 1000)::bigint AS cur)
+SELECT symbol, from_ms, to_ms
+FROM data_gaps, w
+WHERE source = 'liquidations' AND resolved_at_ms IS NULL AND to_ms > cur - 24 * 3600000
+ORDER BY symbol, from_ms;
+```
+
+Усі відкриті прогалини:
 
 ```sql
 SELECT symbol, from_ms, to_ms
