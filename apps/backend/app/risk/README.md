@@ -200,7 +200,7 @@ Testnet і mainnet різні.
 
 | Поле | Значення |
 | --- | --- |
-| `taker_fee_rate`, `maker_fee_rate` | `0.00055` (maker = taker: знижку біржі не вигадуємо; post-only у v1 вимкнено) |
+| `taker_fee_rate`, `maker_fee_rate` | `0.000605` — фактична ставка taker на Bybit Demo (рішення 0056, T2.22; без рішення власника не знижувати). Maker = taker: знижку біржі не вигадуємо; post-only у v1 вимкнено |
 | `slippage_entry_atr`, `slippage_sl_atr`, `slippage_tp_atr` | `0.05`, `None` → 2× входу, `0.05` |
 | фіксовані bps slippage | `0` (у прикладі ТЗ їх немає; поля є) |
 | `risk_per_trade_pct` | `0.005`, стеля `0.02` |

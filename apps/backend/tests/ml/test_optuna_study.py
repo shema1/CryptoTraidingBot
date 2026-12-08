@@ -27,6 +27,7 @@ from app.ml.statistics import deflated_sharpe, entry_rule_evaluated, trial_serie
 from app.ml.strategy import BREAKOUT
 from app.ml.trade_sim import SimCandle, TargetParams
 from app.ml.validation import ResearchSplit, backtest_payload, build_split, line_trial_count
+from app.risk.costs import CostModel
 
 
 def _lightgbm_loads() -> bool:
@@ -269,6 +270,33 @@ async def test_resume_with_other_backtest_settings_is_refused(conn: AsyncConnect
         }
         with pytest.raises(OptunaParamsError, match="бектест"):
             await run_optuna_study(sessions, books, n_trials=2, experiment_id=first.experiment_id, **options, **common)
+    async with sessions() as session:
+        trials = (await session.execute(select(func.count()).select_from(ExperimentTrial))).scalar_one()
+    assert trials == 1
+
+
+async def test_resume_of_an_experiment_with_the_old_default_fee_is_refused(conn: AsyncConnection) -> None:
+    """`exp-0001…0012` записані з комісією 0,055%: продовження з `CostModel()` (0,0605%) змішало б ставки (0056)."""
+    meta = _meta()
+    candles, split = _one_fold()
+    sessions = _sessions(conn)
+    books = (meta._history(meta.BTC, candles),)
+    old_default = CostModel(taker_fee_rate=Decimal("0.00055"), maker_fee_rate=Decimal("0.00055"))
+    common: dict[str, Any] = {
+        "spec": BREAKOUT,
+        "split": split,
+        "trading_symbol": meta.BTC,
+        "seed": meta._SEED,
+        "params": TargetParams(horizon_bars=4),
+        "trial_bounds": (1, 2),
+        "sampler": _Pinned(),
+        "limits": meta._wide_limits(),
+        "initial_equity": meta._EQUITY,
+        "maintenance_margin_rate": meta._MARGIN,
+    }
+    first = await run_optuna_study(sessions, books, n_trials=1, costs=old_default, **common)
+    with pytest.raises(OptunaParamsError, match="витрати"):
+        await run_optuna_study(sessions, books, n_trials=2, experiment_id=first.experiment_id, **common)
     async with sessions() as session:
         trials = (await session.execute(select(func.count()).select_from(ExperimentTrial))).scalar_one()
     assert trials == 1

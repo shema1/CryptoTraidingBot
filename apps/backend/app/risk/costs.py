@@ -10,10 +10,11 @@
 (`slippage_sl`, за замовчуванням 2× входу) і комісія обох сторін. Інакше збиток при
 спрацюванні SL вийшов би більшим за `risk_usd`.
 
-Значення за замовчуванням збігаються з `cost_model` у ТЗ §5.4: taker 0,055%,
-частки ATR 0,05 / 0,10 / 0,05. Фіксовані bps є в моделі (ТЗ §5.2.2) і за замовчуванням
-0 — приклад у ТЗ їх не задає. Maker за замовчуванням дорівнює taker: знижку біржі
-не вигадуємо; post-only у версії 1 вимкнено (ТЗ §6.6).
+Значення за замовчуванням збігаються з `cost_model` у ТЗ §5.4: taker 0,0605% (фактична
+ставка Bybit Demo, `docs/bybit-assumptions.md` розділ 9; рішення 0056 — без рішення власника
+не знижувати), частки ATR 0,05 / 0,10 / 0,05. Фіксовані bps є в моделі (ТЗ §5.2.2) і за
+замовчуванням 0 — приклад у ТЗ їх не задає. Maker за замовчуванням дорівнює taker: знижку
+біржі не вигадуємо; post-only у версії 1 вимкнено (ТЗ §6.6).
 """
 
 from __future__ import annotations
@@ -43,8 +44,8 @@ class SlippageLeg(StrEnum):
 class CostModel(FrozenModel):
     """Ставки комісії і slippage. `scaled` лише збільшує витрати (стрес ТЗ §5.2.3)."""
 
-    taker_fee_rate: Annotated[Decimal, Field(gt=0, lt=1)] = Decimal("0.00055")
-    maker_fee_rate: Annotated[Decimal, Field(ge=0, lt=1)] = Decimal("0.00055")
+    taker_fee_rate: Annotated[Decimal, Field(gt=0, lt=1)] = Decimal("0.000605")
+    maker_fee_rate: Annotated[Decimal, Field(ge=0, lt=1)] = Decimal("0.000605")
     slippage_entry_bps: Annotated[Decimal, Field(ge=0)] = Decimal(0)
     slippage_entry_atr: Annotated[Decimal, Field(ge=0)] = Decimal("0.05")
     # None — взяти 2× відповідної компоненти входу (ТЗ §5.2.2).

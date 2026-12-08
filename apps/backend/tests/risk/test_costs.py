@@ -22,8 +22,9 @@ _SHORT = PositionSide.SHORT
 
 
 def test_defaults_match_the_spec_example() -> None:
+    """Taker 0,0605% — фактична ставка Bybit Demo (рішення 0056); maker = taker."""
     costs = CostModel()
-    assert costs.taker_fee_rate == Decimal("0.00055")
+    assert costs.taker_fee_rate == Decimal("0.000605")
     assert costs.maker_fee_rate == costs.taker_fee_rate
     assert costs.slippage_entry_atr == Decimal("0.05")
     assert costs.stop_slippage_atr == Decimal("0.10")
@@ -52,16 +53,16 @@ def test_execution_moves_against_the_trade_and_charges_taker_on_the_exit() -> No
     assert long.entry_fill == Decimal("100.1")
     assert long.stop_fill == Decimal("98.8")
     assert long.take_profit_fill == Decimal("101.9")
-    assert long.loss_per_unit == Decimal("1.409395")
-    # Ціль 1.8 мінус комісії входу і виходу: 1.8 - 0.00055*(100.1+101.9) = 1.8 - 0.1111
-    assert long.tp_net_per_unit == Decimal("1.6889")
+    assert long.loss_per_unit == Decimal("1.4203345")
+    # Ціль 1.8 мінус комісії входу і виходу: 1.8 - 0.000605*(100.1+101.9) = 1.8 - 0.12221
+    assert long.tp_net_per_unit == Decimal("1.67779")
 
     short = costs.execution(side=_SHORT, entry=Decimal(100), stop=Decimal(101), take_profit=Decimal(98), atr=Decimal(2))
     assert short is not None
     assert short.entry_fill == Decimal("99.9")
     assert short.stop_fill == Decimal("101.2")
     assert short.take_profit_fill == Decimal("98.1")
-    assert short.loss_per_unit == Decimal("1.410605")
+    assert short.loss_per_unit == Decimal("1.4216655")
 
 
 def test_maker_entry_does_not_discount_the_stop_exit() -> None:
@@ -87,7 +88,7 @@ def test_non_positive_fill_or_a_stop_on_the_wrong_side_is_not_an_execution() -> 
 
 def test_scaled_doubles_fees_and_slippage_but_refuses_to_shrink_them() -> None:
     doubled = CostModel().scaled(Decimal(2))
-    assert doubled.taker_fee_rate == Decimal("0.00110")
+    assert doubled.taker_fee_rate == Decimal("0.00121")
     assert doubled.slippage_entry_atr == Decimal("0.10")
     assert doubled.stop_slippage_atr == Decimal("0.20")
     assert doubled.slippage_tp_atr == Decimal("0.10")

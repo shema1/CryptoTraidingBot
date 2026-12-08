@@ -120,18 +120,18 @@ def test_zero_deduction_and_extra_margin_do_not_depend_on_qty() -> None:
 
 def test_hand_sized_long_and_short_stay_inside_the_risk_budget() -> None:
     long = _size()
-    assert long.qty == _D("3.547")
+    assert long.qty == _D("3.520")
     assert long.entry_fill == _D("100.1")
     assert long.stop_fill == _D("98.8")
-    assert long.loss_per_unit == _D("1.409395")
+    assert long.loss_per_unit == _D("1.4203345")
     assert long.leverage == _D(3)
     assert long.qty * long.loss_per_unit <= long.risk_usd
     assert long.reason is None
     short = _size(side=_SHORT, stop=_D(101), target=_D(98))
-    assert short.qty == _D("3.544")
+    assert short.qty == _D("3.517")
     assert short.entry_fill == _D("99.9")
     assert short.stop_fill == _D("101.2")
-    assert short.loss_per_unit == _D("1.410605")
+    assert short.loss_per_unit == _D("1.4216655")
     assert short.qty * short.loss_per_unit <= _D(5)
 
 
@@ -141,7 +141,7 @@ def test_unrealized_profit_does_not_increase_size_and_a_loss_does_decrease_it() 
     poorer = _size(equity=_D(800))
     assert richer.qty == base.qty
     assert richer.sizing_equity == _D(1000)
-    assert poorer.qty == _D("2.838")
+    assert poorer.qty == _D("2.816")
     assert poorer.qty < base.qty
     assert sizing_equity(wallet_balance=_D(1000), total_equity=_D(1500)) == _D(1000)
     assert sizing_equity(wallet_balance=_D(1000), total_equity=_D(800)) == _D(800)
@@ -181,7 +181,7 @@ def test_wide_stop_lowers_leverage_until_liquidation_is_two_stops_away() -> None
         cfg=limits(min_equity_usd=_D(100)),
     )
     assert long.leverage == _D("1.24")
-    assert long.qty == _D("1.247")
+    assert long.qty == _D("1.246")
     assert short.leverage == _D("1.23")
     assert long.reason is None
     assert short.reason is None

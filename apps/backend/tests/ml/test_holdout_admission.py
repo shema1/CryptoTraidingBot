@@ -786,6 +786,11 @@ async def test_direct_admission_refuses_forged_holdout_candles(conn: AsyncConnec
         ({"costs": CostModel(slippage_entry_atr=Decimal(0))}, "slippage_entry_atr"),
         ({"costs": CostModel(slippage_sl_atr=Decimal("0.05"))}, "slippage_sl_atr"),
         ({"costs": CostModel(taker_fee_rate=Decimal("0.0002"))}, "taker_fee_rate"),
+        # Колишній default (до T2.22): `exp-0001…0012` допуску не отримають (рішення 0056).
+        (
+            {"costs": CostModel(taker_fee_rate=Decimal("0.00055"), maker_fee_rate=Decimal("0.00055"))},
+            "taker_fee_rate, maker_fee_rate",
+        ),
     ],
 )
 async def test_admission_backtest_runs_only_with_live_limits_and_base_costs(
@@ -801,7 +806,7 @@ async def test_admission_backtest_runs_only_with_live_limits_and_base_costs(
 
 async def test_more_pessimistic_costs_are_accepted(conn: AsyncConnection, tmp_path: Path) -> None:
     async with AsyncSession(bind=conn, expire_on_commit=False) as session:
-        costs = CostModel(slippage_entry_atr=Decimal("0.10"), taker_fee_rate=Decimal("0.0006"))
+        costs = CostModel(slippage_entry_atr=Decimal("0.10"), taker_fee_rate=Decimal("0.0007"))
         world = await _meta_world(session, tmp_path, version="lgbm-meta-2026-11-18-211", count=SMALL, costs=costs)
         await _record(conn, world.opening_id, world.books)
         assert "admission" in await _stored_result(session, world.opening_id)
