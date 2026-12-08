@@ -75,7 +75,8 @@ def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(backend.Notifications, "from_settings", lambda settings, **kwargs: None)
     # Так само heartbeat (T5.7): справжній URL з `.env` не має отримувати ping-и тестового процесу.
     monkeypatch.setenv("HEARTBEAT_URL", HEARTBEAT_PLACEHOLDER)
-    monkeypatch.setattr(backend, "_start_heartbeat", lambda settings, runtime: None)
+    # Як справжня функція без HEARTBEAT_URL: пара `(task, view)` порожня (з T6.7 `_work` розпаковує пару).
+    monkeypatch.setattr(backend, "_start_heartbeat", lambda settings, runtime: (None, None))
 
 
 class FakeLock:
