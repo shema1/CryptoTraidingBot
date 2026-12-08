@@ -12,8 +12,8 @@
 потребують lock-перевірки.
 
 `GET …/status` — те, що пише монітор лімітів (`system_state`, `equity_snapshots`, `emergency_runs`); API нічого з цього
-не змінює. `drawdown_pct` і `day_pnl_pct` — довідкові похідні останнього знімка капіталу (ті самі формули, що в
-`check_drawdown` і `check_daily_loss`, без порогів); рішення про ліміти приймає лише `RiskGate`/монітор.
+не змінює. `drawdown_pct` і `day_pnl_pct` — `drawdown_fraction` і `day_pnl_fraction` (`app/risk/limits.py`):
+шість знаків до нуля, без порогів. Рішення про ліміти приймає лише `RiskGate`/монітор.
 
 Схеми тіла й відповіді `limits` будуються з полів `RiskLimits` (`app/risk/limits.py`) — діапазони й значення за
 замовчуванням у OpenAPI (для `<FieldHelp>`, ТЗ §16А) мають одне джерело. Тіло приймає `Decimal` рядком чи цілим;
@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
+from decimal import Decimal
 from typing import TYPE_CHECKING, Annotated, Any, Final, get_args
 
 from fastapi import APIRouter, Depends, Request
@@ -59,7 +59,7 @@ from app.risk.config import (
     save_risk_limits,
 )
 from app.risk.ledger import LedgerMismatch
-from app.risk.limits import EquityAnchors, RiskLimits
+from app.risk.limits import EquityAnchors, RiskLimits, day_pnl_fraction, drawdown_fraction
 from app.risk.models import EmergencyRun, EquitySnapshot, RiskConfig, SystemState
 from app.risk.monitor import RiskReleaseRefused, reanchor_equity, release_halted
 
@@ -70,9 +70,6 @@ router = APIRouter(prefix="/risk", tags=["risk"])
 # Дія `audit_log` збереженої версії лімітів без послаблення. Послаблення — підтверджений `AUDIT_ACTION_RISK_LOOSEN`.
 AUDIT_ACTION_RISK_CONFIG_SAVE: Final = "risk.config.save"
 ConfirmationHeaders = Annotated[Confirmation, Depends(confirmation_headers)]
-# Знаків після коми довідкових відсотків (частка від 1).
-_RATIO_PLACES: Final = Decimal("0.000001")
-_RATIO_CONTEXT: Final = Context(prec=50, rounding=ROUND_HALF_EVEN)
 
 
 def _reject_float(data: Any) -> Any:
@@ -169,9 +166,9 @@ class EquityOut(ApiModel):
     day_start_equity: DecimalStr
     """Капітал на 00:00 UTC (USDT)."""
     drawdown_pct: DecimalStr | None
-    """Просадка від піку, частка від 1 (`0.1` = 10%); `null`, коли пік 0. Довідкове значення."""
+    """Просадка від піку, частка від 1 (`0.1` = 10%), шість знаків до нуля; `null`, коли пік 0."""
     day_pnl_pct: DecimalStr | None
-    """Результат від капіталу на 00:00 UTC, частка від 1 (від'ємний — збиток); `null`, коли початок доби 0."""
+    """Результат від капіталу на 00:00 UTC, частка від 1, шість знаків до нуля; `null`, коли початок доби 0."""
 
 
 class EmergencyStopOut(ApiModel):
@@ -223,15 +220,7 @@ def _limits_out(limits: RiskLimits) -> Any:
     return RiskLimitsOut.model_validate(limits.model_dump())
 
 
-def _ratio(numerator: Decimal, denominator: Decimal) -> Decimal | None:
-    if denominator <= 0:
-        return None
-    with localcontext(_RATIO_CONTEXT):
-        return (numerator / denominator).quantize(_RATIO_PLACES, rounding=ROUND_HALF_EVEN)
-
-
 def _equity_out(snapshot: EquitySnapshot) -> EquityOut:
-    drawdown = _ratio(snapshot.peak_equity - snapshot.equity, snapshot.peak_equity)
     return EquityOut(
         ts_ms=snapshot.ts_ms,
         equity=snapshot.equity,
@@ -239,9 +228,8 @@ def _equity_out(snapshot: EquitySnapshot) -> EquityOut:
         unrealized_pnl=snapshot.unrealized_pnl,
         peak_equity=snapshot.peak_equity,
         day_start_equity=snapshot.day_start_equity,
-        # Капітал вище за збережений пік — нова вершина: просадка нульова (як у `check_drawdown`).
-        drawdown_pct=None if drawdown is None else max(drawdown, Decimal(0)),
-        day_pnl_pct=_ratio(snapshot.equity - snapshot.day_start_equity, snapshot.day_start_equity),
+        drawdown_pct=drawdown_fraction(equity=snapshot.equity, peak_equity=snapshot.peak_equity),
+        day_pnl_pct=day_pnl_fraction(equity=snapshot.equity, day_start_equity=snapshot.day_start_equity),
     )
 
 

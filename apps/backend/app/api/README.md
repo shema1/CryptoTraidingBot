@@ -464,7 +464,7 @@ RiskGate не потрібен. Сховище ключів ідемпотент
 `CONFIRMATION_UNAVAILABLE`; lock втрачено — 503 `INSTANCE_LOCK_LOST` до запису аудиту. Підтверджений id іде в
 `save_risk_limits`; окремого `risk.config.save` для послаблення немає (запис підтвердження і є журнал). Ті самі ліміти
 → 200 `changed = false` без нової версії й аудиту. Паралельна зміна → 409 `COMMAND_REFUSED` (`risk_config_conflict`,
-UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — довідкові похідні останнього знімка (частка від 1, шість знаків),
+UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — `drawdown_fraction` і `day_pnl_fraction` (частка від 1, шість знаків до нуля),
 рішення про ліміти приймає лише `RiskGate`/монітор (`app/risk`); без стану `system_state` — 500, `NORMAL` не вигадується.
 
 `POST …/halt/release` і `POST …/anchors/reset` (T6.2 3/4): лише акаунт цього `HOST_ID` і лише його адаптер із реєстру

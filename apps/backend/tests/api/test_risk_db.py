@@ -263,7 +263,7 @@ async def test_status_derives_drawdown_and_day_result(api_factory: Any, engine: 
         )
     equity = (await api.get(f"/risk/accounts/{account}/status")).json()["equity"]
     assert Decimal(equity["drawdown_pct"]) == Decimal("0.1")
-    assert abs(Decimal(equity["day_pnl_pct"]) - Decimal("-0.052632")) < Decimal("0.000001")
+    assert Decimal(equity["day_pnl_pct"]) == Decimal("-0.052631")
     assert isinstance(equity["drawdown_pct"], str)
 
 

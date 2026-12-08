@@ -1929,7 +1929,7 @@ export interface components {
         EquityOut: {
             /**
              * Day Pnl Pct
-             * @description Результат від капіталу на 00:00 UTC, частка від 1 (від'ємний — збиток); `null`, коли початок доби 0.
+             * @description Результат від капіталу на 00:00 UTC, частка від 1, шість знаків до нуля; `null`, коли початок доби 0.
              */
             day_pnl_pct: string | null;
             /**
@@ -1939,7 +1939,7 @@ export interface components {
             day_start_equity: string;
             /**
              * Drawdown Pct
-             * @description Просадка від піку, частка від 1 (`0.1` = 10%); `null`, коли пік 0. Довідкове значення.
+             * @description Просадка від піку, частка від 1 (`0.1` = 10%), шість знаків до нуля; `null`, коли пік 0.
              */
             drawdown_pct: string | null;
             /**

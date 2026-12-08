@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from enum import StrEnum
 from typing import Annotated
 
@@ -32,6 +32,8 @@ from app.risk.numbers import FrozenModel, fixed_context, mul_div, require_decima
 from app.risk.reasons import RiskReason
 
 _BPS = Decimal(10000)
+# Показ частки в API: шість знаків після коми. До нуля, щоб значення під лімітом не стало самим лімітом.
+_FRACTION_PLACES = Decimal("0.000001")
 
 
 class RiskLimits(FrozenModel):
@@ -213,8 +215,39 @@ def next_peak_equity(peak_equity: Decimal, equity: Decimal) -> Decimal:
 
 
 @fixed_context
+def drawdown_fraction(*, equity: Decimal, peak_equity: Decimal) -> Decimal | None:
+    """Просадка `(peak - equity) / peak` для показу. `None`, коли пік не додатний.
+
+    Капітал не нижче збереженого піку — нуль: це нова вершина, як у `check_drawdown`.
+    Шість знаків після коми, округлення до нуля. Тож `0.0999995` лишається `0.099999`,
+    а не стає `0.100000`. Блок рахує `check_drawdown`, не ця частка.
+    """
+    require_decimal("equity", equity)
+    require_decimal("peak_equity", peak_equity, non_negative=True)
+    if peak_equity <= 0:
+        return None
+    if equity >= peak_equity:
+        return Decimal(0)
+    return ((peak_equity - equity) / peak_equity).quantize(_FRACTION_PLACES, rounding=ROUND_DOWN)
+
+
+@fixed_context
+def day_pnl_fraction(*, equity: Decimal, day_start_equity: Decimal) -> Decimal | None:
+    """Денний результат `(equity - day_start) / day_start` для показу. `None`, коли початок доби не додатний.
+
+    Шість знаків після коми, округлення до нуля: збиток `0.0999995` лишається `-0.099999`.
+    Блок рахує `check_daily_loss`, не ця частка.
+    """
+    require_decimal("equity", equity)
+    require_decimal("day_start_equity", day_start_equity, non_negative=True)
+    if day_start_equity <= 0:
+        return None
+    return ((equity - day_start_equity) / day_start_equity).quantize(_FRACTION_PLACES, rounding=ROUND_DOWN)
+
+
+@fixed_context
 def check_drawdown(*, equity: Decimal, peak_equity: Decimal, limit_pct: Decimal) -> LimitDecision:
-    """Просадка `(peak - equity) / peak`. Блок, коли вона ≥ ліміту. `equity` — total equity.
+    """Просадка `(peak - equity) / peak` (`drawdown_fraction`). Блок, коли вона ≥ ліміту. `equity` — total equity.
 
     `equity` вище за `peak_equity` — нова вершина, якої знімок ще не записав: просадка нульова.
     Total equity з біржі включає нереалізований PnL і росте між знімками, тож це не зіпсовані дані.
@@ -230,7 +263,7 @@ def check_drawdown(*, equity: Decimal, peak_equity: Decimal, limit_pct: Decimal)
 
 @fixed_context
 def check_daily_loss(*, equity: Decimal, day_start_equity: Decimal, limit_pct: Decimal) -> LimitDecision:
-    """Денний результат `(equity - day_start) / day_start`. Блок, коли збиток ≥ ліміту."""
+    """Денний результат `(equity - day_start) / day_start` (`day_pnl_fraction`). Блок, коли збиток ≥ ліміту."""
     require_decimal("equity", equity, non_negative=True)
     require_decimal("day_start_equity", day_start_equity, positive=True)
     require_decimal("limit_pct", limit_pct, positive=True)

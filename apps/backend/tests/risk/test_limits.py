@@ -26,6 +26,8 @@ from app.risk.limits import (
     check_max_trades,
     check_min_equity,
     check_time_stop,
+    day_pnl_fraction,
+    drawdown_fraction,
     next_consecutive_losses,
     next_peak_equity,
 )
@@ -59,6 +61,21 @@ def test_risk_per_trade_cannot_exceed_two_percent() -> None:
 def test_min_equity_blocks_only_below_the_floor() -> None:
     assert check_min_equity(_D(100), _D(100)).ok
     assert check_min_equity(_D("99.99"), _D(100)).reason is RiskReason.RISK_MIN_EQUITY
+
+
+def test_shown_fractions_round_toward_zero_and_do_not_invent_a_breach() -> None:
+    """0.0999995 до шести знаків не стає 0.100000: перевірка такий капітал ще пропускає."""
+    peak = _D(10_000_000)
+    equity = _D(9_000_005)
+    assert drawdown_fraction(equity=equity, peak_equity=peak) == _D("0.099999")
+    assert check_drawdown(equity=equity, peak_equity=peak, limit_pct=_D("0.10")).ok
+    day_start = peak
+    day_equity = peak - _D(999995)
+    assert day_pnl_fraction(equity=day_equity, day_start_equity=day_start) == _D("-0.099999")
+    assert check_daily_loss(equity=day_equity, day_start_equity=day_start, limit_pct=_D("0.10")).ok
+    assert drawdown_fraction(equity=_D(1100), peak_equity=_D(1000)) == 0
+    assert drawdown_fraction(equity=_D(100), peak_equity=_D(0)) is None
+    assert day_pnl_fraction(equity=_D(100), day_start_equity=_D(0)) is None
 
 
 def test_drawdown_blocks_at_the_limit_and_uses_the_given_equity() -> None:
