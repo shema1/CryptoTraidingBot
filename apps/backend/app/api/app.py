@@ -29,6 +29,7 @@ from app.api import (
     data,
     decisions,
     emergency,
+    experiments,
     jobs,
     ml_models,
     orders,
@@ -107,6 +108,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.include_router(risk.router)
     app.include_router(data.router)
     app.include_router(chart.router)
+    app.include_router(experiments.router)
     app.include_router(ml_models.router)
     app.include_router(jobs.router)
     app.include_router(bots.router)

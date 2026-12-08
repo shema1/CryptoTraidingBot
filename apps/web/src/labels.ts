@@ -25,6 +25,9 @@ const PAUSE_REASONS = [
 ] as const;
 
 const RISK_STATUSES = ["NORMAL", "RESTRICTED", "HALTED"] as const;
+const MODEL_STATUSES = ["TRAINED", "CANDIDATE", "APPROVED", "RETIRED"] as const;
+const JOB_STATUSES = ["QUEUED", "RUNNING", "DONE", "FAILED", "CANCELED"] as const;
+const TRIAL_STATES = ["COMPLETE", "PRUNED", "FAILED"] as const;
 const POSITION_STATUSES = ["OPEN", "CLOSED", "CLOSED_EXTERNALLY"] as const;
 
 function known(value: string, allowed: readonly string[]): boolean {
@@ -41,6 +44,18 @@ export function pauseHelp(reason: string): string | undefined {
 
 export function riskStatusHelp(status: string): string | undefined {
   return known(status, RISK_STATUSES) ? `status.risk.${status}` : undefined;
+}
+
+export function modelStatusHelp(status: string): string | undefined {
+  return known(status, MODEL_STATUSES) ? `status.model.${status}` : undefined;
+}
+
+export function jobStatusHelp(status: string): string | undefined {
+  return known(status, JOB_STATUSES) ? `status.job.${status}` : undefined;
+}
+
+export function trialStateHelp(state: string): string | undefined {
+  return known(state, TRIAL_STATES) ? `status.trial.${state}` : undefined;
 }
 
 export function positionStatusHelp(status: string): string | undefined {

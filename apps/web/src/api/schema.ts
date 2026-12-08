@@ -357,9 +357,69 @@ export interface paths {
         put?: never;
         /**
          * Перезапустити задачу `FAILED`
-         * @description `FAILED` → `QUEUED` того самого рядка (`attempt` + 1, параметри й `experiment_id` Optuna зберігаються). Backfill не перезапускається (`job_kind_not_restartable`): його ставить новий запит `POST /data/backfill`. Якщо тим часом є активна задача з тим самим `dedup_key` — `job_dedup_active`.
+         * @description `FAILED` → `QUEUED` того самого рядка (`attempt` + 1, параметри зберігаються). Backfill не перезапускається (`job_kind_not_restartable`): його ставить новий запит `POST /data/backfill`. Якщо тим часом є активна задача з тим самим `dedup_key` — `job_dedup_active`. Optuna зі `CANCELED` або `FAILED` ML Studio продовжує через `POST /jobs/{id}/resume` (новий рядок).
          */
         post: operations["restart_jobs__job_id__restart_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/jobs/{job_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Продовжити пошук Optuna
+         * @description Новий рядок `QUEUED` з тими самими параметрами, включно з `experiment_id`, зі статусу `CANCELED` або `FAILED`. `DONE` не повторюється (`optuna_not_resumable`). Якщо пошук цього символу вже активний, повертається він. Відповідь — задача, яка виконуватиметься: її id може відрізнятися від шляху.
+         */
+        post: operations["resume_optuna_jobs__job_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/jobs/optuna": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Поставити пошук Optuna
+         * @description Ставить `optuna_meta` для символів налаштувань. Поки для цього торгового символу пошук уже `QUEUED` або `RUNNING`, повертається він, а не другий рядок. Виконує воркер. Hold-out не відкривається.
+         */
+        post: operations["enqueue_optuna_jobs_optuna_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/jobs/optuna/spec": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Параметри пошуку Optuna
+         * @description Те, з чим воркер запускає пошук: правила, таргет, діапазони LightGBM і символи налаштувань. Таргет, діапазони й символи тіло задачі не змінює.
+         */
+        get: operations["optuna_spec_jobs_optuna_spec_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -417,6 +477,86 @@ export interface paths {
          * @description Лише з `CANDIDATE` і лише з підтвердженням людини в тому самому запиті (будь-який режим, бо `APPROVED` відкриває Live): `X-Confirm-Token` і `X-Confirm-Phrase` = `APPROVE MODEL <model_version>`. Умова 7 днів Testnet — на людині, що підтверджує (ТЗ §5.3). `direct` не затверджується.
          */
         post: operations["approve_models__model_version__approve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/models/{model_version}/slippage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Звіт калібрування slippage
+         * @description Лише читання `decision_log`. Рекомендація — для наступного навчання і лише з Demo та Live. Testnet показано окремо і в рекомендацію не входить. `cost_model` моделі не змінюється.
+         */
+        get: operations["slippage_models__model_version__slippage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/models/experiments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Список експериментів
+         * @description Нові першими. DSR і PBO — знімок відкриття hold-out, не перерахунок.
+         */
+        get: operations["list_experiments_models_experiments_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/models/experiments/{experiment_id}/trials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Спроби експерименту
+         * @description Нові першими. Кожен фолд віддає метрики торгового символу, суму по всіх символах і, для meta, правило без фільтра. Ряди угод не віддаються.
+         */
+        get: operations["list_trials_models_experiments__experiment_id__trials_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/models/journal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Журнал експериментів
+         * @description Кількість спроб (N для DSR) і відкриття hold-out. Hold-out цим викликом не відкривається.
+         */
+        get: operations["journal_models_journal_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1847,7 +1987,7 @@ export interface components {
          * ErrorCode
          * @enum {string}
          */
-        ErrorCode: "HOST_NOT_ALLOWED" | "ORIGIN_NOT_ALLOWED" | "AUTH_REQUIRED" | "AUTH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_REQUEST_IN_PROGRESS" | "IDEMPOTENCY_RESULT_UNKNOWN" | "IDEMPOTENCY_STORE_UNAVAILABLE" | "REQUEST_TOO_LARGE" | "VALIDATION_ERROR" | "NOT_FOUND" | "METHOD_NOT_ALLOWED" | "HTTP_ERROR" | "INSTANCE_LOCK_LOST" | "DATABASE_UNAVAILABLE" | "TRADING_UNAVAILABLE" | "ACCOUNT_NOT_ASSEMBLED" | "ALERTS_UNAVAILABLE" | "ALERT_NOT_FOUND" | "BOT_NOT_FOUND" | "ACCOUNT_NOT_FOUND" | "MODEL_NOT_FOUND" | "TRIAL_NOT_FOUND" | "POSITION_NOT_FOUND" | "ORDER_NOT_FOUND" | "JOB_NOT_FOUND" | "RISK_CONFIG_NOT_FOUND" | "ACCOUNT_EXISTS" | "HOST_ID_NOT_CONFIGURED" | "COMMAND_REFUSED" | "CONFIRMATION_REQUIRED" | "CONFIRMATION_INVALID" | "CONFIRMATION_UNAVAILABLE" | "CONFIRMATION_LOCKED" | "INTERNAL_ERROR";
+        ErrorCode: "HOST_NOT_ALLOWED" | "ORIGIN_NOT_ALLOWED" | "AUTH_REQUIRED" | "AUTH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_REQUEST_IN_PROGRESS" | "IDEMPOTENCY_RESULT_UNKNOWN" | "IDEMPOTENCY_STORE_UNAVAILABLE" | "REQUEST_TOO_LARGE" | "VALIDATION_ERROR" | "NOT_FOUND" | "METHOD_NOT_ALLOWED" | "HTTP_ERROR" | "INSTANCE_LOCK_LOST" | "DATABASE_UNAVAILABLE" | "TRADING_UNAVAILABLE" | "ACCOUNT_NOT_ASSEMBLED" | "ALERTS_UNAVAILABLE" | "ALERT_NOT_FOUND" | "BOT_NOT_FOUND" | "ACCOUNT_NOT_FOUND" | "MODEL_NOT_FOUND" | "EXPERIMENT_NOT_FOUND" | "TRIAL_NOT_FOUND" | "POSITION_NOT_FOUND" | "ORDER_NOT_FOUND" | "JOB_NOT_FOUND" | "RISK_CONFIG_NOT_FOUND" | "ACCOUNT_EXISTS" | "HOST_ID_NOT_CONFIGURED" | "COMMAND_REFUSED" | "CONFIRMATION_REQUIRED" | "CONFIRMATION_INVALID" | "CONFIRMATION_UNAVAILABLE" | "CONFIRMATION_LOCKED" | "INTERNAL_ERROR";
         /**
          * ErrorResponse
          * @description Схема помилки в OpenAPI (для згенерованих TS-типів UI).
@@ -1855,6 +1995,111 @@ export interface components {
         ErrorResponse: {
             /** @description Опис помилки. */
             error: components["schemas"]["ErrorBody"];
+        };
+        /** ExperimentOut */
+        ExperimentOut: {
+            /**
+             * Created At Ms
+             * @description Час створення експерименту, мс UTC.
+             */
+            created_at_ms: number;
+            /**
+             * Data From Ms
+             * @description Початок даних розбивки, мс UTC.
+             */
+            data_from_ms: number;
+            /**
+             * Data To Ms
+             * @description Кінець даних розбивки (не включно), мс UTC.
+             */
+            data_to_ms: number;
+            /**
+             * Dsr
+             * @description DSR зі знімка відкриття. `null` — ще не рахувалось.
+             */
+            dsr: string | null;
+            /**
+             * Holdout From Ms
+             * @description Початок hold-out зі збереженої розбивки. `null` — розбивки в параметрах немає.
+             */
+            holdout_from_ms: number | null;
+            /**
+             * Holdout To Ms
+             * @description Кінець hold-out (не включно). `null` — розбивки в параметрах немає.
+             */
+            holdout_to_ms: number | null;
+            /**
+             * Id
+             * @description Ідентифікатор експерименту.
+             */
+            id: string;
+            /**
+             * Journal N At Opening
+             * @description N журналу на момент відкриття hold-out. `null` — цей експеримент hold-out не відкривав.
+             */
+            journal_n_at_opening: number | null;
+            /**
+             * Label Type
+             * @description `meta` / `direct` / `rule_only`.
+             */
+            label_type: string;
+            /**
+             * Pbo
+             * @description PBO зі знімка відкриття. `null` — ще не рахувалось.
+             */
+            pbo: string | null;
+            /**
+             * Primary Strategy
+             * @description Первинне правило експерименту.
+             */
+            primary_strategy: {
+                [key: string]: unknown;
+            };
+            /**
+             * Research Line
+             * @description Торговий символ лінії.
+             */
+            research_line: string;
+            /**
+             * Seed
+             * @description Seed експерименту.
+             */
+            seed: number;
+            /**
+             * Symbols
+             * @description Символи, на яких рахувався експеримент.
+             */
+            symbols: string[];
+            /**
+             * Target
+             * @description Параметри таргета зі збережених параметрів. `null` — поля немає.
+             */
+            target: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Timeframe
+             * @description Таймфрейм розбивки.
+             */
+            timeframe: string;
+            /**
+             * Trial Count
+             * @description Скільки спроб записано в цьому експерименті.
+             */
+            trial_count: number;
+        };
+        /** ExperimentPage */
+        ExperimentPage: {
+            /**
+             * Items
+             * @description Експерименти сторінки, нові першими.
+             */
+            items: components["schemas"]["ExperimentOut"][];
+            /**
+             * Next Cursor
+             * @description `null` — це остання сторінка.
+             */
+            next_cursor: string | null;
         };
         /** FailedAccount */
         FailedAccount: {
@@ -1869,6 +2114,59 @@ export interface components {
              * @description Ім'я типу винятку, без тексту (текст може містити деталі з'єднання).
              */
             error: string;
+        };
+        /** FoldOut */
+        FoldOut: {
+            /**
+             * All Symbols
+             * @description Суми по всіх символах фолду. `null` — у записі їх немає.
+             */
+            all_symbols: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Fold Index
+             * @description Номер фолду walk-forward.
+             */
+            fold_index: number;
+            /**
+             * Scored Unfiltered
+             * @description Те саме правило лише на сигналах, які модель оцінила. `null` — порівняння немає.
+             */
+            scored_unfiltered: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Symbols
+             * @description Метрики кожного символу фолду: `symbol` і `metrics`.
+             */
+            symbols: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Test End Ms
+             * @description Кінець тесту фолду (не включно), мс UTC.
+             */
+            test_end_ms: number;
+            /**
+             * Test Start Ms
+             * @description Початок тесту фолду, мс UTC.
+             */
+            test_start_ms: number;
+            /**
+             * Trading
+             * @description Метрики торгового символу. `null` — у записі їх немає.
+             */
+            trading: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Unfiltered
+             * @description Правило без ML-фільтра на всіх його сигналах. `null` — порівняння в спробі немає.
+             */
+            unfiltered: {
+                [key: string]: unknown;
+            } | null;
         };
         /** GapOut */
         GapOut: {
@@ -1984,6 +2282,29 @@ export interface components {
              */
             problems: string[] | null;
         };
+        /** HoldoutSegment */
+        HoldoutSegment: {
+            /**
+             * Holdout From Ms
+             * @description Початок запечатаного відрізка, мс UTC.
+             */
+            holdout_from_ms: number;
+            /**
+             * Holdout To Ms
+             * @description Кінець відрізка (не включно), мс UTC.
+             */
+            holdout_to_ms: number;
+            /**
+             * Limit
+             * @description Стеля відкриттів цього відрізка (ТЗ §5А.10).
+             */
+            limit: number;
+            /**
+             * Openings
+             * @description Скільки разів цей відрізок уже відкривали, усіма лініями разом.
+             */
+            openings: number;
+        };
         /** JobOut */
         JobOut: {
             /**
@@ -2024,7 +2345,7 @@ export interface components {
             kind: string;
             /**
              * Params
-             * @description Параметри задачі (за видом).
+             * @description Параметри задачі (за видом). Якщо в БД лежить не об'єкт, відповідь віддає порожній об'єкт.
              */
             params: {
                 [key: string]: unknown;
@@ -2075,6 +2396,24 @@ export interface components {
              */
             next_cursor: string | null;
         };
+        /** JournalOut */
+        JournalOut: {
+            /**
+             * Lines
+             * @description Лічильник окремо по лініях, у яких уже є спроби.
+             */
+            lines: components["schemas"]["LineTrials"][];
+            /**
+             * Openings
+             * @description Відкриття hold-out по відрізках.
+             */
+            openings: components["schemas"]["HoldoutSegment"][];
+            /**
+             * Trial Count
+             * @description Усі спроби журналу, усіх ліній. Це N для DSR (рішення 0026).
+             */
+            trial_count: number;
+        };
         /**
          * KeyCheckResult
          * @description Результат перевірки. Збігається з CHECK `key_check_result` у `exchange_accounts` (тест).
@@ -2093,6 +2432,19 @@ export interface components {
              * @description `HOST_ID` цього комп'ютера.
              */
             host_id: string | null;
+        };
+        /** LineTrials */
+        LineTrials: {
+            /**
+             * Research Line
+             * @description Торговий символ лінії журналу.
+             */
+            research_line: string;
+            /**
+             * Trials
+             * @description Скільки спроб записано на цій лінії.
+             */
+            trials: number;
         };
         /** ManualOrderOut */
         ManualOrderOut: {
@@ -2339,6 +2691,149 @@ export interface components {
              * @description `null` — це остання сторінка.
              */
             next_cursor: string | null;
+        };
+        /** OptunaEnqueueIn */
+        OptunaEnqueueIn: {
+            /**
+             * Initial Equity
+             * @description Стартовий капітал бектесту, рядок Decimal.
+             * @default 10000
+             */
+            initial_equity: string;
+            /**
+             * Maintenance Margin Rate
+             * @description Ставка підтримуючої маржі, рядок Decimal, менше за 1.
+             * @default 0.01
+             */
+            maintenance_margin_rate: string;
+            /**
+             * Max Notional Per Symbol Usd
+             * @description Стеля номіналу символу в бектесті, рядок Decimal.
+             * @default 50000
+             */
+            max_notional_per_symbol_usd: string;
+            /**
+             * Min Equity Usd
+             * @description Нижня межа капіталу бектесту, рядок Decimal.
+             * @default 1000
+             */
+            min_equity_usd: string;
+            /**
+             * N Trials
+             * @description Скільки спроб записати (ТЗ §5А.7).
+             * @default 100
+             */
+            n_trials: number;
+            /**
+             * Seed
+             * @description Seed пошуку. Продовження зсуває його на кількість уже записаних спроб.
+             * @default 1
+             */
+            seed: number;
+            /**
+             * Strategy
+             * @description Первинне правило. Періоди фіксовані і з тіла не приймаються.
+             * @default ema_cross
+             * @enum {string}
+             */
+            strategy: "ema_cross" | "breakout";
+        };
+        /** OptunaSpec */
+        OptunaSpec: {
+            /**
+             * Initial Equity
+             * @description Стартовий капітал бектесту пошуку, рядок Decimal.
+             */
+            initial_equity: string;
+            /**
+             * Maintenance Margin Rate
+             * @description Ставка підтримуючої маржі бектесту, рядок Decimal.
+             */
+            maintenance_margin_rate: string;
+            /**
+             * Max Notional Per Symbol Usd
+             * @description Стеля номіналу символу в бектесті, рядок Decimal.
+             */
+            max_notional_per_symbol_usd: string;
+            /**
+             * Min Confidence
+             * @description Нижня межа ймовірності за замовчуванням. Пошук її не перебирає.
+             */
+            min_confidence: string;
+            /**
+             * Min Edge Atr
+             * @description Нижня межа очікуваної вигоди за замовчуванням. Пошук її не перебирає.
+             */
+            min_edge_atr: string;
+            /**
+             * Min Equity Usd
+             * @description Нижня межа капіталу бектесту, рядок Decimal.
+             */
+            min_equity_usd: string;
+            /**
+             * N Trials Default
+             * @description Скільки спроб ставить порожнє тіло.
+             */
+            n_trials_default: number;
+            /**
+             * N Trials Max
+             * @description Верхня межа кількості спроб.
+             */
+            n_trials_max: number;
+            /**
+             * N Trials Min
+             * @description Нижня межа кількості спроб.
+             */
+            n_trials_min: number;
+            /**
+             * Ranges
+             * @description Діапазони LightGBM (ТЗ §5А.7). Тіло задачі їх не приймає.
+             */
+            ranges: {
+                [key: string]: unknown;
+            };
+            /**
+             * Seed Default
+             * @description Seed порожнього тіла.
+             */
+            seed_default: number;
+            /**
+             * Strategies
+             * @description Правила, які можна поставити в пошук.
+             */
+            strategies: components["schemas"]["OptunaStrategyOut"][];
+            /**
+             * Symbols
+             * @description Символи з налаштувань. Тіло задачі їх не приймає.
+             */
+            symbols: string[];
+            /**
+             * Target
+             * @description Таргет, з яким воркер навчає. Тіло задачі його не приймає.
+             */
+            target: {
+                [key: string]: unknown;
+            };
+            /**
+             * Trading Symbol
+             * @description Торговий символ налаштувань. Він входить у `symbols`.
+             */
+            trading_symbol: string;
+        };
+        /** OptunaStrategyOut */
+        OptunaStrategyOut: {
+            /**
+             * Name
+             * @description Ім'я правила: `ema_cross` або `breakout`. Періоди фіксовані.
+             */
+            name: string;
+            /**
+             * Params
+             * @description Періоди правила. Пошук їх не змінює.
+             */
+            params: {
+                [key: string]: unknown;
+            };
         };
         /** OrderOut */
         OrderOut: {
@@ -2949,6 +3444,64 @@ export interface components {
              */
             risk_status_changed_at_ms: number;
         };
+        /** SlippageReport */
+        SlippageReport: {
+            /**
+             * By Mode
+             * @description Та сама статистика окремо по режимах, включно з Testnet без рекомендації.
+             */
+            by_mode: {
+                [key: string]: {
+                    [key: string]: unknown;
+                }[];
+            };
+            /**
+             * Calibration Modes
+             * @description Режими, з яких рахується рекомендація (Demo і Live).
+             */
+            calibration_modes: string[];
+            /**
+             * Current Cost Model
+             * @description Модель витрат, з якою навчено цю модель.
+             */
+            current_cost_model: {
+                [key: string]: unknown;
+            };
+            /**
+             * Legs
+             * @description Ноги Demo і Live: статистика і статус рекомендації.
+             */
+            legs: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Malformed Rows
+             * @description Рядки, які не вдалося прочитати.
+             */
+            malformed_rows: number;
+            /**
+             * Max Delay Ms
+             * @description Пізніший за це вхід або time-stop у рекомендацію не входить, мс.
+             */
+            max_delay_ms: number;
+            /**
+             * Min Rows
+             * @description Менше вчасних рядків — рекомендація ноги не змінюється.
+             */
+            min_rows: number;
+            /**
+             * Model Version
+             * @description Модель, для якої зібрано звіт.
+             */
+            model_version: string;
+            /**
+             * Recommended Cost Model
+             * @description Рекомендація для наступного навчання. Затверджену модель не змінює.
+             */
+            recommended_cost_model: {
+                [key: string]: unknown;
+            };
+        };
         /** StartedAccount */
         StartedAccount: {
             /**
@@ -2995,6 +3548,62 @@ export interface components {
              * @description Чому спроба недійсна: витік або помилка конвеєра. Та сама причина входить у фразу підтвердження.
              */
             reason: string;
+        };
+        /** TrialOut */
+        TrialOut: {
+            /**
+             * Created At Ms
+             * @description Час запису спроби, мс UTC.
+             */
+            created_at_ms: number;
+            /**
+             * Folds
+             * @description Фолди, які спроба встигла записати. Порожньо — фолдів у метриках немає.
+             */
+            folds: components["schemas"]["FoldOut"][];
+            /**
+             * Holdout Opened
+             * @description Чи був hold-out уже відкритий, коли спробу записали. `null` — прапорця немає.
+             */
+            holdout_opened: boolean | null;
+            /**
+             * Id
+             * @description Ідентифікатор спроби.
+             */
+            id: number;
+            /**
+             * Invalidated
+             * @description `true` — людина позначила спробу недійсною. У N вона лишається.
+             */
+            invalidated: boolean;
+            /**
+             * Line Trial No
+             * @description Номер спроби на лінії на момент запису. `null` — у метриках його немає.
+             */
+            line_trial_no: number | null;
+            /**
+             * State
+             * @description `COMPLETE` / `PRUNED` / `FAILED`.
+             */
+            state: string;
+            /**
+             * Trial No
+             * @description Номер спроби в експерименті, з 1.
+             */
+            trial_no: number;
+        };
+        /** TrialPage */
+        TrialPage: {
+            /**
+             * Items
+             * @description Спроби сторінки, нові першими.
+             */
+            items: components["schemas"]["TrialOut"][];
+            /**
+             * Next Cursor
+             * @description `null` — це остання сторінка.
+             */
+            next_cursor: string | null;
         };
     };
     responses: never;
@@ -4805,6 +5414,241 @@ export interface operations {
             };
         };
     };
+    resume_optuna_jobs__job_id__resume_post: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Унікальний ключ дії (UUID); повтор з тим самим ключем не виконує дію вдруге */
+                "Idempotency-Key": string;
+            };
+            path: {
+                /** @description Ідентифікатор задачі воркера */
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobOut"];
+                };
+            };
+            /** @description Немає або некоректний Idempotency-Key */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Задачі немає (JOB_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Команду відхилено (COMMAND_REFUSED, `details.reason`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Тіло запиту завелике */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри (VALIDATION_ERROR) або ключ використано для іншого запиту */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    enqueue_optuna_jobs_optuna_post: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Унікальний ключ дії (UUID); повтор з тим самим ключем не виконує дію вдруге */
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OptunaEnqueueIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobOut"];
+                };
+            };
+            /** @description Немає або некоректний Idempotency-Key */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Запит з цим ключем ще виконується або його результат невідомий */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Тіло запиту завелике */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри (VALIDATION_ERROR) або ключ використано для іншого запиту */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    optuna_spec_jobs_optuna_spec_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OptunaSpec"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_models_models_get: {
         parameters: {
             query?: {
@@ -5041,6 +5885,268 @@ export interface operations {
                 };
             };
             /** @description БД не підключено (DATABASE_UNAVAILABLE), процес втратив lock (INSTANCE_LOCK_LOST, лише approve) або CONFIRM_TOKEN не задано (CONFIRMATION_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    slippage_models__model_version__slippage_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Версія моделі (`model_version`) */
+                model_version: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SlippageReport"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Моделі немає (MODEL_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description COMMAND_REFUSED: модель витрат не читається (`calibration_unreadable`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_experiments_models_experiments_get: {
+        parameters: {
+            query?: {
+                /** @description `next_cursor` попередньої сторінки; без нього — з початку */
+                cursor?: string | null;
+                /** @description Лише цей тип міток */
+                label_type?: string | null;
+                /** @description Розмір сторінки (1–500) */
+                limit?: number;
+                /** @description Лише цей символ USDT-perpetual, напр. `BTC/USDT:USDT` */
+                research_line?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExperimentPage"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_trials_models_experiments__experiment_id__trials_get: {
+        parameters: {
+            query?: {
+                /** @description `next_cursor` попередньої сторінки; без нього — з початку */
+                cursor?: string | null;
+                /** @description Розмір сторінки (1–500) */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Ідентифікатор експерименту (`exp-0001`) */
+                experiment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrialPage"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Експерименту немає (EXPERIMENT_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    journal_models_journal_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JournalOut"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
             503: {
                 headers: {
                     [name: string]: unknown;

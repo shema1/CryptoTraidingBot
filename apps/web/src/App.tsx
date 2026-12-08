@@ -7,16 +7,18 @@ import { ChartScreen } from "./screens/Chart";
 import { Decisions } from "./screens/Decisions";
 import { Gate } from "./screens/Gate";
 import { Positions } from "./screens/Positions";
+import { Studio } from "./screens/Studio";
 
 import "./app.css";
 
-type Screen = "dashboard" | "chart" | "positions" | "decisions" | "help";
+type Screen = "dashboard" | "chart" | "positions" | "decisions" | "studio" | "help";
 
 const SCREENS: readonly { id: Screen; label: string }[] = [
   { id: "dashboard", label: "Дашборд" },
   { id: "chart", label: "Графік" },
   { id: "positions", label: "Позиції" },
   { id: "decisions", label: "Журнал" },
+  { id: "studio", label: "ML Studio" },
   { id: "help", label: "Довідка" },
 ];
 
@@ -56,6 +58,7 @@ export function App() {
       {screen === "chart" ? <ChartScreen session={session} onUnauthorized={leave} /> : null}
       {screen === "positions" ? <Positions session={session} onUnauthorized={leave} /> : null}
       {screen === "decisions" ? <Decisions session={session} onUnauthorized={leave} /> : null}
+      {screen === "studio" ? <Studio session={session} onUnauthorized={leave} /> : null}
       {screen === "help" ? <HelpReview /> : null}
     </main>
   );

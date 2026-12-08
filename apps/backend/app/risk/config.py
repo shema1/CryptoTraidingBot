@@ -68,7 +68,14 @@ class RiskConfigMissing(LookupError):
 
 
 class RiskConfigLooseningUnconfirmed(ValueError):
-    """Версія послаблює ліміти, а підтвердження людини (`confirmed_audit_id`) немає."""
+    """Версія послаблює ліміти, а підтвердження людини (`confirmed_audit_id`) немає.
+
+    `fields` — поля, ризиковіші за чинну версію (або за дефолт, якщо версії ще не було).
+    """
+
+    def __init__(self, fields: tuple[str, ...]) -> None:
+        self.fields = fields
+        super().__init__("послаблення без підтвердження: " + ", ".join(fields))
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,7 +158,7 @@ async def save_risk_limits(
     loosened = loosened_fields(None if previous is None else previous.limits, limits)
     if loosened and confirmed_audit_id is None:
         _LOG.warning("risk_config_loosening_unconfirmed", account_id=str(account_id), fields=list(loosened))
-        raise RiskConfigLooseningUnconfirmed(f"послаблення без підтвердження: {', '.join(loosened)}")
+        raise RiskConfigLooseningUnconfirmed(loosened)
     last = await session.scalar(select(func.max(RiskConfig.version)).where(RiskConfig.account_id == account_id))
     version = 1 if last is None else int(last) + 1
     await session.execute(

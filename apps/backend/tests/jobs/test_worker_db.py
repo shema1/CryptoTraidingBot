@@ -10,7 +10,7 @@ from typing import Any, cast
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, text
+from sqlalchemy import delete, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -44,10 +44,13 @@ from app.jobs.worker import (
     STALE_AFTER_MS,
     ClaimedJob,
     JobContext,
+    JobLost,
     claim_next,
     handle_backfill,
     handle_derivatives,
+    report_progress,
     run_worker,
+    touch_heartbeat,
 )
 from tests.data.test_derivatives_backfill import Book, _fill
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL, hourly_candle, make_fake
@@ -128,12 +131,28 @@ async def _load(sessions: SessionFactory, job_id: uuid.UUID) -> dict[str, Any]:
             "heartbeat_at_ms": job.heartbeat_at_ms,
             "started_at_ms": job.started_at_ms,
             "finished_at_ms": job.finished_at_ms,
+            "attempt": job.attempt,
         }
 
 
 async def _claim(sessions: SessionFactory) -> tuple[ClaimedJob | None, bool]:
     async with sessions() as session, session.begin():
         return await claim_next(session)
+
+
+async def test_a_previous_attempt_cannot_finish_the_restarted_job(db: tuple[AsyncEngine, SessionFactory]) -> None:
+    """Restart bumps `attempt` on the same row. The handler that claimed the old attempt must not write the new one."""
+    _engine, sessions = db
+    job_id = await _add(sessions, status="RUNNING", started_at_ms=1, heartbeat_at_ms=1)
+    async with sessions() as session, session.begin():
+        await session.execute(update(Job).where(Job.id == job_id).values(attempt=2))
+    assert await touch_heartbeat(sessions, job_id, attempt=1) is False
+    assert (await _load(sessions, job_id))["heartbeat_at_ms"] == 1
+    with pytest.raises(JobLost):
+        await report_progress(sessions, job_id, Decimal("0.2"), "old", attempt=1)
+    assert (await _load(sessions, job_id))["status"] == "RUNNING"
+    assert await touch_heartbeat(sessions, job_id, attempt=2) is True
+    assert (await _load(sessions, job_id))["heartbeat_at_ms"] != 1
 
 
 async def test_two_workers_do_not_take_the_same_job(db: tuple[AsyncEngine, SessionFactory]) -> None:

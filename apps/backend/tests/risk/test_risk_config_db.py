@@ -156,8 +156,9 @@ async def test_loosening_without_confirmation_writes_nothing(
     async with sessions() as session, session.begin():
         await save_risk_limits(session, account, limits())
     async with sessions() as session, session.begin():
-        with pytest.raises(RiskConfigLooseningUnconfirmed, match="max_open_positions"):
+        with pytest.raises(RiskConfigLooseningUnconfirmed, match="max_open_positions") as caught:
             await save_risk_limits(session, account, limits(max_open_positions=5))
+        assert caught.value.fields == ("max_open_positions",)
     async with sessions() as session:
         assert (await load_risk_limits(session, account)).version == 1
 

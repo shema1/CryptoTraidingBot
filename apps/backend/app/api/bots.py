@@ -47,7 +47,9 @@ from app.api.common import (
     PageCursor,
     PageLimit,
     SymbolFilter,
+    audit_after,
     fetch_page,
+    idempotency_key,
     one_of,
     refusal_error,
 )
@@ -257,11 +259,6 @@ def _trading_of(ctx: ApiContext) -> Any:
     return ctx.trading
 
 
-def _idempotency_key(request: Request) -> str | None:
-    key = getattr(request.state, "idempotency_key", None)
-    return key if isinstance(key, str) else None
-
-
 async def _record(
     request: Request,
     sessions: async_sessionmaker[AsyncSession],
@@ -271,21 +268,17 @@ async def _record(
     target: str | None = None,
     payload: Mapping[str, Any] | None = None,
 ) -> None:
-    """Запис `audit_log` після виконаної команди (окрема транзакція; збій — лог, відповідь не змінюється)."""
-    try:
-        async with sessions() as session, session.begin():
-            await context(request).audit.write(
-                session,
-                action=action,
-                account_id=bot.account_id,
-                bot_id=bot.id,
-                target=target,
-                idempotency_key=_idempotency_key(request),
-                request=payload,
-                result={"status": bot.status, "pause_reasons": bot.pause_reasons, "version": bot.version},
-            )
-    except Exception as exc:  # noqa: BLE001 — команда вже виконана: збій аудиту логуємо, а не видаємо за збій команди
-        _log.error("api_audit_write_failed", action=action, bot_id=str(bot.id), error_type=type(exc).__name__)
+    """Аудит команди бота після її транзакції. Той самий запис, що `audit_after`."""
+    await audit_after(
+        request,
+        sessions,
+        action=action,
+        account_id=bot.account_id,
+        bot_id=bot.id,
+        target=target,
+        payload=payload,
+        result={"status": bot.status, "pause_reasons": list(bot.pause_reasons), "version": bot.version},
+    )
 
 
 def _refused(refused: BotControlRefused, *, confirm: Mapping[str, str] | None = None) -> ApiError:
@@ -353,7 +346,7 @@ async def create_bot(body: BotCreate, request: Request) -> BotOut:
             account_id=account.id,
             bot_id=bot.id,
             target=model.model_version,
-            idempotency_key=_idempotency_key(request),
+            idempotency_key=idempotency_key(request),
             request=body.model_dump(mode="json"),
             result={"bot_id": str(bot.id), "mode": account.mode},
         )

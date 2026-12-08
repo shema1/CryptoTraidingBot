@@ -403,3 +403,61 @@ def _invalidate_refused(exc: ValueError) -> ApiError:
         "Позначку спроби відхилено",
         details={"command": "trial_invalidate", "reason": "invalidate_refused"},
     )
+
+
+class SlippageReport(ApiModel):
+    model_version: str
+    """Модель, для якої зібрано звіт."""
+    calibration_modes: list[str]
+    """Режими, з яких рахується рекомендація (Demo і Live)."""
+    max_delay_ms: int
+    """Пізніший за це вхід або time-stop у рекомендацію не входить, мс."""
+    min_rows: int
+    """Менше вчасних рядків — рекомендація ноги не змінюється."""
+    malformed_rows: int
+    """Рядки, які не вдалося прочитати."""
+    current_cost_model: dict[str, Any]
+    """Модель витрат, з якою навчено цю модель."""
+    recommended_cost_model: dict[str, Any]
+    """Рекомендація для наступного навчання. Затверджену модель не змінює."""
+    legs: list[dict[str, Any]]
+    """Ноги Demo і Live: статистика і статус рекомендації."""
+    by_mode: dict[str, list[dict[str, Any]]]
+    """Та сама статистика окремо по режимах, включно з Testnet без рекомендації."""
+
+
+@router.get(
+    "/{model_version}/slippage",
+    response_model=SlippageReport,
+    summary="Звіт калібрування slippage",
+    responses={
+        404: {"model": ErrorResponse, "description": "Моделі немає (MODEL_NOT_FOUND)"},
+        409: {
+            "model": ErrorResponse,
+            "description": "COMMAND_REFUSED: модель витрат не читається (`calibration_unreadable`)",
+        },
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
+    },
+    description=(
+        "Лише читання `decision_log`. Рекомендація — для наступного навчання і лише з Demo та Live. "
+        "Testnet показано окремо і в рекомендацію не входить. `cost_model` моделі не змінюється."
+    ),
+)
+async def slippage(model_version: ModelVersion, request: Request) -> SlippageReport:
+    from app.ml.slippage_calibration import CalibrationError, calibrate_model
+
+    sessions = db_sessions(request)
+    async with sessions() as session:
+        try:
+            report = await calibrate_model(session, model_version)
+        except CalibrationError as exc:
+            text = str(exc)
+            if text.startswith("моделі ") and text.endswith(" немає"):
+                raise ApiError(404, ErrorCode.MODEL_NOT_FOUND, "Моделі немає") from exc
+            raise ApiError(
+                409,
+                ErrorCode.COMMAND_REFUSED,
+                "Звіт калібрування не зібрати",
+                details={"reason": "calibration_unreadable"},
+            ) from exc
+    return SlippageReport.model_validate(report.payload())

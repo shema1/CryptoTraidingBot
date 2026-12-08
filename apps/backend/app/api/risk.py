@@ -376,9 +376,8 @@ async def put_config(
                     confirmed_audit_id=confirm_audit_id if loosened_now else None,
                 )
             except RiskConfigLooseningUnconfirmed as exc:
-                raise _loosening_refused(
-                    account_id, account_name, loosened_now or loosened_fields(None, limits)
-                ) from exc
+                # Поля — з версії, яку побачив запис, а не з дефолтів і не зі знімка до гонки.
+                raise _loosening_refused(account_id, account_name, exc.fields) from exc
             row = await _require_latest(session, account_id)
             if row.version != saved.version:
                 raise RuntimeError("щойно записана версія risk_config не є останньою")

@@ -6,7 +6,7 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
-> Заплановано: T6.9 (створення Optuna-задачі з UI).
+> T6.9: `POST /jobs/optuna`, `POST /jobs/{id}/resume`, журнал експериментів і `GET /models/{version}/slippage`.
 > T6.7: `GET /system/heartbeat`, `GET /system/data-delay`, `GET /decisions`.
 > T6.8: `GET /data/chart` — закриті свічки й позначки позицій для графіка.
 > T6.3: `/ws`, токен підпротоколом, backpressure (рішення 0055) і джерела каналів (`sources.py`). Зараз є `GET /system/health`, `GET /system/keys` (T3.6),
@@ -489,7 +489,20 @@ UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — �
 | `POST /jobs/{id}/restart` | `FAILED` → `QUEUED` того самого рядка (`restart_failed_job`, `attempt` + 1); 409 `job_not_failed`, `job_kind_not_restartable` (backfill: його ставить `POST /data/backfill`), `job_dedup_active` |
 
 `cancel`/`restart` пишуть `audit_log` (`job.cancel`, `job.restart`, `target` = id задачі) у тій самій транзакції; торгівлі
-вони не торкаються, тож підтвердження й lock не потрібні. Створення Optuna-задачі з UI — T6.9.
+вони не торкаються, тож підтвердження й lock не потрібні.
+
+`GET /jobs/optuna/spec` — правила, таргет, діапазони LightGBM і символи налаштувань. Тіло задачі їх не змінює.
+`POST /jobs/optuna` (202) ставить `optuna_meta` для цих символів; активний пошук того самого торгового символу
+повертається, а не дублюється. `POST /jobs/{id}/resume` продовжує `CANCELED` або `FAILED` новим рядком
+(`resume_optuna_job`, параметри й `experiment_id` копіюються). Якщо пошук уже активний, повертається він.
+`DONE` — `optuna_not_resumable`. Це шлях ML Studio: `restart` лишається для інших `FAILED` (той самий рядок).
+Обидві дії пишуть `job.optuna.enqueue` / `job.optuna.resume`.
+
+`GET /models/journal` — N усіх спроб і відкриття hold-out (стеля 2 на відрізок). `GET /models/experiments` і
+`GET /models/experiments/{id}/trials` — журнал і метрики фолдів, уже записані в `experiment_trials` (торговий символ,
+усі символи, правило без фільтра). Ряди угод не віддаються, метрики не перераховуються.
+`GET /models/{version}/slippage` — звіт `calibrate_model`: рекомендація лише з Demo і Live, Testnet окремо,
+`cost_model` моделі не змінюється. Немає моделі — 404; витрати не читаються — 409 `calibration_unreadable`.
 
 ## Аудит (`audit.py`)
 
@@ -557,6 +570,8 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 
 ## Тести
 
+- `tests/api/test_studio_db.py` (T6.9, integration): постановка Optuna без дубля, продовження новим рядком,
+  журнал із метриками фолдів і відкриттям hold-out, звіт slippage, список задач із `params` не-об'єктом.
 - `tests/api/test_openapi_complete.py` (T6.1, частина 4; без БД): повнота OpenAPI всіх груп (розділ «Повнота
   OpenAPI»).
 - `tests/api/test_chart_db.py` (T6.8, integration): свічки рядками від старішої до новішої, вікно `limit` і
@@ -612,3 +627,4 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T6.1 | `[x]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders`; частина 3/4 — `/system/accounts`, `/risk`, `/data`, `/models` (читання), `/jobs`; частина 4/4 — повнота OpenAPI (описи полів і параметрів, коди помилок, `$ref`), ТЗ §16, рішення 0053 |
 | T6.2 | `[x]` | Небезпечні дії з підтвердженням людини (рішення 0054): Live-старт, pending-модель, зняття причин, послаблення лімітів, approve, позначка спроби, Emergency Stop, вихід, `HALTED`, якорі, тестовий вхід і закриття позиції |
 | T6.3 | `[~]` | WebSocket UI: частина 1/2 — `/ws`, токен підпротоколом (рішення 0055), backpressure. Частина 2 — джерела каналів |
+| T6.9 | `[x]` | ML Studio: `POST /jobs/optuna`, `POST /jobs/{id}/resume`, журнал експериментів і фолдів, `GET /models/{version}/slippage` |

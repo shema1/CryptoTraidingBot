@@ -146,7 +146,7 @@ def test_bool_is_not_a_millisecond_count() -> None:
 @pytest.mark.asyncio
 async def test_report_progress_rejects_a_value_outside_the_range() -> None:
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
-        await worker.report_progress(None, uuid.uuid4(), Decimal(2))  # type: ignore[arg-type]
+        await worker.report_progress(None, uuid.uuid4(), Decimal(2), attempt=1)  # type: ignore[arg-type]
 
 
 class _EmptyRows:

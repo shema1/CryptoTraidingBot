@@ -188,6 +188,7 @@ async def audit_after(
     *,
     action: str,
     account_id: uuid.UUID | None = None,
+    bot_id: uuid.UUID | None = None,
     target: str | None = None,
     payload: Mapping[str, Any] | None = None,
     result: Mapping[str, Any] | None = None,
@@ -203,10 +204,16 @@ async def audit_after(
                 session,
                 action=action,
                 account_id=account_id,
+                bot_id=bot_id,
                 target=target,
                 idempotency_key=idempotency_key(request),
                 request=payload,
                 result=result,
             )
     except Exception as exc:  # noqa: BLE001 — дію вже виконано: збій аудиту логуємо, а не видаємо за збій дії
-        _log.error("api_audit_write_failed", action=action, error_type=type(exc).__name__)
+        _log.error(
+            "api_audit_write_failed",
+            action=action,
+            bot_id=None if bot_id is None else str(bot_id),
+            error_type=type(exc).__name__,
+        )

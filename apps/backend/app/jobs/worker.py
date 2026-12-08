@@ -116,7 +116,7 @@ WHERE id = (
     FOR UPDATE SKIP LOCKED
     LIMIT 1
 )
-RETURNING id, kind, params
+RETURNING id, kind, params, attempt
 """
 
 _DB_ERRORS: Final[tuple[type[BaseException], ...]] = (
@@ -174,6 +174,8 @@ class ClaimedJob:
     id: uuid.UUID
     kind: str
     params: dict[str, Any]
+    # Captured at claim time. A restart increments `attempt`, so this handler must not finish the new run.
+    attempt: int
 
 
 @dataclass
@@ -183,11 +185,12 @@ class JobContext:
     job_id: uuid.UUID
     kind: str
     params: Mapping[str, Any]
+    attempt: int
     sessions: SessionFactory
     source: MarketDataSource
 
     async def report(self, progress: Decimal, message: str | None = None) -> None:
-        await report_progress(self.sessions, self.job_id, progress, message)
+        await report_progress(self.sessions, self.job_id, progress, message, attempt=self.attempt)
 
 
 # `Awaitable[Any]`: результат корутини в mypy інваріантний, тож `None` і `dict` інакше не збігаються.
@@ -552,6 +555,9 @@ async def claim_next(session: AsyncSession) -> tuple[ClaimedJob | None, bool]:
     if type(kind) is not str:
         raise TypeError(f"jobs.kind: очікувався str, отримано {type(kind).__name__}")
     params = _as_params(row["params"])
+    attempt = row["attempt"]
+    if type(attempt) is not int or isinstance(attempt, bool) or attempt < 1:
+        raise TypeError(f"jobs.attempt: очікувався int ≥ 1, отримано {type(attempt).__name__}")
     if params is None:
         await _fail_open(
             session,
@@ -561,7 +567,7 @@ async def claim_next(session: AsyncSession) -> tuple[ClaimedJob | None, bool]:
         )
         _LOG.error("job_failed", job_id=str(job_id), kind=kind, error=ERROR_BAD_PARAMS)
         return None, True
-    return ClaimedJob(id=job_id, kind=kind, params=params), False
+    return ClaimedJob(id=job_id, kind=kind, params=params, attempt=attempt), False
 
 
 async def report_progress(
@@ -569,6 +575,8 @@ async def report_progress(
     job_id: uuid.UUID,
     progress: Decimal,
     message: str | None = None,
+    *,
+    attempt: int,
 ) -> None:
     """Записати прогрес і освіжити heartbeat. Рядок уже не `RUNNING` — `JobLost`."""
     if type(progress) is not Decimal or isinstance(progress, bool) or not progress.is_finite():
@@ -581,6 +589,7 @@ async def report_progress(
     if not await _update_running(
         sessions,
         job_id,
+        attempt=attempt,
         progress=progress,
         progress_message=stored,
         heartbeat_at_ms=now_ms(),
@@ -588,9 +597,9 @@ async def report_progress(
         raise JobLost(str(job_id))
 
 
-async def touch_heartbeat(sessions: SessionFactory, job_id: uuid.UUID) -> bool:
-    """Освіжити heartbeat. `False` — рядка в `RUNNING` уже немає."""
-    return await _update_running(sessions, job_id, heartbeat_at_ms=now_ms())
+async def touch_heartbeat(sessions: SessionFactory, job_id: uuid.UUID, *, attempt: int) -> bool:
+    """Освіжити heartbeat цієї спроби. `False` — рядка в `RUNNING` з тим самим `attempt` уже немає."""
+    return await _update_running(sessions, job_id, attempt=attempt, heartbeat_at_ms=now_ms())
 
 
 async def run_worker(
@@ -821,7 +830,9 @@ async def _dispatch(
     handler = handlers.get(claimed.kind)
     if handler is None:
         _LOG.error("job_failed", job_id=str(claimed.id), kind=claimed.kind, error=ERROR_UNKNOWN_KIND)
-        await _finish_failed(sessions, claimed.id, error=ERROR_UNKNOWN_KIND, result={"kind": claimed.kind})
+        await _finish_failed(
+            sessions, claimed.id, attempt=claimed.attempt, error=ERROR_UNKNOWN_KIND, result={"kind": claimed.kind}
+        )
         return
     _LOG.info("job_started", job_id=str(claimed.id), kind=claimed.kind)
     await _execute(sessions, source, claimed, handler, stop=stop, sleep=sleep, heartbeat_ms=heartbeat_ms)
@@ -841,6 +852,7 @@ async def _execute(
         job_id=claimed.id,
         kind=claimed.kind,
         params=claimed.params,
+        attempt=claimed.attempt,
         sessions=sessions,
         source=source,
     )
@@ -852,7 +864,7 @@ async def _execute(
                 await sleep(heartbeat_ms / 1000)
                 if stop.is_set() or lost.is_set():
                     return
-                if not await touch_heartbeat(sessions, claimed.id):
+                if not await touch_heartbeat(sessions, claimed.id, attempt=claimed.attempt):
                     _LOG.warning("job_heartbeat_lost", job_id=str(claimed.id), kind=claimed.kind)
                     lost.set()
                     return
@@ -914,6 +926,7 @@ async def _finish_ok(sessions: SessionFactory, claimed: ClaimedJob, result: Mapp
     wrote = await _update_running(
         sessions,
         claimed.id,
+        attempt=claimed.attempt,
         status="DONE",
         progress=Decimal(1),
         result=stored,
@@ -938,6 +951,7 @@ async def _finish_exc(sessions: SessionFactory, claimed: ClaimedJob, exc: BaseEx
         await _finish_failed(
             sessions,
             claimed.id,
+            attempt=claimed.attempt,
             error=ERROR_BACKFILL_INCOMPLETE,
             result={**exc.stats.as_dict(), "failed_symbols": list(exc.failed_symbols)},
         )
@@ -953,6 +967,7 @@ async def _finish_exc(sessions: SessionFactory, claimed: ClaimedJob, exc: BaseEx
         await _finish_failed(
             sessions,
             claimed.id,
+            attempt=claimed.attempt,
             error=ERROR_BACKFILL_INCOMPLETE,
             result={
                 "candles_inserted": exc.stats.candles_inserted,
@@ -977,6 +992,7 @@ async def _finish_exc(sessions: SessionFactory, claimed: ClaimedJob, exc: BaseEx
         await _finish_failed(
             sessions,
             claimed.id,
+            attempt=claimed.attempt,
             error=ERROR_BAD_PARAMS,
             result={"error_type": "OptunaParamsError"},
         )
@@ -991,19 +1007,23 @@ async def _finish_exc(sessions: SessionFactory, claimed: ClaimedJob, exc: BaseEx
         error_type=type(exc).__name__,
         exc_info=(type(exc), exc, exc.__traceback__),
     )
-    await _finish_failed(sessions, claimed.id, error=ERROR_HANDLER, result={"error_type": type(exc).__name__})
+    await _finish_failed(
+        sessions, claimed.id, attempt=claimed.attempt, error=ERROR_HANDLER, result={"error_type": type(exc).__name__}
+    )
 
 
 async def _finish_failed(
     sessions: SessionFactory,
     job_id: uuid.UUID,
     *,
+    attempt: int,
     error: str,
     result: dict[str, Any] | None,
 ) -> None:
     wrote = await _update_running(
         sessions,
         job_id,
+        attempt=attempt,
         status="FAILED",
         error=error,
         result=result,
@@ -1017,6 +1037,7 @@ async def _requeue(sessions: SessionFactory, claimed: ClaimedJob) -> None:
     wrote = await _update_running(
         sessions,
         claimed.id,
+        attempt=claimed.attempt,
         status="QUEUED",
         started_at_ms=None,
         heartbeat_at_ms=None,
@@ -1035,10 +1056,14 @@ async def _fail_open(session: AsyncSession, job_id: uuid.UUID, *, error: str, re
     )
 
 
-async def _update_running(sessions: SessionFactory, job_id: uuid.UUID, **values: Any) -> bool:
+async def _update_running(sessions: SessionFactory, job_id: uuid.UUID, *, attempt: int, **values: Any) -> bool:
+    # `attempt` is the value from claim time. A manual restart bumps it, so the old handler's write matches nothing.
     async with sessions() as session, session.begin():
         found = await session.execute(
-            update(Job).where(Job.id == job_id, Job.status == "RUNNING").values(**values).returning(Job.id)
+            update(Job)
+            .where(Job.id == job_id, Job.status == "RUNNING", Job.attempt == attempt)
+            .values(**values)
+            .returning(Job.id)
         )
         return found.scalar_one_or_none() is not None
 

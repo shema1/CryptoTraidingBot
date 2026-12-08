@@ -189,6 +189,7 @@ def _context(sessions: SessionFactory, source: object) -> JobContext:
         job_id=uuid.uuid4(),
         kind=JOB_KIND_INSTRUMENTS,
         params=instruments_job_params((SYMBOL,)),
+        attempt=1,
         sessions=sessions,
         source=source,  # type: ignore[arg-type]
     )

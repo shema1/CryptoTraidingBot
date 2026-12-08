@@ -1,21 +1,23 @@
-"""Група `/jobs` (ТЗ §5.6, §6.4, §16, T6.1 3/4): задачі воркера — список, скасування, ручний перезапуск `FAILED`.
+"""Група `/jobs` (ТЗ §5.6, §6.4, §16, T6.1 3/4, T6.9): задачі воркера.
 
-Задачі виконує воркер (`python -m app.jobs.worker`), API лише читає `jobs` і змінює їхній статус доменними функціями
-`cancel_job` / `restart_failed_job` (`app/jobs/worker.py`). Ні скасування, ні перезапуск не торкаються торгівлі, тож
-підтвердження людини й перевірки lock не потрібні; обидві дії пишуть `audit_log` (`job.cancel`, `job.restart`) у тій
-самій транзакції, що й зміна.
+Задачі виконує воркер (`python -m app.jobs.worker`). API читає `jobs`, скасовує, перезапускає `FAILED`
+(`cancel_job` / `restart_failed_job`) і ставить Optuna (`enqueue_optuna_job`). Ні скасування, ні перезапуск,
+ні постановка пошуку не торкаються торгівлі, тож підтвердження людини й lock не потрібні. Дії пишуть `audit_log`
+у тій самій транзакції, що й зміна.
 
-Перезапуск — лише `FAILED` і лише не-backfill (`restart_failed_job`): backfill ставить новий рядок наступний прохід
-(`POST /data/backfill`). Створення Optuna-задачі з UI — T6.9. Відмову доменної операції видно в `details.reason`
-(`job_not_cancelable`, `job_not_failed`, `job_kind_not_restartable`, `job_dedup_active`), статус задачі лишається.
+Перезапуск — лише `FAILED` і лише не-backfill: той самий рядок, `attempt` + 1. ML Studio продовжує Optuna
+іншим шляхом (`POST /jobs/{id}/resume`): новий рядок із тими самими параметрами, зі `CANCELED` або `FAILED`,
+щоб зірваний рядок лишився історією. Відмову видно в `details.reason`.
 """
 
 from __future__ import annotations
 
 import uuid
-from typing import Annotated, Any, Final
+from decimal import Decimal
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
 from fastapi import APIRouter, Query, Request
+from pydantic import ConfigDict, Field
 from sqlalchemy import select
 
 from app.api.base import ApiModel
@@ -31,10 +33,15 @@ from app.api.common import (
 )
 from app.api.context import context, db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
+from app.core.config import Settings
 from app.core.logging import get_logger
+from app.data.backfill import backfill_symbols
 from app.jobs.drift import JOB_KIND_DRIFT
 from app.jobs.models import JOB_STATUSES, Job
 from app.jobs.worker import JobRestartRefused, cancel_job, restart_failed_job
+
+if TYPE_CHECKING:
+    from app.ml.optuna_search import OptunaJobRequest
 
 _log = get_logger("app.api")
 
@@ -42,8 +49,21 @@ router = APIRouter(prefix="/jobs", tags=["jobs"])
 
 AUDIT_ACTION_JOB_CANCEL: Final = "job.cancel"
 AUDIT_ACTION_JOB_RESTART: Final = "job.restart"
+AUDIT_ACTION_OPTUNA_ENQUEUE: Final = "job.optuna.enqueue"
+AUDIT_ACTION_OPTUNA_RESUME: Final = "job.optuna.resume"
 # Той самий формат, що CHECK `kind_format` таблиці `jobs`.
 KIND_RE: Final = "^[a-z][a-z0-9_]*$"
+# Межі й дефолти форми. Збіг із `OPTUNA_TRIALS_*`, `research.DEFAULT_*` і `TargetParams` перевіряє тест.
+OPTUNA_FORM_TRIALS_MIN: Final = 100
+OPTUNA_FORM_TRIALS_MAX: Final = 200
+OPTUNA_FORM_TRIALS: Final = 100
+OPTUNA_FORM_SEED: Final = 1
+OPTUNA_SEED_MAX: Final = 2_147_483_647
+OPTUNA_FORM_EQUITY: Final = "10000"
+OPTUNA_FORM_MARGIN: Final = "0.01"
+OPTUNA_FORM_MIN_EQUITY: Final = "1000"
+OPTUNA_FORM_MAX_NOTIONAL: Final = "50000"
+_DECIMAL_RE: Final = r"^(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,18})?$"
 
 
 class JobOut(ApiModel):
@@ -56,7 +76,7 @@ class JobOut(ApiModel):
     priority: int
     """Менше значення — раніше в черзі воркера."""
     params: dict[str, Any]
-    """Параметри задачі (за видом)."""
+    """Параметри задачі (за видом). Якщо в БД лежить не об'єкт, відповідь віддає порожній об'єкт."""
     progress: DecimalStr
     """Частка виконаного, від 0 до 1."""
     progress_message: str | None
@@ -84,16 +104,23 @@ class JobPage(ApiModel):
     """`null` — це остання сторінка."""
 
 
+def _object(value: object) -> dict[str, Any] | None:
+    """JSONB у відповіді — лише об'єкт. Список або рядок не валять список задач."""
+    if isinstance(value, dict):
+        return value
+    return None
+
+
 def _out(job: Job) -> JobOut:
     return JobOut(
         id=job.id,
         kind=job.kind,
         status=job.status,
         priority=job.priority,
-        params=job.params,
+        params=_object(job.params) or {},
         progress=job.progress,
         progress_message=job.progress_message,
-        result=job.result,
+        result=_object(job.result),
         error=job.error,
         attempt=job.attempt,
         created_at_ms=job.created_at_ms,
@@ -209,9 +236,10 @@ async def cancel(job_id: JobIdPath, request: Request) -> JobOut:
     summary="Перезапустити задачу `FAILED`",
     responses=_JOB_ERRORS,
     description=(
-        "`FAILED` → `QUEUED` того самого рядка (`attempt` + 1, параметри й `experiment_id` Optuna зберігаються). "
+        "`FAILED` → `QUEUED` того самого рядка (`attempt` + 1, параметри зберігаються). "
         "Backfill не перезапускається (`job_kind_not_restartable`): його ставить новий запит `POST /data/backfill`. "
-        "Якщо тим часом є активна задача з тим самим `dedup_key` — `job_dedup_active`."
+        "Якщо тим часом є активна задача з тим самим `dedup_key` — `job_dedup_active`. "
+        "Optuna зі `CANCELED` або `FAILED` ML Studio продовжує через `POST /jobs/{id}/resume` (новий рядок)."
     ),
 )
 async def restart(job_id: JobIdPath, request: Request) -> JobOut:
@@ -236,4 +264,232 @@ async def restart(job_id: JobIdPath, request: Request) -> JobOut:
         )
         out = _out(job)
     _log.info("api_job_restarted", job_id=str(job_id), kind=out.kind, attempt=out.attempt)
+    return out
+
+
+class OptunaStrategyOut(ApiModel):
+    name: str
+    """Ім'я правила: `ema_cross` або `breakout`. Періоди фіксовані."""
+    params: dict[str, Any]
+    """Періоди правила. Пошук їх не змінює."""
+
+
+class OptunaSpec(ApiModel):
+    strategies: list[OptunaStrategyOut]
+    """Правила, які можна поставити в пошук."""
+    n_trials_min: int
+    """Нижня межа кількості спроб."""
+    n_trials_max: int
+    """Верхня межа кількості спроб."""
+    n_trials_default: int
+    """Скільки спроб ставить порожнє тіло."""
+    seed_default: int
+    """Seed порожнього тіла."""
+    symbols: list[str]
+    """Символи з налаштувань. Тіло задачі їх не приймає."""
+    trading_symbol: str
+    """Торговий символ налаштувань. Він входить у `symbols`."""
+    initial_equity: str
+    """Стартовий капітал бектесту пошуку, рядок Decimal."""
+    maintenance_margin_rate: str
+    """Ставка підтримуючої маржі бектесту, рядок Decimal."""
+    min_equity_usd: str
+    """Нижня межа капіталу бектесту, рядок Decimal."""
+    max_notional_per_symbol_usd: str
+    """Стеля номіналу символу в бектесті, рядок Decimal."""
+    target: dict[str, Any]
+    """Таргет, з яким воркер навчає. Тіло задачі його не приймає."""
+    min_edge_atr: str
+    """Нижня межа очікуваної вигоди за замовчуванням. Пошук її не перебирає."""
+    min_confidence: str
+    """Нижня межа ймовірності за замовчуванням. Пошук її не перебирає."""
+    ranges: dict[str, Any]
+    """Діапазони LightGBM (ТЗ §5А.7). Тіло задачі їх не приймає."""
+
+
+class OptunaEnqueueIn(ApiModel):
+    model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)
+
+    strategy: Literal["ema_cross", "breakout"] = "ema_cross"
+    """Первинне правило. Періоди фіксовані і з тіла не приймаються."""
+    n_trials: int = Field(default=OPTUNA_FORM_TRIALS, ge=OPTUNA_FORM_TRIALS_MIN, le=OPTUNA_FORM_TRIALS_MAX)
+    """Скільки спроб записати (ТЗ §5А.7)."""
+    seed: int = Field(default=OPTUNA_FORM_SEED, ge=0, le=OPTUNA_SEED_MAX)
+    """Seed пошуку. Продовження зсуває його на кількість уже записаних спроб."""
+    initial_equity: str = Field(default=OPTUNA_FORM_EQUITY, pattern=_DECIMAL_RE, max_length=40)
+    """Стартовий капітал бектесту, рядок Decimal."""
+    maintenance_margin_rate: str = Field(default=OPTUNA_FORM_MARGIN, pattern=_DECIMAL_RE, max_length=40)
+    """Ставка підтримуючої маржі, рядок Decimal, менше за 1."""
+    min_equity_usd: str = Field(default=OPTUNA_FORM_MIN_EQUITY, pattern=_DECIMAL_RE, max_length=40)
+    """Нижня межа капіталу бектесту, рядок Decimal."""
+    max_notional_per_symbol_usd: str = Field(default=OPTUNA_FORM_MAX_NOTIONAL, pattern=_DECIMAL_RE, max_length=40)
+    """Стеля номіналу символу в бектесті, рядок Decimal."""
+
+
+def _optuna_request(body: OptunaEnqueueIn, settings: Settings) -> OptunaJobRequest:
+    from app.ml.optuna_search import OptunaJobRequest
+    from app.ml.strategy import PRIMARY_CANDIDATES
+
+    found = [item for item in PRIMARY_CANDIDATES if item.name == body.strategy]
+    if len(found) != 1:
+        raise ApiError(422, ErrorCode.VALIDATION_ERROR, "Невідоме правило Optuna")
+    symbols = backfill_symbols(trading_symbol=settings.trading_symbol, research_symbols=settings.research_symbols)
+    return OptunaJobRequest(
+        strategy=found[0],
+        n_trials=body.n_trials,
+        seed=body.seed,
+        symbols=symbols,
+        trading_symbol=settings.trading_symbol,
+        initial_equity=Decimal(body.initial_equity),
+        maintenance_margin_rate=Decimal(body.maintenance_margin_rate),
+        min_equity_usd=Decimal(body.min_equity_usd),
+        max_notional_per_symbol_usd=Decimal(body.max_notional_per_symbol_usd),
+    )
+
+
+def _strategy_params(metadata: dict[str, Any]) -> dict[str, Any]:
+    params = metadata.get("params")
+    return dict(params) if isinstance(params, dict) else {}
+
+
+def _bad_optuna(exc: Exception) -> ApiError:
+    return ApiError(
+        422,
+        ErrorCode.VALIDATION_ERROR,
+        "Параметри Optuna не з контракту",
+        details={"reason": "optuna_bad_params"},
+    )
+
+
+def _resume_reason(message: str) -> str:
+    if "скасовану або зірвану" in message:
+        return "optuna_not_resumable"
+    if "не задача Optuna" in message:
+        return "not_optuna"
+    return "optuna_bad_params"
+
+
+@router.get(
+    "/optuna/spec",
+    response_model=OptunaSpec,
+    summary="Параметри пошуку Optuna",
+    responses={503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"}},
+    description=(
+        "Те, з чим воркер запускає пошук: правила, таргет, діапазони LightGBM і символи налаштувань. "
+        "Таргет, діапазони й символи тіло задачі не змінює."
+    ),
+)
+async def optuna_spec(request: Request) -> OptunaSpec:
+    from app.ml.decision import DEFAULT_MIN_CONFIDENCE, DEFAULT_MIN_EDGE_ATR
+    from app.ml.optuna_search import OPTUNA_TRIALS_MAX, OPTUNA_TRIALS_MIN, search_space_payload
+    from app.ml.strategy import PRIMARY_CANDIDATES
+    from app.ml.trade_sim import TargetParams
+
+    settings = context(request).settings
+    symbols = backfill_symbols(trading_symbol=settings.trading_symbol, research_symbols=settings.research_symbols)
+    target = TargetParams()
+    return OptunaSpec(
+        strategies=[
+            OptunaStrategyOut(name=item.name, params=_strategy_params(item.metadata())) for item in PRIMARY_CANDIDATES
+        ],
+        n_trials_min=OPTUNA_TRIALS_MIN,
+        n_trials_max=OPTUNA_TRIALS_MAX,
+        n_trials_default=OPTUNA_FORM_TRIALS,
+        seed_default=OPTUNA_FORM_SEED,
+        symbols=list(symbols),
+        trading_symbol=settings.trading_symbol,
+        initial_equity=OPTUNA_FORM_EQUITY,
+        maintenance_margin_rate=OPTUNA_FORM_MARGIN,
+        min_equity_usd=OPTUNA_FORM_MIN_EQUITY,
+        max_notional_per_symbol_usd=OPTUNA_FORM_MAX_NOTIONAL,
+        target={
+            "tp_atr_mult": format(target.tp_atr_mult, "f"),
+            "sl_atr_mult": format(target.sl_atr_mult, "f"),
+            "horizon_bars": target.horizon_bars,
+        },
+        min_edge_atr=format(DEFAULT_MIN_EDGE_ATR, "f"),
+        min_confidence=format(DEFAULT_MIN_CONFIDENCE, "f"),
+        ranges=search_space_payload(),
+    )
+
+
+@router.post(
+    "/optuna",
+    status_code=202,
+    response_model=JobOut,
+    summary="Поставити пошук Optuna",
+    responses={
+        422: {"model": ErrorResponse, "description": "Тіло не з контракту (VALIDATION_ERROR)"},
+        503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
+    },
+    description=(
+        "Ставить `optuna_meta` для символів налаштувань. Поки для цього торгового символу пошук уже "
+        "`QUEUED` або `RUNNING`, повертається він, а не другий рядок. Виконує воркер. Hold-out не відкривається."
+    ),
+)
+async def enqueue_optuna(request: Request, body: OptunaEnqueueIn) -> JobOut:
+    from app.ml.optuna_search import OptunaParamsError, enqueue_optuna_job, job_params
+
+    sessions = db_sessions(request)
+    settings = context(request).settings
+    optuna_request = _optuna_request(body, settings)
+    try:
+        job_params(optuna_request)
+    except OptunaParamsError as exc:
+        raise _bad_optuna(exc) from exc
+    async with sessions() as session, session.begin():
+        job_id = await enqueue_optuna_job(session, optuna_request)
+        job = await session.get(Job, job_id)
+        if job is None:
+            raise RuntimeError("задача Optuna зникла усередині транзакції")
+        out = _out(job)
+        await context(request).audit.write(
+            session,
+            action=AUDIT_ACTION_OPTUNA_ENQUEUE,
+            target=str(job_id),
+            idempotency_key=idempotency_key(request),
+            request=body.model_dump(mode="json"),
+            result={"job_id": str(job_id), "status": job.status},
+        )
+    _log.info("api_optuna_enqueued", job_id=str(job_id), trading_symbol=settings.trading_symbol, status=out.status)
+    return out
+
+
+@router.post(
+    "/{job_id}/resume",
+    response_model=JobOut,
+    summary="Продовжити пошук Optuna",
+    responses=_JOB_ERRORS,
+    description=(
+        "Новий рядок `QUEUED` з тими самими параметрами, включно з `experiment_id`, зі статусу `CANCELED` або "
+        "`FAILED`. `DONE` не повторюється (`optuna_not_resumable`). Якщо пошук цього символу вже активний, "
+        "повертається він. Відповідь — задача, яка виконуватиметься: її id може відрізнятися від шляху."
+    ),
+)
+async def resume_optuna(job_id: JobIdPath, request: Request) -> JobOut:
+    from app.ml.optuna_search import JOB_KIND_OPTUNA, OptunaParamsError, resume_optuna_job
+
+    sessions = db_sessions(request)
+    async with sessions() as session, session.begin():
+        existing = await session.get(Job, job_id)
+        if existing is None:
+            raise _not_found()
+        if existing.kind != JOB_KIND_OPTUNA:
+            raise _refused("resume_optuna", "not_optuna", {"kind": existing.kind})
+        try:
+            resumed_id = await resume_optuna_job(session, job_id)
+        except OptunaParamsError as exc:
+            raise _refused("resume_optuna", _resume_reason(str(exc)), {"job_id": str(job_id)}) from exc
+        job = await session.get(Job, resumed_id)
+        if job is None:
+            raise RuntimeError("задача Optuna зникла усередині транзакції")
+        await context(request).audit.write(
+            session,
+            action=AUDIT_ACTION_OPTUNA_RESUME,
+            target=str(job_id),
+            idempotency_key=idempotency_key(request),
+            result={"resumed_job_id": str(resumed_id), "status": job.status},
+        )
+        out = _out(job)
+    _log.info("api_optuna_resumed", job_id=str(job_id), resumed_job_id=str(out.id), status=out.status)
     return out

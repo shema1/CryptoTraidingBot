@@ -20,6 +20,33 @@ export class ApiCallError extends Error {
   }
 }
 
+export async function apiSend<T>(
+  session: Session,
+  method: "POST" | "PUT" | "PATCH" | "DELETE",
+  path: string,
+  body?: unknown,
+  headers?: Record<string, string>,
+): Promise<T> {
+  const url = `http://127.0.0.1:${session.port}${path}`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${session.token}`,
+        "Idempotency-Key": crypto.randomUUID(),
+        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...headers,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: "no-store",
+    });
+  } catch {
+    throw new ApiCallError(0, "NETWORK", `API на 127.0.0.1:${session.port} не відповідає`);
+  }
+  return readOk<T>(response);
+}
+
 export async function apiGet<T>(session: Session, path: string): Promise<T> {
   const url = `http://127.0.0.1:${session.port}${path}`;
   let response: Response;
@@ -31,6 +58,10 @@ export async function apiGet<T>(session: Session, path: string): Promise<T> {
   } catch {
     throw new ApiCallError(0, "NETWORK", `API на 127.0.0.1:${session.port} не відповідає`);
   }
+  return readOk<T>(response);
+}
+
+async function readOk<T>(response: Response): Promise<T> {
   const body = await readBody(response);
   if (!response.ok) {
     throw new ApiCallError(response.status, errorCode(body), errorMessage(body, response.status));

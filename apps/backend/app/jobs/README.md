@@ -45,7 +45,7 @@
 | `cancel_job` | `worker.py` | `QUEUED` або `RUNNING` → `CANCELED` (`error=CANCELED`). Фініш `DONE`/`FAILED` такий рядок уже не переписує. Викликає `POST /jobs/{id}/cancel` (T6.1) |
 | `restart_failed_job`, `JobRestartRefused`, `RESTART_REFUSED_KINDS` | `worker.py` | ручний перезапуск (T1.8, API `POST /jobs/{id}/restart`, T6.1): `FAILED` → `QUEUED` того самого рядка (`FOR UPDATE`), `attempt` + 1; `params`, `dedup_key`, `created_at_ms` лишаються, результат, помилка, прогрес і часи виконання скидаються. Відмова (задачу не змінено): `job_not_found`, `job_not_failed` (`status`), `job_kind_not_restartable` (`backfill_candles`, `backfill_derivatives`: їх ставить наступний прохід, `kind`), `job_dedup_active` (частковий UNIQUE: тим часом є активна задача з тим самим `dedup_key`, `active_job_id`) |
 | `open_worker_market` | `worker.py` | публічний `BybitAdapter` режиму `demo` (mainnet без ключів) і `RateLimiter` з роллю `WORKER` |
-| `JobContext.report` | `worker.py` | прогрес `Decimal` у `[0, 1]` і `progress_message` (обрізається до 500 символів); разом оновлює heartbeat |
+| `JobContext.report` | `worker.py` | прогрес `Decimal` у `[0, 1]` і `progress_message` (обрізається до 500 символів); разом оновлює heartbeat. Запис прогресу, heartbeat і фініш збігаються з `attempt`, знятим у момент взяття задачі: ручний перезапуск збільшує `attempt`, і стара спроба новий рядок не дописує |
 | `lower_os_priority` | `worker.py` | POSIX `nice(+NICE_INCREMENT)`; Windows — `BELOW_NORMAL`. Немає прав — попередження в лог, процес працює далі |
 | `Job`, `JOB_STATUSES` | `models.py` | таблиця `jobs` |
 
