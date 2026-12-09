@@ -215,7 +215,7 @@ bash ai-setup/install.sh                            # лише якщо в ко�
 
 Якщо `brew install libomp` зупиняється з `Refusing to load formula … from untrusted tap …`, справа не в libomp (він з `homebrew/core`): Homebrew 7 вимагає явної довіри до сторонніх tap-ів, з яких уже щось встановлено. Довіртеся лише тим формулам, які brew перелічить у попередженні (`brew trust --formula <user>/<tap>/<formula> …`), або приберіть непотрібний tap (`brew untap <user>/<tap>`), і повторіть `brew install libomp`.
 
-Працюєте з AI-агентами (Claude Code, Cursor) — після кроку 4 задайте `MCP_DATABASE_URI` для MCP `postgres-readonly`
+Працюєте з AI-агентами (Claude Code, Codex, Cursor) — після кроку 4 задайте `MCP_DATABASE_URI` для MCP `postgres-readonly`
 (агент читає dev-БД через роль `ctb_readonly`): `docs/ai/AI_SETUP.md`, «Встановлення», крок 2. Змінна живе в профілі
 shell, а не в `.env`; без неї бекенд працює, лише агент не бачить БД.
 
@@ -327,7 +327,7 @@ cd apps/backend && uv run python -m app.keys confirm --account <назва ак�
 дозволів у кабінеті (і перезапуску) його треба дати знову. Якщо біржа не повернула переліку дозволів (запит
 скаже про це), підтвердження одноразове — після кожного перезапуску бекенду його треба давати знову. Відкликати
 підтвердження не можна — лише замінити ключ.
-Команду запускаєте лише ви: агентам (Claude Code, Cursor) вона заборонена запобіжником проєкту.
+Команду запускаєте лише ви: агентам (Claude Code, Codex, Cursor) вона заборонена запобіжником проєкту.
 `WITHDRAW_ENABLED` підтвердженням не знімається — лише новий ключ без права виводу і перезапуск.
 
 Воркер задач (backfill довгої історії, підбір гіперпараметрів Optuna — задача `optuna_meta`) — окремий процес. `API_TOKEN` йому не потрібен: лише

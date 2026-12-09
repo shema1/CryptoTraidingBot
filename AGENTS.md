@@ -1,7 +1,8 @@
 # AGENTS.md — Crypto Trading Bot & ML Analytics
 
-Спільні інструкції для всіх AI-агентів (Claude Code, Cursor). Повне ТЗ — `AppInfo.md` (далі «ТЗ §N»).
+Спільні інструкції для всіх AI-агентів (Claude Code, Codex, Cursor). Повне ТЗ — `AppInfo.md` (далі «ТЗ §N»).
 План робіт і задачі — `docs/ai/TASKS.md`. Перш ніж починати задачу, знайди її там і прочитай вказані розділи ТЗ.
+Правила за областями коду — `.claude/rules/*.md`. Claude Code і Cursor підвантажують їх самі, а в Codex прочитай правила, чиє поле `paths` збігається з файлами задачі. Налаштування агентів — `docs/ai/AI_SETUP.md`.
 
 ## Що це
 

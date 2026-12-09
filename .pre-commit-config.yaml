@@ -22,11 +22,11 @@ repos:
         pass_filenames: false
         files: ^apps/backend/.*\.py$
       - id: sync-ai-rules
-        name: sync_ai_rules --check (.claude/rules → .cursor/rules)
+        name: sync_ai_rules --check (.claude → .cursor/rules, .codex/agents, .agents/skills)
         entry: uv run --project apps/backend python scripts/sync_ai_rules.py --check
         language: system
         pass_filenames: false
-        files: ^(\.claude/rules/|\.cursor/rules/|scripts/sync_ai_rules\.py)
+        files: ^(\.claude/(rules|agents|skills)/|\.cursor/rules/|\.codex/agents/|\.agents/skills/|scripts/sync_ai_rules\.py)
       - id: no-env-files
         name: заборона комітів .env / ключів
         entry: uv run --project apps/backend python scripts/check_no_env_files.py

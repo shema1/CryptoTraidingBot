@@ -1,8 +1,13 @@
-"""Запобіжник агентів (`.claude/hooks/guard.py`): підтвердження ключа біржі агентам заборонене (рішення 0032, T3.6)."""
+"""Запобіжник агентів (`.claude/hooks/guard.py`): підтвердження ключа біржі агентам заборонене (рішення 0032, T3.6);
+режими Codex беруть шляхи з патча `apply_patch` і блокують `ask` (docs/ai/AI_SETUP.md)."""
 
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
+import sys
+from collections.abc import Mapping
 from types import ModuleType
 
 import pytest
@@ -68,3 +73,68 @@ def test_only_the_cli_writes_the_confirmation_action() -> None:
         if "UNVERIFIABLE_CONFIRM_ACTION" in path.read_text(encoding="utf-8")
     )
     assert mentions == ["exchange/accounts.py", "keys.py"]
+
+
+# ---------- Codex: apply_patch і shell (шляхи файлів — з тексту патча) ----------
+
+
+def _patch(*headers: str) -> str:
+    return "*** Begin Patch\n" + "\n".join(f"{h}\n+x" for h in headers) + "\n*** End Patch\n"
+
+
+def _run(mode: str, payload: Mapping[str, object]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 — фіксований скрипт репозиторію, аргументи без вводу користувача
+        [sys.executable, str(REPO_ROOT / ".claude/hooks/guard.py"), mode],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("headers", "cwd"),
+    [
+        (("*** Update File: .env",), str(REPO_ROOT)),
+        (("*** Add File: .env.local",), str(REPO_ROOT)),
+        (("*** Update File: ../../.env",), str(REPO_ROOT / "apps/backend")),
+        (("*** Update File: README.md", "*** Move to: .env"), str(REPO_ROOT)),
+        (("*** Add File: models/lgbm.txt",), str(REPO_ROOT)),
+        ((f"*** Delete File: {REPO_ROOT / 'models/x.bin'}",), "/"),
+        (("*** Update File: AppInfo.md",), str(REPO_ROOT)),
+        (("*** Update File: .codex/agents/test-engineer.toml",), str(REPO_ROOT)),
+    ],
+    ids=["secret", "secret-local", "relative-cwd", "move-to", "models", "absolute", "ask-blocks", "generated-agent"],
+)
+def test_codex_patch_to_protected_file_is_blocked(headers: tuple[str, ...], cwd: str) -> None:
+    payload = {"cwd": cwd, "tool_name": "apply_patch", "tool_input": {"command": _patch(*headers)}}
+    result = _run("codex-edit", payload)
+    assert result.returncode == 2
+    assert "ЗАБЛОКОВАНО" in result.stderr
+
+
+def test_codex_patch_to_ordinary_file_is_allowed() -> None:
+    patch = _patch("*** Update File: apps/backend/app/main.py", "*** Add File: docs/ai/notes.md")
+    result = _run("codex-edit", {"cwd": str(REPO_ROOT), "tool_input": {"command": patch}})
+    assert (result.returncode, result.stderr) == (0, "")
+
+
+@pytest.mark.parametrize(
+    ("command", "code"),
+    [
+        ("cat .env", 2),
+        ("sed -n 1,5p apps/backend/.env", 2),
+        ("cat secrets/bybit.pem", 2),
+        ("cat ~/.ssh/id_ed25519.key | head", 2),
+        ("git reset --hard", 2),  # `ask` у Codex блокує
+        ("apply_patch <<'EOF'\n" + _patch("*** Add File: models/m.txt") + "EOF", 2),
+        ("ls -la", 0),
+        ("uv run pytest -q tests/exchange/test_keys_cli.py", 0),
+        ("apply_patch <<'EOF'\n" + _patch("*** Update File: README.md") + "EOF", 0),
+    ],
+    ids=["secret", "secret-sed", "pem", "key", "ask", "patch-models", "ls", "pytest", "patch-ok"],
+)
+def test_codex_shell(command: str, code: int) -> None:
+    result = _run("codex-bash", {"cwd": str(REPO_ROOT), "tool_name": "Bash", "tool_input": {"command": command}})
+    assert result.returncode == code, result.stderr

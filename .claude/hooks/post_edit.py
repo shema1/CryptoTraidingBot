@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Після редагування файлу агентом:
 - *.py  -> ruff format + ruff check (проблеми повертаються агенту, щоб він їх виправив);
-- .claude/rules/*.md -> перегенерувати правила Cursor (scripts/sync_ai_rules.py).
+- .claude/rules/, .claude/agents/, .claude/skills/ -> перегенерувати копії для Cursor і Codex
+  (scripts/sync_ai_rules.py).
 
 Claude Code PostToolUse: exit 2 + stderr — показати проблеми агенту.
+Codex PostToolUse (matcher ^apply_patch$): аргумент `codex`, шляхи — з тексту патча; exit 2 + stderr.
 Cursor afterFileEdit: викликається з аргументом `cursor`, завжди exit 0.
 Якщо ruff/uv ще не встановлені (етап 0) — тихо пропускає.
 """
@@ -28,36 +30,48 @@ def ruff_cmd(path: Path) -> list[str] | None:
     return None
 
 
+def edited_paths(data: dict, codex: bool) -> list[Path]:
+    tool_input = data.get("tool_input") or {}
+    raw = [tool_input.get("file_path") or data.get("file_path") or ""]
+    if codex:
+        from guard import patch_paths  # той самий розбір патча, що й у запобіжнику
+
+        raw += patch_paths(str(tool_input.get("command", "")), str(data.get("cwd") or ""))
+    return [Path(p).resolve() for p in raw if p]
+
+
+def lint(path: Path) -> str:
+    if path.suffix != ".py" or not path.exists():
+        return ""
+    ruff = ruff_cmd(path)
+    if not ruff:
+        return ""
+    subprocess.run([*ruff, "format", str(path)], check=False, capture_output=True, timeout=60)
+    r = subprocess.run([*ruff, "check", "--output-format", "concise", str(path)],
+                       check=False, capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        return f"ruff знайшов проблеми у {path.name}:\n{r.stdout.strip()}"
+    return ""
+
+
 def main() -> int:
-    cursor = len(sys.argv) > 1 and sys.argv[1] == "cursor"
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
     try:
         data = json.load(sys.stdin)
     except Exception:
         return 0
-    raw = (data.get("tool_input") or {}).get("file_path") or data.get("file_path") or ""
-    if not raw:
-        return 0
-    path = Path(raw).resolve()
-    problems = ""
-
-    if path.suffix == ".py" and path.exists():
-        ruff = ruff_cmd(path)
-        if ruff:
-            subprocess.run([*ruff, "format", str(path)], check=False, capture_output=True, timeout=60)
-            r = subprocess.run([*ruff, "check", "--output-format", "concise", str(path)],
-                               check=False, capture_output=True, text=True, timeout=60)
-            if r.returncode != 0:
-                problems = f"ruff знайшов проблеми у {path.name}:\n{r.stdout.strip()}"
+    paths = edited_paths(data, codex=mode == "codex")
+    problems = "\n".join(p for p in (lint(path) for path in paths) if p)
 
     try:
-        rules_dir = (ROOT / ".claude" / "rules").resolve()
-        if path.suffix == ".md" and rules_dir in path.parents:
+        sources = [(ROOT / ".claude" / d).resolve() for d in ("rules", "agents", "skills")]
+        if any(src in path.parents for path in paths for src in sources):
             subprocess.run([sys.executable, str(ROOT / "scripts" / "sync_ai_rules.py")],
                            check=False, capture_output=True, timeout=60)
     except Exception:
         pass
 
-    if problems and not cursor:
+    if problems and mode != "cursor":
         print(problems, file=sys.stderr)
         return 2
     return 0

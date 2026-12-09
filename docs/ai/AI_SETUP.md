@@ -1,17 +1,21 @@
-# Налаштування AI-інструментів (Claude Code + Cursor)
+# Налаштування AI-інструментів (Claude Code, Codex, Cursor)
 
 ## Що де лежить
 
-| Що | Claude Code | Cursor | Джерело істини |
-|---|---|---|---|
-| Головні інструкції та інваріанти | `CLAUDE.md` (імпортує `AGENTS.md`) | `AGENTS.md` + `.cursor/rules/00-project.mdc` | `AGENTS.md` |
-| Правила за областями коду | `.claude/rules/*.md` (поле `paths`) | `.cursor/rules/*.mdc` (поле `globs`) | `.claude/rules/` → генерується скриптом |
-| Skills (покрокові процедури) | `.claude/skills/*/SKILL.md` | ті самі файли (Cursor читає `.claude/skills/`) | `.claude/skills/` |
-| Субагенти-рев'юери | `.claude/agents/*.md` | — (використовуйте `/safety-check` у Claude Code) | `.claude/agents/` |
-| Запобіжники (hooks) | `.claude/settings.json` → `.claude/hooks/guard.py` | `.cursor/hooks.json` → той самий `guard.py` | `.claude/hooks/` |
-| MCP-сервери | `.mcp.json` | `.cursor/mcp.json` | обидва файли (синтаксис змінних різний) |
-| Що не передавати в AI | `permissions.deny` + hooks | `.cursorignore` + hooks | — |
-| План робіт і вибір моделі | `docs/ai/TASKS.md` | `docs/ai/TASKS.md` | `docs/ai/TASKS.md` |
+| Що | Claude Code | Codex | Cursor | Джерело істини |
+|---|---|---|---|---|
+| Головні інструкції та інваріанти | `CLAUDE.md` (імпортує `AGENTS.md`) | `AGENTS.md` | `AGENTS.md` + `.cursor/rules/00-project.mdc` | `AGENTS.md` |
+| Правила за областями коду | `.claude/rules/*.md` (поле `paths`) | автоматично не підвантажує: `AGENTS.md` велить читати потрібні `.claude/rules/*.md` | `.cursor/rules/*.mdc` (поле `globs`) | `.claude/rules/` → генерується скриптом |
+| Skills (покрокові процедури) | `.claude/skills/*/SKILL.md` | `.agents/skills/<n>` — симлінки на `.claude/skills/<n>` | ті самі файли (Cursor читає `.claude/skills/`) | `.claude/skills/` |
+| Субагенти-рев'юери | `.claude/agents/*.md` | `.codex/agents/*.toml` (генерується скриптом) | — (використовуйте `/safety-check` у Claude Code) | `.claude/agents/` |
+| Запобіжники (hooks) | `.claude/settings.json` → `.claude/hooks/guard.py` | `.codex/hooks.json` → той самий `guard.py` | `.cursor/hooks.json` → той самий `guard.py` | `.claude/hooks/` |
+| MCP-сервери | `.mcp.json` | `.codex/config.toml` | `.cursor/mcp.json` | усі три файли (синтаксис змінних різний) |
+| Що не передавати в AI | `permissions.deny` + hooks | hooks | `.cursorignore` + hooks | — |
+| План робіт і вибір моделі | `docs/ai/TASKS.md` | `docs/ai/TASKS.md` | `docs/ai/TASKS.md` | `docs/ai/TASKS.md` |
+
+Згенеровані копії (`.cursor/rules/`, `.codex/agents/`, симлінки `.agents/skills/`) вручну не редагуються:
+змініть джерело в `.claude/` і запустіть `python3 scripts/sync_ai_rules.py`. Hook після редагування й сам
+перегенеровує їх, а pre-commit перевіряє актуальність (`--check`).
 
 ## Skills
 | Skill | Коли |
@@ -49,13 +53,14 @@ Fable недоступна на тарифі власника (2026-11-17), то
 - **Hook `SessionStart`** (`.claude/hooks/session_context.py`, на старті, після `/clear` і після стиснення) додає в контекст задачі `[~]`/`[!]`, `git status` і 5 останніх комітів.
 
 ## Hooks: що блокується
-- **Заборонено:** читати/редагувати `.env*` (крім `.env.example`), використовувати `BYBIT_LIVE_API_KEY/SECRET` у командах, ключі `*.pem/*.key`; запуск з `TRADING_MODE=live` / `BYBIT_TESTNET=false`; `--force-takeover`; `docker compose down -v`, видалення volume; `rm -rf` кореня, `models/`, `migrations/`; force-push; редагування закомічених міграцій, артефактів у `models/`, згенерованих `.cursor/rules/*.mdc`.
+- **Заборонено:** читати/редагувати `.env*` (крім `.env.example`), використовувати `BYBIT_LIVE_API_KEY/SECRET` у командах, ключі `*.pem/*.key`; запуск з `TRADING_MODE=live` / `BYBIT_TESTNET=false`; `--force-takeover`; `docker compose down -v`, видалення volume; `rm -rf` кореня, `models/`, `migrations/`; force-push; редагування закомічених міграцій, артефактів у `models/`, згенерованих `.cursor/rules/*.mdc` і `.codex/agents/*.toml`.
 - **Не блокується:** звернення до mainnet-адрес Bybit (`api.bybit.com`, `stream.bybit.com`, `api.bytick.com`) — правило знято 2026-10-30 на вимогу власника. Live-ключі та режим `live` лишаються заблокованими (пункт вище).
 - **З підтвердженням:** `DROP/TRUNCATE`, `alembic downgrade`, `git reset --hard`, інший `rm -r`, `pip install` поза lock-файлом, зміна `AppInfo.md`.
 - **Після редагування `.py`:** `ruff format` + `ruff check`; проблеми повертаються агенту для виправлення.
-- **Після редагування `.claude/rules/*.md`:** автоматично перегенеровуються правила Cursor.
+- **Після редагування `.claude/rules/`, `.claude/agents/`, `.claude/skills/`:** автоматично перегенеровуються правила Cursor, субагенти й симлінки скілів Codex.
+- **Codex — відмінності.** Codex редагує файли через `apply_patch`, тому `guard.py codex-edit` бере шляхи з заголовків патча (`*** Add/Update/Delete File:`, `*** Move to:`). Патч усередині shell-команди перевіряє `codex-bash`. Окремого інструмента читання в Codex немає, файли читаються через shell, тож секрети (`.env*`, `*.pem/*.key/*.p12/*.pfx`) захищають правила для shell-команд. Запитати підтвердження hook у Codex не може, тому все зі списку «з підтвердженням» у Codex **блокується**: таку дію (зміна `AppInfo.md`, `git reset --hard`, `rm -r`…) виконує людина сама. Субагенти Codex на відміну від Claude Code не мають заборони Edit на рівні інструментів: рев'юер не редагує файли лише за інструкцією.
 - **На старті сесії, після `/clear` і після стиснення контексту (`session_context.py`):** агент отримує список задач у роботі, `git status` і останні коміти (без секретів).
-- **Перед завершенням відповіді (Claude Code, `docs_sync_check.py`):** якщо в git змінено код, але не змінено жодного документа, агент отримує нагадування і мусить оновити документацію або пояснити, чому вона не зачеплена (правило `documentation.md`). Працює після `git init` (задача T0.1). У Cursor це правило діє через `.cursor/rules/documentation.mdc` (завжди активне).
+- **Перед завершенням відповіді (Claude Code і Codex, `docs_sync_check.py`):** якщо в git змінено код, але не змінено жодного документа, агент отримує нагадування і мусить оновити документацію або пояснити, чому вона не зачеплена (правило `documentation.md`). Працює після `git init` (задача T0.1). У Cursor це правило діє через `.cursor/rules/documentation.mdc` (завжди активне).
 
 ## Встановлення (один раз)
 
@@ -72,16 +77,19 @@ Fable недоступна на тарифі власника (2026-11-17), то
    Поки БД не запущена (`docker compose up -d`), сервер `postgres-readonly` не підключиться — це нормально. Після запуску БД перепідключіть MCP (`/mcp` у терміналі) або почніть нову сесію. Сервер не підключається й при запущеній БД — у новому терміналі `[ -n "$MCP_DATABASE_URI" ] && echo set` має вивести `set`; інакше змінна не потрапила в профіль.
 3. **Claude Code:** відкрийте теку проєкту, запустіть `claude`, підтвердіть довіру проєкту та MCP-сервери з `.mcp.json`. Перевірка: `/mcp` (сервери), `/agents` (3 субагенти), `/hooks` (hooks), `/memory` (CLAUDE.md і rules).
 4. **Cursor:** Settings → MCP — увімкніть сервери з `.cursor/mcp.json`; Settings → Rules — мають бути видні правила з `.cursor/rules` і `AGENTS.md`; Settings → Hooks — перевірте, що `.cursor/hooks.json` підхоплено (за потреби перезапустіть Cursor). Skills Cursor знайде в `.claude/skills/`.
-5. **Windows / WSL2:** якщо працюєте в Windows без WSL і команда `python3` недоступна — замініть `python3` на `python` у `.claude/settings.json` та `.cursor/hooks.json`.
+5. **Codex:** відкрийте теку проєкту й позначте проєкт довіреним: hooks і MCP із `.codex/` Codex бере лише з довірених проєктів. Hooks запускаються через `$SHELL -lc` у робочій теці сесії й знаходять скрипти через `git rev-parse --show-toplevel`, тому працюють з будь-якої підтеки й копії репозиторію. Скіли — симлінки в `.agents/skills/`; на Windows репозиторій має бути клонований у WSL2 (або з `git config core.symlinks true`), інакше симлінки стануть звичайними файлами. Перевірка: у Codex видно скіли проєкту й субагентів `trading-safety-reviewer`, `ml-leakage-auditor`, `test-engineer`; команда `cat .env` блокується.
+6. **Windows / WSL2:** якщо працюєте в Windows без WSL і команда `python3` недоступна — замініть `python3` на `python` у `.claude/settings.json` та `.cursor/hooks.json`. Hooks Codex розраховані на shell Unix (WSL2 або macOS).
 
 ## Перевірка hooks
 ```bash
 echo '{"tool_input":{"command":"cat .env"}}' | python3 .claude/hooks/guard.py bash   # має бути ЗАБЛОКОВАНО, код 2
 echo '{"command":"ls"}' | python3 .claude/hooks/guard.py cursor-shell              # {"permission": "allow"}
+printf '%s' '{"cwd":".","tool_input":{"command":"*** Begin Patch\n*** Update File: .env\n*** End Patch"}}' | python3 .claude/hooks/guard.py codex-edit   # ЗАБЛОКОВАНО, код 2
 ```
 
 ## Як змінювати налаштування
-- Правила — лише в `.claude/rules/*.md`, потім `python3 scripts/sync_ai_rules.py` (pre-commit перевіряє актуальність).
+- Правила, субагенти, скіли — лише в `.claude/` (`rules/`, `agents/`, `skills/`), потім `python3 scripts/sync_ai_rules.py` (pre-commit перевіряє актуальність).
+- Hooks — скрипти лише в `.claude/hooks/`. Нова подія чи режим — пропишіть її в `.claude/settings.json`, `.codex/hooks.json` і `.cursor/hooks.json`.
 - Нове правило з обмеженням за шляхами — додайте `description` і `paths` у frontmatter.
 - Персональні налаштування, які не мають потрапити в git — `.claude/settings.local.json` і `CLAUDE.local.md`.
 

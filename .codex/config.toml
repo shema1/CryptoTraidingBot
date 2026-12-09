@@ -1,0 +1,11 @@
+# MCP-сервери Codex; ті самі, що в .mcp.json (Claude Code) і .cursor/mcp.json (Cursor).
+[mcp_servers.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+
+# Сервер чекає DATABASE_URI, а в оточенні задано MCP_DATABASE_URI (docs/ai/AI_SETUP.md, крок 2).
+# Codex лише пропускає змінну з тим самим іменем (env_vars), тому ім'я перейменовує обгортка sh.
+[mcp_servers.postgres-readonly]
+command = "sh"
+args = ["-c", "DATABASE_URI=\"$MCP_DATABASE_URI\" exec uvx postgres-mcp --access-mode=restricted"]
+env_vars = ["MCP_DATABASE_URI"]

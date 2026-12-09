@@ -86,7 +86,7 @@ uv run pytest -q -m integration                  # тести схеми й мі
 ## Pre-commit
 
 Хуки (`.pre-commit-config.yaml`): заборона комітів `.env*` / `*.pem` / `*.key` (крім `.env.example`), `ruff check`,
-`ruff format --check`, `mypy`, `scripts/sync_ai_rules.py --check` (правила Cursor відповідають `.claude/rules/`),
+`ruff format --check`, `mypy`, `scripts/sync_ai_rules.py --check` (правила Cursor, субагенти й скіли Codex відповідають `.claude/`),
 `npm run gen:api -- --check` (закомічені TS-типи збігаються з OpenAPI). `npm run typecheck` запускається окремо з `apps/web`.
 
 ## Безпека

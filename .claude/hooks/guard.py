@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Запобіжники для AI-агентів (Claude Code і Cursor).
+"""Запобіжники для AI-агентів (Claude Code, Codex і Cursor).
 
 Використання (stdin — JSON від інструмента):
   guard.py bash          Claude Code PreToolUse, matcher Bash
   guard.py edit          Claude Code PreToolUse, matcher Edit|Write|MultiEdit|NotebookEdit
   guard.py read          Claude Code PreToolUse, matcher Read
+  guard.py codex-bash    Codex PreToolUse, matcher ^Bash$ (команда може містити й apply_patch)
+  guard.py codex-edit    Codex PreToolUse, matcher ^apply_patch$ (шляхи беруться з тексту патча)
   guard.py cursor-shell  Cursor beforeShellExecution
   guard.py cursor-read   Cursor beforeReadFile
 
 Claude Code: deny -> exit 2 + повідомлення в stderr; ask -> JSON permissionDecision=ask.
+Codex: deny -> exit 2 + stderr. `ask` Codex не підтримує, тому таке рішення теж блокує (fail-closed):
+  цю дію виконує людина сама. Окремого інструмента читання в Codex немає — файли читаються через
+  shell, тому секрети там захищають правила SHELL_RULES.
 Cursor: JSON {"permission": "allow" | "deny" | "ask", ...} у stdout.
 Без зовнішніх залежностей; лише стандартна бібліотека.
 """
@@ -28,6 +33,8 @@ ROOT = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.environ.get("CURSOR_PROJE
 SHELL_RULES: list[tuple[str, str, str]] = [
     (r"(?:^|[\s/'\"=:<>])\.env(?!\.example\b)(?:\.[\w-]+)?\b", "deny",
      "Доступ до .env заборонено: там секрети. Використовуйте .env.example або попросіть користувача."),
+    (r"(?:^|[\s/'\"=:<>])[\w.-]+\.(?:pem|key|p12|pfx)(?=$|[\s'\";|&)<>])", "deny",
+     "Доступ до файлів ключів (*.pem, *.key, *.p12, *.pfx) заборонено."),
     (r"--force-takeover", "deny",
      "--force-takeover виконується лише людиною вручну після перевірки, що старий процес не працює (ТЗ §6.4)."),
     (r"\bapp[./]keys\b", "deny",
@@ -54,6 +61,10 @@ SHELL_RULES: list[tuple[str, str, str]] = [
     (r"\b(?:pip|uv\s+pip)\s+install\b(?!.*-r\b)", "ask",
      "Встановлення пакета поза lock-файлом. Краще `uv add <pkg>` з поясненням, навіщо залежність."),
 ]
+
+# Заголовки файлів у патчі Codex `apply_patch` (формат V4A): Add/Update/Delete File і Move to.
+PATCH_FILE_RE = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+?)\s*$", re.MULTILINE)
+SEVERITY = {"allow": 0, "ask": 1, "deny": 2}
 
 SECRET_FILE_RE = re.compile(r"(?:^|/)\.env(?:\.(?!example$)[\w-]+)?$|\.(?:pem|key|p12|pfx)$|(?:^|/)secrets?/")
 
@@ -89,6 +100,8 @@ def check_edit(file_path: str) -> tuple[str, str]:
         return "deny", "Артефакти моделей у models/ генеруються лише пайплайном навчання і не редагуються вручну (ТЗ §5.4)."
     if p.startswith(".cursor/rules/"):
         return "deny", "Файли .cursor/rules/*.mdc генеруються. Редагуйте .claude/rules/*.md і запустіть python3 scripts/sync_ai_rules.py."
+    if p.startswith(".codex/agents/"):
+        return "deny", "Файли .codex/agents/*.toml генеруються. Редагуйте .claude/agents/*.md і запустіть python3 scripts/sync_ai_rules.py."
     if re.match(r"apps/backend/migrations/versions/.+\.py$", p):
         full = ROOT / p
         if full.exists() and is_git_tracked(full):
@@ -104,6 +117,49 @@ def check_read(file_path: str) -> tuple[str, str]:
     if SECRET_FILE_RE.search(p):
         return "deny", f"Читання файлу з секретами ({p}) заборонене. Використовуйте .env.example."
     return "allow", ""
+
+
+def patch_paths(patch: str, cwd: str) -> list[str]:
+    """Шляхи файлів, які змінює патч `apply_patch`; відносні — від робочої теки агента."""
+    paths = []
+    for match in PATCH_FILE_RE.finditer(patch):
+        path = Path(match.group(1))
+        if not path.is_absolute() and cwd:
+            path = Path(cwd) / path
+        paths.append(str(path))
+    return paths
+
+
+def strictest(results: list[tuple[str, str]]) -> tuple[str, str]:
+    worst = ("allow", "")
+    for result in results:
+        if SEVERITY[result[0]] > SEVERITY[worst[0]]:
+            worst = result
+    return worst
+
+
+def codex_shell(cmd: str, cwd: str) -> tuple[str, str]:
+    results = [check_shell(cmd)]
+    if "*** Begin Patch" in cmd:
+        results += [check_edit(p) for p in patch_paths(cmd, cwd)]
+    return strictest(results)
+
+
+def codex_edit(tool_input: dict[str, object], cwd: str) -> tuple[str, str]:
+    paths = patch_paths(str(tool_input.get("command", "")), cwd)
+    if tool_input.get("file_path"):
+        paths.append(str(tool_input["file_path"]))
+    return strictest([check_edit(p) for p in paths])
+
+
+def codex_respond(decision: str, reason: str) -> int:
+    if decision == "allow":
+        return 0
+    if decision == "ask":
+        reason = (f"{reason} Codex не дає hook-у запитати підтвердження, тому дію заблоковано: "
+                  "попросіть користувача виконати її самостійно.")
+    print(f"ЗАБЛОКОВАНО запобіжником проєкту: {reason}", file=sys.stderr)
+    return 2
 
 
 def claude_respond(decision: str, reason: str) -> int:
@@ -143,6 +199,13 @@ def main() -> int:
         return claude_respond(*check_edit(str(path)))
     if mode == "read":
         return claude_respond(*check_read(str(tool_input.get("file_path", ""))))
+    if mode == "codex-bash":
+        cmd = tool_input.get("command", "")
+        if isinstance(cmd, list):
+            cmd = " ".join(str(part) for part in cmd)
+        return codex_respond(*codex_shell(str(cmd), str(data.get("cwd") or "")))
+    if mode == "codex-edit":
+        return codex_respond(*codex_edit(tool_input, str(data.get("cwd") or "")))
     if mode == "cursor-shell":
         return cursor_respond(*check_shell(str(data.get("command", ""))))
     if mode == "cursor-read":
