@@ -11,6 +11,11 @@
 Опорні бейзлайни («завжди FLAT», «завжди LONG», випадковий вхід 1/24) теж проганяються
 бектестером і записуються спробами лінії. У PBO вони не змагаються (рішення 0016): інакше
 стратегія, яка завжди нижче обраної, занижує PBO. У N для DSR вони лишаються.
+
+Правила з даних деривативів `funding_extreme` і `oi_flush` (`DERIVATIVE_CANDIDATES`, рішення 0057, T2.24) — лише
+дослідження: формули й параметри — `app/ml/derivative_rules.py`, ряди — `SymbolHistory.derivatives` /
+аргумент `derivatives`. До `PRIMARY_CANDIDATES` вони не входять, тож `select_primary`, допуск, артефакт і live
+(`artifacts.strategy_from_metadata`) їх не приймають. Без рядів деривативів таке правило — `ValueError`.
 """
 
 from __future__ import annotations
@@ -22,11 +27,18 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from pydantic import model_validator
+from pydantic import InstanceOf, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.exchange.types import Instrument, PositionSide
 from app.ml.backtest import BacktestReport, EntrySignal, run_backtest
+from app.ml.derivative_rules import (
+    DerivativeSeries,
+    funding_extreme_params,
+    funding_extreme_side,
+    oi_flush_params,
+    oi_flush_side,
+)
 from app.ml.features import EMA_FAST, EMA_SLOW, FEATURE_LOOKBACK_BARS, HOUR_MS
 from app.ml.trade_sim import EntryCandidate, MetaSample, SimCandle, TargetParams, label_meta
 from app.ml.validation import (
@@ -59,7 +71,9 @@ SELECTION_CRITERION: str = "median_fold_net_usd"
 
 _BASELINE_NAMES = frozenset({"always_flat", "always_long", "random"})
 _CANDIDATE_NAMES = frozenset({"ema_cross", "breakout"})
-_NAMES = _BASELINE_NAMES | _CANDIDATE_NAMES
+# Рішення 0057: лише дослідження варіанту B, параметри — сталі `app/ml/derivative_rules.py`.
+_DERIVATIVE_NAMES = frozenset({"funding_extreme", "oi_flush"})
+_NAMES = _BASELINE_NAMES | _CANDIDATE_NAMES | _DERIVATIVE_NAMES
 
 
 class StrategySpec(FrozenModel):
@@ -93,6 +107,8 @@ class StrategySpec(FrozenModel):
                 raise ValueError("пробій: lookback від 2 до вікна фіч, без періодів EMA")
             return self
         if self.fast is not None or self.slow is not None or self.lookback is not None:
+            if self.name in _DERIVATIVE_NAMES:
+                raise ValueError("у правила деривативів немає параметрів-полів: вони зафіксовані в derivative_rules")
             raise ValueError("у бейзлайна немає параметрів")
         return self
 
@@ -102,7 +118,16 @@ class StrategySpec(FrozenModel):
             return {"name": self.name, "params": {"fast": self.fast, "slow": self.slow}}
         if self.name == "breakout":
             return {"name": self.name, "params": {"lookback": self.lookback}}
+        if self.name == "funding_extreme":
+            return {"name": self.name, "params": funding_extreme_params()}
+        if self.name == "oi_flush":
+            return {"name": self.name, "params": oi_flush_params()}
         return {"name": self.name, "params": {}}
+
+    @property
+    def needs_derivatives(self) -> bool:
+        """Правило читає ряди деривативів (рішення 0057)."""
+        return self.name in _DERIVATIVE_NAMES
 
     def trial_params(self) -> dict[str, Any]:
         """Параметри спроби журналу. `role` — позначка; у PBO вирішує сам склад правила."""
@@ -116,10 +141,17 @@ ALWAYS_LONG = StrategySpec(name="always_long")
 RANDOM_ENTRIES = StrategySpec(name="random")
 EMA_CROSS = StrategySpec(name="ema_cross", fast=EMA_FAST, slow=EMA_SLOW)
 BREAKOUT = StrategySpec(name="breakout", lookback=BREAKOUT_LOOKBACK)
+FUNDING_EXTREME = StrategySpec(name="funding_extreme")
+OI_FLUSH = StrategySpec(name="oi_flush")
 
 REFERENCE_BASELINES: tuple[StrategySpec, ...] = (ALWAYS_FLAT, ALWAYS_LONG, RANDOM_ENTRIES)
 PRIMARY_CANDIDATES: tuple[StrategySpec, ...] = (EMA_CROSS, BREAKOUT)
 COMPARISON_SPECS: tuple[StrategySpec, ...] = REFERENCE_BASELINES + PRIMARY_CANDIDATES
+# Лише дослідження (рішення 0057): у `PRIMARY_CANDIDATES` не входять — ні вибору `select_primary`, ні допуску, ні live.
+DERIVATIVE_CANDIDATES: tuple[StrategySpec, ...] = (FUNDING_EXTREME, OI_FLUSH)
+# Каталог прогону рішення 0057 (T2.25): `oi_flush` не йде — сигналів на фолд (7–14) менше за мінімум угод G1 (20),
+# тож пройти G1 він не може за жодної переваги, а спроба лише збільшила б N (рішення власника 2026-12-09).
+DERIVATIVE_RUN_SPECS: tuple[StrategySpec, ...] = (ALWAYS_FLAT, FUNDING_EXTREME)
 
 
 def is_reference_baseline(params: Mapping[str, Any]) -> bool:
@@ -140,6 +172,7 @@ class SymbolHistory(FrozenModel):
     """Свічки одного символу для порівняння. Mark і funding — цього самого символу.
 
     `bar_ms` — таймфрейм свічок (1h або 4h, рішення 0025); кожна свічка й mark — на його сітці від 1970-01-01 UTC.
+    `derivatives` — ряди деривативів цього символу для правил рішення 0057; іншим правилам не потрібні.
     """
 
     symbol: str
@@ -148,6 +181,7 @@ class SymbolHistory(FrozenModel):
     mark_candles: tuple[SimCandle, ...] | None = None
     funding: tuple[FundingEvent, ...] = ()
     bar_ms: int = HOUR_MS
+    derivatives: InstanceOf[DerivativeSeries] | None = None
 
     @model_validator(mode="after")
     def _own(self) -> SymbolHistory:
@@ -177,6 +211,8 @@ class SymbolHistory(FrozenModel):
         for event in self.funding:
             if type(event) is not FundingEvent:
                 raise ValueError("подія funding має бути FundingEvent")
+        if self.derivatives is not None and self.derivatives.symbol != self.symbol:
+            raise ValueError("ряди деривативів іншого символу")
         return self
 
 
@@ -328,17 +364,23 @@ def primary_side(
     *,
     seed: int = 0,
     bar_ms: int = HOUR_MS,
+    derivatives: DerivativeSeries | None = None,
 ) -> PositionSide | None:
     """Напрямок входу на `open` свічки `entry_index`, або None. Дані — лише до цієї свічки.
 
     Live (T5.2) передає закриті свічки буфера і індекс свічки, що відкривається.
     `seed` впливає лише на випадковий бейзлайн і є функцією часу входу, не порядкового номера.
     `bar_ms` — таймфрейм свічок (1h або 4h): періоди правила — у свічках цього ТФ, дірка — крок, довший за свічку.
+    `derivatives` — ряди деривативів символу свічок; потрібні лише правилам рішення 0057, іншим не читаються.
     """
     if bar_ms not in SUPPORTED_BAR_MS:
         raise ValueError("таймфрейм правила — 1h або 4h")
     _spec(spec)
     _seed(seed)
+    if derivatives is not None and type(derivatives) is not DerivativeSeries:
+        raise ValueError("derivatives має бути DerivativeSeries")
+    if spec.needs_derivatives and derivatives is None:
+        raise ValueError("правилу деривативів потрібні ряди деривативів (рішення 0057)")
     if type(entry_index) is not int or isinstance(entry_index, bool) or entry_index < 0:
         raise ValueError("entry_index має бути невід'ємний int")
     if entry_index >= len(candles):
@@ -357,7 +399,13 @@ def primary_side(
         return _random_side(seed, entry.open_time_ms)
     if spec.name == "ema_cross":
         return _ema_cross(candles, entry_index, spec.fast, spec.slow, bar_ms=bar_ms)
-    return _breakout(candles, entry_index, spec.lookback, bar_ms=bar_ms)
+    if spec.name == "breakout":
+        return _breakout(candles, entry_index, spec.lookback, bar_ms=bar_ms)
+    if derivatives is None:  # pragma: no cover - перевірено вище
+        raise ValueError("правилу деривативів потрібні ряди деривативів (рішення 0057)")
+    if spec.name == "funding_extreme":
+        return funding_extreme_side(candles, entry_index, derivatives, bar_ms=bar_ms)
+    return oi_flush_side(candles, entry_index, derivatives, bar_ms=bar_ms)
 
 
 def primary_candidates(
@@ -367,6 +415,7 @@ def primary_candidates(
     symbol: str,
     seed: int = 0,
     bar_ms: int = HOUR_MS,
+    derivatives: DerivativeSeries | None = None,
 ) -> tuple[EntryCandidate, ...]:
     """Кандидати для `label_meta`, включно з хвостом ряду. Пропуск шляху міткою не стає."""
     _spec(spec)
@@ -376,7 +425,7 @@ def primary_candidates(
     series = _series(candles)
     found: list[EntryCandidate] = []
     for index in range(1, len(series)):
-        side = primary_side(spec, series, index, seed=seed, bar_ms=bar_ms)
+        side = primary_side(spec, series, index, seed=seed, bar_ms=bar_ms, derivatives=derivatives)
         if side is not None:
             found.append(EntryCandidate(entry_index=index, side=side, symbol=symbol))
     return tuple(found)
@@ -389,6 +438,7 @@ def primary_signals(
     horizon_bars: int,
     seed: int = 0,
     bar_ms: int = HOUR_MS,
+    derivatives: DerivativeSeries | None = None,
 ) -> tuple[EntrySignal, ...]:
     """Сигнали для `run_backtest`. Хвіст без `horizon_bars` свічок після входу відкинуто за індексом.
 
@@ -399,7 +449,7 @@ def primary_signals(
     last = len(series) - horizon_bars
     found: list[EntrySignal] = []
     for index in range(1, last):
-        side = primary_side(spec, series, index, seed=seed, bar_ms=bar_ms)
+        side = primary_side(spec, series, index, seed=seed, bar_ms=bar_ms, derivatives=derivatives)
         if side is not None:
             found.append(EntrySignal(entry_index=index, side=side))
     return tuple(found)

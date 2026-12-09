@@ -51,7 +51,9 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `StrategySpec`, `ALWAYS_FLAT`, `ALWAYS_LONG`, `RANDOM_ENTRIES` | `strategy.py` | опорні бейзлайни без параметрів |
 | `EMA_CROSS`, `BREAKOUT`, `PRIMARY_CANDIDATES` | `strategy.py` | зафіксовані кандидати: EMA(20)/EMA(50) і пробій 24 годин |
 | `is_reference_baseline` | `strategy.py` | чи весь `params` спроби — `trial_params()` або `metadata()` одного з трьох бейзлайнів; зайвий ключ — уже ні; прапорець `role` не вирішує |
-| `primary_side`, `primary_candidates`, `primary_signals` | `strategy.py` | те саме правило для дослідження і live; сигнали без хвоста `horizon_bars` |
+| `primary_side`, `primary_candidates`, `primary_signals` | `strategy.py` | те саме правило для дослідження і live; сигнали без хвоста `horizon_bars`; `derivatives` — ряди деривативів для правил рішення 0057 (без них таке правило — `ValueError`) |
+| `FUNDING_EXTREME`, `OI_FLUSH`, `DERIVATIVE_CANDIDATES`, `DERIVATIVE_RUN_SPECS` | `strategy.py` | правила з даних деривативів (рішення 0057, лише дослідження); каталог прогону T2.25 — `always_flat` + `funding_extreme` |
+| `DerivativeSeries`, `funding_extreme_side`, `oi_flush_side`, `nearest_rank` | `derivative_rules.py` | ряди funding і OI символу (`from_symbol_data`), формули правил, перцентиль nearest-rank; сталі параметрів |
 | `executed_trade_count` | `strategy.py` | `count_trades` для `build_split`: найменше число угод серед `specs` (за замовчуванням `PRIMARY_CANDIDATES`) з порожнім рахунком на `[start, end)` |
 | `compare_strategies`, `select_primary`, `record_strategy_comparison` | `strategy.py` | прогін каталогу, вибір 1–2 за OOS і запис кожного варіанту спробою |
 | `backtest_fold_signals` | `strategy.py` | уже обрані `EntrySignal` одного фолду тим самим вікном свічок, що порівняння правил; `cost_factor` — стрес |
@@ -173,6 +175,31 @@ Embargo — не менше `horizon_bars` годин перед тестом. �
 `record_strategy_comparison` пише кожен варіант порівняння спробою `COMPLETE`, включно з відкинутим. Параметри спроби — `{"role": "baseline"|"candidate", "strategy": spec.metadata()}`. `role` у PBO не вирішує.
 
 `backtest_fold_signals` проганяє вже обрані сигнали одного фолду тим самим вікном, що `compare_strategies`: шлях від `FEATURE_LOOKBACK_BARS` до `test_end + horizon` (після дірки — далі за останнім сигналом) і не далі за hold-out. `entry_index` — позиція у повному ряді. Порожній кортеж сигналів — жодного входу. `cost_factor` > 1 — стрес тих самих сигналів.
+
+### Правила з даних деривативів (T2.24, рішення 0057, ТЗ §5А.3 п. 2, §5А.11 п. 5)
+
+`funding_extreme` і `oi_flush` — лише дослідження варіанту B (4h). До `PRIMARY_CANDIDATES` не входять: `select_primary`
+їх не обирає, а `artifacts.strategy_from_metadata` (звідки правило бере бот) відмовляє — тож допуск, артефакт і live
+неможливі без окремої задачі. Параметри — сталі `derivative_rules.py`, зафіксовані до першого прогону; `metadata()`
+пише їх у журнал. Ряди — `DerivativeSeries.from_symbol_data` з тих самих `SymbolData`, що фічі (обрізані до hold-out
+завантажувачем): виплати funding, годинний OI (година з OI ≤ 0 — пропуск), прогалини OI з `data_gaps`.
+`SymbolHistory.derivatives` — ряди свого символу; виклик правила без них — `ValueError`.
+
+Правило часу — як у фічах: funding — виплата строго до `T`; OI — години `[T − 26h, T − 1h)` (`derivative_window`,
+остання — `T − 2h`), усі є і не в прогалині; ціна — закриті свічки до `T`. Перцентилі — nearest-rank з хвостового
+вікна 90 діб символу без поточного значення; менше 90% очікуваних значень — без сигналу. Стану між рішеннями немає.
+
+- `funding_extreme`: кандидат лише на першій свічці ТФ строго після виплати; хвіст **строгий** — `SHORT` при
+  `f > p95` і `f > 0`, `LONG` при `f < p5` і `f < 0` (у спокої funding Bybit стоїть рівно на 0,01%, і нестрогий хвіст
+  спрацьовував на звичайній ставці); виплата вікна поза сіткою 8 год або менше 243 з 270 — без сигналу.
+- `oi_flush`: `o24 ≤ p10` і `|r24| ≥ p90` на свічках рішень за 90 діб, сторона проти руху; кандидат, лише якщо умова не
+  виконувалась на жодній свічці рішення в `(T − 24h, T)` (неоцінювана — без сигналу). У прогін T2.25 не йде:
+  сигналів на фолд 7–14 при мінімумі G1 20 угод (рішення 0057, розділ 5).
+
+Тести — `tests/ml/test_derivative_rules.py`: look-ahead (виплата рівно о `T`, OI `T − 1h`, свічки від входу), межа
+історії 90%, сітка 8 год, строгий хвіст на нічиїх базової ставки, прогалини OI, охолодження 24 год, паритет
+`primary_side` ↔ `primary_signals` / `primary_candidates`, відмова артефакту. Проводка в дослідницький цикл, раннер
+і бюджет — T2.24, частина 2/2.
 
 ## Meta-модель (T2.8, ТЗ §5.1, §5А.3, §5А.9)
 
@@ -373,6 +400,7 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 | T2.13 | `[x]` | пряме 3-класове прогнозування: LightGBM multiclass, argmax-сторона, правило входу й оцінка минулими фолдами, як у meta, спроба `label_type=direct` зі стресом у журналі, G1 без умови фільтра, гейт після невдалої ітерації 1 (рішення 0021); допуск і перенавчання — T2.11-розширення (0022); live-інференс — T5.x |
 | T2.14 | `[~]` | `python -m app.ml.research iteration-one`, `load_research_inputs` (розбивка за `PRIMARY_CANDIDATES`), звіт у `docs/research/` |
 | T2.15 | `[x]` | правило входу G1 лише з минулих фолдів для meta і direct, 2 прогрівні фолди, ≥ 4 оцінених фолди (рішення 0024) |
+| T2.24 | `[~]` | частина 1/2: правила з даних деривативів `funding_extreme`, `oi_flush` (`derivative_rules.py`), `DerivativeSeries`, `derivatives` у `primary_side`; частина 2/2 — проводка в цикл і раннер |
 | T5.8 3/4 | `[x]` | калібрування slippage: `slippage_calibration.py`, CLI `python -m app.ml.slippage_calibration`. Тести: `tests/ml/test_slippage_calibration.py` (ноги, пізні рядки, мінімум, лише підвищення — hypothesis, Testnet окремо, рядки з БД) |
 | T5.8 2/3 | `[x]` | drift фіч: PSI топ-5 за gain на квантильних кошиках еталона `train_range_ms`, таблиця `drift_checks`; рахує задача воркера `drift_check` (`app/jobs/drift.py`). Тести: `tests/ml/test_drift.py` (PSI, кошики, gain, синтетичний зсув і той самий режим, look-ahead), `tests/jobs/test_drift_db.py` |
 | T5.8 4/4 | `[x]` | поріг фічі — емпіричний нуль `max(0.25, p95 PSI вікон еталона)` (`null_windows`, `null_psi`, `drift_threshold`). Тести: `tests/ml/test_drift.py` (вікна нуля, пропуск коротких вікон, поріг, стеля PSI, повільна фіча без зсуву, поріг не залежить від поточного вікна, закороткий еталон), `tests/jobs/test_drift_db.py` (PSI вище 0.25, але в межах нуля — не порушення) |
