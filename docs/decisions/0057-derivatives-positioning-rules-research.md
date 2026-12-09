@@ -123,16 +123,26 @@ nearest-rank лише з хвостового вікна 90 діб того са
 
 ## Наслідки
 
-> Заплановано: T2.24, частина 2/2 (проводка в дослідницький цикл, раннер), T2.25 (прогін і висновок).
+> Заплановано: T2.25 (прогін і висновок).
 
 - **Код (T2.24, частина 1/2 — зроблено).** `ml/derivative_rules.py` (`DerivativeSeries`, обидва правила, сталі);
   `ml/strategy.py`: `FUNDING_EXTREME`, `OI_FLUSH`, `DERIVATIVE_CANDIDATES`, `DERIVATIVE_RUN_SPECS`;
   `primary_side` / `primary_candidates` / `primary_signals` отримують необов'язковий `derivatives`;
   `SymbolHistory.derivatives`. Виклик у `trading/bot_loop.py` не змінено: live відхиляє нові правила через
   `artifacts.strategy_from_metadata` (лише `PRIMARY_CANDIDATES`). Тести `tests/ml/test_derivative_rules.py`.
-- **Код (T2.24, частина 2/2).** Проводка рядів у `load_research_inputs`, `compare_strategies`, meta; вибір проти
-  `always_flat`; `rule_only`-експеримент; бюджет і заборона повтору; команда в `ml/research.py` і звіт; відмови
-  допуску, Optuna й hold-out. Аудит `ml-leakage-auditor` і `trading-safety-reviewer`.
+- **Код (T2.24, частина 2/2 — зроблено).** Ряди — `load_research_inputs(derivatives=True)` (лише команда
+  `derivatives`: `SymbolHistory` входить у `data_hash`); `compare_strategies` і meta передають `history.derivatives`
+  у правило. `strategy.select_derivative_rule` — одне правило строго над медіаною `always_flat`, інакше стоп;
+  `rule_fold_signals` — ті самі сигнали для стресу `rule_only`. `research_cycle.run_derivatives_research`: каталог
+  (`params.stage = derivatives_catalog`), `rule_only` у власному експерименті (`derivatives_rule_only`, фолди спроби
+  правила з каталогу, стрес ×2 тих самих сигналів), потім meta без Optuna (`derivatives_meta`; `rule_only` першим,
+  щоб збій навчання meta не забрав висновку про правило без ML); стадії окремі від ітерації 1. `data_hash` історії
+  без рядів деривативів — той самий, що до T2.24 (`artifacts._history_payload`). Бюджет розділу 3 у коді: ≤ 4 спроби деривативів на лінію, N журналу ≤ 40 після прогону (план 4
+  рахується повністю); повтор каталогу на тих самих фолдах і відкритий відрізок — відмова до запису, повторно під
+  lock журналу й лінії. Команда `python -m app.ml.research derivatives --trading-symbol …` (лише B, BTC/ETH), звіт у
+  `docs/research/`, відмова — код 17. Відмови поза дослідженням: `open_holdout_after_gate` (стадія або правило
+  деривативів), `fit_frozen_meta`, `_holdout_rule_signals`, `build_metadata`, `strategy_from_metadata`, Optuna і API.
+  Тести — `tests/ml/test_derivatives_research.py`, `tests/ml/test_research_runner.py`.
 - **ТЗ.** §5А.3 п. 2 (каталог правил) і §5А.11 п. 5 (нове джерело переваги окремим рішенням, бюджет спроб) —
   оновлено в T2.24 з підтвердженням власника (2026-12-09).
 - **N і DSR.** Кожна спроба знижує DSR наступних моделей. З N ≈ 46 для DSR ≥ 0,95 потрібна помітно сильніша

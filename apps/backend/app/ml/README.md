@@ -54,6 +54,10 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `primary_side`, `primary_candidates`, `primary_signals` | `strategy.py` | те саме правило для дослідження і live; сигнали без хвоста `horizon_bars`; `derivatives` — ряди деривативів для правил рішення 0057 (без них таке правило — `ValueError`) |
 | `FUNDING_EXTREME`, `OI_FLUSH`, `DERIVATIVE_CANDIDATES`, `DERIVATIVE_RUN_SPECS` | `strategy.py` | правила з даних деривативів (рішення 0057, лише дослідження); каталог прогону T2.25 — `always_flat` + `funding_extreme` |
 | `DerivativeSeries`, `funding_extreme_side`, `oi_flush_side`, `nearest_rank` | `derivative_rules.py` | ряди funding і OI символу (`from_symbol_data`), формули правил, перцентиль nearest-rank; сталі параметрів |
+| `select_derivative_rule`, `DerivativeSelection`, `rule_fold_signals`, `DERIVATIVE_DECISION` | `strategy.py` | вибір одного правила `DERIVATIVE_RUN_SPECS` строго над медіаною `always_flat` (інакше `chosen=None`); сигнали правила в тесті фолду — ті самі, що торгував каталог (стрес `rule_only`, T2.24) |
+| `run_derivatives_research`, `DerivativesReport`, `DerivativesRefused`, `DERIVATIVES_LINE_BUDGET`, `DERIVATIVES_JOURNAL_LIMIT`, `DERIVATIVES_PLANNED_TRIALS`, `DERIVATIVES_STOP`, `DERIVATIVES_SEPARATE_TASK` | `research_cycle.py` | дослідження деривативів однієї лінії (рішення 0057): каталог → вибір → meta (без Optuna) і `rule_only`, перегляди G1; повтор, відкритий відрізок і бюджет — відмова до запису; hold-out не відкриває |
+| `DERIVATIVES_CATALOG_STAGE`, `DERIVATIVES_META_STAGE`, `DERIVATIVES_RULE_ONLY_STAGE`, `DERIVATIVES_STAGES` | `validation.py` | `params.stage` експериментів дослідження деривативів — окремі від ітерації 1, тож `iteration_one_from_journal` їх не бачить |
+| `render_derivatives`, `DERIVATIVES_VARIANTS`, `DERIVATIVES_REFUSAL_HINTS`, `EXIT_DERIVATIVES_REFUSED` | `research.py` | `python -m app.ml.research derivatives [--trading-symbol …]` (T2.24): лише варіант B, лінії BTC і ETH; звіт у `docs/research/`; відмова — код 17 |
 | `executed_trade_count` | `strategy.py` | `count_trades` для `build_split`: найменше число угод серед `specs` (за замовчуванням `PRIMARY_CANDIDATES`) з порожнім рахунком на `[start, end)` |
 | `compare_strategies`, `select_primary`, `record_strategy_comparison` | `strategy.py` | прогін каталогу, вибір 1–2 за OOS і запис кожного варіанту спробою |
 | `backtest_fold_signals` | `strategy.py` | уже обрані `EntrySignal` одного фолду тим самим вікном свічок, що порівняння правил; `cost_factor` — стрес |
@@ -71,7 +75,7 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `preview_gate_g1`, `G1Preview` | `statistics.py` | перегляд Gate G1 без запису в БД і без відкриття hold-out; той самий розрахунок, що `open_holdout_after_gate` (спільний `_evaluate_g1`); `loosened` — пороги, слабші за ТЗ |
 | `G1_ENTRY_RULE`, `entry_rule_evaluated`, `warmup_folds` | `statistics.py` | журнальний G1 відмовляє спробі `meta`/`direct`, чиї угоди не оцінені правилом входу лише минулими фолдами (`params.entry_evaluation = past_folds`, `params.decision`) або чий прогрів журнал не доводить (`entry_rules` по фолдах, прогрів — префікс без сигналів, правило k — рівно на `0…k−1`); стара позначка `decision_cross_fold` — відмова (рішення 0024) |
 | `MIN_EVALUATED_FOLDS`, `G1_EVALUATED_FOLDS`, `GateDecision.warmup_folds` | `statistics.py` | G1 рахує умови фолдів без прогріву; оцінених фолдів — щонайменше 4 (менше — `loosened`); запис відкриття пише `warmup_folds`; відрізок PBO — від першого оціненого фолду |
-| `load_research_inputs` | `optuna_search.py` | історії, фічі й нова розбивка для дослідницького циклу: той самий завантажувач, що Optuna, фолди подовжуються за найрідшим кандидатом `PRIMARY_CANDIDATES` (T2.14) |
+| `load_research_inputs` | `optuna_search.py` | історії, фічі й нова розбивка для дослідницького циклу: той самий завантажувач, що Optuna, фолди подовжуються за найрідшим кандидатом `PRIMARY_CANDIDATES` (T2.14); `derivatives=True` — історії несуть `DerivativeSeries` з тих самих обрізаних `SymbolData` (лише команда `derivatives`: ряди входять у `data_hash` історій) |
 | `main`, `run`, `render_iteration_one` | `research.py` | `python -m app.ml.research iteration-one`: ітерація 1 на даних з БД, звіт у `docs/research/`; один прогін на БД (`RESEARCH_LOCK_ID`); hold-out не відкриває (T2.14) |
 | `iteration_two`, `render_iteration_two`, `IterationTwoRun`, `IterationTwoRefused`, `REFUSAL_HINTS`, `ITERATION_TWO_VARIANTS` | `research.py` | `python -m app.ml.research iteration-two [--variant B]` (T2.20): ітерація 2 лише на варіанті, обраному після ітерації 1 (рішення 0025), на її фолдах; звіт ітерації 1 — з журналу; відмова (код 16, причина `kind`) — до будь-якого запису |
 | `iteration_one_from_journal`, `direct_runs_on_same_folds`, `JournalMismatch` | `research_cycle.py` | звіт ітерації 1 з журналу лінії (T2.20): рівно один каталог на тих самих фолдах, таргеті й витратах, його meta-спроби (без Optuna), ті самі символи й seed; перегляди G1 — на поточному журналі; нічого не пише. Ітерація 2 на тих самих фолдах — одна (`repeated`) |
@@ -198,8 +202,53 @@ Embargo — не менше `horizon_bars` годин перед тестом. �
 
 Тести — `tests/ml/test_derivative_rules.py`: look-ahead (виплата рівно о `T`, OI `T − 1h`, свічки від входу), межа
 історії 90%, сітка 8 год, строгий хвіст на нічиїх базової ставки, прогалини OI, охолодження 24 год, паритет
-`primary_side` ↔ `primary_signals` / `primary_candidates`, відмова артефакту. Проводка в дослідницький цикл, раннер
-і бюджет — T2.24, частина 2/2.
+`primary_side` ↔ `primary_signals` / `primary_candidates`, відмова артефакту.
+
+**Дослідницький цикл (T2.24, частина 2/2).** `python -m app.ml.research derivatives --trading-symbol …` — лише варіант
+B (`DERIVATIVES_VARIANTS`) і лінії BTC, ETH; ті самі фолди, що ітерація 1 варіанта B (розбивка — за
+`PRIMARY_CANDIDATES`, деривативи на неї не впливають). Завантажувач (`load_research_inputs(derivatives=True)`) дає
+кожній історії `DerivativeSeries` з тих самих обрізаних до hold-out `SymbolData`, що фічі; інші команди рядів не
+отримують, бо `SymbolHistory` входить у `data_hash`. `compare_strategies` і meta (`_hits`, `_labeled`,
+`_fold_signals`, `_candidates`) передають `history.derivatives` у правило.
+
+`run_derivatives_research` (`research_cycle.py`, рішення 0057, розділ 3):
+
+1. Каталог `DERIVATIVE_RUN_SPECS` (`always_flat` + `funding_extreme`, +2 до N) — експеримент `label_type=meta`,
+   `params.stage = derivatives_catalog`, `primary_strategy = DerivativeSelection.metadata()` (`selected`, `criterion`,
+   `beats_flat`, увесь `catalog`, `decision: "0057"`).
+2. `select_derivative_rule`: одне правило строго над медіаною фолдів `always_flat` (торговий символ), нічия — ні;
+   інакше стоп без meta і `rule_only` (`DERIVATIVES_STOP`).
+3. `rule_only` — власний експеримент `label_type=rule_only`, `params.stage = derivatives_rule_only`: спроба
+   `{"role": "rule_only", "strategy": …}` з тими самими фолдами, що спроба правила в каталозі (ряд R той самий, але
+   окремо в N, +1). Стрес G1 — `rule_fold_signals` + `backtest_fold_signals(cost_factor=2)`: ті самі сигнали
+   (`n_signals`), не ті самі угоди; у журнал стрес не пишеться (передає викликач). Прогріву немає (правила входу
+   немає). Пишеться до meta: збій навчання meta (`FAILED`, виняток далі, повтор — `repeated`) не забирає висновку про
+   правило без ML.
+4. Meta — `run_meta_experiment(stage=derivatives_meta)`, рецепт `lgbm_journal_params()`, без Optuna (+1). Спроба
+   (`COMPLETE` і `FAILED`) зберігає `stage: meta_model` і `role: meta` у своїх `params` (так G1 її розпізнає); стадію
+   експерименту `run_meta_experiment` звіряє з правилом (`derivatives_meta` лише для правила деривативів і навпаки).
+5. Перегляди G1 — після запису всіх спроб; пройдено — `DERIVATIVES_SEPARATE_TASK` (окрема задача до hold-out),
+   ні — `DERIVATIVES_STOP`. Hold-out не відкривається.
+
+Історія без рядів деривативів — `ValueError` до БД (з CLI недосяжно: команда завантажує ряди). До будь-якого запису
+(`DerivativesRefused`, код виходу 17) — і повторно під lock журналу й лінії в транзакції каталогу (перед `rule_only`
+і meta не повторюється: на час прогону воркер Optuna не має писати в журнал): `repeated` — у лінії вже є каталог деривативів на тих самих
+фолдах, таргеті й витратах (будь-який seed і семантика бектесту); `holdout_opened` — лінія або будь-яка лінія на
+вікні, що перетинає відрізок, уже відкривала hold-out; `budget_line` — спроби деривативів лінії (експерименти зі
+стадією з `DERIVATIVES_STAGES`, будь-які фолди) + план `DERIVATIVES_PLANNED_TRIALS` (4) > `DERIVATIVES_LINE_BUDGET`
+(4); `budget_journal` — N журналу + план > `DERIVATIVES_JOURNAL_LIMIT` (40). План рахується повністю, навіть якщо
+правило не обійде `always_flat`. Межі — рішення власника 2026-12-09; інші — лише новим рішенням. «Ті самі фолди, що
+ітерація 1» дає детермінована розбивка за `PRIMARY_CANDIDATES` і запечатаний hold-out лінії; окремо код їх зі
+звітом ітерації 1 не звіряє.
+
+`data_hash` (`artifacts.hash_inputs`): історія без рядів (`derivatives is None`) хешується без ключа `derivatives`
+(`_history_payload`) — хеш той самий, що до T2.24; ряди, коли є, входять у хеш.
+
+Відмови поза дослідженням: `open_holdout_after_gate` — `ValueError` до розрахунку для експерименту зі стадією з
+`DERIVATIVES_STAGES` або з правилом з `DERIVATIVE_CANDIDATES` (окремо чи серед `selected`); `fit_frozen_meta`,
+`_holdout_rule_signals`, `build_metadata` і `strategy_from_metadata` — лише `PRIMARY_CANDIDATES`; Optuna (`_strategy`,
+`run_optuna_study`, API `OptunaEnqueueIn.strategy`) — лише `ema_cross` і `breakout`. Тести —
+`tests/ml/test_derivatives_research.py`, `tests/ml/test_research_runner.py`.
 
 ## Meta-модель (T2.8, ТЗ §5.1, §5А.3, §5А.9)
 
@@ -293,7 +342,7 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 
 Калібрування вимагає щонайменше два фолди walk-forward (`decision.py`): на одному фолді правило рецепта не підганяється, а оцінка минулими фолдами (два прогрівні + оцінений) потребує щонайменше трьох; G1 — щонайменше чотирьох оцінених (`G1_EVALUATED_FOLDS`). Інший збій після навчання (витік у вибірці порогу, рядок без свічки входу) — спроба `FAILED` з `params.failed_at = "entry_rule"`, виняток прокидається далі.
 
-Запуск на ринкових даних (T2.14): `python -m app.ml.research iteration-one` — `load_research_inputs` (розбивка за `PRIMARY_CANDIDATES`) → `run_iteration_one` → звіт Markdown у `docs/research/` (числа каталогу, перегляд G1 кожного правила з причинами відмови, наступний крок). Advisory lock `RESEARCH_LOCK_ID` — один прогін на БД: кожен пише спроби в N. Коди виходу: 0, 1, 2, 10 (інший прогін), 11 (БД), 12 (lock прогону втрачено до кінця — звіт з попередженням), 13 (даних бракує — `python -m app.jobs.enqueue market-data`), 14 (розбивку відхилено: hold-out лінії вже зафіксований попереднім прогоном — T2.17), 15 (конфіг), 16 (`iteration-two` не запущено, причина в лозі `research_iteration_two_refused`: ітерації 1 варіанта в журналі немає, вона неоднозначна чи не збігається з даними, пройшла G1, hold-out лінії відкривали або ітерацію 2 на цих фолдах уже прогнано). Не готово: перерахунок звітів з сирих даних перед G1 (T2.8/T2.9 у нотатках задачі).
+Запуск на ринкових даних (T2.14): `python -m app.ml.research iteration-one` — `load_research_inputs` (розбивка за `PRIMARY_CANDIDATES`) → `run_iteration_one` → звіт Markdown у `docs/research/` (числа каталогу, перегляд G1 кожного правила з причинами відмови, наступний крок). Advisory lock `RESEARCH_LOCK_ID` — один прогін на БД: кожен пише спроби в N. Коди виходу: 0, 1, 2, 10 (інший прогін), 11 (БД), 12 (lock прогону втрачено до кінця — звіт з попередженням), 13 (даних бракує — `python -m app.jobs.enqueue market-data`), 14 (розбивку відхилено: hold-out лінії вже зафіксований попереднім прогоном — T2.17), 15 (конфіг), 16 (`iteration-two` не запущено, причина в лозі `research_iteration_two_refused`: ітерації 1 варіанта в журналі немає, вона неоднозначна чи не збігається з даними, пройшла G1, hold-out лінії відкривали або ітерацію 2 на цих фолдах уже прогнано), 17 (`derivatives` не запущено, лог `research_derivatives_refused`: повтор на тих самих фолдах, відкритий відрізок або бюджет — рішення 0057). Не готово: перерахунок звітів з сирих даних перед G1 (T2.8/T2.9 у нотатках задачі).
 
 ## Таймфрейм 4h (T2.19, рішення 0025)
 
@@ -400,7 +449,7 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 | T2.13 | `[x]` | пряме 3-класове прогнозування: LightGBM multiclass, argmax-сторона, правило входу й оцінка минулими фолдами, як у meta, спроба `label_type=direct` зі стресом у журналі, G1 без умови фільтра, гейт після невдалої ітерації 1 (рішення 0021); допуск і перенавчання — T2.11-розширення (0022); live-інференс — T5.x |
 | T2.14 | `[~]` | `python -m app.ml.research iteration-one`, `load_research_inputs` (розбивка за `PRIMARY_CANDIDATES`), звіт у `docs/research/` |
 | T2.15 | `[x]` | правило входу G1 лише з минулих фолдів для meta і direct, 2 прогрівні фолди, ≥ 4 оцінених фолди (рішення 0024) |
-| T2.24 | `[~]` | частина 1/2: правила з даних деривативів `funding_extreme`, `oi_flush` (`derivative_rules.py`), `DerivativeSeries`, `derivatives` у `primary_side`; частина 2/2 — проводка в цикл і раннер |
+| T2.24 | `[x]` | правила з даних деривативів `funding_extreme`, `oi_flush` (`derivative_rules.py`), `DerivativeSeries`, `derivatives` у `primary_side`; цикл `run_derivatives_research` (каталог, вибір проти `always_flat`, meta без Optuna, `rule_only`, бюджет 4/40, заборона повтору), стадії журналу `derivatives_*`, команда `python -m app.ml.research derivatives`, відмова hold-out. Прогін — T2.25 |
 | T5.8 3/4 | `[x]` | калібрування slippage: `slippage_calibration.py`, CLI `python -m app.ml.slippage_calibration`. Тести: `tests/ml/test_slippage_calibration.py` (ноги, пізні рядки, мінімум, лише підвищення — hypothesis, Testnet окремо, рядки з БД) |
 | T5.8 2/3 | `[x]` | drift фіч: PSI топ-5 за gain на квантильних кошиках еталона `train_range_ms`, таблиця `drift_checks`; рахує задача воркера `drift_check` (`app/jobs/drift.py`). Тести: `tests/ml/test_drift.py` (PSI, кошики, gain, синтетичний зсув і той самий режим, look-ahead), `tests/jobs/test_drift_db.py` |
 | T5.8 4/4 | `[x]` | поріг фічі — емпіричний нуль `max(0.25, p95 PSI вікон еталона)` (`null_windows`, `null_psi`, `drift_threshold`). Тести: `tests/ml/test_drift.py` (вікна нуля, пропуск коротких вікон, поріг, стеля PSI, повільна фіча без зсуву, поріг не залежить від поточного вікна, закороткий еталон), `tests/jobs/test_drift_db.py` (PSI вище 0.25, але в межах нуля — не порушення) |

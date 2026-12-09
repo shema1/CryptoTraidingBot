@@ -455,6 +455,25 @@ cd apps/backend && caffeinate -i -s uv run python -m app.ml.research iteration-t
 Дані ETH ріжуться по кінцю вже запечатаного відрізка (той самий hold-out, що й у BTC). N для DSR — усі спроби
 журналу, тож у звіті ETH воно стартує з числа спроб BTC. Інший символ або варіант — код 2 (лише новим рішенням).
 
+**6. Правила з даних деривативів** (рішення 0057; прогін — лише з підтвердження власника, задача T2.25; спершу BTC,
+потім ETH):
+
+```bash
+cd apps/backend && caffeinate -i -s uv run python -m app.ml.research derivatives --trading-symbol BTC/USDT:USDT
+```
+
+```bash
+cd apps/backend && caffeinate -i -s uv run python -m app.ml.research derivatives --trading-symbol ETH/USDT:USDT
+```
+
+Лише варіант `B` (4h, TP 3 / SL 1,5 ATR) на тих самих фолдах, що ітерація 1 варіанта B; потрібні funding і OI в БД
+(`python -m app.jobs.enqueue market-data`). Каталог `always_flat` + `funding_extreme`; якщо правило строго краще за
+«завжди FLAT» — ще meta-модель (без Optuna) і `rule_only`. До 4 спроб на лінію назавжди в журналі. Код 17 без
+жодного запису (причина й підказка — у лозі `research_derivatives_refused`): на цих фолдах уже прогнано, hold-out
+відрізка вже відкривали або план не вміщується в бюджет (≤ 4 спроби деривативів на лінію, N журналу ≤ 40). Hold-out
+прогін не відкриває; навіть пройдений G1 — окрема задача, а не торгівля. Звіт —
+`docs/research/<дата>-derivatives-<символ>-B-4h-tp3-sl1_5-h48.md`.
+
 ## 5Б. Перевірка адаптера біржі на Bybit Testnet (ключ Testnet)
 
 Testnet — окрема «пісочниця» Bybit з тестовими грошима: реальних коштів там немає. Набір тестів ставить і скасовує

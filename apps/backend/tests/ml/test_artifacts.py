@@ -451,6 +451,36 @@ def test_data_hash_covers_every_input_series_and_ignores_symbol_order() -> None:
     assert hash_inputs((history.model_copy(update={"candles": candles}),), None) != base
 
 
+def test_data_hash_of_a_history_without_derivatives_is_the_one_before_t2_24() -> None:
+    """Поле `SymbolHistory.derivatives` (T2.24) не змінює `data_hash` історій без рядів: допуск і перенавчання з тими
+    самими даними відтворюють хеш, записаний до нього. Ряди, коли є, входять у хеш."""
+    import hashlib
+
+    from app.ml.artifacts import _canonical
+    from app.ml.derivative_rules import DerivativeSeries
+
+    books, _split = learning_books()
+    before = {
+        "histories": [
+            {name: _canonical(getattr(item, name)) for name in SymbolHistory.model_fields if name != "derivatives"}
+            for item in sorted(books, key=lambda item: item.symbol)
+        ],
+        "feature_data": None,
+    }
+    text = json.dumps(before, sort_keys=True, separators=(",", ":"))
+    assert hash_inputs(books, None) == "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+    history = books[0]
+    series = DerivativeSeries(
+        symbol=history.symbol,
+        funding_times=(HOUR_MS,),
+        funding_rates=(0.0001,),
+        open_interest={HOUR_MS: 1.0},
+        oi_gaps=(),
+    )
+    with_series = history.model_copy(update={"derivatives": series})
+    assert hash_inputs((with_series,), None) != hash_inputs((history,), None)
+
+
 def test_decision_payload_hash_is_the_calibrator_file(tmp_path) -> None:  # type: ignore[no-untyped-def]
     loaded = _written_meta(tmp_path)
     payload = decision_payload(DecisionRule(), isotonic_calibrator())

@@ -11,6 +11,13 @@ N для DSR росте з кожним кроком.
 ітерації 1, що не пройшла G1 (`run_iteration_two` відмовляє інакше, ТЗ §5А.3 п. 13). Її спроба — у
 тому ж журналі лінії, перегляд G1 — без відкриття hold-out. Окремим прогоном (T2.20) звіт ітерації 1
 відновлюється з журналу (`iteration_one_from_journal`), а не передається з пам'яті.
+
+Дослідження правил з даних деривативів (рішення 0057, T2.24) — `run_derivatives_research`: каталог
+`DERIVATIVE_RUN_SPECS` (`always_flat` + `funding_extreme`) → вибір правила строго над `always_flat`
+(`select_derivative_rule`) → meta-модель (без Optuna) і `rule_only` цього правила. Стадії журналу — власні
+(`DERIVATIVES_STAGES`), тож звіт ітерації 1 з журналу їх не бачить. Бюджет (≤ 4 спроби на лінію, N ≤ 40) і заборона
+повтору перевіряються до запису; hold-out цикл не відкриває, а `open_holdout_after_gate` для цих експериментів
+відмовляє.
 """
 
 from __future__ import annotations
@@ -30,27 +37,40 @@ from app.ml.direct_model import run_direct_experiment
 from app.ml.features import SymbolData
 from app.ml.meta_model import MetaExperiment, run_meta_experiment
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
-from app.ml.statistics import G1Preview, GateThresholds, preview_gate_g1
+from app.ml.statistics import FoldOutcome, G1Preview, GateThresholds, fold_outcome_from_report, preview_gate_g1
 from app.ml.strategy import (
+    DERIVATIVE_RUN_SPECS,
     PRIMARY_CANDIDATES,
     SELECTION_CRITERION,
+    DerivativeSelection,
     PrimarySelection,
     StrategyComparison,
     StrategySpec,
     SymbolHistory,
+    backtest_fold_signals,
     compare_strategies,
     record_strategy_comparison,
+    rule_fold_signals,
+    select_derivative_rule,
     select_primary,
 )
 from app.ml.trade_sim import TargetParams
 from app.ml.validation import (
+    DERIVATIVES_CATALOG_STAGE,
+    DERIVATIVES_META_STAGE,
+    DERIVATIVES_RULE_ONLY_STAGE,
+    DERIVATIVES_STAGES,
     DIRECT_STAGE,
     RecordedTrial,
     ResearchSplit,
+    _lock_journal,
+    _lock_line,
     backtest_payload,
     costs_payload,
     create_experiment,
     is_current_backtest,
+    journal_trial_count,
+    record_trial,
     target_payload,
     validation_payload,
 )
@@ -342,8 +362,21 @@ async def iteration_one_from_journal(
                 preview=preview,
             )
         )
-    # Відрізок спільний для всіх ліній (рішення 0026): відкриття вікна, що його перетинає, будь-якою лінією теж
-    # закриває ітерацію 2.
+    return IterationOneReport(
+        selection=selection,
+        comparison_trials=comparison_trials,
+        rules=tuple(rules),
+        next_step=iteration_one_verdict(tuple(item.passed for item in rules)),
+        hold_out_opened=await _segment_opened(session, split=split, trading_symbol=trading_symbol),
+    )
+
+
+async def _segment_opened(session: AsyncSession, *, split: ResearchSplit, trading_symbol: str) -> bool:
+    """Чи лінія або будь-яка лінія на вікні, що перетинає hold-out розбивки, уже відкривала hold-out.
+
+    Відрізок спільний для всіх ліній (рішення 0026): відкриття вікна будь-якою лінією теж закриває ітерацію 2 і
+    дослідження деривативів.
+    """
     opened = await session.scalar(
         select(func.count())
         .select_from(HoldoutOpening)
@@ -357,13 +390,7 @@ async def iteration_one_from_journal(
             )
         )
     )
-    return IterationOneReport(
-        selection=selection,
-        comparison_trials=comparison_trials,
-        rules=tuple(rules),
-        next_step=iteration_one_verdict(tuple(item.passed for item in rules)),
-        hold_out_opened=bool(opened),
-    )
+    return bool(opened)
 
 
 async def direct_runs_on_same_folds(
@@ -561,3 +588,324 @@ async def _keep_failed_trial(session: AsyncSession, spec_name: str) -> None:
         await session.commit()
     except SQLAlchemyError as exc:
         _LOG.error("research_cycle_failed_trial_not_committed", strategy=spec_name, error=type(exc).__name__)
+
+
+# ---------------------------------------------------------------- дослідження деривативів (рішення 0057, T2.24)
+
+# Бюджет спроб (рішення 0057, розділ 3; власник 2026-12-09): ≤ 4 спроби деривативів на лінію і N журналу ≤ 40 після
+# прогону. Перевищити — лише новим рішенням.
+DERIVATIVES_LINE_BUDGET: int = 4
+DERIVATIVES_JOURNAL_LIMIT: int = 40
+# План прогону лінії: каталог (`always_flat` + `funding_extreme`), meta і `rule_only` обраного правила. Бюджет
+# перевіряється на весь план, навіть якщо правило не обійде `always_flat` і meta з `rule_only` не буде.
+DERIVATIVES_PLANNED_TRIALS: int = len(DERIVATIVE_RUN_SPECS) + 2
+# Наступний крок: G1 не пройдено — стоп лінії (висновок про відсутність переваги — після обох ліній, рішення 0057,
+# розділ 4); пройдено — окрема задача до hold-out (live-дані деривативів, торговий шлях, 4h у live).
+DERIVATIVES_STOP = "derivatives_stop"
+DERIVATIVES_SEPARATE_TASK = "derivatives_separate_task"
+
+DerivativesProblem = Literal["repeated", "holdout_opened", "budget_line", "budget_journal"]
+
+
+class DerivativesRefused(ValueError):
+    """Дослідження деривативів відмовлено до будь-якого запису (рішення 0057). `kind` — щоб людина знала, що робити.
+
+    `repeated` — каталог деривативів на цих фолдах, таргеті й витратах у лінії вже є (повтор з іншим seed —
+    прихований вибір); `holdout_opened` — відрізок уже відкривали (оцінка після перегляду hold-out — не дослідження);
+    `budget_line` / `budget_journal` — план не вміщується в бюджет лінії чи журналу.
+    """
+
+    def __init__(self, kind: DerivativesProblem, message: str) -> None:
+        super().__init__(message)
+        self.kind: DerivativesProblem = kind
+
+
+@dataclass(frozen=True, slots=True)
+class DerivativesReport:
+    """Прогін дослідження деривативів однієї лінії. `rules` порожній, якщо правило не обійшло `always_flat`.
+
+    `rule_only_stress` — стрес (`cost_factor = 2`) тих самих сигналів `rule_only` по фолдах; для meta стрес —
+    у її прогоні. `hold_out_opened` завжди `False`: цикл hold-out не відкриває.
+    """
+
+    selection: DerivativeSelection
+    comparison: StrategyComparison
+    catalog_trials: tuple[RecordedTrial, ...]
+    rules: tuple[RuleResult, ...]
+    rule_only_stress: tuple[FoldOutcome, ...]
+    next_step: str
+    hold_out_opened: bool = False
+
+
+def derivatives_verdict(passed: Sequence[bool]) -> str:
+    """Що далі після переглядів G1 meta і `rule_only`. Жодного відкриття тут не відбувається."""
+    return DERIVATIVES_SEPARATE_TASK if any(passed) else DERIVATIVES_STOP
+
+
+async def run_derivatives_research(
+    sessions: SessionFactory,
+    histories: Sequence[SymbolHistory],
+    *,
+    split: ResearchSplit,
+    trading_symbol: str,
+    limits: RiskLimits,
+    initial_equity: Decimal,
+    maintenance_margin_rate: Decimal,
+    seed: int,
+    costs: CostModel | None = None,
+    params: TargetParams | None = None,
+    feature_data: Mapping[str, SymbolData] | None = None,
+    thresholds: GateThresholds | None = None,
+) -> DerivativesReport:
+    """Дослідження правил з даних деривативів на одній лінії (рішення 0057, розділ 3). Hold-out не відкриває.
+
+    1. Каталог `DERIVATIVE_RUN_SPECS` на тих самих фолдах, що ітерація 1 (`always_flat` пишеться заново, +1 до N).
+    2. `select_derivative_rule`: правило строго над `always_flat` за медіаною фолдів торгового символу, інакше стоп.
+    3. Для обраного — `rule_only` у власному експерименті: та сама спроба правила, що в каталозі (ряд R той самий),
+       окремо в N; стрес — ті самі сигнали (`rule_fold_signals`) з подвоєними витратами. Потім meta-модель
+       (`run_meta_experiment`, рецепт `lgbm_journal_params()`, без Optuna). `rule_only` — першим: збій навчання meta
+       не забирає висновку про правило без ML (повтор потім заборонено).
+
+    Кожна історія має нести ряди деривативів (`SymbolHistory.derivatives`), інакше `ValueError` до БД. Повтор на тих
+    самих фолдах (будь-який seed), відкритий відрізок, бюджет лінії (`DERIVATIVES_LINE_BUDGET` спроб деривативів) і
+    журналу (`DERIVATIVES_JOURNAL_LIMIT` спроб після прогону) — `DerivativesRefused` до будь-якого запису; перевірка
+    повторюється під lock журналу й лінії в транзакції каталогу. Таймфрейм і таргет (варіант B) задає раннер.
+    Запис і перегляди — як в ітерації 1: кожен експеримент комітиться окремо, `FAILED` meta — до прокидання винятку,
+    перегляди G1 — після запису всіх спроб.
+    """
+    if not histories or any(history.derivatives is None for history in histories):
+        raise ValueError("дослідження рішення 0057 потребує рядів деривативів кожної історії (`derivatives`)")
+    trading = next((history for history in histories if history.symbol == trading_symbol), None)
+    if trading is None:
+        raise ValueError("торгового символу немає серед історій")
+    target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
+    cost_model = costs if costs is not None else CostModel()
+    async with sessions() as session:
+        await _require_derivatives_allowed(
+            session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model
+        )
+    comparison = await asyncio.to_thread(
+        compare_strategies,
+        histories,
+        split=split,
+        trading_symbol=trading_symbol,
+        limits=limits,
+        initial_equity=initial_equity,
+        maintenance_margin_rate=maintenance_margin_rate,
+        seed=seed,
+        costs=cost_model,
+        params=target,
+        specs=DERIVATIVE_RUN_SPECS,
+    )
+    selection = select_derivative_rule(comparison)
+    backtest = backtest_payload(
+        limits=limits, initial_equity=initial_equity, maintenance_margin_rate=maintenance_margin_rate
+    )
+    common_params = {"target": target_payload(target), "costs": costs_payload(cost_model), "backtest": backtest}
+    symbols = tuple(history.symbol for history in histories)
+    async with sessions() as session, session.begin():
+        # Під lock журналу й лінії: паралельний прогін не пройде перевірку разом з цим.
+        await _lock_journal(session)
+        await _lock_line(session, trading_symbol)
+        await _require_derivatives_allowed(
+            session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model
+        )
+        catalog_id = await create_experiment(
+            session,
+            split=split,
+            research_line=trading_symbol,
+            symbols=symbols,
+            label_type="meta",
+            primary_strategy=selection.metadata(),
+            params={"stage": DERIVATIVES_CATALOG_STAGE, **common_params},
+            seed=seed,
+        )
+        catalog_trials = await record_strategy_comparison(session, experiment_id=catalog_id, comparison=comparison)
+    chosen = selection.chosen
+    if chosen is None:
+        return DerivativesReport(
+            selection=selection,
+            comparison=comparison,
+            catalog_trials=catalog_trials,
+            rules=(),
+            rule_only_stress=(),
+            next_step=DERIVATIVES_STOP,
+        )
+    variant = next(item for item in comparison.variants if item.spec == chosen)
+    stress = await asyncio.to_thread(
+        _rule_only_stress,
+        trading,
+        chosen,
+        split=split,
+        limits=limits,
+        initial_equity=initial_equity,
+        maintenance_margin_rate=maintenance_margin_rate,
+        seed=seed,
+        costs=cost_model,
+        params=target,
+    )
+    # `rule_only` — до meta: йому навчання не потрібне, і збій meta (повтор потім заборонено) не забере в лінії
+    # висновку про правило без ML.
+    async with sessions() as session, session.begin():
+        rule_only_id = await create_experiment(
+            session,
+            split=split,
+            research_line=trading_symbol,
+            symbols=symbols,
+            label_type="rule_only",
+            primary_strategy=chosen.metadata(),
+            params={"stage": DERIVATIVES_RULE_ONLY_STAGE, **common_params},
+            seed=seed,
+        )
+        # Та сама спроба правила, що в каталозі: ряд R і угоди ті самі, але `rule_only` — окрема спроба в N.
+        rule_only = await record_trial(
+            session,
+            experiment_id=rule_only_id,
+            split=split,
+            state="COMPLETE",
+            params={"role": "rule_only", "strategy": chosen.metadata()},
+            folds=variant.folds,
+        )
+    async with sessions() as session:
+        try:
+            meta = await run_meta_experiment(
+                session,
+                histories,
+                spec=chosen,
+                split=split,
+                trading_symbol=trading_symbol,
+                limits=limits,
+                initial_equity=initial_equity,
+                maintenance_margin_rate=maintenance_margin_rate,
+                seed=seed,
+                costs=cost_model,
+                params=target,
+                feature_data=feature_data,
+                stage=DERIVATIVES_META_STAGE,
+            )
+        except Exception:
+            await _keep_failed_trial(session, chosen.name)
+            raise
+        await session.commit()
+    async with sessions() as session:
+        meta_preview = await preview_gate_g1(
+            session,
+            experiment_id=meta.experiment_id,
+            trial_id=meta.trial.trial_id,
+            stress=meta.run.stress,
+            thresholds=thresholds,
+        )
+        rule_preview = await preview_gate_g1(
+            session,
+            experiment_id=rule_only_id,
+            trial_id=rule_only.trial_id,
+            stress=stress,
+            thresholds=thresholds,
+        )
+    rules = (
+        RuleResult(
+            spec_name=f"{chosen.name} · meta",
+            experiment_id=meta.experiment_id,
+            trial_id=meta.trial.trial_id,
+            decision_error=meta.decision_error,
+            preview=meta_preview,
+        ),
+        RuleResult(
+            spec_name=f"{chosen.name} · rule_only",
+            experiment_id=rule_only_id,
+            trial_id=rule_only.trial_id,
+            decision_error=None,
+            preview=rule_preview,
+        ),
+    )
+    return DerivativesReport(
+        selection=selection,
+        comparison=comparison,
+        catalog_trials=catalog_trials,
+        rules=rules,
+        rule_only_stress=stress,
+        next_step=derivatives_verdict(tuple(item.passed for item in rules)),
+    )
+
+
+def _rule_only_stress(
+    history: SymbolHistory,
+    spec: StrategySpec,
+    *,
+    split: ResearchSplit,
+    limits: RiskLimits,
+    initial_equity: Decimal,
+    maintenance_margin_rate: Decimal,
+    seed: int,
+    costs: CostModel,
+    params: TargetParams,
+) -> tuple[FoldOutcome, ...]:
+    """Стрес G1 `rule_only`: ті самі сигнали фолду, що торгував каталог, з подвійними витратами."""
+    outcomes: list[FoldOutcome] = []
+    for fold in split.folds:
+        signals = rule_fold_signals(history, spec, split=split, fold=fold, seed=seed)
+        report = backtest_fold_signals(
+            history,
+            signals,
+            split=split,
+            fold=fold,
+            limits=limits,
+            initial_equity=initial_equity,
+            maintenance_margin_rate=maintenance_margin_rate,
+            seed=seed,
+            costs=costs,
+            params=params,
+            cost_factor=Decimal(2),
+        )
+        outcomes.append(fold_outcome_from_report(report, below_min_trades=fold.below_min_trades))
+    return tuple(outcomes)
+
+
+async def _require_derivatives_allowed(
+    session: AsyncSession,
+    *,
+    split: ResearchSplit,
+    trading_symbol: str,
+    target: TargetParams,
+    costs: CostModel,
+) -> None:
+    """Повтор, відкритий відрізок і бюджет (рішення 0057, розділ 3) — `DerivativesRefused` до будь-якого запису."""
+    same = await _same_folds(session, split=split, trading_symbol=trading_symbol, target=target, costs=costs)
+    earlier = [item.id for item in same if item.params.get("stage") == DERIVATIVES_CATALOG_STAGE]
+    if earlier:
+        raise DerivativesRefused(
+            "repeated",
+            f"дослідження деривативів на цих фолдах уже прогнано ({', '.join(earlier)}): повтор — лише новим рішенням",
+        )
+    if await _segment_opened(session, split=split, trading_symbol=trading_symbol):
+        raise DerivativesRefused(
+            "holdout_opened", "hold-out цього відрізка вже відкривали: дослідження після перегляду — не дослідження"
+        )
+    used = await _derivatives_line_trials(session, trading_symbol)
+    if used + DERIVATIVES_PLANNED_TRIALS > DERIVATIVES_LINE_BUDGET:
+        raise DerivativesRefused(
+            "budget_line",
+            f"у лінії вже {used} спроб деривативів, план {DERIVATIVES_PLANNED_TRIALS}: бюджет лінії "
+            f"{DERIVATIVES_LINE_BUDGET} (рішення 0057)",
+        )
+    total = await journal_trial_count(session)
+    if total + DERIVATIVES_PLANNED_TRIALS > DERIVATIVES_JOURNAL_LIMIT:
+        raise DerivativesRefused(
+            "budget_journal",
+            f"у журналі {total} спроб, план {DERIVATIVES_PLANNED_TRIALS}: межа N {DERIVATIVES_JOURNAL_LIMIT} "
+            "(рішення 0057)",
+        )
+
+
+async def _derivatives_line_trials(session: AsyncSession, trading_symbol: str) -> int:
+    """Спроби деривативів лінії: експерименти зі стадією з `DERIVATIVES_STAGES`, будь-які фолди, seed і стан."""
+    found = await session.execute(
+        select(Experiment.id, Experiment.params).where(Experiment.research_line == trading_symbol)
+    )
+    ids = [row.id for row in found if isinstance(row.params, dict) and row.params.get("stage") in DERIVATIVES_STAGES]
+    if not ids:
+        return 0
+    count = await session.scalar(
+        select(func.count()).select_from(ExperimentTrial).where(ExperimentTrial.experiment_id.in_(ids))
+    )
+    return int(count or 0)

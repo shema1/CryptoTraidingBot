@@ -53,6 +53,7 @@ from app.exchange.instruments import RESEARCH_INSTRUMENTS_MODE
 from app.exchange.models import Instrument as StoredInstrument
 from app.exchange.types import Instrument
 from app.jobs.models import Job
+from app.ml.derivative_rules import DerivativeSeries
 from app.ml.features import (
     HOUR_MS,
     CandleBar,
@@ -523,11 +524,15 @@ async def load_research_inputs(
     costs: CostModel | None = None,
     bar_ms: int = HOUR_MS,
     data_to_ms: int | None = None,
+    derivatives: bool = False,
 ) -> OptunaInputs:
     """Історії, фічі й нова розбивка для дослідницького циклу (T2.12 (а), T2.14). Hold-out не відкривається.
 
     `bar_ms` — таймфрейм рішень (1h або 4h, рішення 0025): історії для правил і симуляції агрегуються з 1h
     (`aggregate_bars`), фічі лишаються на 1h. `data_to_ms` — кінець вікна (запечатаний hold-out лінії).
+    `derivatives=True` (дослідження рішення 0057, T2.24) — кожна історія несе `DerivativeSeries` з тих самих
+    обрізаних до hold-out рядів, що бачать фічі (`SymbolData`). За замовчуванням — ні: ряди входять у `data_hash`
+    історій, і ітерація 1/2 та допуск мають лишатися такими, як були.
 
     Той самий завантажувач, що в Optuna: свічки, mark, funding, деривативи і кеш інструментів режиму `demo`
     однією короткою транзакцією; ряди ріжуться по початку hold-out до вирівнювання mark (`_assemble`).
@@ -551,6 +556,7 @@ async def load_research_inputs(
         costs=costs,
         bar_ms=bar_ms,
         data_to_ms=data_to_ms,
+        derivatives=derivatives,
     )
 
 
@@ -566,9 +572,10 @@ def _prepare_research(
     costs: CostModel | None,
     bar_ms: int = HOUR_MS,
     data_to_ms: int | None = None,
+    derivatives: bool = False,
 ) -> OptunaInputs:
     start, end, cut = _common_window(rows, bar_ms=bar_ms, data_to_ms=data_to_ms)
-    histories, features = _assemble(rows, cut, bar_ms=bar_ms)
+    histories, features = _assemble(rows, cut, bar_ms=bar_ms, derivatives=derivatives)
     trading = next(item for item in histories if item.symbol == trading_symbol)
     try:
         split = build_split(
@@ -1034,6 +1041,7 @@ def _assemble(
     cut_ms: int,
     *,
     bar_ms: int = HOUR_MS,
+    derivatives: bool = False,
 ) -> tuple[tuple[SymbolHistory, ...], dict[str, SymbolData]]:
     """Історії й фічі до `cut_ms` (початок hold-out). Спершу зріз, потім вирівнювання mark і ціни funding.
 
@@ -1041,6 +1049,8 @@ def _assemble(
     і результат фолдів залежав би від даних, яких до відкриття hold-out не існує.
     `bar_ms` = 4h: свічки й mark історії — повні 4h-кошики з 1h (`aggregate_bars`), ціна funding — з 1h-свічок
     (точніша), фічі — 1h.
+    `derivatives=True` — історія несе `DerivativeSeries.from_symbol_data` з уже обрізаних `SymbolData` (рішення 0057):
+    правило бачить ті самі funding і OI, що фічі, і нічого від `cut_ms`.
     """
     histories: list[SymbolHistory] = []
     features: dict[str, SymbolData] = {}
@@ -1060,17 +1070,7 @@ def _assemble(
             decision_marks = None
         if not decision_candles:
             raise OptunaDataError("до hold-out немає повних свічок таймфрейму")
-        histories.append(
-            SymbolHistory(
-                symbol=item.symbol,
-                candles=decision_candles,
-                instrument=item.instrument,
-                mark_candles=decision_marks,
-                funding=funding,
-                bar_ms=bar_ms,
-            )
-        )
-        features[item.symbol] = SymbolData(
+        data = SymbolData(
             candles=tuple(_feature_bar(bar, volume) for bar, volume in kept),
             open_interest=tuple(point for point in item.open_interest if point.ts_ms < cut_ms),
             premium=tuple(point for point in item.premium if point.ts_ms < cut_ms),
@@ -1079,6 +1079,18 @@ def _assemble(
             funding=tuple(TimedValue(event.time_ms, float(event.rate)) for event in funding),
             gaps=dict(item.gaps),
         )
+        histories.append(
+            SymbolHistory(
+                symbol=item.symbol,
+                candles=decision_candles,
+                instrument=item.instrument,
+                mark_candles=decision_marks,
+                funding=funding,
+                bar_ms=bar_ms,
+                derivatives=DerivativeSeries.from_symbol_data(item.symbol, data) if derivatives else None,
+            )
+        )
+        features[item.symbol] = data
     return tuple(histories), features
 
 

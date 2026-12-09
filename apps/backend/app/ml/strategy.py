@@ -16,6 +16,9 @@
 дослідження: формули й параметри — `app/ml/derivative_rules.py`, ряди — `SymbolHistory.derivatives` /
 аргумент `derivatives`. До `PRIMARY_CANDIDATES` вони не входять, тож `select_primary`, допуск, артефакт і live
 (`artifacts.strategy_from_metadata`) їх не приймають. Без рядів деривативів таке правило — `ValueError`.
+Порівняння (`compare_strategies`), мітки й сигнали беруть ряди з `SymbolHistory.derivatives` кожного символу.
+Вибір — `select_derivative_rule`: одне правило каталогу прогону, строго краще за «завжди FLAT», інакше — стоп (рішення
+0057, розділ 3). `rule_fold_signals` — ті самі сигнали фолду, що торгував каталог (стрес `rule_only`).
 """
 
 from __future__ import annotations
@@ -152,6 +155,8 @@ DERIVATIVE_CANDIDATES: tuple[StrategySpec, ...] = (FUNDING_EXTREME, OI_FLUSH)
 # Каталог прогону рішення 0057 (T2.25): `oi_flush` не йде — сигналів на фолд (7–14) менше за мінімум угод G1 (20),
 # тож пройти G1 він не може за жодної переваги, а спроба лише збільшила б N (рішення власника 2026-12-09).
 DERIVATIVE_RUN_SPECS: tuple[StrategySpec, ...] = (ALWAYS_FLAT, FUNDING_EXTREME)
+# Рішення, яким зафіксовано правила, каталог прогону й бюджет спроб (журнал каталогу деривативів пише його номер).
+DERIVATIVE_DECISION: str = "0057"
 
 
 def is_reference_baseline(params: Mapping[str, Any]) -> bool:
@@ -661,7 +666,14 @@ def compare_strategies(
     hits: dict[tuple[str, str], tuple[_Hit, ...]] = {}
     for spec in chosen:
         for history in books:
-            found = _hits(spec, history.candles, seed=seed, end_ms=split.decision_end_ms, bar_ms=history.bar_ms)
+            found = _hits(
+                spec,
+                history.candles,
+                seed=seed,
+                end_ms=split.decision_end_ms,
+                bar_ms=history.bar_ms,
+                derivatives=history.derivatives,
+            )
             hits[(history.symbol, spec.name)] = found
             rows = tuple(SampleRow(symbol=history.symbol, time_ms=hit.time_ms, index=hit.index) for hit in found)
             reject_holdout(rows, split, purpose=SplitPurpose.PRIMARY_STRATEGY)
@@ -738,6 +750,94 @@ def select_primary(comparison: StrategyComparison) -> PrimarySelection:
         chosen=tuple(item.spec for item in picked),
         beats_flat=tuple(item.median_net_usd > bar for item in picked),
     )
+
+
+class DerivativeSelection(FrozenModel):
+    """Вибір правила з даних деривативів проти «завжди FLAT» (рішення 0057, розділ 3; T2.24).
+
+    `chosen` — одне правило каталогу прогону `DERIVATIVE_RUN_SPECS`, строго краще за «завжди FLAT», або `None`: тоді
+    лінія зупиняється без meta і без `rule_only`. На відміну від `select_primary`, «найкращого з гірших» тут немає.
+    """
+
+    chosen: StrategySpec | None
+    beats_flat: bool
+
+    @model_validator(mode="after")
+    def _rule(self) -> DerivativeSelection:
+        if self.chosen is not None and not _derivative_run_rule(self.chosen):
+            raise ValueError("обрати можна лише правило деривативів з каталогу прогону (кандидат рішення 0057)")
+        if self.beats_flat != (self.chosen is not None):
+            raise ValueError("правило обирається, лише коли воно строго краще за «завжди FLAT»")
+        return self
+
+    def metadata(self) -> dict[str, Any]:
+        """`experiments.primary_strategy` каталогу деривативів: вибір, критерій і весь каталог прогону."""
+        return {
+            "selected": [] if self.chosen is None else [self.chosen.metadata()],
+            "criterion": SELECTION_CRITERION,
+            "beats_flat": [] if self.chosen is None else [self.beats_flat],
+            "catalog": [spec.metadata() for spec in DERIVATIVE_RUN_SPECS],
+            "decision": DERIVATIVE_DECISION,
+        }
+
+
+def select_derivative_rule(comparison: StrategyComparison) -> DerivativeSelection:
+    """Обрати одне правило деривативів, строго краще за «завжди FLAT» за медіаною фолдів торгового символу.
+
+    Кандидати — лише правила деривативів з `DERIVATIVE_RUN_SPECS` (рішення 0057; `oi_flush` у прогін не йде).
+    Кандидати ітерації 1 і бейзлайни у вибір не входять. Нічия медіан — більше угод, потім ім'я. Ніхто не вищий —
+    `chosen = None`: «найкращий із гірших» не обирається (розділ 3, «стоп»).
+    """
+    by_name = {item.spec.name: item for item in comparison.variants}
+    flat = by_name.get(ALWAYS_FLAT.name)
+    if flat is None:
+        raise ValueError("порівняння без бейзлайну «завжди FLAT»")
+    bar = flat.median_net_usd
+    candidates = [item for item in comparison.variants if _derivative_run_rule(item.spec)]
+    ranked = sorted(candidates, key=lambda item: (-item.median_net_usd, -item.trading_trades, item.spec.name))
+    beating = [item for item in ranked if item.median_net_usd > bar]
+    if not beating:
+        return DerivativeSelection(chosen=None, beats_flat=False)
+    return DerivativeSelection(chosen=beating[0].spec, beats_flat=True)
+
+
+def rule_fold_signals(
+    history: SymbolHistory,
+    spec: StrategySpec,
+    *,
+    split: ResearchSplit,
+    fold: Fold,
+    seed: int,
+) -> tuple[EntrySignal, ...]:
+    """Сигнали правила в тесті фолду — ті самі, що торгував `compare_strategies` (для стресу `rule_only`, T2.24).
+
+    `entry_index` — позиція в повному ряді `history.candles`, як чекає `backtest_fold_signals`. Сигнали — з повного
+    ряду до рішення (`_hits`), лише out-of-sample рядки фолду (`rows_for(PRIMARY_STRATEGY)`); hold-out — помилка.
+    """
+    if fold.index >= len(split.folds) or split.folds[fold.index] != fold:
+        raise ValueError("фолд не з цієї розбивки")
+    if split.bar_ms != history.bar_ms:
+        raise ValueError("таймфрейм історії не той, що в розбивці")
+    _spec(spec)
+    _seed(seed)
+    hits = _hits(
+        spec,
+        history.candles,
+        seed=seed,
+        end_ms=fold.test_end_ms,
+        start_ms=fold.test_start_ms,
+        bar_ms=history.bar_ms,
+        derivatives=history.derivatives,
+    )
+    rows = tuple(SampleRow(symbol=history.symbol, time_ms=hit.time_ms, index=hit.index) for hit in hits)
+    reject_holdout(rows, split, purpose=SplitPurpose.PRIMARY_STRATEGY)
+    allowed = {row.time_ms for row in rows_for(rows, split, SplitPurpose.PRIMARY_STRATEGY)}
+    return tuple(EntrySignal(entry_index=hit.index, side=hit.side) for hit in hits if hit.time_ms in allowed)
+
+
+def _derivative_run_rule(spec: StrategySpec) -> bool:
+    """Правило деривативів з каталогу прогону (рішення 0057): не бейзлайн і не кандидат ітерації 1."""
+    return spec.needs_derivatives and spec in DERIVATIVE_RUN_SPECS
 
 
 async def record_strategy_comparison(
@@ -894,15 +994,20 @@ def _hits(
     end_ms: int,
     start_ms: int = 0,
     bar_ms: int = HOUR_MS,
+    derivatives: DerivativeSeries | None = None,
 ) -> tuple[_Hit, ...]:
-    """Сигнали на `[start_ms, end_ms)`. Кожен — з повного ряду; початок вікна лише економить прохід."""
+    """Сигнали на `[start_ms, end_ms)`. Кожен — з повного ряду; початок вікна лише економить прохід.
+
+    `derivatives` — ряди деривативів символу свічок (`SymbolHistory.derivatives`); правилам рішення 0057 без них —
+    `ValueError` з `primary_side`.
+    """
     found: list[_Hit] = []
     first = max(1, bisect_left(candles, start_ms, key=_open_time))
     for index in range(first, len(candles)):
         time_ms = candles[index].open_time_ms
         if time_ms >= end_ms:
             break
-        side = primary_side(spec, candles, index, seed=seed, bar_ms=bar_ms)
+        side = primary_side(spec, candles, index, seed=seed, bar_ms=bar_ms, derivatives=derivatives)
         if side is not None:
             found.append(_Hit(time_ms=time_ms, index=index, side=side))
     return tuple(found)
@@ -1019,7 +1124,15 @@ def _window_report(
     if allowed is None:
         if spec is None:
             raise ValueError("без списку сигналів потрібне правило")
-        allowed = _hits(spec, candles, seed=run.seed, end_ms=end_ms, start_ms=start_ms, bar_ms=history.bar_ms)
+        allowed = _hits(
+            spec,
+            candles,
+            seed=run.seed,
+            end_ms=end_ms,
+            start_ms=start_ms,
+            bar_ms=history.bar_ms,
+            derivatives=history.derivatives,
+        )
     signals: list[EntrySignal] = []
     for hit in allowed:
         index = index_of.get(hit.time_ms)
@@ -1041,7 +1154,9 @@ def _labeled(
     prefix = tuple(bar for bar in history.candles if bar.open_time_ms < split.holdout_from_ms)
     candidates = [
         candidate
-        for candidate in primary_candidates(spec, prefix, symbol=history.symbol, seed=run.seed, bar_ms=history.bar_ms)
+        for candidate in primary_candidates(
+            spec, prefix, symbol=history.symbol, seed=run.seed, bar_ms=history.bar_ms, derivatives=history.derivatives
+        )
         if prefix[candidate.entry_index].open_time_ms < split.decision_end_ms
     ]
     marks = None if history.mark_candles is None else _slice_time(history.mark_candles, 0, split.holdout_from_ms)

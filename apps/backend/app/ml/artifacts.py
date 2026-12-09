@@ -325,15 +325,28 @@ def hash_inputs(histories: Sequence[SymbolHistory], feature_data: Mapping[str, S
     """`data_hash` — усі ряди, з якими вчиться модель: свічки last і mark, funding, інструмент і деривативи фіч.
 
     Канонічний JSON (Decimal рядком, float — hex), символи за алфавітом. Рядок викликача не приймається.
+    Історія без рядів деривативів (`derivatives is None`) хешується без цього ключа (`_history_payload`).
     """
     payload = {
-        "histories": [_canonical(history) for history in sorted(histories, key=lambda item: item.symbol)],
+        "histories": [_history_payload(history) for history in sorted(histories, key=lambda item: item.symbol)],
         "feature_data": None
         if feature_data is None
         else {symbol: _canonical(feature_data[symbol]) for symbol in sorted(feature_data)},
     }
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def _history_payload(history: SymbolHistory) -> Any:
+    """Історія для `data_hash`. Поле `derivatives` (T2.24, рішення 0057) — лише коли ряди є.
+
+    Інакше `null` нового поля змінив би `data_hash` усіх історій, записаних до нього, і допуск чи перенавчання з тими
+    самими даними відмовили б. Ряди деривативів, коли вони є, — частина даних і входять у хеш.
+    """
+    payload = _canonical(history)
+    if history.derivatives is None:
+        del payload["derivatives"]
+    return payload
 
 
 def decision_payload(rule: DecisionRule, calibrator: ProbabilityCalibrator) -> dict[str, Any]:

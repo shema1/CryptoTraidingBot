@@ -34,8 +34,9 @@ from app.ml.backtest import BacktestReport, BacktestTrade
 from app.ml.decision import ENTRY_EVALUATION_PAST_FOLDS, ENTRY_RULE_WARMUP_FOLDS
 from app.ml.features import HOUR_MS
 from app.ml.models import LABEL_TYPES, Experiment, ExperimentTrial, ModelArtifact, TrialInvalidation
-from app.ml.strategy import is_reference_baseline
+from app.ml.strategy import DERIVATIVE_CANDIDATES, is_reference_baseline
 from app.ml.validation import (
+    DERIVATIVES_STAGES,
     DIRECT_STAGE,
     MIN_TRADES_PER_FOLD,
     RecordedOpening,
@@ -1181,9 +1182,13 @@ async def open_holdout_after_gate(
     Експеримент без поточної семантики бектесту (`params.backtest.semantics`, рішення 0056) теж відмовляє
     (`ValueError`) до розрахунку: його спроби пораховані бектестом, що входив на свічці виходу за `open`, допуск
     їх відхилить, а відкриття hold-out незворотне.
+    Експеримент дослідження правил з даних деривативів (рішення 0057: стадія `DERIVATIVES_STAGES` або правило з
+    `DERIVATIVE_CANDIDATES`) відмовляє (`ValueError`) до розрахунку: допуск, артефакт і live для цих правил не
+    підтримуються, і до hold-out потрібна окрема задача.
     """
     if type(model_version) is not str or not model_version:
         raise ValueError("відкриття hold-out потребує model_version моделі допуску")
+    await _require_not_derivatives_research(session, experiment_id)
     await _require_one_hour_line_experiment(session, experiment_id)
     await _require_current_backtest(session, experiment_id)
     ev = await _evaluate_g1(
@@ -1534,6 +1539,26 @@ async def _require_one_hour_line_experiment(session: AsyncSession, experiment_id
     validation = None if experiment is None else experiment.params.get("validation")
     if isinstance(validation, Mapping) and validation.get("bar_ms") != HOUR_MS:
         raise ValueError("hold-out не відкривається експериментом 4h: допуск 4h не підтримується (рішення 0025)")
+
+
+async def _require_not_derivatives_research(session: AsyncSession, experiment_id: str) -> None:
+    """Hold-out не відкривається експериментом правил з даних деривативів (рішення 0057, розділ 4; T2.24).
+
+    Допуск, артефакт і live для них відмовляють (`artifacts.strategy_from_metadata`, `build_metadata`,
+    `fit_frozen_meta`), тож відкриття лише витратило б одне з двох відкриттів запечатаного відрізка. Якщо спроба пройде
+    G1, до hold-out відкривається окрема задача (live-дані деривативів, торговий шлях, 4h у live). Ознака — стадія
+    журналу або правило експерименту (окреме чи серед обраних), щоб відмова не залежала від одного поля.
+    """
+    experiment = await session.get(Experiment, experiment_id)
+    if experiment is None:
+        return  # Відсутній експеримент відхиляє `_evaluate_g1` своєю помилкою.
+    names = {spec.name for spec in DERIVATIVE_CANDIDATES}
+    primary = experiment.primary_strategy if isinstance(experiment.primary_strategy, Mapping) else {}
+    chosen = [primary, *(item for item in primary.get("selected") or () if isinstance(item, Mapping))]
+    if experiment.params.get("stage") in DERIVATIVES_STAGES or any(item.get("name") in names for item in chosen):
+        raise ValueError(
+            "hold-out не відкривається експериментом правил з даних деривативів: лише дослідження (рішення 0057)"
+        )
 
 
 async def _require_current_backtest(session: AsyncSession, experiment_id: str) -> None:

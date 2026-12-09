@@ -1,10 +1,12 @@
 """Бінарна meta-модель LightGBM (ТЗ §5.1, §5А.3, §5А.9, T2.8).
 
 Первинне правило вже зафіксоване (`StrategySpec` з `PRIMARY_CANDIDATES`). Модель лише оцінює
-ймовірність, що кандидат дійде до TP. За замовчуванням — стандартні параметри LightGBM, без Optuna,
-`device=cpu`. Optuna (T2.10) передає вже перевірену точку з діапазонів ТЗ §5А.7; таргет і правило
-вона не змінює. `sample_weight` — `sample_weights` (унікальність × баланс класів); `class_weight`
-класифікатора не вмикається, інакше баланс врахувався б двічі.
+ймовірність, що кандидат дійде до TP. Дослідження рішення 0057 (T2.24) вчить `train_meta` / `run_meta_experiment` і на
+правилі деривативів з каталогу прогону (`DERIVATIVE_RUN_SPECS`) — лише у власній стадії журналу
+(`DERIVATIVES_META_STAGE`); модель допуску (`fit_frozen_meta`) і сигнали hold-out таке правило відхиляють.
+За замовчуванням — стандартні параметри LightGBM, без Optuna, `device=cpu`. Optuna (T2.10) передає вже перевірену
+точку з діапазонів ТЗ §5А.7; таргет і правило вона не змінює. `sample_weight` — `sample_weights` (унікальність ×
+баланс класів); `class_weight` класифікатора не вмикається, інакше баланс врахувався б двічі.
 
 Кожен фолд учиться лише на своєму train. Фічі цього фолду рахуються з покриттям train
 (`train_coverage_ms`). Мітка у вектор не входить. Поріг до калібрування — `META_MIN_PROBABILITY`.
@@ -60,6 +62,7 @@ from app.ml.features import (
 from app.ml.lgbm_space import EARLY_STOP_FRACTION, EARLY_STOPPING_ROUNDS, lgbm_search_record, search_point
 from app.ml.statistics import FoldOutcome, fold_outcome_from_report, total_net
 from app.ml.strategy import (
+    DERIVATIVE_RUN_SPECS,
     PRIMARY_CANDIDATES,
     StrategySpec,
     SymbolHistory,
@@ -69,6 +72,7 @@ from app.ml.strategy import (
 )
 from app.ml.trade_sim import MetaSample, NoAtr, TargetParams, atr_before_entry, label_meta, label_span, sample_weights
 from app.ml.validation import (
+    DERIVATIVES_META_STAGE,
     SUPPORTED_BAR_MS,
     Fold,
     FoldRecord,
@@ -104,6 +108,8 @@ META_MIN_PROBABILITY: Decimal = Decimal("0.5")
 SIDE_COLUMN: str = "side_long"
 _PROBABILITY_QUANTUM: Decimal = Decimal("0.0000000001")
 _STRESS_COST: Decimal = Decimal(2)
+# `experiments.params.stage` meta-моделі ітерації 1 (`research_cycle.META_STAGE`).
+_META_STAGE: str = "meta_model"
 
 
 class MetaTrainError(RuntimeError):
@@ -151,7 +157,7 @@ def meta_recipe(*, shuffled_labels: bool, min_probability: Decimal) -> dict[str,
     if type(shuffled_labels) is not bool:
         raise ValueError("shuffled_labels має бути bool")
     return {
-        "stage": "meta_model",
+        "stage": _META_STAGE,
         "algorithm": "lightgbm",
         "device": "cpu",
         "objective": "binary",
@@ -387,7 +393,7 @@ def train_meta(
     `stop_after` повертає True, щоб не вчити решту фолдів (префікс для `PRUNED`).
     """
     books = _books(histories, trading_symbol)
-    _spec(spec)
+    _research_spec(spec)
     _seed(seed)
     _probability_threshold(min_probability)
     if type(shuffled_labels) is not bool:
@@ -733,8 +739,13 @@ async def run_meta_experiment(
     feature_data: Mapping[str, SymbolData] | None = None,
     min_probability: Decimal = META_MIN_PROBABILITY,
     shuffled_labels: bool = False,
+    stage: str = _META_STAGE,
 ) -> MetaExperiment:
     """Створити експеримент `label_type=meta`, навчити і записати одну спробу.
+
+    `stage` — `experiments.params.stage`: `meta_model` для кандидатів ітерації 1, `DERIVATIVES_META_STAGE` — для
+    правила деривативів рішення 0057 і лише для нього (звіт ітерації 1 з журналу не має бачити цієї спроби, а кандидат
+    ітерації 1 не має від нього ховатись). Інша пара — `ValueError` до створення експерименту.
 
     Пише в сесію викликача і не комітить. Викликач комітить і після винятку: інакше спроба `FAILED`
     (модель навчена) зникне з журналу разом з rollback. `run_iteration_one` так і робить.
@@ -745,7 +756,13 @@ async def run_meta_experiment(
     `decision_error`, якщо правило не підганяється (тоді допуск її відхилить).
     `primary_strategy` — `StrategySpec.metadata()` цього правила, не словник вибору з T2.7.
     """
+    _research_spec(spec)
+    own_stage = DERIVATIVES_META_STAGE if spec.needs_derivatives else _META_STAGE
+    if stage != own_stage:
+        raise ValueError("стадія meta-експерименту не відповідає правилу (рішення 0057: деривативи — власна стадія)")
     recipe = meta_recipe(shuffled_labels=shuffled_labels, min_probability=min_probability)
+    # Спроба лишається meta (`stage` у її `params` — з `meta_recipe`), а експеримент — у своїй стадії.
+    recipe["stage"] = stage
     # Таргет і витрати — частина рецепта (ТЗ §5.3): допуск hold-out звіряє з ними модель допуску (T2.11).
     target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
     recipe["target"] = target_payload(target)
@@ -783,7 +800,8 @@ async def run_meta_experiment(
             shuffled_labels=shuffled_labels,
         )
     except MetaTrainError as exc:
-        failed = dict(recipe)
+        # Спроба — meta (`stage` з `meta_recipe`), як і COMPLETE: стадія дослідження — лише в експерименті.
+        failed = {**recipe, "stage": _META_STAGE}
         failed["role"] = "meta"
         failed["strategy"] = spec.metadata()
         await record_trial(
@@ -822,7 +840,9 @@ async def run_meta_experiment(
             experiment_id=experiment_id,
             split=split,
             state="FAILED",
-            params=entry_rule_failure({**recipe, "role": "meta", "strategy": spec.metadata()}, exc),
+            params=entry_rule_failure(
+                {**recipe, "stage": _META_STAGE, "role": "meta", "strategy": spec.metadata()}, exc
+            ),
             folds=(),
         )
         exc.add_note(f"experiment_id={experiment_id}")
@@ -1299,11 +1319,18 @@ def _fold_signals(
         len(history.candles),
         history.candles[0].open_time_ms,
         history.candles[-1].open_time_ms,
+        # Ряди деривативів — частина входу правила (рішення 0057); у межах прогону історія та сама.
+        None if history.derivatives is None else id(history.derivatives),
     )
     signals = None if cache is None else cache.get(key)
     if signals is None:
         signals = primary_signals(
-            spec, history.candles, horizon_bars=split.horizon_bars, seed=seed, bar_ms=history.bar_ms
+            spec,
+            history.candles,
+            horizon_bars=split.horizon_bars,
+            seed=seed,
+            bar_ms=history.bar_ms,
+            derivatives=history.derivatives,
         )
         if cache is not None:
             cache[key] = signals
@@ -1658,7 +1685,9 @@ def _candidates(
     prefix = tuple(bar for bar in history.candles if bar.open_time_ms < candle_cut)
     found = tuple(
         candidate
-        for candidate in primary_candidates(spec, prefix, symbol=history.symbol, seed=seed, bar_ms=history.bar_ms)
+        for candidate in primary_candidates(
+            spec, prefix, symbol=history.symbol, seed=seed, bar_ms=history.bar_ms, derivatives=history.derivatives
+        )
         if prefix[candidate.entry_index].open_time_ms < decision_cut
     )
     marks = None
@@ -1706,8 +1735,16 @@ def _history(books: Sequence[SymbolHistory], symbol: str) -> SymbolHistory:
 
 
 def _spec(spec: StrategySpec) -> None:
+    """Модель допуску і сигнали hold-out — лише зафіксовані кандидати ітерації 1 (правила деривативів — ні)."""
     if type(spec) is not StrategySpec or spec not in PRIMARY_CANDIDATES:
         raise ValueError("meta-модель учиться лише на зафіксованому кандидаті")
+
+
+def _research_spec(spec: StrategySpec) -> None:
+    """Дослідження walk-forward: кандидат ітерації 1 або правило деривативів каталогу прогону (рішення 0057)."""
+    if type(spec) is StrategySpec and spec.needs_derivatives and spec in DERIVATIVE_RUN_SPECS:
+        return
+    _spec(spec)
 
 
 def _seed(seed: int) -> None:

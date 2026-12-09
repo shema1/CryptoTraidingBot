@@ -57,6 +57,15 @@ H4_MS: int = 4 * HOUR_MS
 SUPPORTED_BAR_MS: frozenset[int] = frozenset({HOUR_MS, H4_MS})
 # Ознака спроби прямого прогнозування (T2.13) в `params`. Для G1 відрізняє її від meta-спроби.
 DIRECT_STAGE: str = "direct_model"
+# `experiments.params.stage` дослідження правил з даних деривативів (рішення 0057, T2.24): каталог, meta на обраному
+# правилі й `rule_only`. Окремі від стадій ітерації 1 (`primary_strategy`, `meta_model`), тож звіт ітерації 1 з журналу
+# (`iteration_one_from_journal`) їх не бачить, а hold-out експериментами цих стадій не відкривається.
+DERIVATIVES_CATALOG_STAGE: str = "derivatives_catalog"
+DERIVATIVES_META_STAGE: str = "derivatives_meta"
+DERIVATIVES_RULE_ONLY_STAGE: str = "derivatives_rule_only"
+DERIVATIVES_STAGES: frozenset[str] = frozenset(
+    {DERIVATIVES_CATALOG_STAGE, DERIVATIVES_META_STAGE, DERIVATIVES_RULE_ONLY_STAGE}
+)
 
 # Назва таймфрейму в журналі (`experiments.timeframe`) — з `bar_ms` розбивки, не константа (рішення 0025).
 TIMEFRAME_NAMES: dict[int, str] = {HOUR_MS: "1h", H4_MS: "4h"}

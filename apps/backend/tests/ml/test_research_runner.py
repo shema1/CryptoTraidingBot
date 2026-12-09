@@ -579,3 +579,214 @@ async def test_a_variant_not_fixed_for_the_line_is_refused_before_the_database(t
         args.trading_symbol = ETH
         assert await run(settings, args) == EXIT_USAGE  # type: ignore[arg-type]
     assert not (tmp_path / "report.md").exists()
+
+
+# ---------------------------------------------------------------- дослідження деривативів (рішення 0057, T2.24)
+
+
+def test_cli_derivatives_runs_only_variant_b_on_the_decided_lines() -> None:
+    from app.ml.research import COMMAND_DERIVATIVES, DERIVATIVES_VARIANTS, _parse_args
+
+    assert DERIVATIVES_VARIANTS == ("B",)
+    args = _parse_args(["derivatives", "--trading-symbol", ETH])
+    assert (args.command, args.variant, args.trading_symbol) == (COMMAND_DERIVATIVES, "B", ETH)
+    assert _parse_args(["derivatives", "--trading-symbol", BTC]).trading_symbol == BTC
+    # Інший таргет чи символ — новий перебір (рішення 0057, розділ 2): лише новим рішенням.
+    for argv in (
+        ["derivatives", "--variant", "A"],
+        ["derivatives", "--variant", "baseline"],
+        ["derivatives", "--trading-symbol", "SOL/USDT:USDT"],
+        ["derivatives", "--rule", "oi_flush"],
+    ):
+        with pytest.raises(SystemExit):
+            _parse_args(argv)
+
+
+def test_derivatives_refusal_hints_cover_every_kind() -> None:
+    from typing import get_args
+
+    from app.ml.research import DERIVATIVES_REFUSAL_HINTS, EXIT_DERIVATIVES_REFUSED
+    from app.ml.research_cycle import DerivativesProblem
+
+    assert EXIT_DERIVATIVES_REFUSED == 17
+    assert set(DERIVATIVES_REFUSAL_HINTS) == set(get_args(DerivativesProblem))
+    assert all(DERIVATIVES_REFUSAL_HINTS.values())
+
+
+def _score(net: str, trades: int, pf: str | None) -> SimpleNamespace:
+    return SimpleNamespace(
+        trading_net_usd=Decimal(net), trading_trades=trades, trading_profit_factor=None if pf is None else Decimal(pf)
+    )
+
+
+def _derivatives_report(*, chosen: bool) -> Any:
+    from app.ml.research_cycle import DERIVATIVES_STOP, DerivativesReport
+    from app.ml.statistics import FoldOutcome
+    from app.ml.strategy import ALWAYS_FLAT, FUNDING_EXTREME, DerivativeSelection
+
+    split = build_split(
+        data_from_ms=0,
+        data_to_ms=1500 * HOUR,
+        horizon_bars=4,
+        count_trades=lambda _start, _end: 1,
+        min_train_ms=48 * HOUR,
+        test_segment_ms=24 * HOUR,
+        test_segment_extended_ms=48 * HOUR,
+        min_trades_per_fold=1,
+    )
+    flat = SimpleNamespace(
+        spec=ALWAYS_FLAT, scores=(_score("0", 0, None),), median_net_usd=Decimal(0), trading_trades=0
+    )
+    rule = SimpleNamespace(
+        spec=FUNDING_EXTREME,
+        scores=(_score("12.5", 23, "1.2"),),
+        median_net_usd=Decimal("12.5"),
+        trading_trades=23,
+    )
+    stress = tuple(
+        FoldOutcome(
+            n_trades=21,
+            n_signals=25,
+            total_net_usd=Decimal("-3.25"),
+            profit_factor=Decimal("0.97"),
+            below_min_trades=False,
+            cost_factor=Decimal(2),
+        )
+        for _fold in split.folds
+    )
+    report = DerivativesReport(
+        selection=DerivativeSelection(chosen=FUNDING_EXTREME if chosen else None, beats_flat=chosen),
+        comparison=SimpleNamespace(variants=(flat, rule)),  # type: ignore[arg-type]
+        catalog_trials=(),
+        rules=(
+            (
+                _renamed(_rule(FUNDING_EXTREME, (G1_DSR,)), "funding_extreme · meta", "exp-0040"),
+                _renamed(_rule(FUNDING_EXTREME, (G1_DSR,)), "funding_extreme · rule_only", "exp-0041"),
+            )
+            if chosen
+            else ()
+        ),
+        rule_only_stress=stress if chosen else (),
+        next_step=DERIVATIVES_STOP,
+    )
+    inputs = SimpleNamespace(split=split, histories=(SimpleNamespace(symbol=BTC, candles=_flat_bars(1500)),))
+    return report, inputs
+
+
+def _render_derivatives(report: Any, inputs: Any) -> str:
+    from app.ml.research import render_derivatives
+
+    return render_derivatives(
+        report,
+        inputs,
+        trading_symbol=BTC,
+        n_line_trials=4,
+        n_journal_trials=36,
+        initial_equity=Decimal(10000),
+        target=TargetParams(),
+        costs=CostModel(),
+        started_ms=0,
+        finished_ms=60 * 60_000,
+    )
+
+
+def test_derivatives_report_shows_catalog_gate_stress_and_that_it_is_research_only() -> None:
+    from app.ml.research import NEXT_STEP_TEXT
+    from app.ml.research_cycle import DERIVATIVES_STOP
+
+    report, inputs = _derivatives_report(chosen=True)
+    markdown = _render_derivatives(report, inputs)
+    assert "Hold-out **не відкривався**" in markdown
+    assert "допуск, артефакт і live для цих правил відмовляють" in markdown
+    assert "| `funding_extreme` | 12.50 | 12.50 | 23 | 1/1 | 1.20 |" in markdown
+    assert "| `always_flat` | 0.00 | 0.00 | 0 | 0/1 | — |" in markdown
+    assert "«завжди LONG»" not in markdown
+    assert "Обрано: `funding_extreme`" in markdown
+    assert "| `funding_extreme · rule_only` (`exp-0041`, спроба 7) |" in markdown
+    assert "| `funding_extreme · meta` (`exp-0040`, спроба 7) |" in markdown
+    assert "| 0 | 1970-01-" in markdown
+    assert "| 25 | 21 | -3.25 | 0.97 |" in markdown
+    assert f"`{DERIVATIVES_STOP}`" in markdown
+    assert NEXT_STEP_TEXT[DERIVATIVES_STOP] in markdown
+    assert "Спроб у лінії BTC/USDT:USDT після прогону: **4**" in markdown
+
+
+def test_derivatives_report_without_a_rule_above_flat_says_meta_and_rule_only_did_not_run() -> None:
+    report, inputs = _derivatives_report(chosen=False)
+    markdown = _render_derivatives(report, inputs)
+    assert "Жодне правило не обійшло «завжди FLAT»: meta-модель і `rule_only` не проганялись." in markdown
+    assert "Перегляд Gate G1" not in markdown
+
+
+def test_research_histories_carry_derivative_series_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Рішення 0057: ряди funding і OI — з тих самих обрізаних до hold-out даних, що фічі; за замовчуванням — ні."""
+    from app.ml.derivative_rules import DerivativeSeries
+    from app.ml.validation import holdout_bounds
+
+    def fake_split(**kwargs: Any) -> Any:
+        cut, _end = holdout_bounds(kwargs["data_from_ms"], kwargs["data_to_ms"], bar_ms=kwargs["bar_ms"])
+        return SimpleNamespace(holdout_from_ms=cut, folds=())
+
+    monkeypatch.setattr(optuna_search, "executed_trade_count", lambda *_a, **_k: lambda _s, _e: 99)
+    monkeypatch.setattr(optuna_search, "build_split", fake_split)
+    common: dict[str, Any] = {
+        "trading_symbol": BTC,
+        "limits": research_limits(min_equity_usd=Decimal(1000), max_notional_per_symbol_usd=Decimal(50000)),
+        "initial_equity": Decimal(10000),
+        "maintenance_margin_rate": Decimal("0.01"),
+        "seed": 1,
+        "target": TargetParams(),
+        "costs": CostModel(),
+    }
+    rows = [_rows(BTC, 400), _rows(ETH, 400)]
+    plain = _prepare_research(rows, **common)
+    assert all(history.derivatives is None for history in plain.histories)
+    inputs = _prepare_research(rows, derivatives=True, **common)
+    cut, _end = holdout_bounds(0, 400 * HOUR)
+    for history in inputs.histories:
+        series = history.derivatives
+        assert type(series) is DerivativeSeries
+        assert series.symbol == history.symbol
+        data = inputs.feature_data[history.symbol]
+        assert series.funding_times == tuple(point.ts_ms for point in data.funding)
+        assert len(series.funding_times) > 0
+        assert max(series.funding_times) < cut
+        assert len(series.open_interest) > 0
+        assert max(series.open_interest) < cut
+        assert set(series.open_interest) == {point.ts_ms for point in data.open_interest}
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_derivatives_refusal_exits_17_without_a_report(
+    test_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ml import research
+    from app.ml.research_cycle import DerivativesRefused
+
+    seen: dict[str, Any] = {}
+
+    async def _none(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def _inputs(*_args: object, **kwargs: Any) -> Any:
+        seen["loader"] = kwargs
+        split = SimpleNamespace(folds=(), data_from_ms=0, holdout_from_ms=HOUR, holdout_to_ms=2 * HOUR)
+        return SimpleNamespace(split=split, histories=(), feature_data={})
+
+    async def _refused(*_args: object, **kwargs: Any) -> Any:
+        seen["cycle"] = kwargs
+        raise DerivativesRefused("budget_line", "бюджет лінії вичерпано")
+
+    monkeypatch.setattr(research, "sealed_holdout", _none)
+    monkeypatch.setattr(research, "program_sealed_holdout", _none)
+    monkeypatch.setattr(research, "load_research_inputs", _inputs)
+    monkeypatch.setattr(research, "run_derivatives_research", _refused)
+    args = _args(tmp_path)
+    args.command = research.COMMAND_DERIVATIVES
+    args.variant = "B"
+    assert await run(test_settings, args) == research.EXIT_DERIVATIVES_REFUSED
+    assert seen["loader"]["derivatives"] is True
+    assert seen["loader"]["target"] == research.VARIANTS["B"].target
+    assert seen["cycle"]["params"] == research.VARIANTS["B"].target
+    assert not (tmp_path / "report.md").exists()

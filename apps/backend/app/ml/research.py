@@ -17,6 +17,14 @@
 рішення 0025), лише якщо ітерація 1 не пройшла G1, hold-out лінії ще не відкривали й ітерацію 2 на цих фолдах ще не
 проганяли; інакше код 16 без запису (`REFUSAL_HINTS`). Одна спроба `direct` у журналі лінії.
 
+`python -m app.ml.research derivatives [--trading-symbol …]` (T2.24, рішення 0057): дослідження правил з даних
+деривативів на варіанті B (`DERIVATIVES_VARIANTS`) тієї самої лінії й тих самих фолдів. Історії несуть ряди funding і
+OI (`load_research_inputs(derivatives=True)`), `run_derivatives_research` пише каталог `always_flat` +
+`funding_extreme`, а якщо правило строго над `always_flat` — meta-модель (без Optuna) і `rule_only` у власних стадіях
+журналу. Повтор на тих самих фолдах, відкритий відрізок і бюджет (≤ 4 спроби деривативів на лінію, N ≤ 40) — код 17 без
+запису (`DERIVATIVES_REFUSAL_HINTS`). Допуск, артефакт і live для цих правил відмовляють: навіть пройдений G1 — лише
+окрема задача до hold-out.
+
 Hold-out не відкривається ніколи: рішення відкрити його приймає людина окремим викликом `open_holdout_after_gate`
 (ТЗ §5А.10). На одній БД одночасно працює лише один прогін (advisory lock `RESEARCH_LOCK_ID`).
 
@@ -34,7 +42,8 @@ Hold-out не відкривається ніколи: рішення відкр
 13 — даних бракує для розбивки; 14 — розбивку відхилено (зазвичай hold-out лінії вже зафіксований попереднім
 прогоном, а нове вікно даних дає інший: повторний прогін лінії — рішення людини, T2.17); 15 — конфіг невалідний;
 16 — ітерацію 2 не запущено: ітерації 1 цього варіанта в журналі немає, вона неоднозначна чи не збігається з даними,
-пройшла G1, hold-out лінії вже відкривали або ітерацію 2 на цих фолдах уже прогнано.
+пройшла G1, hold-out лінії вже відкривали або ітерацію 2 на цих фолдах уже прогнано; 17 — дослідження деривативів не
+запущено: на цих фолдах уже прогнано, відрізок уже відкривали або план не вміщується в бюджет лінії чи журналу.
 """
 
 from __future__ import annotations
@@ -65,8 +74,14 @@ from app.ml.models import ExperimentTrial
 from app.ml.optuna_search import OptunaDataError, OptunaInputs, load_research_inputs
 from app.ml.research_cycle import (
     CHANGE_LINE_OR_TIMEFRAME,
+    DERIVATIVES_JOURNAL_LIMIT,
+    DERIVATIVES_LINE_BUDGET,
+    DERIVATIVES_SEPARATE_TASK,
+    DERIVATIVES_STOP,
     ITERATION_TWO,
     WAIT_FOR_HUMAN_HOLDOUT,
+    DerivativesRefused,
+    DerivativesReport,
     IterationOneReport,
     IterationTwoReport,
     JournalMismatch,
@@ -74,6 +89,7 @@ from app.ml.research_cycle import (
     SessionFactory,
     direct_runs_on_same_folds,
     iteration_one_from_journal,
+    run_derivatives_research,
     run_iteration_one,
     run_iteration_two,
 )
@@ -124,9 +140,11 @@ EXIT_DATA: Final = 13
 EXIT_SPLIT_REJECTED: Final = 14
 EXIT_CONFIG_INVALID: Final = 15
 EXIT_ITERATION_TWO_REFUSED: Final = 16
+EXIT_DERIVATIVES_REFUSED: Final = 17
 
 COMMAND_ITERATION_ONE: Final = "iteration-one"
 COMMAND_ITERATION_TWO: Final = "iteration-two"
+COMMAND_DERIVATIVES: Final = "derivatives"
 REPORT_DIR: Final = REPO_ROOT / "docs" / "research"
 # Параметри рахунку бектесту за замовчуванням (не live). Розмір угоди задає ризик 0,5% (ТЗ §8.2), тож межа номіналу
 # символу з запасом не обмежує угоди на 10 000 USDT; підтримуюча маржа 1% — консервативніша за 0,5% першого тиру BTC.
@@ -162,6 +180,17 @@ NEXT_STEP_TEXT: Final[Mapping[str, str]] = {
         "Ітерація 2 теж не пройшла перегляд G1. За ТЗ §5А.11 далі — інший торговий символ або таймфрейм, а після 2–3 "
         "розумних ітерацій без переваги — висновок «моделі для торгівлі немає». Hold-out не відкривати."
     ),
+    DERIVATIVES_STOP: (
+        "Правила з даних деривативів не пройшли перегляд G1 на цій лінії (або правило не обійшло «завжди FLAT»): "
+        "лінія зупиняється. Якщо так на обох лініях — висновок «переваги в позиціонуванні деривативів на цьому "
+        "таргеті немає»; наступне дослідження — лише з новими даними окремим рішенням (рішення 0057, розділ 4). "
+        "Hold-out не відкривати."
+    ),
+    DERIVATIVES_SEPARATE_TASK: (
+        "Хоча б одна спроба пройшла перегляд G1 на порогах ТЗ. Допуск, артефакт і live для правил деривативів "
+        "відмовляють (рішення 0057): до hold-out — окрема задача (live-дані деривативів у `primary_side`, торговий "
+        "шлях R3, 4h у live). Hold-out не відкривати."
+    ),
 }
 
 _LOG = get_logger("app.ml.research")
@@ -190,6 +219,17 @@ REFUSAL_HINTS: Final[Mapping[str, str]] = {
     "repeated": "ітерацію 2 цього варіанта вже прогнано: повтор з іншим seed — прихований вибір, лише новим рішенням",
     "passed": "ітерація 1 пройшла перегляд G1: далі — рішення людини про hold-out (T2.18), не ітерація 2",
     "holdout_opened": "hold-out лінії вже відкривали: нова ітерація після відкриття — підгонка під нього",
+}
+# Підказки до коду 17 (`DerivativesRefused.kind`, рішення 0057).
+DERIVATIVES_REFUSAL_HINTS: Final[Mapping[str, str]] = {
+    "repeated": "дослідження деривативів на цих фолдах уже прогнано: повтор з іншим seed — прихований вибір",
+    "holdout_opened": "hold-out відрізка вже відкривали: дослідження після перегляду — підгонка під нього",
+    "budget_line": (
+        f"бюджет лінії — {DERIVATIVES_LINE_BUDGET} спроби деривативів (рішення 0057): більше — лише новим рішенням"
+    ),
+    "budget_journal": (
+        f"N журналу після прогону — не більше {DERIVATIVES_JOURNAL_LIMIT} (рішення 0057): більше — лише новим рішенням"
+    ),
 }
 
 
@@ -268,6 +308,8 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
                 bar_ms=bar_ms,
                 # Лінія з експериментами вже має запечатаний hold-out: нове вікно мусить його повторити (рішення 0025).
                 data_to_ms=None if sealed is None else sealed[1],
+                # Ряди funding і OI для правил рішення 0057 — лише цій команді: вони входять у `data_hash` історій.
+                derivatives=args.command == COMMAND_DERIVATIVES,
             )
             if sealed is not None and (inputs.split.holdout_from_ms, inputs.split.holdout_to_ms) != sealed:
                 raise SplitLeakError("розбивка не відтворює запечатаний hold-out лінії")
@@ -277,8 +319,22 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
                 data_from_ms=inputs.split.data_from_ms,
                 holdout_from_ms=inputs.split.holdout_from_ms,
             )
-            outcome: IterationOneReport | IterationTwoRun
-            if args.command == COMMAND_ITERATION_TWO:
+            outcome: IterationOneReport | IterationTwoRun | DerivativesReport
+            if args.command == COMMAND_DERIVATIVES:
+                outcome = await run_derivatives_research(
+                    sessions,
+                    inputs.histories,
+                    split=inputs.split,
+                    trading_symbol=line,
+                    limits=limits,
+                    initial_equity=args.initial_equity,
+                    maintenance_margin_rate=args.maintenance_margin_rate,
+                    seed=args.seed,
+                    costs=costs,
+                    params=target,
+                    feature_data=inputs.feature_data,
+                )
+            elif args.command == COMMAND_ITERATION_TWO:
                 outcome = await iteration_two(
                     sessions,
                     inputs,
@@ -319,6 +375,14 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
             hint=REFUSAL_HINTS.get(exc.kind, ""),
         )
         return EXIT_ITERATION_TWO_REFUSED
+    except DerivativesRefused as exc:
+        _LOG.error(
+            "research_derivatives_refused",
+            kind=exc.kind,
+            error=str(exc),
+            hint=DERIVATIVES_REFUSAL_HINTS.get(exc.kind, ""),
+        )
+        return EXIT_DERIVATIVES_REFUSED
     except OptunaDataError as exc:
         _LOG.error("research_data_insufficient", error=str(exc), hint="python -m app.jobs.enqueue market-data")
         return EXIT_DATA
@@ -338,7 +402,24 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
         f"-sl{_fmt_mult(target.sl_atr_mult)}-h{target.horizon_bars}"
     )
     path = args.report or REPORT_DIR / f"{_date(finished)}-{args.command}-{_slug(line)}-{variant}.md"
-    if isinstance(outcome, IterationTwoRun):
+    if isinstance(outcome, DerivativesReport):
+        markdown = render_derivatives(
+            outcome,
+            inputs,
+            trading_symbol=line,
+            n_line_trials=n_line,
+            n_journal_trials=n_journal,
+            initial_equity=args.initial_equity,
+            target=target,
+            costs=costs,
+            started_ms=started,
+            finished_ms=finished,
+        )
+        next_step = outcome.next_step
+        passed = [rule.spec_name for rule in outcome.rules if rule.passed]
+        hold_out_opened = outcome.hold_out_opened
+        chosen_rules: list[str] = [] if outcome.selection.chosen is None else [outcome.selection.chosen.name]
+    elif isinstance(outcome, IterationTwoRun):
         markdown = render_iteration_two(
             outcome,
             inputs,
@@ -354,7 +435,7 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
         next_step = outcome.report.next_step
         passed = [outcome.report.experiment.spec_name] if outcome.report.experiment.passed else []
         hold_out_opened = outcome.report.hold_out_opened
-        chosen_rules: list[str] = []
+        chosen_rules = []
     else:
         markdown = render_iteration_one(
             outcome,
@@ -630,6 +711,83 @@ def render_iteration_two(
     return "\n".join(lines)
 
 
+def render_derivatives(
+    report: DerivativesReport,
+    inputs: OptunaInputs,
+    *,
+    trading_symbol: str,
+    n_line_trials: int,
+    n_journal_trials: int,
+    initial_equity: Decimal,
+    target: TargetParams,
+    costs: CostModel,
+    started_ms: int,
+    finished_ms: int,
+) -> str:
+    """Звіт дослідження деривативів людині (рішення 0057). Числа — з циклу і журналу, без оцінок поза порогами ТЗ."""
+    split = inputs.split
+    chosen = report.selection.chosen
+    lines: list[str] = [
+        f"# Правила з даних деривативів на ринкових даних — {trading_symbol}, {_date(finished_ms)}",
+        "",
+        "> Згенеровано `python -m app.ml.research derivatives` (T2.24, рішення 0057). "
+        + ("Hold-out **відкривався**." if report.hold_out_opened else "Hold-out **не відкривався**.")
+        + " Кожна спроба нижче вже записана в журнал лінії (власні стадії дослідження деривативів) і рахується в N "
+        "для DSR. Лише дослідження: допуск, артефакт і live для цих правил відмовляють.",
+        "",
+        *_data_section(
+            inputs,
+            trading_symbol=trading_symbol,
+            n_line_trials=n_line_trials,
+            n_journal_trials=n_journal_trials,
+            initial_equity=initial_equity,
+            target=target,
+            costs=costs,
+            started_ms=started_ms,
+            finished_ms=finished_ms,
+        ),
+        *_comparison_section(
+            report.comparison,
+            note=(
+                "«Завжди FLAT» — опорний бейзлайн (у N, не в PBO), пораховано заново з поточною комісією й бектестом. "
+                "Правило лишається кандидатом, лише якщо медіана його фолдів строго вища за «завжди FLAT»."
+            ),
+        ),
+    ]
+    if chosen is None:
+        lines.extend(["Жодне правило не обійшло «завжди FLAT»: meta-модель і `rule_only` не проганялись.", ""])
+    else:
+        lines.extend(
+            [
+                f"Обрано: `{chosen.name}` — meta-модель (рецепт журналу, без Optuna) і `rule_only` (те саме правило "
+                "без ML, окрема спроба в N).",
+                "",
+                "## Перегляд Gate G1",
+                "",
+                *_rules_section(report.rules, split),
+                "### Стрес `rule_only` (ті самі сигнали, витрати ×2, торговий символ)",
+                "",
+                "| Фолд | Тест (UTC) | Сигналів | Угод | Чистий, USDT | PF |",
+                "| ---: | --- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for fold, stress in zip(split.folds, report.rule_only_stress, strict=False):
+            lines.append(
+                f"| {fold.index} | {_date(fold.test_start_ms)} … {_date(fold.test_end_ms)} | {stress.n_signals} "
+                f"| {stress.n_trades} | {_fmt(stress.total_net_usd)} | {_fmt(stress.profit_factor)} |"
+            )
+        lines.append("")
+    lines.extend(
+        [
+            "## Висновок",
+            "",
+            f"Наступний крок (`{report.next_step}`): {NEXT_STEP_TEXT.get(report.next_step, report.next_step)}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
 def _data_section(
     inputs: OptunaInputs,
     *,
@@ -671,7 +829,13 @@ def _data_section(
     ]
 
 
-def _comparison_section(comparison: StrategyComparison) -> list[str]:
+_CATALOG_NOTE: Final = (
+    "«Завжди FLAT», «завжди LONG» і випадкові входи — опорні бейзлайни (у N, не в PBO). "
+    "Правило лишається кандидатом, лише якщо медіана його фолдів строго вища за «завжди FLAT»."
+)
+
+
+def _comparison_section(comparison: StrategyComparison, *, note: str = _CATALOG_NOTE) -> list[str]:
     lines = [
         "## Каталог правил (торговий символ, out-of-sample walk-forward, після витрат)",
         "",
@@ -680,14 +844,7 @@ def _comparison_section(comparison: StrategyComparison) -> list[str]:
     ]
     for variant in comparison.variants:
         lines.append(_variant_row(variant))
-    lines.extend(
-        [
-            "",
-            "«Завжди FLAT», «завжди LONG» і випадкові входи — опорні бейзлайни (у N, не в PBO). "
-            "Правило лишається кандидатом, лише якщо медіана його фолдів строго вища за «завжди FLAT».",
-            "",
-        ]
-    )
+    lines.extend(["", note, ""])
     return lines
 
 
@@ -763,6 +920,8 @@ VARIANTS: Final[Mapping[str, Variant]] = {
 # Ітерація 2 — лише на таргеті, обраному після ітерації 1 (рішення 0025, «Результат»: B). Інший варіант — нове
 # рішення: ітерація 2 на кожному варіанті по черзі — прихований вибір кращого.
 ITERATION_TWO_VARIANTS: Final[tuple[str, ...]] = ("B",)
+# Дослідження деривативів — лише на варіанті B (рішення 0057, розділ 2): інший таргет — новий перебір, лише рішенням.
+DERIVATIVES_VARIANTS: Final[tuple[str, ...]] = ("B",)
 # Дослідницькі лінії і дозволені їм варіанти (рішення 0025 — BTC, 0026 — ETH лише з обраним B). Новий символ чи
 # варіант — лише новим рішенням: перебір символів і таргетів по черзі — прихований вибір.
 LINE_VARIANTS: Final[Mapping[str, tuple[str, ...]]] = {
@@ -853,9 +1012,14 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         COMMAND_ITERATION_TWO,
         help="пряме 3-класове прогнозування на фолдах ітерації 1 того самого варіанта (з журналу), перегляд G1",
     )
+    derivatives = commands.add_parser(
+        COMMAND_DERIVATIVES,
+        help="правила з даних деривативів (рішення 0057): каталог проти «завжди FLAT», meta і rule_only, перегляд G1",
+    )
     for command, variants, default in (
         (one, sorted(VARIANTS), "baseline"),
         (two, list(ITERATION_TWO_VARIANTS), ITERATION_TWO_VARIANTS[0]),
+        (derivatives, list(DERIVATIVES_VARIANTS), DERIVATIVES_VARIANTS[0]),
     ):
         command.add_argument("--seed", type=int, default=DEFAULT_SEED)
         command.add_argument("--initial-equity", type=_decimal, default=DEFAULT_INITIAL_EQUITY)
