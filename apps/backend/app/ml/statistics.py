@@ -43,6 +43,7 @@ from app.ml.validation import (
     _lock_journal,
     _lock_line,
     _open_holdout,
+    is_current_backtest,
 )
 from app.risk.limits import next_consecutive_losses
 from app.risk.numbers import FrozenModel, require_decimal
@@ -1177,10 +1178,14 @@ async def open_holdout_after_gate(
     Для `rule_only` стрес передає викликач; без нього — `G1_STRESS`.
     `model_version` обов'язкова: `None` у `_evaluate_g1` означає перегляд без перевірки моделі, тож
     відкриття без неї відмовляє (`ValueError`) до будь-якого розрахунку.
+    Експеримент без поточної семантики бектесту (`params.backtest.semantics`, рішення 0056) теж відмовляє
+    (`ValueError`) до розрахунку: його спроби пораховані бектестом, що входив на свічці виходу за `open`, допуск
+    їх відхилить, а відкриття hold-out незворотне.
     """
     if type(model_version) is not str or not model_version:
         raise ValueError("відкриття hold-out потребує model_version моделі допуску")
     await _require_one_hour_line_experiment(session, experiment_id)
+    await _require_current_backtest(session, experiment_id)
     ev = await _evaluate_g1(
         session,
         experiment_id=experiment_id,
@@ -1529,6 +1534,21 @@ async def _require_one_hour_line_experiment(session: AsyncSession, experiment_id
     validation = None if experiment is None else experiment.params.get("validation")
     if isinstance(validation, Mapping) and validation.get("bar_ms") != HOUR_MS:
         raise ValueError("hold-out не відкривається експериментом 4h: допуск 4h не підтримується (рішення 0025)")
+
+
+async def _require_current_backtest(session: AsyncSession, experiment_id: str) -> None:
+    """Hold-out відкриває лише експеримент поточної семантики бектесту (рішення 0056, T2.23).
+
+    Без `params.backtest` (до T2.18) або з іншою `semantics` (до T2.23) допуск відмовить гарантовано, а відкриття
+    вже витратило б одне з двох відкриттів запечатаного hold-out. Відмова — до будь-якого розрахунку й запису.
+    """
+    experiment = await session.get(Experiment, experiment_id)
+    if experiment is None:
+        return  # Відсутній експеримент відхиляє `_evaluate_g1` своєю помилкою.
+    if not is_current_backtest(experiment.params.get("backtest")):
+        raise ValueError(
+            "hold-out не відкривається: бектест експерименту іншої семантики або не записаний (рішення 0056)"
+        )
 
 
 async def _check_model(session: AsyncSession, model_version: str, experiment: Experiment) -> None:

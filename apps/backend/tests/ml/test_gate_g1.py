@@ -31,6 +31,7 @@ from app.ml.validation import (
     LabelStats,
     MetaFoldRuns,
     ResearchSplit,
+    backtest_payload,
     build_split,
     create_experiment,
     invalidate_trial,
@@ -38,6 +39,7 @@ from app.ml.validation import (
     line_trial_count,
     record_trial,
 )
+from app.risk.limits import RiskLimits
 from tests.db.factories import make_audit, make_model
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -46,6 +48,12 @@ BTC = "BTC/USDT:USDT"
 ETH = "ETH/USDT:USDT"
 HOUR = HOUR_MS
 _LABELS = LabelStats(n_labels=2, n_last_stop=0, n_both_reached_tp=0)
+# Налаштування бектесту експерименту поточної семантики: без них hold-out не відкривається (рішення 0056, T2.23).
+_BACKTEST = backtest_payload(
+    limits=RiskLimits(min_equity_usd=Decimal("100"), max_notional_per_symbol_usd=Decimal("1000000")),
+    initial_equity=Decimal("10000"),
+    maintenance_margin_rate=Decimal("0.005"),
+)
 
 
 def _split(*, min_train_ms: int = 48 * HOUR) -> ResearchSplit:
@@ -275,7 +283,7 @@ async def _line(session: AsyncSession, split: ResearchSplit, *, research_line: s
         symbols=(BTC, ETH),
         label_type="meta",
         primary_strategy={"name": "ema_cross"},
-        params={},
+        params={"backtest": _BACKTEST},
         seed=7,
     )
 
@@ -560,6 +568,41 @@ async def test_later_rejection_keeps_the_snapshot_of_the_opening(conn: AsyncConn
         assert (await session.execute(openings)).scalar_one() == 1
 
 
+async def test_an_experiment_of_another_backtest_semantics_does_not_open_the_holdout(conn: AsyncConnection) -> None:
+    """Рішення 0056 (T2.23): спроби бектесту, що входив на свічці виходу за open, допуск відхилить, а відкриття
+    hold-out незворотне — тож відмова до розрахунку G1 і без запису. Поточна семантика той самий G1 відкриває."""
+    split = _split()
+    loose = GateThresholds(min_trades_per_fold=1, min_oos_trades=1)
+    async with AsyncSession(bind=conn) as session:
+        experiment_id, strong_id, _junk_id = await _strong_and_junk(session, split)
+        model = await _model(conn, experiment_id)
+        experiment = await session.get(Experiment, experiment_id)
+        assert experiment is not None
+        current = dict(experiment.params)
+        old_backtest = {key: value for key, value in _BACKTEST.items() if key != "semantics"}
+        without = {key: value for key, value in current.items() if key != "backtest"}
+        for params in (
+            {**current, "backtest": old_backtest},
+            {**current, "backtest": {**_BACKTEST, "semantics": 1}},
+            without,
+        ):
+            experiment.params = params
+            await session.flush()
+            with pytest.raises(ValueError, match="семантики"):
+                await open_holdout_after_gate(
+                    session, experiment_id=experiment_id, trial_id=strong_id, model_version=model, thresholds=loose
+                )
+            openings = select(func.count()).select_from(HoldoutOpening).where(HoldoutOpening.research_line == BTC)
+            assert (await session.execute(openings)).scalar_one() == 0
+            assert experiment.dsr is None
+        experiment.params = current
+        await session.flush()
+        opened = await open_holdout_after_gate(
+            session, experiment_id=experiment_id, trial_id=strong_id, model_version=model, thresholds=loose
+        )
+        assert opened.opening_no == 1
+
+
 async def test_passed_gate_opens_only_this_holdout(conn: AsyncConnection) -> None:
     split = _split()
     async with AsyncSession(bind=conn) as session:
@@ -771,7 +814,7 @@ async def test_meta_runs_are_checked_when_written(conn: AsyncConnection) -> None
             symbols=(BTC, ETH),
             label_type="direct",
             primary_strategy={"name": "ema_cross"},
-            params={},
+            params={"backtest": _BACKTEST},
             seed=7,
         )
         with pytest.raises(ValueError, match="meta"):
@@ -818,7 +861,7 @@ async def test_meta_trial_in_another_experiment_type_is_not_a_candidate(conn: As
                 symbols=(BTC, ETH),
                 label_type=label_type,
                 primary_strategy={"name": "ema_cross"},
-                params={},
+                params={"backtest": _BACKTEST},
                 seed=7,
             )
             artifact = {"artifact_path": None} if label_type == "rule_only" else {}

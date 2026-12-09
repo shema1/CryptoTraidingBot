@@ -888,3 +888,39 @@ async def test_iteration_two_runs_once_per_folds_target_and_costs(conn: AsyncCon
     async with sessions() as session:
         trials = (await session.execute(select(func.count()).select_from(ExperimentTrial))).scalar_one()
     assert trials == 0
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_a_direct_run_of_the_old_backtest_semantics_still_forbids_a_repeat(conn: AsyncConnection) -> None:
+    """T2.23: ітерація 2 старої семантики бектесту (без `params.backtest.semantics`) теж була прогоном на цих фолдах.
+
+    Звіт ітерації 1 стару семантику не бере (рішення 0056), але заборона повтору її рахує: інакше новий бектест
+    дав би ще один прогін direct на тих самих фолдах — прихований вибір кращого.
+    """
+    from app.ml.research_cycle import direct_runs_on_same_folds
+    from app.ml.validation import costs_payload, target_payload
+
+    _books, split = _three_folds()
+    old_backtest = backtest_payload(limits=_wide_limits(), initial_equity=_EQUITY, maintenance_margin_rate=_MARGIN)
+    del old_backtest["semantics"]
+    async with AsyncSession(bind=conn) as session:
+        earlier = await create_experiment(
+            session,
+            split=split,
+            research_line=BTC,
+            symbols=(BTC,),
+            label_type="direct",
+            primary_strategy={},
+            params={
+                **direct_recipe(shuffled_labels=False),
+                "target": target_payload(_TARGET),
+                "costs": costs_payload(_zero_costs()),
+                "backtest": old_backtest,
+            },
+            seed=_SEED,
+        )
+        await session.flush()
+        assert await direct_runs_on_same_folds(
+            session, split=split, trading_symbol=BTC, target=_TARGET, costs=_zero_costs()
+        ) == (earlier,)

@@ -9,6 +9,7 @@ import pytest
 
 from app.exchange.types import PositionSide
 from app.ml.backtest import (
+    BacktestReason,
     BacktestReport,
     Cashflow,
     EntrySignal,
@@ -499,7 +500,7 @@ def test_halt_with_an_open_position_closes_it_at_market() -> None:
 
 def test_a_take_profit_gap_is_known_at_the_open() -> None:
     # Свічка відкрилась вище TP 104: біржовий TP виконано на open, тінь після нього позицію не застала.
-    # Сигнал цієї свічки входить, як після гепу через SL.
+    # Сигнал цієї свічки не входить (рішення 0056, T2.23): у live позиція на цій свічці ще `OPEN`.
     entry = FEATURE_LOOKBACK_BARS
     candles = _flat(entry + 8)
     candles[entry + 1] = _bar(entry + 1, "104.5", "105", "98.5", "100")
@@ -509,12 +510,112 @@ def test_a_take_profit_gap_is_known_at_the_open() -> None:
         risk=limits(max_drawdown_pct=Decimal("0.01")),
     )
     assert report.trades[0].exit_reason is ExitReason.TAKE_PROFIT
+    assert report.trades[0].exit_index == entry + 1
     assert report.trades[0].net_usd == Decimal("3.796") * _qty(_START, Decimal("2.198"))
     assert report.metrics.halted is False
-    assert [row.decision for row in report.decisions if row.entry_index == entry + 1 and row.stage == "RISK"] == [
-        "ENTER"
+    assert [(row.stage, row.decision, row.reason_code) for row in report.decisions if row.entry_index == entry + 1] == [
+        ("RESULT", "CLOSE", "TAKE_PROFIT"),
+        ("SIGNAL", "SKIP", BacktestReason.POSITION_OPEN.value),
     ]
-    assert report.trades[1].entry_index == entry + 1
+    assert report.metrics.n_trades == 1
+
+
+def _decisions_of(report: BacktestReport, index: int) -> list[tuple[str, str, str | None]]:
+    return [(row.stage, row.decision, row.reason_code) for row in report.decisions if row.entry_index == index]
+
+
+_SKIP_OPEN = ("SIGNAL", "SKIP", "POSITION_OPEN")
+# Вхід через годину після мітки funding: дві угоди (до entry + 5) не перетинають наступну мітку entry + 7.
+_NO_FUNDING_ENTRY = FEATURE_LOOKBACK_BARS + 5
+
+
+@pytest.mark.parametrize(
+    ("side", "exit_bar", "reason"),
+    [
+        # Time-stop: жоден бар'єр за горизонт 2 не досягнуто, вихід за open[entry + 2].
+        (_LONG, None, ExitReason.TIME_STOP),
+        (_SHORT, None, ExitReason.TIME_STOP),
+        # Геп через SL: лонг — стоп 98, свічка відкрилась на 97; шорт — стоп 102, відкрилась на 103.
+        (_LONG, ("97", "97.5", "96.5", "97"), ExitReason.STOP_LOSS),
+        (_SHORT, ("103", "103.5", "102.5", "103"), ExitReason.STOP_LOSS),
+        # Геп через TP: лонг — ціль 104, відкрилась на 104,5; шорт — ціль 96, відкрилась на 95,5.
+        (_LONG, ("104.5", "105", "104", "104.5"), ExitReason.TAKE_PROFIT),
+        (_SHORT, ("95.5", "96", "95", "95.5"), ExitReason.TAKE_PROFIT),
+    ],
+    ids=["time-stop-long", "time-stop-short", "sl-gap-long", "sl-gap-short", "tp-gap-long", "tp-gap-short"],
+)
+def test_a_signal_on_the_bar_of_an_exit_at_the_open_does_not_enter(
+    side: PositionSide, exit_bar: tuple[str, str, str, str] | None, reason: ExitReason
+) -> None:
+    # Рішення 0056 (T2.23): вихід відомий з open свічки, але в live позиція на цій свічці ще `OPEN`
+    # (закриття асинхронне), тож сигнал цієї свічки дає `POSITION_OPEN`. Сигнал наступної свічки — вхід.
+    entry = _NO_FUNDING_ENTRY
+    exit_index = entry + 2 if exit_bar is None else entry + 1
+    candles = _flat(exit_index + 6)
+    if exit_bar is not None:
+        candles[exit_index] = _bar(exit_index, *exit_bar)
+    alone = _run(candles, (EntrySignal(entry_index=entry, side=side),))
+    report = _run(
+        candles,
+        (
+            EntrySignal(entry_index=entry, side=side),
+            EntrySignal(entry_index=exit_index, side=side),
+            EntrySignal(entry_index=exit_index + 1, side=side),
+        ),
+    )
+    # Вихід угоди не змінюється.
+    assert alone.trades[0].exit_reason is reason
+    assert alone.trades[0].exit_index == exit_index
+    assert report.trades[0] == alone.trades[0]
+    assert _decisions_of(report, exit_index) == [("RESULT", "CLOSE", reason.value), _SKIP_OPEN]
+    assert ("RISK", "ENTER", None) in _decisions_of(report, exit_index + 1)
+    assert [trade.entry_index for trade in report.trades] == [entry, exit_index + 1]
+    # Кожен сигнал дає рівно одне рішення ENTER або SKIP.
+    assert report.n_signals == 3
+
+
+def test_an_exit_inside_the_bar_still_refuses_that_bar_by_the_position_limit() -> None:
+    # Вихід за тінню свічки (не за open) відомий лише після сигналу: сигнал цієї свічки зустрічає
+    # відкриту позицію в `assess_entry`, як і до T2.23. Наступна свічка — вхід.
+    entry = _NO_FUNDING_ENTRY
+    for bar, reason in (
+        (("100", "100.5", "97", "99"), ExitReason.STOP_LOSS),
+        (("100", "105", "99.5", "104"), ExitReason.TAKE_PROFIT),
+    ):
+        candles = _flat(entry + 8)
+        candles[entry + 1] = _bar(entry + 1, *bar)
+        report = _run(
+            candles,
+            (
+                EntrySignal(entry_index=entry, side=_LONG),
+                EntrySignal(entry_index=entry + 1, side=_LONG),
+                EntrySignal(entry_index=entry + 2, side=_LONG),
+            ),
+        )
+        assert report.trades[0].exit_reason is reason
+        assert report.trades[0].exit_index == entry + 1
+        assert _decisions_of(report, entry + 1) == [
+            ("RISK", "SKIP", RiskReason.RISK_MAX_POSITIONS.value),
+            ("RESULT", "CLOSE", reason.value),
+        ]
+        assert [trade.entry_index for trade in report.trades] == [entry, entry + 2]
+
+
+def test_an_emergency_close_at_the_open_keeps_the_drawdown_refusal() -> None:
+    # Закриття Emergency Stop за open позначки `POSITION_OPEN` не дає: `HALTED` і так відмовляє.
+    entry = FEATURE_LOOKBACK_BARS
+    gap = _flat(entry + 8)
+    gap[entry + 1] = _bar(entry + 1, "98.05", "98.5", "98.01", "98.2")
+    report = _run(
+        gap,
+        (EntrySignal(entry_index=entry, side=_LONG), EntrySignal(entry_index=entry + 1, side=_LONG)),
+        risk=limits(max_drawdown_pct=Decimal("0.003")),
+    )
+    assert report.trades[0].exit_reason is ExitReason.EMERGENCY_STOP
+    assert _decisions_of(report, entry + 1) == [
+        ("RESULT", "CLOSE", "EMERGENCY_STOP"),
+        ("RISK", "SKIP", RiskReason.RISK_MAX_DRAWDOWN.value),
+    ]
 
 
 def test_missing_funding_is_a_cost_and_a_zero_history_that_covers_the_hold_is_not() -> None:

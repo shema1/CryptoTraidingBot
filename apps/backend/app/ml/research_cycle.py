@@ -50,6 +50,7 @@ from app.ml.validation import (
     backtest_payload,
     costs_payload,
     create_experiment,
+    is_current_backtest,
     target_payload,
     validation_payload,
 )
@@ -275,7 +276,14 @@ async def iteration_one_from_journal(
     суперники в PBO змінюються). `hold_out_opened` — чи лінія або будь-яка лінія на цьому самому відрізку вже
     відкривала hold-out (рішення 0026): тоді ітерація 2 відмовляє.
     """
-    same = await _same_folds(session, split=split, trading_symbol=trading_symbol, target=target, costs=costs)
+    # Каталог і meta іншої семантики бектесту (до T2.23 — вхід на свічці виходу за `open`) не беруться: звіт
+    # ітерації 1 не змішує двох бектестів (рішення 0056). `direct_runs_on_same_folds` рахує будь-яку семантику:
+    # повтор ітерації 2 на тих самих фолдах — прихований вибір, хоч яким бектестом пораховано попередній.
+    same = [
+        item
+        for item in await _same_folds(session, split=split, trading_symbol=trading_symbol, target=target, costs=costs)
+        if is_current_backtest(item.params.get("backtest"))
+    ]
     catalogs = [item for item in same if item.params.get("stage") == CATALOG_STAGE]
     if not catalogs:
         raise JournalMismatch("missing", "ітерації 1 з цією розбивкою, таргетом і витратами в журналі лінії немає")
@@ -366,7 +374,8 @@ async def direct_runs_on_same_folds(
     target: TargetParams,
     costs: CostModel,
 ) -> tuple[str, ...]:
-    """Експерименти `direct` лінії на тих самих фолдах, таргеті й витратах (будь-який seed і стан спроби).
+    """Експерименти `direct` лінії на тих самих фолдах, таргеті й витратах (будь-який seed, стан спроби і семантика
+    бектесту).
 
     Ітерація 2 на них — одна: повтор з іншим seed — прихований вибір кращого прогону (T2.20, рев'ю).
     """

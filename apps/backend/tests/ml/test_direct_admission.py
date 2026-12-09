@@ -71,11 +71,13 @@ from app.ml.validation import (
     ResearchSplit,
     SplitLeakError,
     _open_holdout,
+    backtest_payload,
     costs_payload,
     create_experiment,
     record_trial,
     target_payload,
 )
+from app.risk.limits import RiskLimits
 from tests.ml.test_artifacts import (
     backtest_report,
     holdout_trades,
@@ -232,6 +234,12 @@ async def _direct_experiment(session: AsyncSession, split: ResearchSplit) -> str
         **direct_recipe(shuffled_labels=False),
         "target": target_payload(TargetParams(horizon_bars=split.horizon_bars)),
         "costs": costs_payload(zero_costs()),
+        # Поточна семантика бектесту: без неї hold-out не відкривається (рішення 0056, T2.23).
+        "backtest": backtest_payload(
+            limits=RiskLimits(min_equity_usd=Decimal("100"), max_notional_per_symbol_usd=Decimal("1000000")),
+            initial_equity=Decimal("10000"),
+            maintenance_margin_rate=Decimal("0.005"),
+        ),
     }
     return await create_experiment(
         session,

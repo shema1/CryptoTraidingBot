@@ -842,6 +842,36 @@ async def test_restoring_iteration_one_refuses_another_target_or_costs_or_split(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_restoring_iteration_one_skips_a_catalog_of_the_old_backtest_semantics(conn: AsyncConnection) -> None:
+    """Каталог до T2.23 (без `params.backtest.semantics`) порахований іншим бектестом: ітерація 2 не бере (0056)."""
+    from app.ml.research_cycle import CATALOG_STAGE, iteration_one_from_journal
+
+    books, split = _two_fold_setup()
+    sessions = _sessions(conn)
+    await _cycle(sessions, books, split)
+    async with sessions() as session:
+        found = (await session.execute(select(Experiment))).scalars().all()
+        catalogs = [item for item in found if item.params.get("stage") == CATALOG_STAGE]
+        assert len(catalogs) == 1
+        old = dict(catalogs[0].params)
+        old["backtest"] = {key: value for key, value in old["backtest"].items() if key != "semantics"}
+        catalogs[0].params = old
+        await session.commit()
+    async with sessions() as session:
+        with pytest.raises(ValueError, match="немає"):  # JournalMismatch("missing")
+            await iteration_one_from_journal(
+                session,
+                split=split,
+                trading_symbol=BTC,
+                symbols=_symbols(books),
+                seed=_SEED,
+                target=_TARGET,
+                costs=_zero_costs(),
+            )
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.slow
 async def test_restoring_iteration_one_refuses_two_runs_of_the_same_variant(conn: AsyncConnection) -> None:
     """Двічі прогнана ітерація 1 на тих самих фолдах — неоднозначно: який прогін брати, вирішує людина."""

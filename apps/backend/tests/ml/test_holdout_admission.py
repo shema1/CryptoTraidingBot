@@ -177,6 +177,7 @@ async def _meta_world(
     split: ResearchSplit | None = None,
     booster: Callable[[Any, tuple[SymbolHistory, ...], ResearchSplit], Any] | None = None,
     backtest: bool = True,
+    old_backtest: bool = False,
     data_hash: str | None = None,
     g1: dict[str, Any] | None = None,
     count: int = COUNT,
@@ -194,6 +195,9 @@ async def _meta_world(
     }
     if backtest:
         params["backtest"] = backtest_payload(limits=limits, initial_equity=_EQUITY, maintenance_margin_rate=_MARGIN)
+        if old_backtest:
+            # Журнал до T2.23: семантики бектесту немає (рішення 0056).
+            del params["backtest"]["semantics"]
     experiment_id = await create_experiment(
         session,
         split=split,
@@ -407,6 +411,15 @@ async def test_an_experiment_without_backtest_settings_is_refused(conn: AsyncCon
     async with AsyncSession(bind=conn, expire_on_commit=False) as session:
         world = await _meta_world(session, tmp_path, version="lgbm-meta-2026-11-18-041", backtest=False)
         with pytest.raises(ArtifactError, match="бектест"):
+            await _record(conn, world.opening_id, world.books)
+        assert "admission" not in await _stored_result(session, world.opening_id)
+
+
+async def test_an_experiment_of_the_old_backtest_semantics_is_refused(conn: AsyncConnection, tmp_path: Path) -> None:
+    # Рішення 0056 (T2.23): спроби, пораховані бектестом, що входив на свічці виходу за open, допуску не мають.
+    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+        world = await _meta_world(session, tmp_path, version="lgbm-meta-2026-11-18-041", old_backtest=True)
+        with pytest.raises(ArtifactError, match="семантики"):
             await _record(conn, world.opening_id, world.books)
         assert "admission" not in await _stored_result(session, world.opening_id)
 

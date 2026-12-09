@@ -302,6 +302,39 @@ async def test_resume_of_an_experiment_with_the_old_default_fee_is_refused(conn:
     assert trials == 1
 
 
+async def test_resume_of_an_experiment_of_the_old_backtest_semantics_is_refused(conn: AsyncConnection) -> None:
+    """Експеримент до T2.23 (без `params.backtest.semantics`): нові спроби змішали б два бектести (0056)."""
+    meta = _meta()
+    candles, split = _one_fold()
+    sessions = _sessions(conn)
+    books = (meta._history(meta.BTC, candles),)
+    common: dict[str, Any] = {
+        "spec": BREAKOUT,
+        "split": split,
+        "trading_symbol": meta.BTC,
+        "seed": meta._SEED,
+        "params": TargetParams(horizon_bars=4),
+        "trial_bounds": (1, 2),
+        "sampler": _Pinned(),
+        "limits": meta._wide_limits(),
+        "initial_equity": meta._EQUITY,
+        "maintenance_margin_rate": meta._MARGIN,
+    }
+    first = await run_optuna_study(sessions, books, n_trials=1, **common)
+    async with sessions() as session:
+        experiment = await session.get(Experiment, first.experiment_id)
+        assert experiment is not None
+        old = dict(experiment.params)
+        old["backtest"] = {key: value for key, value in old["backtest"].items() if key != "semantics"}
+        experiment.params = old
+        await session.commit()
+    with pytest.raises(OptunaParamsError, match="семантики"):
+        await run_optuna_study(sessions, books, n_trials=2, experiment_id=first.experiment_id, **common)
+    async with sessions() as session:
+        trials = (await session.execute(select(func.count()).select_from(ExperimentTrial))).scalar_one()
+    assert trials == 1
+
+
 async def test_cancel_during_training_stops_after_the_current_fold(
     conn: AsyncConnection, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -35,7 +35,7 @@ from app.api.models import AUDIT_ACTION_TRIAL_INVALIDATE, AuditLog
 from app.core.clock import now_ms
 from app.core.db import SYMBOL_RE
 from app.exchange.types import PositionSide
-from app.ml.backtest import BacktestMetrics, BacktestReport, BacktestTrade
+from app.ml.backtest import BACKTEST_SEMANTICS, BacktestMetrics, BacktestReport, BacktestTrade
 from app.ml.features import HOUR_MS
 from app.ml.models import LABEL_TYPES, TRIAL_STATES, Experiment, ExperimentTrial, HoldoutOpening, TrialInvalidation
 from app.ml.trade_sim import DirectSample, ExitReason, MetaSample, StopPriceSource, TargetParams
@@ -500,7 +500,7 @@ class BacktestSettings:
     maintenance_margin_rate: Decimal
 
 
-_BACKTEST_KEYS = frozenset({"limits", "initial_equity", "maintenance_margin_rate"})
+_BACKTEST_KEYS = frozenset({"semantics", "limits", "initial_equity", "maintenance_margin_rate"})
 
 
 def backtest_payload(
@@ -511,6 +511,9 @@ def backtest_payload(
     Кожне поле `RiskLimits` — рядком Decimal, int або `null`; капітал і маржа — рядками Decimal. Допуск hold-out
     читає їх звідси (`backtest_from_payload`) і проганяє бектест запечатаного вікна рівно з ними, а не з
     налаштувань викликача.
+
+    `semantics` — версія семантики бектесту, що порахував спроби експерименту (`BACKTEST_SEMANTICS`, рішення 0056):
+    G1, допуск, продовження Optuna й ітерація 2 не змішують спроб двох семантик.
     """
     if type(limits) is not RiskLimits:
         raise ValueError("limits має бути RiskLimits")
@@ -525,14 +528,35 @@ def backtest_payload(
         else:
             raise ValueError("ліміти містять не Decimal і не int")
     return {
+        "semantics": BACKTEST_SEMANTICS,
         "limits": stored,
         "initial_equity": format(initial_equity, "f"),
         "maintenance_margin_rate": format(maintenance_margin_rate, "f"),
     }
 
 
+def is_current_backtest(payload: object) -> bool:
+    """`params.backtest` експерименту записаний поточною семантикою бектесту (`BACKTEST_SEMANTICS`).
+
+    Журнал до T2.23 ключа `semantics` не має: його бектест входив на свічці виходу за `open` (рішення 0056).
+    """
+    if not isinstance(payload, Mapping):
+        return False
+    semantics = payload.get("semantics")
+    return type(semantics) is int and semantics == BACKTEST_SEMANTICS
+
+
 def backtest_from_payload(payload: object) -> BacktestSettings:
-    """Розібрати `params.backtest`. Бракує ключа, зайвий ключ, float чи інший тип поля — `ValueError`."""
+    """Розібрати `params.backtest`. Бракує ключа, зайвий ключ, float чи інший тип поля — `ValueError`.
+
+    Інша семантика бектесту (зокрема журнал до T2.23 без `semantics`) — теж `ValueError`: такий експеримент
+    порахований бектестом, що входив на свічці виходу за `open` (рішення 0056).
+    """
+    if isinstance(payload, Mapping) and not is_current_backtest(payload):
+        raise ValueError(
+            f"бектест у журналі іншої семантики ({payload.get('semantics')!r}, потрібна {BACKTEST_SEMANTICS};"
+            " рішення 0056)"
+        )
     if not isinstance(payload, Mapping) or set(payload) != _BACKTEST_KEYS:
         raise ValueError("налаштування бектесту в журналі неповні або з зайвими ключами")
     stored = payload["limits"]

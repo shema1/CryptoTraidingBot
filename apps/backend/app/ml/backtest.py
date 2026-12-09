@@ -9,6 +9,9 @@
 викидав би зі стресу найдорожчі входи.
 
 Одна позиція бота. Поки вона відкрита, новий сигнал лише записується (розвороту й доливання немає).
+Свічка, на `open` якої позиція закрилась (time-stop, геп через SL чи TP — `_exit_is_known_at_open`), нового входу
+не дає: у live позиція на ній ще `OPEN` (закриття асинхронне), тож сигнал цієї свічки — `POSITION_OPEN`, першою
+перевіркою, як `BotLoop._refusal` (рішення 0056, T2.23). Вихід угоди від цього не змінюється.
 Просадка, що дійшла ліміту, лишає рахунок зупиненим до кінця прогону (`HALTED`, вихід лише вручну) і
 закриває відкриту позицію market (Emergency Stop, ТЗ §8.5, §10.3): за `open`, якщо ліміт видно вже на
 ньому, інакше за екстремумом last проти позиції. Денний ліміт знімається на першому барі наступної доби
@@ -79,10 +82,17 @@ _DAY_MS = 86_400_000
 _FUNDING_INTERVAL_MS = 8 * HOUR_MS
 _YEAR_MS = 365 * 24 * 60 * 60 * 1000
 
+# Версія семантики бектесту в журналі (`params.backtest.semantics`, `validation.backtest_payload`).
+# 1 — до T2.23 (не писалась): сигнал свічки виходу за `open` входив. 2 — не входить (`POSITION_OPEN`, рішення 0056).
+# Нова семантика — нове число: G1, допуск, продовження Optuna й ітерація 2 не змішують спроб двох семантик.
+BACKTEST_SEMANTICS = 2
+
 
 class BacktestReason(StrEnum):
     """Відмови, яких немає серед `RiskReason`: сигнал, дані, обірваний шлях."""
 
+    # Той самий код, що live (`BotLoop._refusal`): позиція бота на цій свічці ще не закрита.
+    POSITION_OPEN = "POSITION_OPEN"
     SIGNAL_STALE = "SIGNAL_STALE"
     NO_ATR = "NO_ATR"
     UNUSABLE_EXIT = "UNUSABLE_EXIT"
@@ -317,6 +327,8 @@ class _Book:
         self.atr_cache: dict[int, Decimal | None] = {}
         self.n_unusable = 0
         self.path: list[Decimal] = [wallet]
+        # Свічка, на `open` якої позицію закрито виходом, відомим з `open`: її сигнал — `POSITION_OPEN`.
+        self.exited_at_open: int | None = None
 
     @property
     def halted(self) -> bool:
@@ -344,6 +356,7 @@ class _Book:
                 and self._exit_is_known_at_open(self.position.trade)
             ):
                 self._realize()
+                self.exited_at_open = index
             # Ліміт просадки видно вже на open: Emergency Stop закриває позицію market за цим open.
             self._emergency_close(index, bar.open)
             signal = self.signals.get(index)
@@ -365,6 +378,10 @@ class _Book:
             self._drain_cashflows(self.cashflows[-1].time_ms, bar=None)
 
     def _on_signal(self, signal: EntrySignal, bar: SimCandle) -> None:
+        if self.exited_at_open == signal.entry_index:
+            # Live на цій свічці лише будить виконавця виходу: позиція в БД ще `OPEN` (рішення 0056).
+            self._skip(signal, "SIGNAL", BacktestReason.POSITION_OPEN)
+            return
         computed = bar.open_time_ms if signal.computed_at_ms is None else signal.computed_at_ms
         if entry_is_stale(
             computed_at_ms=computed,

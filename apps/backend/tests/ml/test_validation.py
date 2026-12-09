@@ -494,6 +494,8 @@ def test_backtest_settings_roundtrip_every_limit_as_text() -> None:
     payload = backtest_payload(limits=limits, initial_equity=Decimal("10000"), maintenance_margin_rate=Decimal("0.01"))
     assert payload["initial_equity"] == "10000"
     assert payload["maintenance_margin_rate"] == "0.01"
+    # Семантика бектесту (рішення 0056, T2.23): 2 — сигнал свічки виходу за open не входить.
+    assert payload["semantics"] == 2
     # Кожне поле лімітів — у журналі: допуск hold-out проганяє бектест рівно з ними.
     assert set(payload["limits"]) == set(RiskLimits.model_fields)
     assert payload["limits"]["risk_per_trade_pct"] == "0.005"
@@ -522,6 +524,12 @@ def test_backtest_settings_roundtrip_every_limit_as_text() -> None:
         lambda p: p.update(initial_equity="-1"),
         lambda p: p.update(maintenance_margin_rate="abc"),
         lambda p: p["limits"].update(risk_per_trade_pct="0.5"),
+        # Журнал до T2.23 семантики не має: бектест входив на свічці виходу за open (рішення 0056).
+        lambda p: p.pop("semantics"),
+        lambda p: p.update(semantics=1),
+        lambda p: p.update(semantics=3),
+        lambda p: p.update(semantics="2"),
+        lambda p: p.update(semantics=True),
     ],
 )
 def test_backtest_settings_refuse_a_broken_payload(mutate: Any) -> None:
@@ -533,3 +541,20 @@ def test_backtest_settings_refuse_a_broken_payload(mutate: Any) -> None:
     mutate(payload)
     with pytest.raises(ValueError, match="журнал"):
         backtest_from_payload(payload)
+
+
+def test_only_the_current_backtest_semantics_is_current() -> None:
+    from app.ml.backtest import BACKTEST_SEMANTICS
+    from app.ml.validation import backtest_payload, is_current_backtest
+
+    payload = backtest_payload(
+        limits=_research_limits(), initial_equity=Decimal("10000"), maintenance_margin_rate=Decimal("0.01")
+    )
+    assert BACKTEST_SEMANTICS == 2
+    assert is_current_backtest(payload) is True
+    old = {key: value for key, value in payload.items() if key != "semantics"}
+    assert is_current_backtest(old) is False
+    assert is_current_backtest({**payload, "semantics": 1}) is False
+    assert is_current_backtest({**payload, "semantics": True}) is False
+    assert is_current_backtest(None) is False
+    assert is_current_backtest("2") is False

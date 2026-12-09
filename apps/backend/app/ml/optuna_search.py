@@ -85,6 +85,7 @@ from app.ml.validation import (
     costs_payload,
     create_experiment,
     holdout_bounds,
+    is_current_backtest,
     record_trial,
     split_from_payload,
     target_payload,
@@ -992,6 +993,9 @@ def _match_experiment(
         raise OptunaParamsError("таргет експерименту не збігається із задачею")
     if experiment.params.get("costs") != costs_payload(costs):
         raise OptunaParamsError("витрати експерименту не збігаються із задачею")
+    # Експеримент до T2.23 порахований бектестом, що входив на свічці виходу за `open` (рішення 0056).
+    if "backtest" in experiment.params and not is_current_backtest(experiment.params["backtest"]):
+        raise OptunaParamsError("бектест експерименту іншої семантики (до T2.23, рішення 0056)")
     # Експеримент без `params.backtest` (створений до T2.18) теж не продовжується: інакше нові спроби мали б
     # бектест, якого журнал не знає, і допуск hold-out не зміг би його повторити.
     if experiment.params.get("backtest") != dict(backtest):
