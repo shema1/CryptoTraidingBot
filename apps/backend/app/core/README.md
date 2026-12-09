@@ -266,4 +266,4 @@
 | T0.6 | `[x]` | `instance_lock.py` — advisory lock торгового процесу (окрема сесія з серверними keepalive, повтори `LOCK_WAIT_S`, власник у лог, watchdog втрати, ручне перехоплення з аудитом); `LOCK_WAIT_S` |
 | T1.6 | `[x]` | `CLOCK_DRIFT_LIMIT_MS` перенесено сюди з `app/data/gaps.py` (одне джерело); `RECV_WINDOW_MS` |
 | T5.6 | `[x]` | Telegram: поля `telegram_*`, `critical_repeat_s`, клієнт `telegram.py` (1/3); центр сповіщень — `app/notify/`; `LogTap` і запуск у торговому процесі (2/3); кнопки, `getUpdates`, «Підтвердити» і «Зупинити все» (3/3) |
-| T5.7 | `[~]` | dead-man's switch: поле `heartbeat_url`, транспорт `healthchecks.py`, цикл `heartbeat.py`, критерії живості — `app/trading/liveness.py`; лишилась ручна перевірка тривоги власником |
+| T5.7 | `[x]` | dead-man's switch: поле `heartbeat_url`, транспорт `healthchecks.py`, цикл `heartbeat.py`, критерії живості — `app/trading/liveness.py`; тривогу перевірено зупиненням бекенду 2026-12-09 |
