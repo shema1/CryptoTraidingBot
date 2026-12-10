@@ -725,7 +725,7 @@ kline і кожне зламане поле, підписка й відмова,
 | T1.2 | `[x]` | `rate_limit.py`: черга з пріоритетами, частка IP, backoff, заголовки Bybit |
 | T1.3 | `[x]` | `bybit.py`: `fetch_time`, свічки, інструменти, funding; `category=linear`; група `MARKET` |
 | T1.7 | `[x]` | кеш `instruments`, округлення qty/ціни, пауза `INSTRUMENT_NOT_TRADING`, початок скану свічок від `launchTime` |
-| T1.10 | `[~]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора ще відкритий |
+| T1.10 | `[x]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора — за рішенням 0058 |
 | T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |
 | T3.4 | `[x]` | `fetch_transactions` (журнал транзакцій акаунта для `ledger`): тип, Bybit, фейк, contract-набір (Testnet) |
 | T3.5 | `[x]` | приватний WS Bybit (`bybit_private_ws.py`): auth, підписки, розбір, ping/`ws_stale_s`; contract-набір потоку пройдено на Testnet |
