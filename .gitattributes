@@ -1,0 +1,5 @@
+# Файли, які виконують Linux, WSL2 і macOS (sh, юніти systemd, plist, init-скрипти БД), — завжди LF, навіть у
+# checkout на Windows з core.autocrlf=true: з CRLF `sh` падає на першому ж рядку, а systemd і docker-entrypoint
+# читають `\r` як частину значення (T5.13).
+*.sh text eol=lf
+infra/** text eol=lf
