@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import (
     BigInteger,
@@ -39,6 +39,8 @@ MODEL_STATUSES: tuple[str, ...] = ("TRAINED", "CANDIDATE", "APPROVED", "RETIRED"
 LABEL_TYPES: tuple[str, ...] = ("meta", "direct", "rule_only")
 # Стан спроби Optuna/ітерації. Невдалі й обрізані спроби теж рахуються в загальну кількість (DSR).
 TRIAL_STATES: tuple[str, ...] = ("COMPLETE", "PRUNED", "FAILED")
+# Стеля відкриттів одного відрізка hold-out усіма лініями разом: CHECK `opening_no_max_2` (ТЗ §5А.10, рішення 0026).
+HOLDOUT_OPENING_LIMIT: Final = 2
 
 
 class ModelArtifact(Base):

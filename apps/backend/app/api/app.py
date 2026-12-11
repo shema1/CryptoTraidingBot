@@ -35,6 +35,7 @@ from app.api import (
     orders,
     positions,
     realtime,
+    research,
     risk,
     system,
 )
@@ -109,6 +110,8 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.include_router(data.router)
     app.include_router(chart.router)
     app.include_router(experiments.router)
+    # До `ml_models`: інакше `/models/research` перехопив би `GET /models/{model_version}`.
+    app.include_router(research.router)
     app.include_router(ml_models.router)
     app.include_router(jobs.router)
     app.include_router(bots.router)

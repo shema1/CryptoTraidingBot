@@ -1102,6 +1102,10 @@ class G1Preview:
 
     `loosened` — пороги, слабші за ТЗ (`loosened_thresholds`), як їх запише відкриття. З ними G1 може
     пройти, але `CANDIDATE` — ні: людина має бачити це до відкриття.
+
+    `thresholds`, `folds`, `stress` і обидва правила без фільтра — ті самі об'єкти, з яких `evaluate_gate` склав
+    рішення (оцінені фолди без прогріву, мінімум угод фолду піднятий до розбивки). Їх показує ML Studio (T6.13),
+    щоб числа поруч із порогом не рахувались удруге іншим кодом.
     """
 
     trial_id: int
@@ -1110,6 +1114,11 @@ class G1Preview:
     pbo: Decimal | None
     n_trials: int
     loosened: tuple[str, ...] = ()
+    thresholds: GateThresholds | None = None
+    folds: tuple[FoldOutcome, ...] = ()
+    stress: tuple[FoldOutcome, ...] = ()
+    unfiltered_total_net: Decimal | None = None
+    scored_unfiltered_total_net: Decimal | None = None
 
 
 async def preview_gate_g1(
@@ -1140,7 +1149,37 @@ async def preview_gate_g1(
         pbo=ev.pbo,
         n_trials=len(ev.series),
         loosened=loosened_thresholds(ev.effective),
+        thresholds=ev.effective,
+        folds=fold_outcomes_from_metrics(ev.trial.metrics)[ev.decision.warmup_folds :],
+        stress=ev.checked_stress,
+        unfiltered_total_net=ev.unfiltered_total_net,
+        scored_unfiltered_total_net=ev.scored_unfiltered_total_net,
     )
+
+
+# Чому hold-out експерименту не відкриється навіть після G1: ті самі перевірки, що на початку
+# `open_holdout_after_gate` (рішення 0025, 0056, 0057). Коди — для перегляду в ML Studio (T6.13).
+HOLDOUT_BLOCK_DERIVATIVES = "HOLDOUT_BLOCK_DERIVATIVES"
+HOLDOUT_BLOCK_TIMEFRAME = "HOLDOUT_BLOCK_TIMEFRAME"
+HOLDOUT_BLOCK_BACKTEST = "HOLDOUT_BLOCK_BACKTEST"
+
+
+async def holdout_blockers(session: AsyncSession, experiment_id: str) -> tuple[str, ...]:
+    """Коди перевірок, з якими `open_holdout_after_gate` відмовить до G1. Нічого не пише й не блокує.
+
+    Порожньо — ці перевірки відкриття не зупинять (G1, ліміт відкриттів і модель допуску перевіряються окремо).
+    """
+    blockers: list[str] = []
+    for code, check in (
+        (HOLDOUT_BLOCK_DERIVATIVES, _require_not_derivatives_research),
+        (HOLDOUT_BLOCK_TIMEFRAME, _require_one_hour_line_experiment),
+        (HOLDOUT_BLOCK_BACKTEST, _require_current_backtest),
+    ):
+        try:
+            await check(session, experiment_id)
+        except ValueError:
+            blockers.append(code)
+    return tuple(blockers)
 
 
 async def open_holdout_after_gate(

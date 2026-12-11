@@ -6,6 +6,7 @@
 (T0.6), слухає лише `127.0.0.1:API_PORT`; бізнес-логіки не містить — делегує модулям `trading`, `risk`, `reconcile`, `ml`.
 Каркас і безпека — T0.7 (рішення `docs/decisions/0007-local-api.md`).
 
+> T6.13: `GET /models/research`, `GET /models/research/{id}`, `GET /models/research/{id}/trials/{trial_id}/gate` — дослідження з вердиктом (частина 1/2, бекенд).
 > T6.9: `POST /jobs/optuna`, `POST /jobs/{id}/resume`, журнал експериментів і `GET /models/{version}/slippage`.
 > T6.7: `GET /system/heartbeat`, `GET /system/data-delay`, `GET /decisions`.
 > T6.8: `GET /data/chart` — закриті свічки й позначки позицій для графіка.
@@ -47,6 +48,8 @@
 | `AuditWriter`, `AuditWriter.from_settings(settings)`, `API_ACTOR` | `audit.py` | запис `audit_log` у транзакції викликача з маскуванням секретів |
 | `ErrorCode`, `ErrorResponse`, `ApiError`, `install_error_handlers` | `errors.py` | єдиний формат помилок |
 | `confirm_action`, `confirmation_headers`, `Confirmation`, `CONFIRM_TOKEN_HEADER`, `CONFIRM_PHRASE_HEADER`, `MAX_CONFIRM_TOKEN_LEN`, `MAX_CONFIRM_PHRASE_LEN`, `start_live_phrase`, `swap_live_phrase`, `rollback_live_phrase`, `resume_live_phrase`, `loosen_risk_phrase`, `approve_model_phrase`, `invalidate_trial_phrase`, `release_emergency_phrase`, `release_emergency_all_phrase`, `release_halt_phrase`, `reset_anchors_phrase` | `confirm.py` | підтвердження небезпечної дії людиною (T6.2, рішення 0054; розділ «Підтвердження людини») |
+| `router`, `ResearchList`, `ResearchItem`, `ResearchDetailOut`, `GateOut`, `MetricOut` | `research.py` | дослідження ML Studio (T6.13, розділ «Дослідження ML Studio»): схеми відповіді й запуск `app/ml/research_summary.py` поза циклом подій |
+| `ResearchCache`, `run_isolated`, `journal_fingerprint`, `RESEARCH_LOCK_TIMEOUT_MS`, `RESEARCH_STATEMENT_TIMEOUT_MS`, `RESEARCH_CONNECT_TIMEOUT_S`, `RESEARCH_SLOW_MS` | `research_cache.py` | кеш списку досліджень за відбитком журналу (`ApiContext.research_cache`, один на процес, лише в пам'яті), черга розрахунків по одному (`ResearchCache.run`) і розрахунок в окремому потоці з власним пулом, лише читання: `lock_timeout` 5000 мс, `statement_timeout` 30 000 мс, підключення 5 с |
 | `ConfirmationGuard`, `GuardVerdict`, `CONFIRM_MAX_FAILURES`, `CONFIRM_LOCKOUT_MS` | `confirm_guard.py` | захист `CONFIRM_TOKEN` від перебору (рев'ю T6.2): 5 невдалих токенів поспіль — блок підтверджень на 900 000 мс (15 хв) за монотонним годинником; об'єкт — `ApiContext.confirm_guard`, лише в пам'яті процесу |
 | `router`, `HealthResponse`, `HEALTH_DB_TIMEOUT_MS`, `HeartbeatResponse` | `system.py` | `GET /system/health`, `GET /system/heartbeat` (час останнього доставленого ping і `liveness_problems`; URL не віддається) |
 | `DataDelayResponse`, `DataDelayItem`, `candle_delay_ms`, `load_data_delay` | `freshness.py` | `GET /system/data-delay`: відставання останньої закритої свічки торгового символу (`1h`) і кожного бота |
@@ -505,6 +508,32 @@ UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — `
 `GET /models/{version}/slippage` — звіт `calibrate_model`: рекомендація лише з Demo і Live, Testnet окремо,
 `cost_model` моделі не змінюється. Немає моделі — 404; витрати не читаються — 409 `calibration_unreadable`.
 
+## Дослідження ML Studio (T6.13)
+
+Вердикти, етапи й причини рахує `app/ml/research_summary.py` (див. `app/ml/README.md`); API лише віддає їх. Усі три
+ендпоінти — лише читання, hold-out не відкривають.
+
+- `GET /models/research` — шапка журналу (N усіх спроб, експерименти, моделі `CANDIDATE`+`APPROVED` і `APPROVED`,
+  відкриття hold-out) і кожен експеримент: вид (`catalog` / `model`), вердикт, етап зупинки, причини, етапи воронки,
+  спроба, за якою судять, і чому вона. Список кешується в `ApiContext.research_cache`, доки не змінився відбиток
+  журналу (спроби, експерименти, позначки, відкриття й допуски, моделі та їхні статуси).
+- `GET /models/research/{id}` — те саме для одного експерименту плюс G1 з числами поруч із порогами, порівняння з
+  правилом без фільтра і «завжди FLAT», фолди, крива капіталу walk-forward у R, допуск (умови 2–4 ТЗ §5.3), правила
+  каталогу, спроби, моделі й збережені параметри. Немає експерименту — 404 `EXPERIMENT_NOT_FOUND`.
+- `GET /models/research/{id}/trials/{trial_id}/gate` — G1 будь-якої спроби експерименту на вимогу (Optuna: решта
+  спроб, крім найкращої). Спроба іншого експерименту — 404 `TRIAL_NOT_FOUND`.
+
+API працює в торговому процесі, а перегляд G1 рахує DSR і PBO на всьому журналі. Тому розрахунок іде в окремому
+потоці з власним циклом подій і пулом (`run_isolated`): з'єднання з `default_transaction_read_only`, `lock_timeout`
+5000 мс (advisory-lock журналу, поки воркер пише спробу), `statement_timeout` 30 000 мс і таймаутом підключення 5 с.
+Розрахунок у торговому процесі — тимчасовий виняток із правила «важке — у воркері» (рішення 0059): кожен пише в лог
+`research_compute` (`duration_ms`), довший за `RESEARCH_SLOW_MS` (3000 мс) — `research_compute_slow`, сигнал переносити у
+воркер. Розрахунки всіх трьох ендпоінтів ідуть по одному (`ResearchCache.run`): потік ділить GIL із циклом подій. Замір на
+локальній БД (2026-12-11, 38 спроб, 16 експериментів): список ~1 с, затримка циклу подій p99 16 мс, максимум 28 мс.
+Скасований запит потік не зупиняє: той дорахує (лише читання) і закриє з'єднання. Збій БД, вичерпаний `lock_timeout`
+чи відмова підключення (`OSError`) — 503 `DATABASE_UNAVAILABLE` «повторіть». Відбиток кешу — кількість і найбільший id
+спроб, позначок і відкриттів, кількість експериментів і допусків, моделі за кожним статусом і остання мітка переходу.
+
 ## Аудит (`audit.py`)
 
 `AuditWriter.write(session, *, action, actor="api", account_id, bot_id, target, reason, confirmed=False,
@@ -573,6 +602,7 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 
 - `tests/api/test_studio_db.py` (T6.9, integration): постановка Optuna без дубля, продовження новим рядком,
   журнал із метриками фолдів і відкриттям hold-out, звіт slippage, список задач із `params` не-об'єктом.
+- `tests/api/test_research_db.py` (T6.13, integration): список із шапкою журналу і вердиктом, сторінка і G1 на вимогу, 404 (експеримент, чужа спроба), 503 (збій БД, відмова підключення), лог повільного розрахунку (межа рішення 0059), кеш до зміни журналу, відбиток за статусом моделі, розрахунок лише для читання з advisory-lock.
 - `tests/api/test_openapi_complete.py` (T6.1, частина 4; без БД): повнота OpenAPI всіх груп (розділ «Повнота
   OpenAPI»).
 - `tests/api/test_chart_db.py` (T6.8, integration): свічки рядками від старішої до новішої, вікно `limit` і
@@ -628,4 +658,5 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T6.1 | `[x]` | REST API: частина 1/4 — порти `TradingControl`/`AlertsControl`, `POST /system/accounts/{id}/reconcile`, `/system/alerts`; частина 2/4 — `ApiContext.sessions`, спільні правила, `/bots`, `/positions`, `/orders`; частина 3/4 — `/system/accounts`, `/risk`, `/data`, `/models` (читання), `/jobs`; частина 4/4 — повнота OpenAPI (описи полів і параметрів, коди помилок, `$ref`), ТЗ §16, рішення 0053 |
 | T6.2 | `[x]` | Небезпечні дії з підтвердженням людини (рішення 0054): Live-старт, pending-модель, зняття причин, послаблення лімітів, approve, позначка спроби, Emergency Stop, вихід, `HALTED`, якорі, тестовий вхід і закриття позиції |
 | T6.3 | `[~]` | WebSocket UI: частина 1/2 — `/ws`, токен підпротоколом (рішення 0055), backpressure. Частина 2 — джерела каналів |
+| T6.13 | `[~]` | ML Studio: частина 1/2 — дослідження з вердиктом (`/models/research…`), кеш і розрахунок поза циклом подій; частина 2/2 — UI |
 | T6.9 | `[x]` | ML Studio: `POST /jobs/optuna`, `POST /jobs/{id}/resume`, журнал експериментів і фолдів, `GET /models/{version}/slippage` |

@@ -72,7 +72,10 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `past_fold_pool`, `ENTRY_RULE_WARMUP_FOLDS`, `ENTRY_EVALUATION_PAST_FOLDS` | `decision.py` | пул правила фолду k: OOF-рядки фолдів `< k`, чия мітка закінчується до тесту k (purge); 2 прогрівні фолди; позначка журналу `past_folds` — однаково для meta і direct |
 | `entry_rule_record` | `artifacts.py` | запис `params.entry_rules[k]`: метод, `decision_rule`, `calibrator_sha256`, `fit_on_folds` = `[0…k−1]`; прогрів — `method = None`, `fit_on_folds = []` |
 | `MetaExperiment.decision`, `MetaExperiment.decision_error` | `meta_model.py` | підігнане правило входу спроби або причина, чому його немає |
-| `preview_gate_g1`, `G1Preview` | `statistics.py` | перегляд Gate G1 без запису в БД і без відкриття hold-out; той самий розрахунок, що `open_holdout_after_gate` (спільний `_evaluate_g1`); `loosened` — пороги, слабші за ТЗ |
+| `preview_gate_g1`, `G1Preview` | `statistics.py` | перегляд Gate G1 без запису в БД і без відкриття hold-out; той самий розрахунок, що `open_holdout_after_gate` (спільний `_evaluate_g1`); `loosened` — пороги, слабші за ТЗ; `thresholds` (фактичні пороги), `folds` (оцінені фолди без прогріву), `stress` і обидва правила без фільтра — ті самі об'єкти, з яких складено рішення (для ML Studio, T6.13) |
+| `holdout_blockers`, `HOLDOUT_BLOCK_DERIVATIVES`, `HOLDOUT_BLOCK_TIMEFRAME`, `HOLDOUT_BLOCK_BACKTEST` | `statistics.py` | коди тих самих перевірок, з якими `open_holdout_after_gate` відмовляє до G1 (деривативи — рішення 0057, 4h — 0025, семантика бектесту — 0056); нічого не пише й не блокує |
+| `summarize_research`, `research_detail`, `gate_for_trial`, `journal_header`, `representative_trial`, `experiment_exists` | `research_summary.py` | зведення досліджень для ML Studio (T6.13, розділ «Зведення досліджень»): етапи, вердикт, причини, числа поруч із порогами; лише читання |
+| `HOLDOUT_OPENING_LIMIT` | `models.py` | стеля відкриттів одного відрізка hold-out усіма лініями (CHECK `opening_no_max_2`) |
 | `G1_ENTRY_RULE`, `entry_rule_evaluated`, `warmup_folds` | `statistics.py` | журнальний G1 відмовляє спробі `meta`/`direct`, чиї угоди не оцінені правилом входу лише минулими фолдами (`params.entry_evaluation = past_folds`, `params.decision`) або чий прогрів журнал не доводить (`entry_rules` по фолдах, прогрів — префікс без сигналів, правило k — рівно на `0…k−1`); стара позначка `decision_cross_fold` — відмова (рішення 0024) |
 | `MIN_EVALUATED_FOLDS`, `G1_EVALUATED_FOLDS`, `GateDecision.warmup_folds` | `statistics.py` | G1 рахує умови фолдів без прогріву; оцінених фолдів — щонайменше 4 (менше — `loosened`); запис відкриття пише `warmup_folds`; відрізок PBO — від першого оціненого фолду |
 | `load_research_inputs` | `optuna_search.py` | історії, фічі й нова розбивка для дослідницького циклу: той самий завантажувач, що Optuna, фолди подовжуються за найрідшим кандидатом `PRIMARY_CANDIDATES` (T2.14); `derivatives=True` — історії несуть `DerivativeSeries` з тих самих обрізаних `SymbolData` (лише команда `derivatives`: ряди входять у `data_hash` історій) |
@@ -330,6 +333,43 @@ Gate G1 дивиться лише на walk-forward торгового симв�
 
 `open_holdout_after_gate` перераховує DSR і PBO з поточного журналу двічі — за лінією кандидата і за всіма лініями — і бере гіршу оцінку (мінімум DSR, максимум PBO; `result.dsr_scope`, `result.pbo_scope`, обидві оцінки — `result.scopes`; рішення 0026). Ключ `n_trials_line` у записі відкриття і колонка експерименту — це N журналу (назву збережено без міграції). Записи журналу серіалізує `_lock_journal` (PBO — за часом із `oos_entry_ms`, з пропусками на walk-forward кандидата). Відмова — `GateRejected` з рішенням (`dsr`, `pbo`, `n_trials`, причини) і без жодного запису в БД. Успіх відкриває hold-out цього експерименту і пише в `holdout_openings.result` повне рішення: `trial_id`, `trial_no`, `n_trials_line`, `dsr`, `pbo`, `n_trades`, `median_pf`, `median_pf_unbounded`, `profitable_fold_share`, `unfiltered_total_net`, `scored_unfiltered_total_net` (для `meta` G1 вимагає обидва, рішення 0017), фолди стресу (`stress`), фактичні пороги (`thresholds`, з мінімумом угод фолду після підняття до розбивки) і `loosened`, а також з чого пораховано DSR і PBO: `dsr_spread_trials` (рядів у розкиді Sharpe), `dsr_spread_floor` (розкид піднято до `1/(T−1)`), `dsr_benchmark_sharpe` (SR* — очікуваний максимум з N спроб), `pbo_strategies` (спроб, що змагались хоч в одному розбитті), `pbo_splits` (розбиттів, де змагались щонайменше двоє) і `pbo_span_from_ms`/`pbo_span_to_ms` (walk-forward кандидата, обрізаний до кратних 16 діб). Людина бачить, коли діяла нижня межа розкиду або PBO пораховано між двома стратегіями. Лише після відкриття пишеться знімок `n_trials_line`, `dsr`, `pbo` на експерименті: він завжди збігається з останнім відкриттям цього експерименту, а його спроба — `result.trial_id`. Модель відкриття має належати експерименту: `experiment_id`, `label_type`, торговий символ (= лінія) і таймфрейм збігаються, інакше `ValueError` до будь-якого запису — тип експерименту не може вимкнути порівняння ML-фільтра з правилом. З тієї ж причини спроба з ознаками meta в експерименті `direct` чи `rule_only` — `ValueError` (рішення 0017). Позначені недійсними спроби лінії (`trial_invalidations`) лишаються в N, але не входять у розкид Sharpe і в PBO; кандидатом вони не бувають (`ValueError`), а `result.invalidated_trials` називає кожну (id спроби, id запису аудиту, причина). Опорний бейзлайн теж не буває кандидатом; `result.baseline_trials` називає id таких спроб. На відміну від недійсної, бейзлайн лишається в розкиді DSR. Так одна спроба з витоком не закриває G1 лінії назавжди; ціна — позначкою можна прибрати сильного суперника, тож вона вимагає людини і завжди видна у відкритті. Пізніша відмова знімок не чіпає; відмова самого відкриття (ліміт, зсув) знімка не лишає. Зсув сюди не входить. Нижня 90% межа блочного PF, строго вища за 1, — умова §5.3 уже після hold-out (`BlockBootstrapPf.lower_above`), не пункт G1.
 
+## Зведення досліджень для ML Studio (T6.13, ТЗ §5.3, §5А.10, §5А.11)
+
+`research_summary.py` відповідає людині на питання «що сталося з кожним дослідженням» і нічого не пише (API запускає
+його на з'єднанні `default_transaction_read_only`). Дослідження — один експеримент журналу, двох видів:
+
+- **вибір правила** (`params.stage` — `primary_strategy` або `derivatives_catalog`): вердикт `RULE_BEATS_FLAT`, якщо
+  хоч одне обране правило строго краще за «завжди FLAT» (`primary_strategy.beats_flat`, як записав каталог), інакше
+  `NO_RULE_BEATS_FLAT`. G1 не рахується. Рядки правил — медіана чистого результату фолдів (критерій каталогу).
+- **модель** (решта): воронка `TRAINING → WALK_FORWARD → G1 → HOLDOUT → ADMISSION → CANDIDATE → APPROVED`, у кожного
+  етапу стан `PASSED / FAILED / WAITING / BLOCKED / NOT_REACHED`.
+
+Судять за однією спробою (`representative_trial`): тією, якою відкрили hold-out (`opening`); інакше єдиною придатною
+(`only`; придатна — `COMPLETE`, не недійсна, не опорний бейзлайн); для Optuna — найкращою за `params.optuna.value`
+(`optuna_best`); інакше останньою (`latest`). Інші спроби перевіряє `gate_for_trial` на вимогу. Без придатної спроби —
+`NO_TRIALS` або `NO_COMPLETE_TRIAL` на етапі навчання.
+
+G1 — `preview_gate_g1` з порогами ТЗ; числа й пороги — з `G1Preview` (ті самі об'єкти рішення), `passed` кожного числа
+— з кодів причин, не нове порівняння. Коди фолдів (`G1_MIN_TRADES_FOLD`, `G1_MIN_TRADES_TOTAL`, `G1_EVALUATED_FOLDS`,
+`G1_MEDIAN_PF`, `G1_FOLD_SHARE`) зупиняють на `WALK_FORWARD`, решта — на `G1`. Для `rule_only` стрес у журнал не
+пишеться (його рахує раннер), тож `G1_STRESS` тут стає `G1_STRESS_NOT_RECORDED`: невідомо, а не провалено. Якщо це
+єдина причина, етап G1 і вердикт — `BLOCKED`, а не `REJECTED`. Помилка перегляду на зіпсованому записі —
+`G1_NOT_EVALUABLE` з текстом помилки (зіпсована спроба будь-якої лінії ламає ряди всього журналу, тож так виглядатиме
+кожне дослідження); збій БД прокидається далі. Hold-out уже відкрито — G1 зі знімка відкриття
+(`holdout_openings.result`), без перерахунку на поточному журналі (`gate_for_trial` тієї ж спроби рахує на поточному N і
+може відрізнятися). Знімок на послаблених порогах (`loosened` запису або поріг слабший за ТЗ) — G1 `FAILED` з
+`G1_LOOSENED` і вердикт `REJECTED`: `CANDIDATE` з нього недосяжний; поруч із числом — поріг ТЗ, `passed` послабленого
+числа — `None`.
+
+Після G1: hold-out недосяжний (`holdout_blockers` або відрізок відкрито `HOLDOUT_OPENING_LIMIT` разів —
+`HOLDOUT_BLOCK_EXHAUSTED`) — `BLOCKED`; інакше `WAITING` / `HOLDOUT_HUMAN` (відкриває лише людина). Відкрито без допуску —
+`ADMISSION_PENDING`; невдалий допуск — `REJECTED` з кодами `HOLDOUT_*` і числами умов 2–4 (і частки фолдів, `FOLD_SHARE_MIN`) поруч із порогами
+`artifacts.py`; допуск пройдено без моделі `CANDIDATE` — `CANDIDATE_PENDING`; `CANDIDATE` — `APPROVAL_PENDING`;
+`APPROVED` — усе пройдено; лише `RETIRED` — вердикт `RETIRED` (`MODEL_RETIRED`). Якщо цей експеримент уже відкривав
+hold-out і допуск тоді провалився, до причин додається `HOLDOUT_REOPENED_AFTER_FAILURE` з id тих відкриттів (ТЗ §5А.10).
+Порівняння: чистий результат оцінених фолдів проти правила без фільтра (обидві суми G1) і
+«завжди FLAT» (0 угод). Крива капіталу — сума R угод спроби за часом входу (ряд DSR і PBO).
+
 ## Дослідницький цикл, ітерація 1 (T2.12, ТЗ §5А.3, §5А.10, §5А.11)
 
 `run_iteration_one(sessions, …)` на вже завантаженій розбивці. `sessions` — фабрика сесій: каталог і кожен meta-експеримент комітяться окремо (як спроби Optuna), а спроба `FAILED` — ще до прокидання винятку, тож rollback викликача не стирає спроб, які вже бачила людина. Порядок: `compare_strategies` → `select_primary` → записати каталог (`record_strategy_comparison`) → для кожного з 1–2 обраних правил `run_meta_experiment` → і лише потім `preview_gate_g1` кожного правила (без запису). Усі спроби — у журналі лінії, N росте з кожним кроком. Перегляди йдуть після запису всіх спроб: кожне правило бачить повне N лінії і всіх суперників у PBO, як потім побачить відкриття.
@@ -449,6 +489,7 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 | T2.13 | `[x]` | пряме 3-класове прогнозування: LightGBM multiclass, argmax-сторона, правило входу й оцінка минулими фолдами, як у meta, спроба `label_type=direct` зі стресом у журналі, G1 без умови фільтра, гейт після невдалої ітерації 1 (рішення 0021); допуск і перенавчання — T2.11-розширення (0022); live-інференс — T5.x |
 | T2.14 | `[~]` | `python -m app.ml.research iteration-one`, `load_research_inputs` (розбивка за `PRIMARY_CANDIDATES`), звіт у `docs/research/` |
 | T2.15 | `[x]` | правило входу G1 лише з минулих фолдів для meta і direct, 2 прогрівні фолди, ≥ 4 оцінених фолди (рішення 0024) |
+| T6.13 1/2 | `[~]` | `research_summary.py`: зведення досліджень для ML Studio (етапи, вердикт, причини, числа з порогами), `G1Preview` з числами рішення, `holdout_blockers`. Тести: `tests/ml/test_research_summary.py` (кожен етап зупинки, вибір спроби, каталог, справжній G1 без запису) |
 | T2.24 | `[x]` | правила з даних деривативів `funding_extreme`, `oi_flush` (`derivative_rules.py`), `DerivativeSeries`, `derivatives` у `primary_side`; цикл `run_derivatives_research` (каталог, вибір проти `always_flat`, meta без Optuna, `rule_only`, бюджет 4/40, заборона повтору), стадії журналу `derivatives_*`, команда `python -m app.ml.research derivatives`, відмова hold-out. Прогін — T2.25 |
 | T2.25 | `[x]` | прогін на ринкових даних (2026-12-09), код не змінювався: BTC — `funding_extreme` не обійшло `always_flat`, ETH — `rule_only` і meta не пройшли G1; переваги немає, N журналу 38 (рішення 0057, «Результат») |
 | T5.8 3/4 | `[x]` | калібрування slippage: `slippage_calibration.py`, CLI `python -m app.ml.slippage_calibration`. Тести: `tests/ml/test_slippage_calibration.py` (ноги, пізні рядки, мінімум, лише підвищення — hypothesis, Testnet окремо, рядки з БД) |

@@ -18,12 +18,17 @@ from app.api.base import ApiModel
 from app.api.common import DEFAULT_PAGE_LIMIT, DecimalStr, PageCursor, PageLimit, SymbolFilter, fetch_page, one_of
 from app.api.context import db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
-from app.ml.models import LABEL_TYPES, Experiment, ExperimentTrial, HoldoutOpening, TrialInvalidation
+from app.ml.models import (
+    HOLDOUT_OPENING_LIMIT,
+    LABEL_TYPES,
+    Experiment,
+    ExperimentTrial,
+    HoldoutOpening,
+    TrialInvalidation,
+)
 
 router = APIRouter(prefix="/models", tags=["models"])
 
-# CHECK `opening_no_max_2`: один відрізок відкривають не більше двох разів, усіма лініями разом.
-HOLDOUT_OPENING_LIMIT: Final = 2
 _METRIC_KEYS: Final = (
     "n_trades",
     "total_net_usd",

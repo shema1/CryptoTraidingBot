@@ -563,6 +563,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/models/research": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Дослідження з вердиктом
+         * @description Стан журналу і кожен експеримент з вердиктом, етапами й причинами зупинки. G1 — тією самою функцією, що відкриття hold-out, без запису. Розрахунок кешується, доки журнал не змінився.
+         */
+        get: operations["list_research_models_research_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/models/research/{experiment_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Сторінка дослідження
+         * @description Вердикт, воронка, числа поруч із порогами ТЗ, порівняння з правилом без фільтра і «завжди FLAT», фолди, крива капіталу walk-forward, допуск і моделі. Hold-out цим викликом не відкривається.
+         */
+        get: operations["get_research_models_research__experiment_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/models/research/{experiment_id}/trials/{trial_id}/gate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * G1 спроби на вимогу
+         * @description Перегляд Gate G1 будь-якої спроби експерименту: причини й числа з порогами. Нічого не записує.
+         */
+        get: operations["get_trial_gate_models_research__experiment_id__trials__trial_id__gate_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/models/trials/{trial_id}/invalidate": {
         parameters: {
             query?: never;
@@ -1704,6 +1764,34 @@ export interface components {
              */
             timeframe: string;
         };
+        /** ComparisonOut */
+        ComparisonOut: {
+            /**
+             * Flat Net Usd
+             * @description «Завжди FLAT» — нуль угод і нуль результату, USDT.
+             */
+            flat_net_usd: string;
+            /**
+             * Model Net Usd
+             * @description Чистий результат торгового символу на оцінених фолдах walk-forward, USDT. `null` — не порахувалось.
+             */
+            model_net_usd: string | null;
+            /**
+             * Scored Unfiltered Net Usd
+             * @description Правило без фільтра лише на сигналах, які модель оцінила, USDT. `null` — не meta або звітів немає.
+             */
+            scored_unfiltered_net_usd: string | null;
+            /**
+             * Stress Net Usd
+             * @description Ті самі сигнали з подвоєними витратами, USDT. `null` — стресу в журналі немає.
+             */
+            stress_net_usd: string | null;
+            /**
+             * Unfiltered Net Usd
+             * @description Те саме правило без ML-фільтра на всіх його сигналах, USDT. `null` — не meta або звітів немає.
+             */
+            unfiltered_net_usd: string | null;
+        };
         /** DataDelayItem */
         DataDelayItem: {
             /**
@@ -2055,6 +2143,19 @@ export interface components {
              */
             wallet_balance: string;
         };
+        /** EquityPointOut */
+        EquityPointOut: {
+            /**
+             * Cum R
+             * @description Сума R усіх угод до цієї включно (ряд DSR і PBO).
+             */
+            cum_r: string;
+            /**
+             * Entry Ms
+             * @description Час входу угоди, мс UTC.
+             */
+            entry_ms: number;
+        };
         /** ErrorBody */
         ErrorBody: {
             /** @description Стабільний код помилки для UI. */
@@ -2255,6 +2356,54 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** FoldPointOut */
+        FoldPointOut: {
+            /**
+             * Below Min Trades
+             * @description Фолд не набрав мінімум угод навіть після подовження.
+             */
+            below_min_trades: boolean;
+            /**
+             * Fold Index
+             * @description Номер фолду walk-forward.
+             */
+            fold_index: number;
+            /**
+             * N Trades
+             * @description Угод торгового символу.
+             */
+            n_trades: number;
+            /**
+             * Net Usd
+             * @description Чистий результат торгового символу, USDT.
+             */
+            net_usd: string;
+            /**
+             * Profit Factor
+             * @description PF фолду. `null` — без збитків або без угод.
+             */
+            profit_factor: string | null;
+            /**
+             * Test End Ms
+             * @description Кінець тесту (не включно), мс UTC.
+             */
+            test_end_ms: number;
+            /**
+             * Test Start Ms
+             * @description Початок тесту фолду, мс UTC.
+             */
+            test_start_ms: number;
+            /**
+             * Unfiltered Net Usd
+             * @description Правило без ML-фільтра в цьому фолді, USDT. `null` — не meta.
+             */
+            unfiltered_net_usd: string | null;
+            /**
+             * Warmup
+             * @description Фолд прогріву правила входу: угод немає, в умови G1 не входить.
+             */
+            warmup: boolean;
+        };
         /** GapOut */
         GapOut: {
             /**
@@ -2315,6 +2464,51 @@ export interface components {
              * @description `null` — це остання сторінка.
              */
             next_cursor: string | null;
+        };
+        /** GateOut */
+        GateOut: {
+            /** @description Порівняння з правилом без фільтра і «завжди FLAT». `null` — спроба не оцінювалась. */
+            comparison: components["schemas"]["ComparisonOut"] | null;
+            /**
+             * From Opening
+             * @description Числа зі знімка відкриття hold-out, а не перерахунок за поточним журналом.
+             */
+            from_opening: boolean;
+            /**
+             * Metrics
+             * @description Ключові числа поруч із порогами G1.
+             */
+            metrics: components["schemas"]["MetricOut"][];
+            /**
+             * N Trials
+             * @description N для DSR, з яким рахувалось рішення (усі спроби журналу). `null` — G1 не рахувався.
+             */
+            n_trials: number | null;
+            /**
+             * Passed
+             * @description G1 пройдено на порогах ТЗ (без послаблень і з правилом входу).
+             */
+            passed: boolean;
+            /**
+             * Reasons
+             * @description Усі причини, чому G1 не пройдено. Порожньо — пройдено.
+             */
+            reasons: components["schemas"]["ReasonOut"][];
+            /**
+             * Stages
+             * @description Етапи навчання → фолди → G1 цієї спроби.
+             */
+            stages: components["schemas"]["StageOut"][];
+            /**
+             * Trial Id
+             * @description Спроба, яку перевіряли.
+             */
+            trial_id: number;
+            /**
+             * Trial No
+             * @description Номер спроби в експерименті.
+             */
+            trial_no: number;
         };
         /** HealthChecks */
         HealthChecks: {
@@ -2586,6 +2780,46 @@ export interface components {
              */
             sl_pct: number | string;
         };
+        /** MetricOut */
+        MetricOut: {
+            /**
+             * Compare
+             * @description Як порівнюється з порогом: `ge` (≥), `gt` (>), `lt` (<), `le` (≤). `null` — без порогу.
+             */
+            compare: string | null;
+            /**
+             * Flag
+             * @description Значення-прапорець (`pf_lower_bound`: нижня межа bootstrap-інтервалу PF вища за поріг). Інакше `null`.
+             */
+            flag: boolean | null;
+            /**
+             * Key
+             * @description Що за число: `dsr`, `pbo`, `oos_trades`, `median_pf`, `profitable_fold_share`, `evaluated_folds`,
+             *     `min_fold_trades`, `warmup_folds`; без числа — перевірки `stress`, `filter`, `entry_rule`, `cost_factor`;
+             *     допуск — `holdout_net_pf`, `holdout_trades`, `pf_lower_bound`, `max_drawdown_pct`.
+             */
+            key: string;
+            /**
+             * Passed
+             * @description Чи пройдено — з кодів причин самого рішення. `null` — не застосовується.
+             */
+            passed: boolean | null;
+            /**
+             * Threshold
+             * @description Поріг ТЗ, з яким рішення порівнювало значення. `null` — порогу немає.
+             */
+            threshold: string | null;
+            /**
+             * Unbounded
+             * @description PF без збитків (нескінченний): вищий за будь-який поріг.
+             */
+            unbounded: boolean;
+            /**
+             * Value
+             * @description Значення числом (рядок без експоненти). `null` — немає числа або воно не порахувалось.
+             */
+            value: string | null;
+        };
         /** ModelCard */
         ModelCard: {
             /**
@@ -2778,6 +3012,29 @@ export interface components {
              * @description `null` — це остання сторінка.
              */
             next_cursor: string | null;
+        };
+        /** ModelRowOut */
+        ModelRowOut: {
+            /**
+             * Created At Ms
+             * @description Час реєстрації, мс UTC.
+             */
+            created_at_ms: number;
+            /**
+             * Model Version
+             * @description Версія моделі.
+             */
+            model_version: string;
+            /**
+             * Status
+             * @description `TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED`.
+             */
+            status: string;
+            /**
+             * Validated By
+             * @description Модель допуску, за рецептом якої перенавчено цю. `null` — сама модель допуску.
+             */
+            validated_by: string | null;
         };
         /** OptunaEnqueueIn */
         OptunaEnqueueIn: {
@@ -3207,6 +3464,20 @@ export interface components {
              */
             next_cursor: string | null;
         };
+        /** ReasonOut */
+        ReasonOut: {
+            /**
+             * Code
+             * @description Код причини: `G1_*` (Gate G1), `HOLDOUT_*` (допуск і блокування hold-out) або коди зведення
+             *     (`NO_TRIALS`, `HOLDOUT_HUMAN`, `CANDIDATE_PENDING`, …). Текст для людини — у довідці UI за кодом.
+             */
+            code: string;
+            /**
+             * Detail
+             * @description Текст помилки, якщо G1 не вдалося оцінити (`G1_NOT_EVALUABLE`). Інакше `null`.
+             */
+            detail: string | null;
+        };
         /** ReconcileRequested */
         ReconcileRequested: {
             /**
@@ -3241,6 +3512,207 @@ export interface components {
              * @description Код `EmergencyReleaseRefused.problem`.
              */
             problem: string;
+        };
+        /** ResearchDetailOut */
+        ResearchDetailOut: {
+            /**
+             * Admission
+             * @description Умови 2–4 ТЗ §5.3 на hold-out. Порожньо — допуск ще не рахувався.
+             */
+            admission: components["schemas"]["MetricOut"][];
+            /**
+             * Admission Reasons
+             * @description Коди причин невдалого допуску (`HOLDOUT_*`).
+             */
+            admission_reasons: string[];
+            /**
+             * Equity
+             * @description Крива капіталу walk-forward у R торгового символу.
+             */
+            equity: components["schemas"]["EquityPointOut"][];
+            /**
+             * Folds
+             * @description Фолди спроби по порядку.
+             */
+            folds: components["schemas"]["FoldPointOut"][];
+            /** @description G1 спроби, за якою судять. `null` — каталог або спроби немає. */
+            gate: components["schemas"]["GateOut"] | null;
+            /**
+             * Holdout From Ms
+             * @description Початок запечатаного hold-out, мс UTC. `null` — розбивки немає.
+             */
+            holdout_from_ms: number | null;
+            /**
+             * Holdout To Ms
+             * @description Кінець hold-out (не включно), мс UTC.
+             */
+            holdout_to_ms: number | null;
+            /** @description Вердикт і етапи — те саме, що в списку. */
+            item: components["schemas"]["ResearchItem"];
+            /**
+             * Models
+             * @description Моделі цього експерименту.
+             */
+            models: components["schemas"]["ModelRowOut"][];
+            /**
+             * Opening Limit
+             * @description Стеля відкриттів відрізка (ТЗ §5А.10).
+             */
+            opening_limit: number;
+            /**
+             * Params
+             * @description Збережені параметри експерименту (технічні деталі: розбивка, бектест, витрати, рецепт).
+             */
+            params: {
+                [key: string]: unknown;
+            };
+            /**
+             * Rules
+             * @description Правила каталогу. Порожньо — не каталог.
+             */
+            rules: components["schemas"]["RuleRowOut"][];
+            /**
+             * Segment Openings
+             * @description Скільки разів цей відрізок уже відкривали, усіма лініями.
+             */
+            segment_openings: number;
+            /**
+             * Trials
+             * @description Усі спроби експерименту.
+             */
+            trials: components["schemas"]["TrialRowOut"][];
+        };
+        /** ResearchItem */
+        ResearchItem: {
+            /**
+             * Created At Ms
+             * @description Час створення, мс UTC.
+             */
+            created_at_ms: number;
+            /**
+             * Experiment Id
+             * @description Ідентифікатор експерименту журналу (`exp-0001`).
+             */
+            experiment_id: string;
+            /**
+             * Kind
+             * @description `catalog` — вибір правила проти «завжди FLAT»; `model` — модель або `rule_only` з воронкою до `APPROVED`.
+             */
+            kind: string;
+            /**
+             * Label Type
+             * @description `meta` / `direct` / `rule_only`.
+             */
+            label_type: string;
+            /**
+             * Optuna
+             * @description Експеримент пошуку Optuna.
+             */
+            optuna: boolean;
+            /**
+             * Reasons
+             * @description Причини зупинки чи очікування.
+             */
+            reasons: components["schemas"]["ReasonOut"][];
+            /**
+             * Research Line
+             * @description Торговий символ лінії.
+             */
+            research_line: string;
+            /**
+             * Rule
+             * @description Первинне правило (`name`, `params`) або, для каталогу, вибір (`selected`, `beats_flat`).
+             */
+            rule: {
+                [key: string]: unknown;
+            };
+            /**
+             * Stage
+             * @description `params.stage` експерименту (`primary_strategy`, `meta_model`, `direct_model`, …). `null` — не записано.
+             */
+            stage: string | null;
+            /**
+             * Stages
+             * @description Етапи воронки по порядку.
+             */
+            stages: components["schemas"]["StageOut"][];
+            /**
+             * Stopped At
+             * @description Етап, на якому дослідження зупинилось або чекає. `null` — пройшло все.
+             */
+            stopped_at: string | null;
+            /**
+             * Target
+             * @description Параметри таргета (`tp_atr_mult`, `sl_atr_mult`, `horizon_bars`). `null` — не записано.
+             */
+            target: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Timeframe
+             * @description Таймфрейм дослідження.
+             */
+            timeframe: string;
+            /**
+             * Trial Count
+             * @description Спроб у цьому експерименті.
+             */
+            trial_count: number;
+            /**
+             * Trial Id
+             * @description Спроба, за якою судять дослідження. `null` — каталог або придатної спроби немає.
+             */
+            trial_id: number | null;
+            /**
+             * Trial Selection
+             * @description Чому ця спроба: `opening` (нею відкрили hold-out), `only`, `optuna_best` (найкраща за метрикою Optuna),
+             *     `latest`. `null` — спроби немає.
+             */
+            trial_selection: string | null;
+            /**
+             * Verdict
+             * @description `REJECTED`, `WAITING`, `BLOCKED`, `CANDIDATE`, `APPROVED`, `RETIRED`; для каталогу — `RULE_BEATS_FLAT` або
+             *     `NO_RULE_BEATS_FLAT`.
+             */
+            verdict: string;
+        };
+        /** ResearchJournalOut */
+        ResearchJournalOut: {
+            /**
+             * Approved Models
+             * @description Моделей `APPROVED` (допущені до Live).
+             */
+            approved_models: number;
+            /**
+             * Experiment Count
+             * @description Експериментів у журналі.
+             */
+            experiment_count: number;
+            /**
+             * Holdout Openings
+             * @description Відкриттів hold-out усіма лініями.
+             */
+            holdout_openings: number;
+            /**
+             * Tradable Models
+             * @description Моделей `CANDIDATE` і `APPROVED` (Demo/Testnet).
+             */
+            tradable_models: number;
+            /**
+             * Trial Count
+             * @description Усі спроби журналу, усіх ліній. Це N для DSR: кожна нова спроба підвищує планку для наступних.
+             */
+            trial_count: number;
+        };
+        /** ResearchList */
+        ResearchList: {
+            /**
+             * Items
+             * @description Дослідження, нові першими.
+             */
+            items: components["schemas"]["ResearchItem"][];
+            /** @description Стан журналу простими числами. */
+            journal: components["schemas"]["ResearchJournalOut"];
         };
         /** RiskAnchorsOut */
         RiskAnchorsOut: {
@@ -3531,6 +4003,56 @@ export interface components {
              */
             risk_status_changed_at_ms: number;
         };
+        /** RuleRowOut */
+        RuleRowOut: {
+            /**
+             * Baseline
+             * @description Опорний бейзлайн (`always_flat`, `always_long`, `random`).
+             */
+            baseline: boolean;
+            /**
+             * Beats Flat
+             * @description Обране правило строго краще за «завжди FLAT». `null` — не обране.
+             */
+            beats_flat: boolean | null;
+            /**
+             * Median Fold Net Usd
+             * @description Медіана чистого результату фолдів — критерій каталогу, USDT.
+             */
+            median_fold_net_usd: string | null;
+            /**
+             * N Trades
+             * @description Угод торгового символу по всіх фолдах.
+             */
+            n_trades: number | null;
+            /**
+             * Name
+             * @description Назва правила.
+             */
+            name: string;
+            /**
+             * Params
+             * @description Параметри правила.
+             */
+            params: {
+                [key: string]: unknown;
+            };
+            /**
+             * Selected
+             * @description Каталог обрав це правило для наступного кроку.
+             */
+            selected: boolean;
+            /**
+             * Total Net Usd
+             * @description Сума чистого результату фолдів, USDT.
+             */
+            total_net_usd: string | null;
+            /**
+             * Trial Id
+             * @description Спроба каталогу.
+             */
+            trial_id: number;
+        };
         /** SlippageReport */
         SlippageReport: {
             /**
@@ -3588,6 +4110,21 @@ export interface components {
             recommended_cost_model: {
                 [key: string]: unknown;
             };
+        };
+        /** StageOut */
+        StageOut: {
+            /**
+             * Stage
+             * @description Етап: `CATALOG` (вибір правила) або `TRAINING`, `WALK_FORWARD`, `G1`, `HOLDOUT`, `ADMISSION`, `CANDIDATE`,
+             *     `APPROVED`.
+             */
+            stage: string;
+            /**
+             * Status
+             * @description `PASSED`, `FAILED`, `WAITING` (потрібна дія людини або CLI), `BLOCKED` (недосяжний за правилами проєкту),
+             *     `NOT_REACHED`.
+             */
+            status: string;
         };
         /** StartedAccount */
         StartedAccount: {
@@ -3691,6 +4228,44 @@ export interface components {
              * @description `null` — це остання сторінка.
              */
             next_cursor: string | null;
+        };
+        /** TrialRowOut */
+        TrialRowOut: {
+            /**
+             * Baseline
+             * @description Опорний бейзлайн каталогу.
+             */
+            baseline: boolean;
+            /**
+             * Created At Ms
+             * @description Час запису, мс UTC.
+             */
+            created_at_ms: number;
+            /**
+             * Id
+             * @description Ідентифікатор спроби.
+             */
+            id: number;
+            /**
+             * Invalidated
+             * @description Людина позначила спробу недійсною (у N лишається).
+             */
+            invalidated: boolean;
+            /**
+             * Optuna Value
+             * @description Метрика пошуку Optuna. `null` — не Optuna або не COMPLETE.
+             */
+            optuna_value: string | null;
+            /**
+             * State
+             * @description `COMPLETE` / `PRUNED` / `FAILED`.
+             */
+            state: string;
+            /**
+             * Trial No
+             * @description Номер спроби в експерименті.
+             */
+            trial_no: number;
         };
     };
     responses: never;
@@ -6234,6 +6809,191 @@ export interface operations {
                 };
             };
             /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_research_models_research_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResearchList"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено або журнал зайнятий записом довше за ліміт очікування (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_research_models_research__experiment_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ідентифікатор експерименту (`exp-0001`) */
+                experiment_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResearchDetailOut"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Експерименту або спроби немає (EXPERIMENT_NOT_FOUND, TRIAL_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено або журнал зайнятий записом довше за ліміт очікування (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_trial_gate_models_research__experiment_id__trials__trial_id__gate_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Ідентифікатор експерименту (`exp-0001`) */
+                experiment_id: string;
+                /** @description Ідентифікатор спроби журналу (`experiment_trials.id`) */
+                trial_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateOut"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Експерименту або спроби немає (EXPERIMENT_NOT_FOUND, TRIAL_NOT_FOUND) */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено або журнал зайнятий записом довше за ліміт очікування (DATABASE_UNAVAILABLE) */
             503: {
                 headers: {
                     [name: string]: unknown;

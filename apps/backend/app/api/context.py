@@ -16,6 +16,7 @@ from app.api.control import AlertsControl, TradingControl
 from app.api.errors import ApiError, ErrorCode
 from app.api.idempotency import IdempotencyStore
 from app.api.realtime import ChannelHub
+from app.api.research_cache import ResearchCache
 from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
@@ -68,6 +69,8 @@ class ApiContext:
     model_loader: ModelLoader = load_registered_model
     # Лік невдалих токенів підтвердження і блокування після перебору (`app/api/confirm_guard.py`): один на процес.
     confirm_guard: ConfirmationGuard = field(default_factory=ConfirmationGuard)
+    # Кеш зведення досліджень ML Studio (T6.13): один на процес, лише в пам'яті; дійсний, доки не змінився журнал.
+    research_cache: ResearchCache = field(default_factory=ResearchCache)
     # Канали UI (T6.3): підписки й черга на клієнта. Події кладе `UiFeed` (`sources.py`) через `hub.publish`.
     hub: ChannelHub = field(default_factory=ChannelHub)
     # Власник записів `api_idempotency_keys`: новий на кожен запуск процесу.
