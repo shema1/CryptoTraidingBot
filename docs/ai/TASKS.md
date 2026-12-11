@@ -149,6 +149,7 @@
 | 66б | T5.13 | Автозапуск на Windows + WSL2: встановлення й перевірка на ПК власника | R1 | sonnet / medium | T5.10 |
 | 66в | T5.14 | Ubuntu: локальне середовище, перший запуск і автозапуск на ПК власника | R1 | sonnet / medium | T5.10 |
 | 66г | T5.15 | Telegram: комп'ютер і локальний час у сповіщеннях | R1 | sonnet / medium | T5.6 |
+| 66д | T5.16 | Heartbeat: «акаунти є, але жоден не цього комп'ютера» ескалює | R3 | opus / xhigh | T5.7 |
 | 67 | T6.1 | REST API (ТЗ §16) | R2 | opus / high | T5.1 |
 | 68 | T6.2 | Небезпечні дії в API | R3 | opus / xhigh | T6.1, T4.6 |
 | 69 | T6.3 | WebSocket-канали для UI | R1 | sonnet / high | T6.1 |
@@ -620,6 +621,14 @@
 #### T5.15 · Telegram: комп'ютер і локальний час у сповіщеннях `[x]`
 - **Ризик:** R1 · **Модель:** Sonnet 5.5 (`sonnet`, `medium`) · **ТЗ:** §12
 - **Опис і примітки:** [`docs/ai/tasks/T5.15.md`](tasks/T5.15.md)
+
+#### T5.16 · Heartbeat: «акаунти є, але жоден не цього комп'ютера» ескалює `[ ]`
+- **Ризик:** R3 · **Модель:** Opus 5.5 (`opus`, `xhigh`) · **ТЗ:** §12, §6.4
+- **Звідки:** рев'ю `trading-safety-reviewer` зміни T5.7 від 2026-12-12 (коміт `b733cbd`, `QUIET_PROBLEMS`), зауваження 2; рішення власника 2026-12-12 — окрема задача.
+- **Проблема:** причина `no_accounts` (`app/trading/liveness.py`) з'являється, коли порожній список своїх акаунтів (`_own_accounts` у `app/trading/runtime.py`), а це три різні стани: (а) у `exchange_accounts` немає жодного рядка; (б) усі акаунти мають чужий `allowed_host_id` (лише `info` `account_skipped_foreign_host`); (в) невідомий `mode` (лише `error`) або `KEY_SET_MISMATCH` (свій CRITICAL є). Після `b733cbd` `no_accounts` як єдина причина не дає CRITICAL `heartbeat_not_sent`, тож у випадках (б) і (в, невідомий `mode`) у Telegram немає жодного сигналу. Сценарій: помилка в `HOST_ID` або відновлення БД з бекапу на комп'ютері з іншим `HOST_ID` за відкритої позиції — захист позиції, time-stop і Emergency Stop не працюють, на біржі лише SL, Telegram мовчить; зовнішній сервіс тривожить, лише якщо ця перевірка вже отримувала ping-и.
+- **Зробити:** тихою лишається лише ситуація (а): `no_accounts` — тільки коли в `exchange_accounts` немає жодного рядка. Для (б) і (в) — окремі коди причин, що ескалюють як звичайні (назви погодити з ТЗ §12 і каталогом сповіщень). Розглянути підняття `account_skipped_foreign_host` до warning з правилом у `app/notify/catalog.py`. Уточнити опис «справжня причина після тиші ескалює одразу» (`app/core/heartbeat.py`, `app/core/README.md`, `docs/ai/tasks/T5.7.md`): `_own` фіксується при збиранні, тож у живому процесі це насамперед `liveness_check_failed:*`; прибрати в `T5.7.md` застарілий хвіст «після неї — статус `[x]` і `split_task_notes.py`». Документація: `getting-started.md` (розділ 2, «Dead-man's switch» — які стани тихі, які ескалюють), `core/README.md`, README `trading/`, якщо описує liveness.
+- **Тести:** `TradingRuntime.liveness_problems()` на БД, де всі акаунти з чужим `HOST_ID` → ескалююча причина; невідомий `mode` → так само; порожня `exchange_accounts` → `no_accounts`; `liveness_check_failed:*` після довгого `no_accounts` → CRITICAL одразу; при одній `no_accounts` у Telegram не йде нічого (маршрутизація `heartbeat_withheld` у каталозі).
+- **Готово, коли:** на комп'ютері з акаунтами, жоден з яких не прив'язаний до його `HOST_ID`, через 5 хв приходить CRITICAL у Telegram; на комп'ютері без жодного акаунта — лише warning у лозі, без Telegram. Незалежне рев'ю (`/safety-check`) пройдено.
 
 ### Етап 6. API та UI
 
