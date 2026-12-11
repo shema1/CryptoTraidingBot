@@ -916,5 +916,407 @@
     "example": "Спроба з id 42, причина «витік funding»: фраза INVALIDATE TRIAL 42 витік funding.",
     "warning": "Позначку не зняти. Без підтвердження вона не ставиться.",
     "level": "popover"
+  },
+  "metric.research.experiment_count": {
+    "short": "Скільки досліджень (експериментів) записано в журнал, усіх ліній.",
+    "level": "tooltip"
+  },
+  "metric.research.tradable_models": {
+    "short": "Моделей, якими можна торгувати в Demo і Testnet: статуси CANDIDATE і APPROVED.",
+    "level": "tooltip"
+  },
+  "metric.research.approved_models": {
+    "short": "Моделей, затверджених людиною для Live (APPROVED). Без такої моделі реальних угод немає.",
+    "level": "tooltip"
+  },
+  "column.research.name": {
+    "short": "Що досліджували: торговий символ, правило, таймфрейм і тип (meta, direct, rule_only або вибір правила).",
+    "level": "tooltip"
+  },
+  "column.research.created": {
+    "short": "Коли створено експеримент, UTC.",
+    "level": "tooltip"
+  },
+  "column.research.verdict": {
+    "short": "Підсумок дослідження і головна причина. Червоний — відхилено, жовтий — чекає або заблоковано, зелений — пройшло, сірий — жодне правило не краще за FLAT.",
+    "level": "tooltip"
+  },
+  "column.research.stages": {
+    "short": "Етапи по порядку: навчання → walk-forward → G1 → hold-out → допуск → CANDIDATE → APPROVED. ✓ пройдено, ✗ провал, … чекає, ⛔ заблоковано, · не дійшли.",
+    "level": "tooltip"
+  },
+  "column.research.trial_count": {
+    "short": "Спроб у цьому дослідженні. Це не N для DSR: N — усі спроби журналу, у шапці вкладки.",
+    "level": "tooltip"
+  },
+  "status.research.verdict.REJECTED": {
+    "short": "Дослідження не пройшло перевірку. Торгувати цим рецептом не можна; причина — у першому рядку.",
+    "level": "tooltip"
+  },
+  "status.research.verdict.WAITING": {
+    "short": "Перевірки до цього етапу пройдено. Далі потрібна дія людини, що саме — у причині.",
+    "level": "tooltip"
+  },
+  "status.research.verdict.BLOCKED": {
+    "short": "Дослідження не може йти далі за правилами проєкту, хоча провалу немає. Причина — у першому рядку.",
+    "level": "tooltip"
+  },
+  "status.research.verdict.CANDIDATE": {
+    "short": "Рецепт пройшов G1 і допуск на hold-out, модель перенавчено. Можна торгувати в Demo і Testnet, не в Live.",
+    "level": "tooltip"
+  },
+  "status.research.verdict.APPROVED": {
+    "short": "Модель дослідження затверджена людиною для Live.",
+    "level": "tooltip"
+  },
+  "status.research.verdict.RETIRED": {
+    "short": "Модель дослідження знята. Нові боти на ній не запускаються.",
+    "level": "tooltip"
+  },
+  "status.research.verdict.RULE_BEATS_FLAT": {
+    "short": "Вибір правила: обране правило краще за «завжди FLAT» на walk-forward. Це лише вибір для наступного кроку, без DSR і PBO — ще не модель і не допуск.",
+    "level": "tooltip"
+  },
+  "status.research.verdict.NO_RULE_BEATS_FLAT": {
+    "short": "Вибір правила: жодне правило не краще за «завжди FLAT». Торгувати ними на цих фолдах гірше, ніж не торгувати.",
+    "level": "tooltip"
+  },
+  "status.research.stage.CATALOG": {
+    "short": "Вибір первинного правила: кожне правило каталогу порівнюється з «завжди FLAT» за медіаною результату фолдів walk-forward.",
+    "level": "tooltip"
+  },
+  "status.research.stage.TRAINING": {
+    "short": "Навчання: є завершена (COMPLETE) спроба, яку можна оцінити.",
+    "level": "tooltip"
+  },
+  "status.research.stage.WALK_FORWARD": {
+    "short": "Фолди walk-forward: досить угод у кожному фолді й загалом, досить оцінених фолдів, медіанний PF і частка прибуткових фолдів не нижчі за пороги.",
+    "level": "tooltip"
+  },
+  "status.research.stage.G1": {
+    "short": "Gate G1 поверх фолдів: DSR, PBO, стрес із подвоєними витратами, базові витрати, для meta — фільтр кращий за правило, для meta і direct — правило входу з минулих фолдів.",
+    "level": "tooltip"
+  },
+  "status.research.stage.HOLDOUT": {
+    "short": "Відкриття запечатаного hold-out після G1. Робить лише людина окремим кроком, кількість відкриттів відрізка обмежена.",
+    "level": "tooltip"
+  },
+  "status.research.stage.ADMISSION": {
+    "short": "Допуск на hold-out (умови 2–4 ТЗ §5.3): PF і кількість угод hold-out, нижня межа PF, просадка, частка прибуткових фолдів, для meta — фільтр.",
+    "level": "tooltip"
+  },
+  "status.research.stage.CANDIDATE": {
+    "short": "Модель перенавчено за допущеним рецептом на всіх даних і переведено в CANDIDATE: дозволені Demo і Testnet.",
+    "level": "tooltip"
+  },
+  "status.research.stage.APPROVED": {
+    "short": "Людина затвердила модель для Live після прогону на Testnet.",
+    "level": "tooltip"
+  },
+  "status.research.stage_status.PASSED": {
+    "short": "Етап пройдено.",
+    "level": "tooltip"
+  },
+  "status.research.stage_status.FAILED": {
+    "short": "Етап не пройдено: дослідження зупинилось тут.",
+    "level": "tooltip"
+  },
+  "status.research.stage_status.WAITING": {
+    "short": "Етап чекає дії людини.",
+    "level": "tooltip"
+  },
+  "status.research.stage_status.BLOCKED": {
+    "short": "Етап недосяжний за правилами проєкту. Це заборона або «невідомо», а не провал перевірки.",
+    "level": "tooltip"
+  },
+  "status.research.stage_status.NOT_REACHED": {
+    "short": "До етапу не дійшли: дослідження зупинилось раніше.",
+    "level": "tooltip"
+  },
+  "status.research.selection.opening": {
+    "short": "Судять за спробою, якою відкрили hold-out.",
+    "level": "tooltip"
+  },
+  "status.research.selection.only": {
+    "short": "Придатна спроба одна — судять за нею.",
+    "level": "tooltip"
+  },
+  "status.research.selection.optuna_best": {
+    "short": "Пошук Optuna: судять за найкращою спробою за метрикою пошуку. Решту можна перевірити кнопкою «Перевірити G1».",
+    "level": "tooltip"
+  },
+  "status.research.selection.latest": {
+    "short": "Кілька придатних спроб без метрики пошуку: судять за останньою.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_MIN_TRADES_FOLD": {
+    "short": "Хоча б в одному оціненому фолді угод торгового символу менше за поріг «Найменше угод у фолді» або фолд не добрав мінімуму навіть після подовження. Результат кількох угод — випадковість.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_MIN_TRADES_TOTAL": {
+    "short": "Сумарно на оцінених фолдах walk-forward замало угод торгового символу.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_EVALUATED_FOLDS": {
+    "short": "Оцінених фолдів (без прогріву правила входу) менше за поріг. Результат на кількох фолдах — везіння, а не закономірність.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_MEDIAN_PF": {
+    "short": "Медіанний profit factor по оцінених фолдах нижчий за поріг: типовий фолд заробляє замало відносно збитків.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_FOLD_SHARE": {
+    "short": "Замала частка оцінених фолдів у плюсі: прибуток тримається на кількох вдалих відрізках.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_COST_FACTOR": {
+    "short": "Фолди спроби пораховані не з базовими витратами. G1 оцінює лише результат із базовою моделлю витрат.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_STRESS": {
+    "short": "Стрес не витримано: на тих самих сигналах із подвоєними комісією й прослизанням медіанний PF фолдів нижчий за поріг, сума не в плюсі або стрес порахований не для всіх фолдів.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_FILTER": {
+    "short": "ML-фільтр не кращий за саме правило без фільтра — на всіх сигналах правила або на тих, які модель оцінила. Без цієї переваги ML не потрібен.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_ENTRY_RULE": {
+    "short": "Угоди спроби відібрані не правилом входу, підігнаним лише на минулих фолдах, або журнал цього не доводить. Такий результат міг бачити майбутнє.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_DSR": {
+    "short": "DSR нижчий за поріг або не порахувався: з поправкою на всі спроби журналу результат не відрізнити від найкращого з багатьох випадкових.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_PBO": {
+    "short": "PBO не нижчий за поріг або не порахувався: велика ймовірність, що найкраща на історії спроба випадкова.",
+    "level": "tooltip"
+  },
+  "status.research.reason.NO_TRIALS": {
+    "short": "У дослідженні немає жодної записаної спроби.",
+    "level": "tooltip"
+  },
+  "status.research.reason.NO_COMPLETE_TRIAL": {
+    "short": "Немає завершеної спроби, яку можна оцінити: усі FAILED чи PRUNED, позначені недійсними або є лише бейзлайни.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_NOT_EVALUABLE": {
+    "short": "G1 не вдалося порахувати: запис журналу зіпсований або старого формату, текст помилки — поруч. Зіпсована спроба будь-якої лінії дає цю причину всім дослідженням.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_STRESS_NOT_RECORDED": {
+    "short": "Для rule_only стрес із подвоєними витратами рахує раннер і в журнал не пише. G1 тут не знає результату стресу — це «невідомо», а не провал.",
+    "level": "tooltip"
+  },
+  "status.research.reason.G1_LOOSENED": {
+    "short": "Hold-out відкрили з послабленими порогами G1, які саме — поруч. На порогах ТЗ G1 не пройдено, тож CANDIDATE для цього дослідження недосяжний.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_BLOCK_EXHAUSTED": {
+    "short": "Запечатаний відрізок hold-out уже відкривали стільки разів, скільки дозволено, усіма лініями разом. Для нової оцінки потрібен новий експеримент із новішим відрізком.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_BLOCK_DERIVATIVES": {
+    "short": "Дослідження правил із даних деривативів не відкриває hold-out: допуск, артефакт і live для цих правил не підтримуються.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_BLOCK_TIMEFRAME": {
+    "short": "Hold-out відкривають лише експерименти на 1h. Таймфрейм 4h — лише дослідження: допуск, артефакт і live для нього не підтримуються.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_BLOCK_BACKTEST": {
+    "short": "Спроби пораховані старою семантикою бектесту. Допуск їх відхилить, а відкриття hold-out незворотне, тому воно заборонене. Потрібен новий експеримент.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_HUMAN": {
+    "short": "G1 пройдено. Hold-out відкриває лише людина окремим кроком дослідження, не з цього екрана. Відкриття незворотне і рахується в ліміт відрізка.",
+    "level": "tooltip"
+  },
+  "status.research.reason.ADMISSION_PENDING": {
+    "short": "Hold-out відкрито, а допуск (умови 2–4 ТЗ §5.3) ще не пораховано. Його запускає людина окремим кроком.",
+    "level": "tooltip"
+  },
+  "status.research.reason.CANDIDATE_PENDING": {
+    "short": "Допуск пройдено. Далі — перенавчання моделі за рецептом на всіх даних і перехід у CANDIDATE окремим кроком.",
+    "level": "tooltip"
+  },
+  "status.research.reason.APPROVAL_PENDING": {
+    "short": "Модель у CANDIDATE: можна торгувати в Demo і Testnet. Затвердити для Live — лише після прогону на Testnet щонайменше 7 днів без аномалій (умова 5 ТЗ §5.3).",
+    "level": "tooltip"
+  },
+  "status.research.reason.MODEL_RETIRED": {
+    "short": "Модель цього дослідження знята з торгівлі (RETIRED).",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_REOPENED_AFTER_FAILURE": {
+    "short": "Hold-out цього дослідження вже відкривали, і допуск тоді провалився. Нова оцінка після невдачі — підгонка під hold-out (ТЗ §5А.10).",
+    "level": "tooltip"
+  },
+  "status.research.reason.CATALOG_NO_RULE_BEATS_FLAT": {
+    "short": "Жодне правило каталогу не дало медіану результату фолдів строго вищу, ніж «завжди FLAT». Торгувати ними гірше, ніж не торгувати.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_MIN_TRADES": {
+    "short": "На hold-out замало угод торгового символу: результат нічого не доводить. Рецепт не допущено; hold-out назад не розширюється.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_NET_PF": {
+    "short": "Чистий profit factor на hold-out нижчий за поріг.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_OOS_TRADES": {
+    "short": "Разом на walk-forward і hold-out замало угод торгового символу.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_PF_LOWER": {
+    "short": "Нижня межа блочного bootstrap-інтервалу PF не вища за поріг: прибуток на hold-out може бути випадковим.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_DRAWDOWN": {
+    "short": "Найбільша просадка на hold-out (бектест з лімітами live) більша за ліміт Risk Engine.",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_FOLD_SHARE": {
+    "short": "Замала частка прибуткових фолдів walk-forward (умова 3 ТЗ §5.3).",
+    "level": "tooltip"
+  },
+  "status.research.reason.HOLDOUT_FILTER": {
+    "short": "На hold-out ML-фільтр не кращий за правило без фільтра (умова 4 ТЗ §5.3).",
+    "level": "tooltip"
+  },
+  "metric.research.dsr": {
+    "short": "DSR спроби: Sharpe ряду R торгового символу з поправкою на всі спроби журналу (N). Порожньо — не порахувався, наприклад угод немає.",
+    "level": "tooltip"
+  },
+  "metric.research.pbo": {
+    "short": "PBO: імовірність, що найкраща на історії спроба випадкова. Має бути строго нижчим за поріг.",
+    "level": "tooltip"
+  },
+  "metric.research.oos_trades": {
+    "short": "Угод торгового символу на оцінених фолдах walk-forward. У допуску — разом із hold-out.",
+    "level": "tooltip"
+  },
+  "metric.research.median_pf": {
+    "short": "Медіана profit factor по оцінених фолдах. «∞» — фолди без збитків.",
+    "level": "tooltip"
+  },
+  "metric.research.profitable_fold_share": {
+    "short": "Частка оцінених фолдів із чистим результатом у плюсі.",
+    "level": "tooltip"
+  },
+  "metric.research.evaluated_folds": {
+    "short": "Скільки фолдів оцінено після прогріву правила входу.",
+    "level": "tooltip"
+  },
+  "metric.research.min_fold_trades": {
+    "short": "Найменша кількість угод торгового символу серед оцінених фолдів.",
+    "level": "tooltip"
+  },
+  "metric.research.warmup_folds": {
+    "short": "Фолди прогріву: на них підганяється правило входу, угод немає, в умови G1 вони не входять.",
+    "level": "tooltip"
+  },
+  "metric.research.stress": {
+    "short": "Перевірка стресу: на тих самих сигналах із подвоєними витратами результат не руйнується. Прочерк — результату стресу в журналі немає (rule_only).",
+    "level": "tooltip"
+  },
+  "metric.research.filter": {
+    "short": "Перевірка (лише meta): ML-фільтр кращий за правило без фільтра і на всіх сигналах, і на оцінених моделлю. Прочерк — не meta.",
+    "level": "tooltip"
+  },
+  "metric.research.entry_rule": {
+    "short": "Перевірка (meta і direct): угоди відібрані правилом входу, підігнаним лише на минулих фолдах. Прочерк — rule_only.",
+    "level": "tooltip"
+  },
+  "metric.research.cost_factor": {
+    "short": "Перевірка: фолди пораховані з базовими витратами, а не зі стресовими.",
+    "level": "tooltip"
+  },
+  "metric.research.holdout_net_pf": {
+    "short": "Чистий profit factor на hold-out.",
+    "level": "tooltip"
+  },
+  "metric.research.holdout_trades": {
+    "short": "Угод торгового символу на hold-out.",
+    "level": "tooltip"
+  },
+  "metric.research.pf_lower_bound": {
+    "short": "Чи нижня межа 90% блочного bootstrap-інтервалу PF на hold-out вища за поріг.",
+    "level": "tooltip"
+  },
+  "metric.research.max_drawdown_pct": {
+    "short": "Найбільша просадка на hold-out, частка капіталу. Не більше за ліміт Risk Engine.",
+    "level": "tooltip"
+  },
+  "column.research.model_net": {
+    "short": "Чистий результат торгового символу на оцінених фолдах, USDT. Для знімка відкриття hold-out не зберігається.",
+    "level": "tooltip"
+  },
+  "column.research.unfiltered_net": {
+    "short": "Те саме правило без ML-фільтра на всіх його сигналах, USDT (лише meta).",
+    "level": "tooltip"
+  },
+  "column.research.scored_unfiltered_net": {
+    "short": "Правило без фільтра лише на сигналах, які модель змогла оцінити, USDT (лише meta).",
+    "level": "tooltip"
+  },
+  "column.research.flat_net": {
+    "short": "«Завжди FLAT» — не торгувати: нуль угод і нуль результату.",
+    "level": "tooltip"
+  },
+  "column.research.stress_net": {
+    "short": "Ті самі сигнали з подвоєними комісією й прослизанням, USDT.",
+    "level": "tooltip"
+  },
+  "column.research.rule_trades": {
+    "short": "Угод торгового символу правила по всіх фолдах.",
+    "level": "tooltip"
+  },
+  "column.research.rule_total": {
+    "short": "Сума чистого результату фолдів правила, USDT.",
+    "level": "tooltip"
+  },
+  "column.research.rule_median": {
+    "short": "Медіана чистого результату фолдів, USDT. За нею каталог обирає правило і порівнює з «завжди FLAT».",
+    "level": "tooltip"
+  },
+  "column.research.beats_flat": {
+    "short": "Обране правило строго краще за «завжди FLAT». Без DSR і PBO — це ще не перевірка моделі.",
+    "level": "tooltip"
+  },
+  "column.research.holdout": {
+    "short": "Запечатаний відрізок hold-out і скільки разів його вже відкривали, усіма лініями, зі стелі.",
+    "level": "tooltip"
+  },
+  "column.research.params": {
+    "short": "Збережені параметри експерименту: розбивка, бектест, витрати, рецепт. Для перевірки, не для рішення.",
+    "level": "tooltip"
+  },
+  "column.research.fold_period": {
+    "short": "Тестовий відрізок фолду, UTC: від початку включно до кінця не включно. Позначка «замало після подовження» — фолд не добрав мінімуму угод навіть подовженим.",
+    "level": "tooltip"
+  },
+  "chart.research.folds": {
+    "short": "Чистий результат торгового символу по фолдах walk-forward, USDT. Зелений — плюс, червоний — мінус, сірий — прогрів. Контур — правило без фільтра (лише meta).",
+    "level": "tooltip"
+  },
+  "chart.research.equity": {
+    "short": "Крива капіталу walk-forward у R: накопичена сума результатів угод торгового символу за часом входу. Саме цей ряд іде в DSR і PBO.",
+    "level": "tooltip"
+  },
+  "status.research.gate.snapshot": {
+    "short": "Числа G1 — знімок на момент відкриття hold-out, з тим N, що був тоді. Вони не перераховуються.",
+    "level": "tooltip"
+  },
+  "status.research.gate.current": {
+    "short": "G1 пораховано зараз на поточному журналі: N — усі спроби на цю мить. Нові спроби підвищують планку DSR, тож результат може змінитися.",
+    "level": "tooltip"
+  },
+  "ml.research.check_g1": {
+    "short": "Порахувати Gate G1 для іншої спроби цього дослідження. Лише перегляд: нічого не пише і hold-out не відкриває.",
+    "long": "G1 рахується тією самою функцією, що й відкриття hold-out, на поточному журналі: N — усі спроби на цю мить. Так видно, чому інша спроба пошуку теж не пройшла. Розрахунок триває кілька секунд; поки журнал пишеться, сервер може попросити повторити.",
+    "example": "Пошук Optuna судять за найкращою спробою №17. «Перевірити G1» для №5 покаже її DSR, PBO і причини окремо.",
+    "level": "popover"
   }
 }

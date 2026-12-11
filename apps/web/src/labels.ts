@@ -1,5 +1,7 @@
 // Help ids for values the API already named. Unknown codes stay as text, without a guessed hint.
 
+import { helpEntries } from "./help/resolve";
+
 const BOT_STATUSES = [
   "STOPPED",
   "STARTING",
@@ -76,4 +78,25 @@ export function protectionHelp(status: string | null): string | undefined {
   if (status === "PROTECTED") return "status.protection.PROTECTED";
   if (status === "ENTRY_FILLED_UNPROTECTED") return "status.ENTRY_FILLED_UNPROTECTED";
   return undefined;
+}
+
+// ML Studio research codes come from the backend (`app/ml/research_summary.py`). A code without a help entry
+// stays as plain text; the backend test `tests/ml/test_research_help.py` keeps every known code covered.
+export type ResearchHelpGroup = "verdict" | "stage" | "stage_status" | "reason" | "selection";
+
+export function researchHelp(group: ResearchHelpGroup, code: string | null): string | undefined {
+  if (code === null) return undefined;
+  const id = `status.research.${group}.${code}`;
+  return helpEntries[id] === undefined ? undefined : id;
+}
+
+export function researchMetricHelp(key: string): string | undefined {
+  const id = `metric.research.${key}`;
+  return helpEntries[id] === undefined ? undefined : id;
+}
+
+// The help sentence for a code, shown inline as the verdict's reason. Unknown code → the code itself.
+export function researchText(group: ResearchHelpGroup, code: string): string {
+  const id = researchHelp(group, code);
+  return id === undefined ? code : (helpEntries[id]?.short ?? code);
 }

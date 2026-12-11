@@ -286,3 +286,266 @@ button.release:disabled {
   border-color: #b42318;
   color: #7a1f1f;
 }
+
+/* ML Studio research (T6.13). Colors only mark what the API already decided. */
+.big-number {
+  margin: 0.2rem 0;
+  font-size: 1.6rem;
+  font-weight: 600;
+}
+
+.link-button {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: #1d4f91;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.link-button:hover,
+.link-button:focus-visible {
+  text-decoration: underline;
+}
+
+.small-button {
+  border: 1px solid #3d4a5c;
+  border-radius: 0.35rem;
+  background: #fff;
+  padding: 0.1rem 0.5rem;
+  cursor: pointer;
+}
+
+.small-button:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  padding: 0.05rem 0.5rem;
+  border-radius: 1rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.verdict--bad {
+  background: #fde8e8;
+  color: #7a1f1f;
+}
+
+.verdict--wait {
+  background: #fff4e5;
+  color: #6b4a12;
+}
+
+.verdict--good {
+  background: #e7f6ee;
+  color: #145c32;
+}
+
+.verdict--neutral {
+  background: #eceff3;
+  color: #3d4a5c;
+}
+
+.verdict-cell {
+  min-width: 18rem;
+}
+
+.verdict-cell > div {
+  margin-top: 0.25rem;
+}
+
+.verdict-box {
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  border-left: 0.35rem solid #5c6b7a;
+  background: #fff;
+}
+
+.verdict-box--bad {
+  border-left-color: #b42318;
+}
+
+.verdict-box--wait {
+  border-left-color: #c47f12;
+}
+
+.verdict-box--good {
+  border-left-color: #1b7f4a;
+}
+
+.verdict-box .p {
+  margin: 0.25rem 0;
+}
+
+.verdict-line {
+  font-size: 1.05rem;
+}
+
+.stage-strip {
+  display: flex;
+  gap: 0.2rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stage-strip li {
+  width: 1.35rem;
+  height: 1.35rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 0.25rem;
+  font-size: 0.8rem;
+  background: #eceff3;
+  color: #5c6b7a;
+}
+
+.stage-strip li[data-status="PASSED"],
+.funnel li[data-status="PASSED"] .funnel-mark {
+  background: #e7f6ee;
+  color: #145c32;
+}
+
+.stage-strip li[data-status="FAILED"],
+.funnel li[data-status="FAILED"] .funnel-mark {
+  background: #fde8e8;
+  color: #7a1f1f;
+}
+
+.stage-strip li[data-status="WAITING"],
+.stage-strip li[data-status="BLOCKED"],
+.funnel li[data-status="WAITING"] .funnel-mark,
+.funnel li[data-status="BLOCKED"] .funnel-mark {
+  background: #fff4e5;
+  color: #6b4a12;
+}
+
+.funnel {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.funnel li {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 7rem;
+  padding: 0.5rem 0.6rem;
+  background: #fff;
+  border: 1px solid #d5dbe3;
+  border-radius: 0.5rem;
+}
+
+.funnel li[data-status="NOT_REACHED"] {
+  opacity: 0.6;
+}
+
+.funnel-mark {
+  align-self: flex-start;
+  padding: 0 0.4rem;
+  border-radius: 0.25rem;
+  background: #eceff3;
+  color: #5c6b7a;
+  font-weight: 600;
+}
+
+.reasons {
+  margin: 0.25rem 0;
+  padding-left: 1.2rem;
+}
+
+.reasons li {
+  margin-bottom: 0.3rem;
+}
+
+.code {
+  font-family: ui-monospace, monospace;
+  font-size: 0.82rem;
+}
+
+tr[data-passed="no"] .passed-cell,
+.sign-bad {
+  color: #b42318;
+}
+
+tr[data-passed="yes"] .passed-cell,
+.sign-good {
+  color: #1b7f4a;
+}
+
+.research-chart {
+  width: 100%;
+  height: auto;
+  background: #fff;
+  border: 1px solid #d5dbe3;
+  border-radius: 0.5rem;
+}
+
+.research-chart .axis {
+  font-size: 11px;
+  fill: #5c6b7a;
+}
+
+.research-chart .zero {
+  stroke: #9aa5b1;
+  stroke-width: 1;
+}
+
+.research-chart .bar--good {
+  fill: #1b7f4a;
+}
+
+.research-chart .bar--bad {
+  fill: #b42318;
+}
+
+.research-chart .bar--zero,
+.research-chart .bar--warmup {
+  fill: #b8c0ca;
+}
+
+.research-chart .bar--outline {
+  fill: none;
+  stroke: #3d4a5c;
+  stroke-width: 1;
+  stroke-dasharray: 3 2;
+}
+
+.research-chart .equity-line {
+  fill: none;
+  stroke: #1d4f91;
+  stroke-width: 1.5;
+}
+
+.params {
+  max-height: 28rem;
+  overflow: auto;
+  font-size: 0.82rem;
+}
+
+.tools > summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding: 0.4rem 0;
+}
+
+/* Paragraph that may hold <FieldHelp> (its tooltip is a block): a <p> cannot contain it. */
+.p {
+  margin: 0.5rem 0;
+}
+
+.p.big-number {
+  margin: 0.2rem 0;
+}

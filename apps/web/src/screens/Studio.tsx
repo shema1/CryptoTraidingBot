@@ -1,12 +1,14 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useEffect, useState } from "react";
 
 import { ApiCallError, apiGet, apiList, apiSend, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
+import { ApproveModelDialog } from "../confirm/ApproveModelDialog";
 import { ConfirmDialog } from "../confirm/ConfirmDialog";
 import { useConfirmedCommands } from "../confirm/command";
 import { formatText, formatUtc } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { jobStatusHelp, modelStatusHelp, trialStateHelp } from "../labels";
+import { ResearchOverview, ResearchPage } from "./Research";
 
 type Spec = Schemas["OptunaSpec"];
 type Job = Schemas["JobOut"];
@@ -53,6 +55,7 @@ export function Studio({ session, onUnauthorized }: Props) {
   const [approveOpen, setApproveOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [researchId, setResearchId] = useState<string | null>(null);
   const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
     setNotice(null);
     setError(text);
@@ -250,6 +253,17 @@ export function Studio({ session, onUnauthorized }: Props) {
     });
   };
 
+  if (researchId !== null) {
+    return (
+      <ResearchPage
+        session={session}
+        onUnauthorized={onUnauthorized}
+        experimentId={researchId}
+        onBack={() => setResearchId(null)}
+      />
+    );
+  }
+
   return (
     <div className="stack">
       {error !== null ? <p className="banner banner--error">{error}</p> : null}
@@ -258,366 +272,372 @@ export function Studio({ session, onUnauthorized }: Props) {
           {notice}
         </p>
       ) : null}
-      <p className="muted">
-        Пошук записує спроби в журнал і не відкриває hold-out. Статус CANDIDATE з'являється після допуску й
-        перенавчання. Тут його можна переглянути і затвердити.
-      </p>
-      <section className="cards">
-        <article className="card">
-          <h2>
-            Спроби журналу <FieldHelp id="ml.trial_count" />
-          </h2>
-          <p>{journal === null ? "…" : journal.trial_count}</p>
-        </article>
-        <article className="card">
-          <h2>
-            Відкриття hold-out <FieldHelp id="ml.holdout_openings" />
-          </h2>
-          {journal === null || journal.openings.length === 0 ? <p className="muted">Ще не відкривали.</p> : null}
-          <ul>
-            {journal?.openings.map((item) => (
-              <li key={`${item.holdout_from_ms}:${item.holdout_to_ms}`}>
-                {item.openings} із {item.limit} · {formatUtc(item.holdout_from_ms)} — {formatUtc(item.holdout_to_ms)}
-              </li>
-            ))}
-          </ul>
-        </article>
-      </section>
+      <ResearchOverview session={session} onUnauthorized={onUnauthorized} onOpen={setResearchId} />
+      <details className="tools">
+        <summary>Інструменти: пошук Optuna, задачі, журнал спроб, моделі</summary>
+        <div className="stack">
+          <p className="muted">
+            Пошук записує спроби в журнал і не відкриває hold-out. Статус CANDIDATE з'являється після допуску й
+            перенавчання. Тут його можна переглянути і затвердити.
+          </p>
+          <section className="cards">
+            <article className="card">
+              <h2>
+                Спроби журналу <FieldHelp id="ml.trial_count" />
+              </h2>
+              <p>{journal === null ? "…" : journal.trial_count}</p>
+            </article>
+            <article className="card">
+              <h2>
+                Відкриття hold-out <FieldHelp id="ml.holdout_openings" />
+              </h2>
+              {journal === null || journal.openings.length === 0 ? <p className="muted">Ще не відкривали.</p> : null}
+              <ul>
+                {journal?.openings.map((item) => (
+                  <li key={`${item.holdout_from_ms}:${item.holdout_to_ms}`}>
+                    {item.openings} із {item.limit} · {formatUtc(item.holdout_from_ms)} — {formatUtc(item.holdout_to_ms)}
+                  </li>
+                ))}
+              </ul>
+            </article>
+          </section>
 
-      <section>
-        <h2>Пошук Optuna</h2>
-        {spec === null || form === null ? <p className="muted">Параметри ще не завантажені.</p> : null}
-        {spec !== null && form !== null ? (
-          <>
-            <p>
-              Символи: {spec.symbols.join(", ")}. Торговий: {spec.trading_symbol}.
-            </p>
-            <p>
-              Таргет <FieldHelp id="ml.tp_atr_mult" /> {show(spec.target.tp_atr_mult)} ·{" "}
-              <FieldHelp id="ml.sl_atr_mult" /> {show(spec.target.sl_atr_mult)} · <FieldHelp id="ml.horizon_bars" />{" "}
-              {show(spec.target.horizon_bars)}
-            </p>
-            <p>
-              Діапазони <FieldHelp id="ml.optuna_ranges" /> {show(spec.ranges.num_leaves)} листя, глибина{" "}
-              {show(spec.ranges.max_depth)}, спроб {spec.n_trials_min}–{spec.n_trials_max}.
-            </p>
-            <p>
-              Поріг вигоди <FieldHelp id="ml.min_edge" /> {spec.min_edge_atr}. Поріг імовірності{" "}
-              <FieldHelp id="ml.min_confidence" /> {spec.min_confidence}. Пошук їх не змінює.
-            </p>
-            <div className="row-controls">
+          <section>
+            <h2>Пошук Optuna</h2>
+            {spec === null || form === null ? <p className="muted">Параметри ще не завантажені.</p> : null}
+            {spec !== null && form !== null ? (
+              <>
+                <p>
+                  Символи: {spec.symbols.join(", ")}. Торговий: {spec.trading_symbol}.
+                </p>
+                <p>
+                  Таргет <FieldHelp id="ml.tp_atr_mult" /> {show(spec.target.tp_atr_mult)} ·{" "}
+                  <FieldHelp id="ml.sl_atr_mult" /> {show(spec.target.sl_atr_mult)} · <FieldHelp id="ml.horizon_bars" />{" "}
+                  {show(spec.target.horizon_bars)}
+                </p>
+                <p>
+                  Діапазони <FieldHelp id="ml.optuna_ranges" /> {show(spec.ranges.num_leaves)} листя, глибина{" "}
+                  {show(spec.ranges.max_depth)}, спроб {spec.n_trials_min}–{spec.n_trials_max}.
+                </p>
+                <p>
+                  Поріг вигоди <FieldHelp id="ml.min_edge" /> {spec.min_edge_atr}. Поріг імовірності{" "}
+                  <FieldHelp id="ml.min_confidence" /> {spec.min_confidence}. Пошук їх не змінює.
+                </p>
+                <div className="row-controls">
+                  <label>
+                    <span className="label-line">
+                      Правило <FieldHelp id="ml.primary_strategy" />
+                    </span>
+                    <select
+                      value={form.strategy}
+                      onChange={(event) => setForm({ ...form, strategy: event.target.value === "breakout" ? "breakout" : "ema_cross" })}
+                    >
+                      {spec.strategies.map((item) => (
+                        <option key={item.name} value={item.name}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Кількість спроб
+                    <input value={form.n_trials} onChange={(event) => setForm({ ...form, n_trials: event.target.value })} />
+                  </label>
+                  <label>
+                    Seed
+                    <input value={form.seed} onChange={(event) => setForm({ ...form, seed: event.target.value })} />
+                  </label>
+                  <label>
+                    Капітал бектесту
+                    <input
+                      value={form.initial_equity}
+                      onChange={(event) => setForm({ ...form, initial_equity: event.target.value })}
+                    />
+                  </label>
+                  <label>
+                    Маржа
+                    <input
+                      value={form.maintenance_margin_rate}
+                      onChange={(event) => setForm({ ...form, maintenance_margin_rate: event.target.value })}
+                    />
+                  </label>
+                  <label>
+                    Мінімальний капітал
+                    <input
+                      value={form.min_equity_usd}
+                      onChange={(event) => setForm({ ...form, min_equity_usd: event.target.value })}
+                    />
+                  </label>
+                  <label>
+                    Стеля номіналу
+                    <input
+                      value={form.max_notional_per_symbol_usd}
+                      onChange={(event) => setForm({ ...form, max_notional_per_symbol_usd: event.target.value })}
+                    />
+                  </label>
+                  <button type="button" disabled={busy} onClick={enqueue}>
+                    Поставити пошук
+                  </button>
+                </div>
+              </>
+            ) : null}
+          </section>
+
+          <section>
+            <h2>Задачі пошуку</h2>
+            {jobs.length === 0 ? <p className="muted">Задач Optuna немає.</p> : null}
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>
+                      Статус <FieldHelp id="column.job.status" />
+                    </th>
+                    <th>
+                      Прогрес <FieldHelp id="column.job.progress" />
+                    </th>
+                    <th>Спроба</th>
+                    <th>Поставлено</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {jobs.map((job) => (
+                    <tr key={job.id}>
+                      <td>
+                        {job.status} <StatusHelp id={jobStatusHelp(job.status)} />
+                        {job.error !== null ? <span className="muted"> {job.error}</span> : null}
+                      </td>
+                      <td>
+                        {job.progress}
+                        {job.progress_message !== null ? <span className="muted"> {job.progress_message}</span> : null}
+                      </td>
+                      <td>{job.attempt}</td>
+                      <td>{formatUtc(job.created_at_ms)}</td>
+                      <td>
+                        {job.status === "QUEUED" || job.status === "RUNNING" ? (
+                          <button type="button" disabled={busy} onClick={() => command(job.id, "cancel")}>
+                            Скасувати
+                          </button>
+                        ) : null}
+                        {job.status === "FAILED" || job.status === "CANCELED" ? (
+                          <button type="button" disabled={busy} onClick={() => command(job.id, "resume")}>
+                            Продовжити
+                          </button>
+                        ) : null}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section>
+            <h2>Журнал</h2>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>
+                      Експеримент <FieldHelp id="column.ml.experiment" />
+                    </th>
+                    <th>Лінія</th>
+                    <th>Спроби</th>
+                    <th>
+                      DSR <FieldHelp id="metric.dsr" />
+                    </th>
+                    <th>
+                      PBO <FieldHelp id="metric.pbo" />
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {experiments.map((row) => (
+                    <tr key={row.id}>
+                      <td>
+                        <button type="button" onClick={() => setExperimentId(row.id)}>
+                          {row.id}
+                        </button>
+                      </td>
+                      <td>
+                        {row.research_line} <span className="muted">{row.label_type}</span>
+                      </td>
+                      <td>{row.trial_count}</td>
+                      <td>{formatText(row.dsr)}</td>
+                      <td>{formatText(row.pbo)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {selectedTrial === null ? <p className="muted">Оберіть експеримент, щоб побачити фолди.</p> : null}
+            {trials.length > 0 ? (
               <label>
                 <span className="label-line">
-                  Правило <FieldHelp id="ml.primary_strategy" />
+                  Спроба <FieldHelp id="column.ml.trial" />
                 </span>
                 <select
-                  value={form.strategy}
-                  onChange={(event) => setForm({ ...form, strategy: event.target.value === "breakout" ? "breakout" : "ema_cross" })}
+                  value={trialId ?? ""}
+                  onChange={(event) => setTrialId(Number(event.target.value))}
                 >
-                  {spec.strategies.map((item) => (
-                    <option key={item.name} value={item.name}>
-                      {item.name}
+                  {trials.map((trial) => (
+                    <option key={trial.id} value={trial.id}>
+                      {trial.trial_no} · {trial.state}
+                      {trial.invalidated ? " · недійсна" : ""}
                     </option>
                   ))}
                 </select>
               </label>
-              <label>
-                Кількість спроб
-                <input value={form.n_trials} onChange={(event) => setForm({ ...form, n_trials: event.target.value })} />
-              </label>
-              <label>
-                Seed
-                <input value={form.seed} onChange={(event) => setForm({ ...form, seed: event.target.value })} />
-              </label>
-              <label>
-                Капітал бектесту
-                <input
-                  value={form.initial_equity}
-                  onChange={(event) => setForm({ ...form, initial_equity: event.target.value })}
-                />
-              </label>
-              <label>
-                Маржа
-                <input
-                  value={form.maintenance_margin_rate}
-                  onChange={(event) => setForm({ ...form, maintenance_margin_rate: event.target.value })}
-                />
-              </label>
-              <label>
-                Мінімальний капітал
-                <input
-                  value={form.min_equity_usd}
-                  onChange={(event) => setForm({ ...form, min_equity_usd: event.target.value })}
-                />
-              </label>
-              <label>
-                Стеля номіналу
-                <input
-                  value={form.max_notional_per_symbol_usd}
-                  onChange={(event) => setForm({ ...form, max_notional_per_symbol_usd: event.target.value })}
-                />
-              </label>
-              <button type="button" disabled={busy} onClick={enqueue}>
-                Поставити пошук
-              </button>
-            </div>
-          </>
-        ) : null}
-      </section>
-
-      <section>
-        <h2>Задачі пошуку</h2>
-        {jobs.length === 0 ? <p className="muted">Задач Optuna немає.</p> : null}
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>
-                  Статус <FieldHelp id="column.job.status" />
-                </th>
-                <th>
-                  Прогрес <FieldHelp id="column.job.progress" />
-                </th>
-                <th>Спроба</th>
-                <th>Поставлено</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {jobs.map((job) => (
-                <tr key={job.id}>
-                  <td>
-                    {job.status} <StatusHelp id={jobStatusHelp(job.status)} />
-                    {job.error !== null ? <span className="muted"> {job.error}</span> : null}
-                  </td>
-                  <td>
-                    {job.progress}
-                    {job.progress_message !== null ? <span className="muted"> {job.progress_message}</span> : null}
-                  </td>
-                  <td>{job.attempt}</td>
-                  <td>{formatUtc(job.created_at_ms)}</td>
-                  <td>
-                    {job.status === "QUEUED" || job.status === "RUNNING" ? (
-                      <button type="button" disabled={busy} onClick={() => command(job.id, "cancel")}>
-                        Скасувати
-                      </button>
-                    ) : null}
-                    {job.status === "FAILED" || job.status === "CANCELED" ? (
-                      <button type="button" disabled={busy} onClick={() => command(job.id, "resume")}>
-                        Продовжити
-                      </button>
-                    ) : null}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <section>
-        <h2>Журнал</h2>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>
-                  Експеримент <FieldHelp id="column.ml.experiment" />
-                </th>
-                <th>Лінія</th>
-                <th>Спроби</th>
-                <th>
-                  DSR <FieldHelp id="metric.dsr" />
-                </th>
-                <th>
-                  PBO <FieldHelp id="metric.pbo" />
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {experiments.map((row) => (
-                <tr key={row.id}>
-                  <td>
-                    <button type="button" onClick={() => setExperimentId(row.id)}>
-                      {row.id}
-                    </button>
-                  </td>
-                  <td>
-                    {row.research_line} <span className="muted">{row.label_type}</span>
-                  </td>
-                  <td>{row.trial_count}</td>
-                  <td>{formatText(row.dsr)}</td>
-                  <td>{formatText(row.pbo)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {selectedTrial === null ? <p className="muted">Оберіть експеримент, щоб побачити фолди.</p> : null}
-        {trials.length > 0 ? (
-          <label>
-            <span className="label-line">
-              Спроба <FieldHelp id="column.ml.trial" />
-            </span>
-            <select
-              value={trialId ?? ""}
-              onChange={(event) => setTrialId(Number(event.target.value))}
-            >
-              {trials.map((trial) => (
-                <option key={trial.id} value={trial.id}>
-                  {trial.trial_no} · {trial.state}
-                  {trial.invalidated ? " · недійсна" : ""}
-                </option>
-              ))}
-            </select>
-          </label>
-        ) : null}
-        {selectedTrial !== null && !selectedTrial.invalidated ? (
-          <div className="row-controls">
-            <label>
-              <span className="label-line">
-                Причина <FieldHelp id="ml.invalidation_reason" />
-              </span>
-              <input value={reason} spellCheck={false} onChange={(event) => setReason(event.target.value)} />
-            </label>
-            <button
-              type="button"
-              className="button-danger"
-              disabled={commands.locked || reason.trim() === ""}
-              onClick={() => invalidate(selectedTrial)}
-            >
-              Позначити недійсною
-            </button>
-            <FieldHelp id="action.invalidate_trial" />
-          </div>
-        ) : null}
-        {selectedTrial !== null && selectedTrial.invalidated ? (
-          <p className="muted">
-            Спробу позначено недійсною: вона лишається в N, але не входить у DSR і PBO.{" "}
-            <FieldHelp id="action.invalidate_trial" />
-          </p>
-        ) : null}
-        {selectedTrial !== null ? (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>
-                    Фолд <FieldHelp id="column.ml.fold" />
-                  </th>
-                  <th>
-                    Усі символи <FieldHelp id="column.ml.all_symbols" />
-                  </th>
-                  <th>
-                    Торговий <FieldHelp id="column.ml.trading" />
-                  </th>
-                  <th>
-                    Без фільтра <FieldHelp id="column.ml.unfiltered" />
-                  </th>
-                  <th>
-                    Оцінені <FieldHelp id="column.ml.scored" />
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {selectedTrial.folds.map((fold) => (
-                  <tr key={fold.fold_index}>
-                    <td>
-                      {fold.fold_index}
-                      <div className="muted">{formatUtc(fold.test_start_ms)}</div>
-                    </td>
-                    <td>
-                      <Metrics metrics={fold.all_symbols} />
-                    </td>
-                    <td>
-                      <Metrics metrics={fold.trading} />
-                    </td>
-                    <td>
-                      <Metrics metrics={fold.unfiltered} />
-                    </td>
-                    <td>
-                      <Metrics metrics={fold.scored_unfiltered} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : null}
-        {selectedTrial !== null ? <StatusHelp id={trialStateHelp(selectedTrial.state)} /> : null}
-      </section>
-
-      <section>
-        <h2>Моделі</h2>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Версія</th>
-                <th>Статус</th>
-                <th>Символ</th>
-                <th>
-                  DSR <FieldHelp id="metric.dsr" />
-                </th>
-                <th>
-                  PBO <FieldHelp id="metric.pbo" />
-                </th>
-              </tr>
-            </thead>
-            <tbody>
-              {models.map((row) => (
-                <tr key={row.model_version}>
-                  <td>
-                    <button type="button" onClick={() => setModelVersion(row.model_version)}>
-                      {row.model_version}
-                    </button>
-                  </td>
-                  <td>
-                    {row.status} <StatusHelp id={modelStatusHelp(row.status)} />
-                  </td>
-                  <td>{row.trade_symbol}</td>
-                  <td>{show(row.metrics?.dsr)}</td>
-                  <td>{show(row.metrics?.pbo)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {card !== null ? (
-          <article className="card">
-            <h3>
-              {card.model_version} <StatusHelp id={modelStatusHelp(card.status)} />
-            </h3>
-            <p>
-              {card.status} · {card.label_type}
-              {card.git_dirty ? " · код був незакомічений" : ""}
-            </p>
-            <p>
-              Вигода {show(card.decision_rule?.min_edge_atr)} <FieldHelp id="ml.min_edge" /> · імовірність{" "}
-              {show(card.decision_rule?.min_confidence)} <FieldHelp id="ml.min_confidence" />
-            </p>
-            <p>
-              N до відкриття: {card.n_trials_total ?? "—"} · hold-out PF {show(card.metrics?.holdout_net_pf)}{" "}
-              <FieldHelp id="metric.profit_factor" />
-            </p>
-            <h3>
-              Коридор <FieldHelp id="ml.corridor" />
-            </h3>
-            {card.live_corridor === null ? <p className="muted">Коридору ще немає.</p> : <RecordView value={card.live_corridor} />}
-            <h3>
-              Прослизання <FieldHelp id="metric.slippage_report" />
-            </h3>
-            {slippage === null ? <p className="muted">Звіту немає.</p> : <SlippageView report={slippage} />}
-            {card.status === "CANDIDATE" && card.label_type !== "direct" ? (
-              <button type="button" onClick={() => setApproveOpen(true)}>
-                Затвердити <FieldHelp id="action.approve_model" />
-              </button>
             ) : null}
-          </article>
-        ) : null}
-      </section>
+            {selectedTrial !== null && !selectedTrial.invalidated ? (
+              <div className="row-controls">
+                <label>
+                  <span className="label-line">
+                    Причина <FieldHelp id="ml.invalidation_reason" />
+                  </span>
+                  <input value={reason} spellCheck={false} onChange={(event) => setReason(event.target.value)} />
+                </label>
+                <button
+                  type="button"
+                  className="button-danger"
+                  disabled={commands.locked || reason.trim() === ""}
+                  onClick={() => invalidate(selectedTrial)}
+                >
+                  Позначити недійсною
+                </button>
+                <FieldHelp id="action.invalidate_trial" />
+              </div>
+            ) : null}
+            {selectedTrial !== null && selectedTrial.invalidated ? (
+              <p className="muted">
+                Спробу позначено недійсною: вона лишається в N, але не входить у DSR і PBO.{" "}
+                <FieldHelp id="action.invalidate_trial" />
+              </p>
+            ) : null}
+            {selectedTrial !== null ? (
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>
+                        Фолд <FieldHelp id="column.ml.fold" />
+                      </th>
+                      <th>
+                        Усі символи <FieldHelp id="column.ml.all_symbols" />
+                      </th>
+                      <th>
+                        Торговий <FieldHelp id="column.ml.trading" />
+                      </th>
+                      <th>
+                        Без фільтра <FieldHelp id="column.ml.unfiltered" />
+                      </th>
+                      <th>
+                        Оцінені <FieldHelp id="column.ml.scored" />
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {selectedTrial.folds.map((fold) => (
+                      <tr key={fold.fold_index}>
+                        <td>
+                          {fold.fold_index}
+                          <div className="muted">{formatUtc(fold.test_start_ms)}</div>
+                        </td>
+                        <td>
+                          <Metrics metrics={fold.all_symbols} />
+                        </td>
+                        <td>
+                          <Metrics metrics={fold.trading} />
+                        </td>
+                        <td>
+                          <Metrics metrics={fold.unfiltered} />
+                        </td>
+                        <td>
+                          <Metrics metrics={fold.scored_unfiltered} />
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+            {selectedTrial !== null ? <StatusHelp id={trialStateHelp(selectedTrial.state)} /> : null}
+          </section>
+
+          <section>
+            <h2>Моделі</h2>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Версія</th>
+                    <th>Статус</th>
+                    <th>Символ</th>
+                    <th>
+                      DSR <FieldHelp id="metric.dsr" />
+                    </th>
+                    <th>
+                      PBO <FieldHelp id="metric.pbo" />
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {models.map((row) => (
+                    <tr key={row.model_version}>
+                      <td>
+                        <button type="button" onClick={() => setModelVersion(row.model_version)}>
+                          {row.model_version}
+                        </button>
+                      </td>
+                      <td>
+                        {row.status} <StatusHelp id={modelStatusHelp(row.status)} />
+                      </td>
+                      <td>{row.trade_symbol}</td>
+                      <td>{show(row.metrics?.dsr)}</td>
+                      <td>{show(row.metrics?.pbo)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {card !== null ? (
+              <article className="card">
+                <h3>
+                  {card.model_version} <StatusHelp id={modelStatusHelp(card.status)} />
+                </h3>
+                <p>
+                  {card.status} · {card.label_type}
+                  {card.git_dirty ? " · код був незакомічений" : ""}
+                </p>
+                <p>
+                  Вигода {show(card.decision_rule?.min_edge_atr)} <FieldHelp id="ml.min_edge" /> · імовірність{" "}
+                  {show(card.decision_rule?.min_confidence)} <FieldHelp id="ml.min_confidence" />
+                </p>
+                <p>
+                  N до відкриття: {card.n_trials_total ?? "—"} · hold-out PF {show(card.metrics?.holdout_net_pf)}{" "}
+                  <FieldHelp id="metric.profit_factor" />
+                </p>
+                <h3>
+                  Коридор <FieldHelp id="ml.corridor" />
+                </h3>
+                {card.live_corridor === null ? <p className="muted">Коридору ще немає.</p> : <RecordView value={card.live_corridor} />}
+                <h3>
+                  Прослизання <FieldHelp id="metric.slippage_report" />
+                </h3>
+                {slippage === null ? <p className="muted">Звіту немає.</p> : <SlippageView report={slippage} />}
+                {card.status === "CANDIDATE" && card.label_type !== "direct" ? (
+                  <button type="button" onClick={() => setApproveOpen(true)}>
+                    Затвердити <FieldHelp id="action.approve_model" />
+                  </button>
+                ) : null}
+              </article>
+            ) : null}
+          </section>
+        </div>
+      </details>
       {approveOpen && card !== null ? (
-        <ApproveDialog
+        <ApproveModelDialog
           session={session}
           version={card.model_version}
           onClose={() => setApproveOpen(false)}
@@ -688,134 +708,6 @@ function SlippageView({ report }: { report: Slippage }) {
       </ul>
     </>
   );
-}
-
-function ApproveDialog({
-  session,
-  version,
-  onClose,
-  onDone,
-  onError,
-}: {
-  session: Session;
-  version: string;
-  onClose: () => void;
-  onDone: (card: Card) => void;
-  onError: (caught: unknown) => void;
-}) {
-  const titleId = useId();
-  const phraseRef = useRef<HTMLInputElement>(null);
-  const sent = useRef(false);
-  const [typed, setTyped] = useState("");
-  const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
-  // The person types the phrase themselves, as in the other confirmation dialogs (the API checks it again).
-  const phrase = normalizePhrase(`APPROVE MODEL ${version}`);
-  const ready = normalizePhrase(typed) === phrase && token.trim() !== "" && !busy;
-
-  useEffect(() => {
-    phraseRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || busy) return;
-      event.preventDefault();
-      onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose, busy]);
-
-  const submit = () => {
-    if (!ready || sent.current) return;
-    sent.current = true;
-    setBusy(true);
-    setLocalError(null);
-    void apiSend<Card>(session, "POST", `/models/${encodeURIComponent(version)}/approve`, undefined, {
-      "X-Confirm-Token": token.trim(),
-      "X-Confirm-Phrase": encodeURIComponent(normalizePhrase(typed)),
-    })
-      .then(onDone)
-      .catch((caught: unknown) => {
-        if (caught instanceof ApiCallError && caught.status === 401) {
-          onError(caught);
-          return;
-        }
-        setLocalError(caught instanceof ApiCallError ? caught.message : "Запит не виконано");
-      })
-      .finally(() => {
-        sent.current = false;
-        setToken("");
-        setBusy(false);
-      });
-  };
-  const onEnter = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key !== "Enter") return;
-    event.preventDefault();
-    submit();
-  };
-  return (
-    <div
-      className="dialog-back"
-      role="presentation"
-      onClick={() => {
-        if (!busy) onClose();
-      }}
-    >
-      <div
-        className="dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <h2 id={titleId}>
-          Затвердити модель <FieldHelp id="action.approve_model" />
-        </h2>
-        {localError !== null ? <p className="banner banner--error">{localError}</p> : null}
-        <p>
-          Введіть фразу точно: <strong>{phrase}</strong>
-        </p>
-        <label>
-          Фраза
-          <input
-            ref={phraseRef}
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            value={typed}
-            onChange={(event) => setTyped(event.target.value)}
-            onKeyDown={onEnter}
-          />
-        </label>
-        <label>
-          Токен підтвердження
-          <input
-            type="password"
-            autoComplete="off"
-            value={token}
-            onChange={(event) => setToken(event.target.value)}
-            onKeyDown={onEnter}
-          />
-        </label>
-        <p className="muted">Токен підтвердження лишається лише в цьому вікні і після команди стирається.</p>
-        <div className="row-controls">
-          <button type="button" onClick={onClose} disabled={busy}>
-            Скасувати
-          </button>
-          <button type="button" disabled={!ready} onClick={submit}>
-            Підтвердити
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function normalizePhrase(value: string): string {
-  return value.trim().split(/\s+/u).filter((part) => part !== "").join(" ");
 }
 
 function StatusHelp({ id }: { id: string | undefined }) {

@@ -57,7 +57,7 @@ WebSocket іде на `ws://127.0.0.1:<порт>/ws` з підпротокола
 | Графік | `GET /system/data-delay` (список рядів); `GET /data/chart` (закриті свічки, позначки, рівні відкритих позицій) |
 | Позиції | `GET /positions` і канал `positions`. Стан захисту — поле `protection_status`. «Закрити» — `POST /positions/{id}/close` |
 | Журнал | `GET /decisions` |
-| ML Studio | `GET /jobs/optuna/spec`, `POST /jobs/optuna`, `POST /jobs/{id}/resume`, `GET /jobs?kind=optuna_meta` і канал `jobs`; `GET /models/journal`, `GET /models/experiments`, `GET /models/experiments/{id}/trials`; `GET /models`, картка і `GET /models/{version}/slippage`. Затвердження — `POST /models/{version}/approve` з токеном підтвердження. Позначка спроби — `POST /models/trials/{id}/invalidate` |
+| ML Studio | Дослідження (T6.13): `GET /models/research` (шапка журналу і список з вердиктом), `GET /models/research/{id}` (сторінка), `GET /models/research/{id}/trials/{trial_id}/gate` («Перевірити G1»). Інструменти: `GET /jobs/optuna/spec`, `POST /jobs/optuna`, `POST /jobs/{id}/resume`, `GET /jobs?kind=optuna_meta` і канал `jobs`; `GET /models/journal`, `GET /models/experiments`, `GET /models/experiments/{id}/trials`; `GET /models`, картка і `GET /models/{version}/slippage`. Затвердження — `POST /models/{version}/approve` з токеном підтвердження. Позначка спроби — `POST /models/trials/{id}/invalidate` |
 | Ризики | `GET /risk/status`, `GET/PUT /risk/accounts/{id}/config`; `POST …/halt/release`, `POST …/anchors/reset`; `POST /system/accounts/{id}/emergency-stop`, `POST /system/emergency-stop` і відповідні `…/release`; `GET …/emergency-stop/steps`; `GET /system/alerts`, `POST /system/alerts/{id}/ack` і канал `alerts` |
 
 Час на екрані — UTC. Вкладка «Довідка» лишає список текстів (`HelpReview`) для перевірки.
@@ -104,6 +104,23 @@ ML Studio (T6.9) ставить пошук Optuna для символів нал
 заповнене), кнопка неактивна, доки фраза не збігається і токен непорожній; токен після команди стирається і в
 `localStorage` не пишеться. Помилка лишається в діалозі; Esc і клік поза вікном закривають його, поки запит не пішов. Пошук сам статус `CANDIDATE` не ставить: він з'являється після
 допуску й перенавчання.
+
+Дослідження (T6.13, `screens/Research.tsx`) — перше, що показує ML Studio. Шапка: N спроб журналу (N для DSR,
+кожна нова спроба підвищує планку), моделі для торгівлі (`CANDIDATE` і `APPROVED`) і для Live, дослідження й
+відкриття hold-out. Список — кожен експеримент: «символ · правило · ТФ · тип», дата, вердикт кольором (червоний —
+`REJECTED`, жовтий — `WAITING`/`BLOCKED`, зелений — `CANDIDATE`/`APPROVED`/`RULE_BEATS_FLAT`, сірий —
+`NO_RULE_BEATS_FLAT`/`RETIRED`) з першою причиною одним реченням і рядок етапів. Каталог правил — окремий рядок
+«вибір правила»: `RULE_BEATS_FLAT` має інший напис, ніж `CANDIDATE`, бо за ним немає DSR і PBO. Сторінка дослідження:
+вердикт і всі причини, воронка етапів, G1 спроби, за якою судять (числа поруч із порогом ТЗ і позначкою пройдено чи
+ні), порівняння з правилом без фільтра, «завжди FLAT» і стресом, графік результату по фолдах (прогрів сірим, контур —
+правило без фільтра) з таблицею, крива капіталу walk-forward у R, допуск, hold-out і відкриття, спроби з кнопкою
+«Перевірити G1» (перерахунок на поточному N; G1 відкритого hold-out — знімок відкриття), моделі з «Затвердити»
+(той самий діалог `ApproveModelDialog`) і згорнуті технічні деталі (`params`). Вердикти, етапи, причини, пороги й
+«пройдено» рахує бекенд (`app/ml/research_summary.py`); екран лише округлює числа для читання (`formatDecimal`) і
+малює SVG-графіки. Тексти кодів — у `help.uk.json` (`status.research.*`, `metric.research.*`, `column.research.*`);
+код без тексту лишається як є, а бекенд-тест `tests/ml/test_research_help.py` падає, коли код з'являється без
+запису довідки. Попередні розділи (пошук Optuna, задачі, журнал спроб з позначкою недійсною, моделі, коридор,
+прослизання) — у згорнутому блоці «Інструменти» під списком.
 
 Ризики (T6.10) — вкладка «Ризики». Ліміти приходять з `GET /risk/accounts/{id}/config` (немає конфігу — нових входів
 немає). Рядок «Зараз» під полем — та сама ілюстрація `formatLiveRisk`, що в підказці: капітал для розміру — менше з
