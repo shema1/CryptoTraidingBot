@@ -122,6 +122,7 @@ async def test_logged_critical_is_sent_and_secrets_are_scrubbed(tmp_path: Path, 
     await notifications.aclose()
     assert len(client.sent) == 1
     assert TOKEN not in client.sent[0]
+    assert client.sent[0].splitlines()[0].startswith("🔴 CRITICAL — 💻 aa")  # HOST_ID у заголовку (T5.15)
     assert client.closed
     assert not router.wants("critical", "bot_task_died")
 

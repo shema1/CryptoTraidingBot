@@ -145,6 +145,7 @@
 | 66а | T5.12 | Загартування виконавця time-stop (рев'ю T5.3) | R3 | opus / xhigh | T5.3 |
 | 66б | T5.13 | Автозапуск на Windows + WSL2: встановлення й перевірка на ПК власника | R1 | sonnet / medium | T5.10 |
 | 66в | T5.14 | Ubuntu: локальне середовище, перший запуск і автозапуск на ПК власника | R1 | sonnet / medium | T5.10 |
+| 66г | T5.15 | Telegram: комп'ютер і локальний час у сповіщеннях | R1 | sonnet / medium | T5.6 |
 | 67 | T6.1 | REST API (ТЗ §16) | R2 | opus / high | T5.1 |
 | 68 | T6.2 | Небезпечні дії в API | R3 | opus / xhigh | T6.1, T4.6 |
 | 69 | T6.3 | WebSocket-канали для UI | R1 | sonnet / high | T6.1 |
@@ -594,6 +595,10 @@
 - **Примітки (2026-12-11):** середовище ідентифіковане як Ubuntu 26.04 x86_64; відсутні Docker CLI/daemon, `uv` і npm; є Node.js 24, системний Python 3.14. `.env`, venv і `node_modules` ще немає. Shell не має доступу до host setup: `sudo` заблокований `no new privileges`, `/var/run/docker.sock` відсутній. Потрібно продовжити в терміналі хостової Ubuntu з адміністративними правами; не створювати `.env` у цьому середовищі.
 - **Примітки (2026-12-11, продовження):** у поточному сеансі `docker`, `uv`, Node.js 26 і npm доступні; systemd і `docker.service` працюють, але daemon недоступний користувачу (немає членства в групі `docker`). `sudo` та ескалація прав заблоковані середовищем. Наявний `.env` має права `600`, обов'язкові локальні поля заповнені; файл і секрети не змінювались. `uv sync`, `npm ci`, `Settings()` і веб `typecheck` пройшли; npm повідомив про 3 вразливості (1 moderate, 2 critical), залежності автоматично не оновлювались. Compose-файл проходить `docker compose config --quiet`; запуск БД, міграцій і сервісів очікує доступу до Docker daemon.
 - **Примітки (2026-12-11, частина 2):** користувач уже в групі `docker` (`/etc/group`), але поточний сеанс її не бачить — до повторного входу Docker запускається через `sudo -u "$USER" -g docker …`. Через `apt` встановлено Node.js 22.22 і npm 9.2 (у сеансі їх не було). TimescaleDB healthy, порт `127.0.0.1:5432`; міграції `0018 (head)`; `uv sync`, `npm ci`, веб `typecheck` і `npm test` (17) пройшли. `python -m app` стартує, API слухає лише `127.0.0.1:8000`, без токена → `AUTH_REQUIRED`; зупинка — код 0. Швидкий набір: 6102 passed, 7 failed. З них 4 — `tests/jobs/test_backup_db.py` (сеанс без групи `docker`; з групою 5 passed), 1 — `test_runtime.py::test_a_reconcile_task_dying_before_the_startup_settles_restarts_the_startup` (окремо проходить, таймінг під навантаженням), 2 — `test_backup.py::test_dump_refuses_same_disk_without_the_flag` і `test_undelivered_alert_keeps_the_exit_code`: на Ubuntu 26.04 `/tmp` — `tmpfs`, тож `tmp_path` на іншому пристрої, ніж `$HOME`/репозиторій, а тести вважали їх одним диском. Виправлено (за рішенням власника): фікстура `same_disk_root` у `tests/jobs/test_backup.py` підмінює опорні шляхи `check_backup_dir` на `tmp_path`, справжня перевірка лишається; `test_backup.py` — 47 passed. На 11 ГБ RAM `pytest -n auto` паралельно з vitest уклав сеанс агента — швидкий набір ганяти з `-n 4` (~20 хв). Лишилось: повторний вхід у систему (група `docker`), `MCP_DATABASE_URI` у `~/.profile`, перевірка worker/collector/web, рішення щодо systemd-автозапуску на нативній Ubuntu. Runbook доповнено кроками для Ubuntu (getting-started §1, AI_SETUP крок 2).
+
+#### T5.15 · Telegram: комп'ютер і локальний час у сповіщеннях `[x]`
+- **Ризик:** R1 · **Модель:** Sonnet 5.5 (`sonnet`, `medium`) · **ТЗ:** §12
+- **Опис і примітки:** [`docs/ai/tasks/T5.15.md`](tasks/T5.15.md)
 
 ### Етап 6. API та UI
 

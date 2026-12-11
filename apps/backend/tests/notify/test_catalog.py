@@ -285,9 +285,9 @@ def test_text_has_title_event_details_and_time_without_traceback() -> None:
     assert f"account_id: {ACCOUNT}" in lines
     assert 'symbols: ["BTCUSDT"]' in alert.text
     assert "count" in alert.text
-    assert "2026-01-01 00:00:00 UTC" in alert.text
+    assert "Час: 2026-01-01 02:00:00 EET (UTC+02:00)" in lines  # локальний час комп'ютера (T5.15)
     assert "Traceback" not in alert.text
-    assert lines[-1] == "hint: перевірте позиції"
+    assert lines[-1] == "Підказка: перевірте позиції"
     assert "logger" not in alert.text
 
 
@@ -300,3 +300,13 @@ def test_long_values_are_cut() -> None:
 def test_garbage_timestamp_does_not_break_the_alert() -> None:
     alert = alert_for("critical", {"event": "bot_task_died", "ts_ms": "не число"})
     assert alert is not None
+
+
+def test_epoch_fields_are_shown_as_local_time_and_durations_stay_numbers() -> None:
+    """T5.15: момент часу `*_ms` — локальною датою, тривалість — як була."""
+    alert = alert_for("critical", fields("bot_task_died", bot_id="b", from_ms=1_767_225_600_000, down_ms=900_000))
+    assert alert is not None
+    lines = alert.text.splitlines()
+    assert "from_ms: 2026-01-01 02:00:00 EET (UTC+02:00)" in lines
+    assert "down_ms: 900000" in lines
+    assert "1767225600000" not in alert.text

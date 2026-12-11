@@ -23,6 +23,7 @@ from app.core.logging import SecretMasker, get_logger
 from app.core.telegram import TelegramClient
 from app.notify.center import AlertCenter, AlertSender
 from app.notify.commands import CommandClient, TelegramCommands
+from app.notify.display import origin_label
 from app.notify.drift import DriftNotifier
 from app.notify.router import LogRouter
 from app.notify.stop_all import EmergencyLookup, stop_all_own_accounts
@@ -86,6 +87,7 @@ class Notifications:
             sender,
             repeat_s=settings.critical_repeat_s,
             scrub=SecretMasker(settings.secret_values()).scrub_text,
+            origin=origin_label(host_id),
         )
         trades = TradeNotifier(sessions, center, host_id=host_id, started_at_ms=started_at_ms)
         drift = DriftNotifier(sessions, center, started_at_ms=started_at_ms)

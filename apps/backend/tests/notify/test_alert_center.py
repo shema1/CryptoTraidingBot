@@ -656,3 +656,31 @@ async def test_notices_and_one_time_criticals_have_no_button(fake_clock: FakeClo
 
     assert len(sender.sent) == 2
     assert [tuple(buttons) for buttons in sender.buttons] == [(), ()]
+
+
+@pytest.mark.asyncio
+async def test_every_message_names_the_computer(fake_clock: FakeClock) -> None:
+    """T5.15: перший рядок кожного повідомлення — рівень і комп'ютер, повтор CRITICAL теж."""
+    sender = FakeSender()
+    center = _center(sender, origin="u1 · Mykola1")
+    center.publish(critical())
+    center.publish(warning())
+    center.publish(info())
+    await drain(center, fake_clock, horizon_ms=REPEAT_S * 1000)
+    heads = [text.splitlines()[0] for text in sender.sent]
+    assert heads[:3] == [
+        "🔴 CRITICAL — 💻 u1 · Mykola1",
+        "🟠 WARNING — 💻 u1 · Mykola1",
+        "ℹ️ INFO — 💻 u1 · Mykola1",
+    ]
+    assert heads[3] == "🔴 CRITICAL — 💻 u1 · Mykola1"
+    assert "Повтор №1" in sender.sent[3]
+
+
+@pytest.mark.asyncio
+async def test_without_origin_the_head_is_just_the_level(fake_clock: FakeClock) -> None:
+    sender = FakeSender()
+    center = _center(sender)
+    center.publish(info())
+    await drain(center, fake_clock)
+    assert sender.sent[0].splitlines()[0] == "ℹ️ INFO"

@@ -15,6 +15,7 @@ from app.jobs.models import Job
 from app.ml.models import DriftCheck
 from app.notify import drift as drift_notify
 from app.notify.center import Alert, Severity
+from app.notify.display import utc_day
 from app.notify.drift import DRIFT_MISSING_AFTER_MS, DRIFT_NOTIFY_LOOKBACK_MS, DriftNotifier, drift_alert
 from app.trading.models import Bot
 from tests.db.dbutil import make_engine
@@ -153,6 +154,8 @@ async def test_pause_after_unmeasurable_checks_is_its_own_critical() -> None:
     assert alert is not None
     assert (alert.severity, alert.key) == (Severity.CRITICAL, "model_drift_unmeasurable_paused|m-1")
     assert "reference_rows" in alert.text
+    assert "Доба (UTC): 2026-04-11" in alert.text.splitlines()  # дата, а не day_ms (T5.15)
+    assert str(check.day_ms) not in alert.text
     assert "3 перевірки поспіль" in alert.text
     assert "b-1" in alert.text
     assert "PSI" not in alert.text
@@ -259,6 +262,6 @@ async def test_missing_check_is_not_repeated_for_a_failed_job_of_the_day(
         await notifier.poll_once()
     finally:
         await _stop_bots(engine, model)
-    keys = [alert.key.split("|")[0] for alert in center.alerts if str(day) in alert.text]
+    keys = [alert.key.split("|")[0] for alert in center.alerts if f"Доба (UTC): {utc_day(day)}" in alert.text]
     assert "drift_check_failed" in keys
     assert "drift_check_missing" not in keys

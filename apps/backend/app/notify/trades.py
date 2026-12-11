@@ -19,6 +19,7 @@ from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
 from app.notify.center import Alert, Severity
+from app.notify.display import local_time
 from app.trading.models import Position
 
 TRADES_POLL_MS: Final = 5000
@@ -89,6 +90,7 @@ class TradeNotifier:
                 Position.realized_pnl,
                 Position.close_reason,
                 Position.opened_at_ms,
+                Position.closed_at_ms,
             )
             .join(ExchangeAccount, ExchangeAccount.id == Position.account_id)
             .where(
@@ -136,5 +138,8 @@ class TradeNotifier:
                 lines.append(f"PnL (чистий): {_number(row.realized_pnl)} USDT")
             if row.close_reason is not None:
                 lines.append(f"Причина закриття: {row.close_reason}")
+        at_ms = row.opened_at_ms if kind == "opened" else row.closed_at_ms
+        if at_ms is not None:
+            lines.append(f"Час: {local_time(at_ms)}")
         lines.append(f"bot_id: {row.bot_id}")
         self._center.publish(Alert(Severity.INFO, f"trade_{kind}|{row.id}", "\n".join(lines)))

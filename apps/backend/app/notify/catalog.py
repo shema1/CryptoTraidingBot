@@ -13,10 +13,10 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import Any, Final
 
 from app.notify.center import Alert, Severity
+from app.notify.display import is_epoch_ms_field, local_time
 
 OWN_PREFIX: Final = "telegram_"
 _CRITICAL_LEVELS: Final = frozenset({"critical", "fatal"})
@@ -254,11 +254,14 @@ def _render(title: str | None, event: str, fields: Mapping[str, Any]) -> str:
             # Звіт Emergency Stop (ТЗ §10.3 п. 6) та інші словники — по рядку на ключ.
             lines.append(f"{name}:")
             lines += [f"  {key}: {_cut(item)}" for key, item in value.items()]
+        elif is_epoch_ms_field(name, value):
+            # Момент часу (`from_ms`, `next_retry_at_ms`, …) — локальним часом, а не мілісекундами.
+            lines.append(f"{name}: {local_time(value)}")
         else:
             lines.append(f"{name}: {_cut(value)}")
     ts_ms = fields.get("ts_ms")
     if type(ts_ms) is int:
-        lines.append(f"Час: {datetime.fromtimestamp(ts_ms / 1000, tz=UTC):%Y-%m-%d %H:%M:%S} UTC")
+        lines.append(f"Час: {local_time(ts_ms)}")
     if fields.get("hint") is not None:
-        lines.append(f"hint: {_cut(fields['hint'])}")
+        lines.append(f"Підказка: {_cut(fields['hint'])}")
     return "\n".join(lines)

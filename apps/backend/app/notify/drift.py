@@ -37,6 +37,7 @@ from app.core.logging import get_logger
 from app.jobs.models import Job
 from app.ml.models import DriftCheck, ModelArtifact
 from app.notify.center import Alert, Severity
+from app.notify.display import utc_day
 from app.trading.models import Bot
 
 DRIFT_POLL_MS: Final = 60_000
@@ -120,7 +121,7 @@ class DriftNotifier:
                 text = "\n".join(
                     (
                         "Перевірку drift моделей не виконано",
-                        f"Доба (day_ms): {params.get('day_ms')}",
+                        _day_line(params.get("day_ms")),
                         f"Помилка: {job.error}",
                         "Наступна перевірка — завтра; причина — у логах воркера.",
                         f"job_id: {job.id}",
@@ -157,7 +158,7 @@ class DriftNotifier:
         text = "\n".join(
             (
                 "Перевірку drift моделей сьогодні не виконано",
-                f"Доба (day_ms): {day_ms}",
+                _day_line(day_ms),
                 f"Моделі: {', '.join(missing)}",
                 "Воркер не працює або зайнятий довгою задачею; пропущена доба не надолужується.",
             )
@@ -172,7 +173,7 @@ def drift_alert(check: DriftCheck) -> Alert | None:
     lines_psi = [
         _feature_line(item) for item in (features if isinstance(features, list) else []) if isinstance(item, dict)
     ]
-    head = [f"Модель: {check.model_version}", f"Доба (day_ms): {check.day_ms}"]
+    head = [f"Модель: {check.model_version}", _day_line(check.day_ms)]
     if check.paused and check.breach is None:
         bots = details.get("paused_bots", [])
         text = "\n".join(
@@ -228,3 +229,8 @@ def _feature_line(item: Mapping[str, Any]) -> str:
     """`назва: PSI x (поріг y)`. Поріг фічі — `max(0.25, p95 нуля)` (T5.8 4/4); у рядках до нього — 0.25."""
     threshold = item.get("threshold", "0.25")
     return f"{item.get('name')}: PSI {item.get('psi')} (поріг {threshold})"
+
+
+def _day_line(day_ms: object) -> str:
+    """Доба перевірки — датою UTC (`day_ms` — початок доби UTC); не число — як є."""
+    return f"Доба (UTC): {utc_day(day_ms)}" if type(day_ms) is int else f"Доба (day_ms): {day_ms}"

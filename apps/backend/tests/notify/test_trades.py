@@ -98,6 +98,7 @@ async def test_new_position_is_announced_once_and_then_its_close(world: World, f
     [opened] = world.texts(position)
     assert "відкрито" in opened
     assert all(part in opened for part in (SYMBOL, "LONG", "0.01", "65000"))
+    assert "Час: 2026-01-01 02:00:01 EET (UTC+02:00)" in opened.splitlines()  # час відкриття, локальний (T5.15)
     await world.close(position, at_ms=START + 5_000)
     fake_clock.set_now(START + 6_000)
     await world.notifier.poll_once()
@@ -105,6 +106,7 @@ async def test_new_position_is_announced_once_and_then_its_close(world: World, f
     [_, closed] = world.texts(position)
     assert "закрито" in closed
     assert all(part in closed for part in ("-1.25", "EXIT"))
+    assert "Час: 2026-01-01 02:00:05 EET (UTC+02:00)" in closed.splitlines()  # час закриття
     assert {alert.severity for alert in world.center.alerts} == {Severity.INFO}
 
 

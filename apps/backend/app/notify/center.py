@@ -117,6 +117,7 @@ class AlertCenter:
         *,
         repeat_s: int,
         scrub: Callable[[str], str] = str,
+        origin: str = "",
         max_pending: int = MAX_PENDING_NOTICES,
         send_interval_ms: int = SEND_INTERVAL_MS,
         jitter: Callable[[], float] = random.random,
@@ -126,6 +127,7 @@ class AlertCenter:
         self._sender = sender
         self._repeat_ms = repeat_s * 1000
         self._scrub = scrub
+        self._head = {severity: f"{prefix} — 💻 {origin}" if origin else prefix for severity, prefix in _PREFIX.items()}
         self._max_pending = max_pending
         self._send_interval_ms = send_interval_ms
         self._jitter = jitter
@@ -278,7 +280,7 @@ class AlertCenter:
         self, severity: Severity, text: str, footer: list[str], buttons: Sequence[Sequence[Button]] = ()
     ) -> None:
         reported = self._dropped_unreported
-        lines = [_PREFIX[severity], truncate_text(self._safe_text(text), _BODY_LIMIT), *footer]
+        lines = [self._head[severity], truncate_text(self._safe_text(text), _BODY_LIMIT), *footer]
         if reported:
             lines.append(f"Відкинуто INFO/WARNING: {reported}")
         await self._sender.send_message("\n".join(lines), buttons=buttons)

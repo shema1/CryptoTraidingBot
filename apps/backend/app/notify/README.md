@@ -23,6 +23,23 @@
 
 Вхідні дії — `commands.py` (розділ «Вхідні дії» нижче).
 
+## Вигляд повідомлення (`display.py`, T5.15)
+
+- **Перший рядок** — рівень і комп'ютер: `🔴 CRITICAL — 💻 u1 · Mykola1` (`HOST_ID` і ім'я ОС без домену; лише
+  `[A-Za-z0-9._-]`, до 40 символів; ім'я недоступне — лише `HOST_ID`). Так само в повторах, INFO і WARNING. Рядок
+  додає `AlertCenter` (`origin=`, `origin_label(host_id)` у `service.py`), тож джерела текстів його не повторюють.
+- **Час** — локальний час комп'ютера (часовий пояс ОС процесу) зі зсувом: `2026-12-12 00:11:03 EET (UTC+02:00)`
+  (`local_time`). Зсув — на дату події, з літнім часом. Пояс ОС неправильний — це видно за зсувом; виправляється в ОС.
+  Усередині бота час не змінюється: `int` мс UTC (інваріант 2), локальний — лише в тексті для людини.
+- **Запис логу** (`catalog.py`): `Час:` — момент запису (`ts_ms`); поле `*_ms` зі значенням-моментом
+  (≥ 10^12 мс, `is_epoch_ms_field`) — локальним часом, тривалості (`down_ms`, …) — числом; `hint` — останнім рядком
+  `Підказка: …`.
+- **Угода** (`trades.py`): `Час:` — час відкриття (`opened_at_ms`) або закриття (`closed_at_ms`).
+- **Drift** (`drift.py`): `Доба (UTC): 2026-12-11` — доба перевірки за визначенням UTC (`day_ms`), тож без
+  переведення в локальний час.
+- Відповіді на команди (`commands.py`) рядка комп'ютера не мають: повідомлення про старт називає `HOST_ID`, а
+  один бот обслуговує один комп'ютер.
+
 Збирає й зупиняє все `service.py` (`Notifications`): `app/__main__.py::_work` створює його перед торговим процесом і
 зупиняє після нього. Без `TELEGRAM_*` нічого не підключається (`telegram_disabled`). Збій підключення —
 `telegram_start_failed`, смерть задачі — `telegram_task_died`: торгівля працює далі, нагляду й перезапуску задач
@@ -125,7 +142,7 @@ Long polling `getUpdates` (`POLL_TIMEOUT_S`), лише оновлення `messa
 | --- | --- |
 | `Severity` | `INFO`, `WARNING`, `CRITICAL` |
 | `Alert(severity, key, text)` | подія; `key` — її тотожність для дедуплікації і `resolve` |
-| `AlertCenter(sender, repeat_s=, scrub=, max_pending=, send_interval_ms=, jitter=)` | стан сповіщень у пам'яті процесу; `sender` — напр. `TelegramClient`; `repeat_s` — `Settings.critical_repeat_s`; `scrub` — маскування секретів перед відправкою |
+| `AlertCenter(sender, repeat_s=, scrub=, origin=, max_pending=, send_interval_ms=, jitter=)` | стан сповіщень у пам'яті процесу; `sender` — напр. `TelegramClient`; `repeat_s` — `Settings.critical_repeat_s`; `scrub` — маскування секретів перед відправкою; `origin` — комп'ютер у першому рядку кожного повідомлення (порожньо — лише рівень) |
 | `publish(alert)` | синхронно й миттєво записати подію; для CRITICAL повертає `alert_id`. Викликати з потоку циклу подій |
 | `resolve(key)` | стан минув: повтори припиняються (недоставлене ще буде доставлене один раз) |
 | `acknowledge(alert_id)` | «Підтвердити»: лише зупиняє повтори; `False` — такого сповіщення немає |
@@ -188,7 +205,8 @@ Long polling `getUpdates` (`POLL_TIMEOUT_S`), лише оновлення `messa
 
 ## Тести
 
-`tests/notify/` (`test_alert_center.py`, `test_catalog.py`, `test_commands.py`, `test_router.py`, `test_service.py`,
+`tests/notify/` (`test_alert_center.py`, `test_catalog.py`, `test_display.py`, `test_commands.py`, `test_router.py`, `test_service.py`,
 `test_stop_all.py`, `test_trades.py`, `test_drift_notifier.py`;
 критерій T5.6 «збій Telegram не впливає на цикл бота» — `test_trading_isolation.py`), `tests/test_telegram_client.py`,
-`tests/test_main.py`.
+`tests/test_main.py`. Часовий пояс у `tests/notify/` — Київ (autouse-фікстура `local_tz` у `conftest.py`): тексти
+з локальним часом однакові на будь-якому комп'ютері.
