@@ -327,6 +327,20 @@ def root(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.fixture
+def same_disk_root(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """`root` на «системному диску»: за замовчуванням `check_backup_dir` порівнює теку з репозиторієм і `$HOME`.
+
+    Це один диск з `tmp_path` лише тоді, коли `/tmp` не окрема ФС: на Ubuntu 26.04 `/tmp` — `tmpfs`. Тому опорні
+    шляхи за замовчуванням підмінено на сам `tmp_path`, а `run_dump`/`run` і далі викликають справжню перевірку.
+    """
+    defaults = backup.check_backup_dir.__kwdefaults__
+    assert defaults is not None
+    assert "reference_paths" in defaults
+    monkeypatch.setitem(defaults, "reference_paths", (root.parent,))
+    return root
+
+
 @pytest.mark.asyncio
 async def test_dump_writes_dump_and_manifest(root: Path, fake_clock: Any) -> None:
     fake_clock.set_now(NOW)
@@ -421,7 +435,8 @@ async def test_second_run_is_refused_while_first_holds_the_dir(root: Path, fake_
 
 
 @pytest.mark.asyncio
-async def test_dump_refuses_same_disk_without_the_flag(root: Path) -> None:
+async def test_dump_refuses_same_disk_without_the_flag(same_disk_root: Path) -> None:
+    root = same_disk_root
     tools = FakeTools()
     with pytest.raises(BackupError) as excinfo:
         await backup.run_dump(
@@ -517,7 +532,8 @@ async def test_failed_dump_sends_one_alert_with_the_reason(
 
 
 @pytest.mark.asyncio
-async def test_undelivered_alert_keeps_the_exit_code(root: Path) -> None:
+async def test_undelivered_alert_keeps_the_exit_code(same_disk_root: Path) -> None:
+    root = same_disk_root
     alerts = FakeAlerts(fail=True)
     code = await backup.run(
         _settings(root, backup_allow_same_disk=False), backup.COMMAND_DUMP, tools=FakeTools(), alerts=lambda _: alerts

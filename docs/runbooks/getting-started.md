@@ -20,6 +20,18 @@
 
 На Windows усе встановлюється й запускається **всередині WSL2**, а не в нативній консолі (ТЗ §12.1).
 
+На Ubuntu (нативно або у WSL2) Node.js і Docker ставляться з репозиторію Ubuntu (Ubuntu 26.04 дає Node.js 22.22, цього
+досить), `uv` — інсталятором з його сайту:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y nodejs npm docker.io docker-compose-v2 libgomp1
+sudo usermod -aG docker "$USER"     # доступ до Docker без sudo; діє після повторного входу в систему
+```
+
+Поки ви не перелогінились, `docker` відповідає `permission denied … /var/run/docker.sock`. Разово обійти це можна
+командою `sudo -u "$USER" -g docker docker compose …` (запуск від вашого користувача з групою `docker`, не від root).
+
 Увімкніть автоматичну синхронізацію часу ОС (macOS: «Дата й час → Встановлювати автоматично»; Windows — так само).
 У WSL2 цього мало: великий зсув годинник Linux від Windows сам не підхоплює, тому в Ubuntu має працювати chrony з керуванням
 годинником ([`autostart.md`](autostart.md), розділ 2, крок 9; рішення 0056). Розбіжність з часом біржі від 1 с блокуватиме нові входи, а стрибок годинника (сон,

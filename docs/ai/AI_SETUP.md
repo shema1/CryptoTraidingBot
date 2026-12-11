@@ -71,7 +71,7 @@ Fable недоступна на тарифі власника (2026-11-17), то
    ```bash
    echo "export MCP_DATABASE_URI='postgresql://ctb_readonly:$(grep '^POSTGRES_READONLY_PASSWORD=' .env | cut -d= -f2-)@127.0.0.1:5432/ctb'" >> ~/.zshenv
    ```
-   - `~/.zshenv` читає будь-який zsh, а не лише інтерактивний термінал (`~/.zshrc`). Bash у WSL2 — `~/.bashrc`.
+   - `~/.zshenv` читає будь-який zsh, а не лише інтерактивний термінал (`~/.zshrc`). Bash у WSL2 — `~/.bashrc`. Нативна Ubuntu з десктопним застосунком Claude — `~/.profile` (його читає графічний сеанс при вході; після запису вийдіть із системи й увійдіть знову).
    - Змінювали `POSTGRES_PORT` або `POSTGRES_DB` — виправте `5432` / `ctb` у рядку. Пароль із команди `secrets.token_urlsafe` (getting-started, крок 2) кодувати не треба; символи `@ : / # ?` у паролі пишуться як `%XX`.
    - Змінна підхоплюється лише при старті: повністю перезапустіть застосунок Claude / Cursor або термінал, з якого запускаєте `claude`.
 
