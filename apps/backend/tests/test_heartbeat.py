@@ -96,6 +96,45 @@ async def test_stalled_loop_is_silent_and_escalates_once(fake_clock: FakeClock) 
     assert _count(logs, "heartbeat_not_sent", "critical") == 1
 
 
+async def test_no_accounts_alone_is_not_critical(fake_clock: FakeClock) -> None:
+    # Без акаунтів на цьому комп'ютері нема чого торгувати й захищати: ping не йде, але й CRITICAL немає.
+    client, probe = _Client(), _Probe()
+    probe.problems = ("no_accounts",)
+    with capture_logs() as logs:
+        await _steps(Heartbeat(client, probe), fake_clock, ESCALATING + 3)
+    assert client.pings == 0
+    assert _count(logs, "heartbeat_withheld", "warning") == 1
+    assert _count(logs, "heartbeat_not_sent", "critical") == 0
+
+
+async def test_no_accounts_with_another_reason_still_escalates(fake_clock: FakeClock) -> None:
+    client, probe = _Client(), _Probe()
+    probe.problems = ("no_accounts", "task_down:guard_clock")
+    with capture_logs() as logs:
+        await _steps(Heartbeat(client, probe), fake_clock, ESCALATING)
+    assert _count(logs, "heartbeat_not_sent", "critical") == 1
+
+
+async def test_account_without_key_still_escalates(fake_clock: FakeClock) -> None:
+    client, probe = _Client(), _Probe()
+    probe.problems = ("account_not_assembled:x",)
+    with capture_logs() as logs:
+        await _steps(Heartbeat(client, probe), fake_clock, ESCALATING)
+    assert _count(logs, "heartbeat_not_sent", "critical") == 1
+
+
+async def test_silence_without_accounts_counts_once_a_real_reason_appears(fake_clock: FakeClock) -> None:
+    # Тиша без акаунтів для зовнішнього сервісу — теж тиша: справжня причина після неї ескалює одразу (fail-closed).
+    client, probe = _Client(), _Probe()
+    beat = Heartbeat(client, probe)
+    with capture_logs() as logs:
+        probe.problems = ("no_accounts",)
+        await _steps(beat, fake_clock, ESCALATING)
+        probe.problems = ("reconcile_stalled:x",)
+        await _steps(beat, fake_clock, 1)
+    assert _count(logs, "heartbeat_not_sent", "critical") == 1
+
+
 async def test_short_startup_gap_is_not_critical(fake_clock: FakeClock) -> None:
     client, probe = _Client(), _Probe()
     beat = Heartbeat(client, probe)

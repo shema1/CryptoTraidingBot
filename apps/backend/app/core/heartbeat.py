@@ -22,6 +22,9 @@ HEARTBEAT_INTERVAL_MS: Final = 60_000
 HEARTBEAT_ESCALATION_MS: Final = 300_000
 # Скільки при зупинці процесу чекати закриття HTTP-сесії.
 HEARTBEAT_CLOSE_TIMEOUT_S: Final = 0.5
+# Причини, через які ping не йде, але CRITICAL не потрібен: без акаунтів на цьому комп'ютері нема чого торгувати й
+# захищати (рішення власника 2026-12-12). Лише коли це єдина причина; тиша при цьому рахується далі (fail-closed).
+QUIET_PROBLEMS: Final = frozenset({"no_accounts"})
 
 _log = get_logger("app.heartbeat")
 
@@ -38,21 +41,24 @@ async def _sleep_ms(ms: int) -> None:
 
 class _Silence:
     """Тиша від останнього доставленого ping: warning, коли змінюється причина, і CRITICAL раз, коли тиша триває
-    `HEARTBEAT_ESCALATION_MS` (подія — за причиною, чинною на цей момент)."""
+    `HEARTBEAT_ESCALATION_MS` (подія — за причиною, чинною на цей момент). `escalate=False` — тиша рахується, але
+    CRITICAL не піднімається (`QUIET_PROBLEMS`)."""
 
     def __init__(self) -> None:
         self._since_mono: int | None = None
         self._logged: tuple[str, object] | None = None
         self.escalated = False
 
-    def missed(self, event: str, critical_event: str, hint: str, field: str, value: object) -> None:
+    def missed(
+        self, event: str, critical_event: str, hint: str, field: str, value: object, *, escalate: bool = True
+    ) -> None:
         now = monotonic_ms()
         if self._since_mono is None:
             self._since_mono = now
         if self._logged != (event, value):
             self._logged = (event, value)
             _log.warning(event, **{field: value})
-        if not self.escalated and now - self._since_mono >= HEARTBEAT_ESCALATION_MS:
+        if escalate and not self.escalated and now - self._since_mono >= HEARTBEAT_ESCALATION_MS:
             self.escalated = True
             _log.critical(critical_event, hint=hint, **{field: value})
 
@@ -105,6 +111,7 @@ class Heartbeat:
                 "heartbeat не надсилається понад 5 хв, бо торговий цикл не живий: зовнішній сервіс підніме тривогу",
                 "problems",
                 problems,
+                escalate=not set(problems) <= QUIET_PROBLEMS,
             )
             return
         try:
