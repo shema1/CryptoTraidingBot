@@ -9,6 +9,7 @@
 - Рішення та відхилення від ТЗ: [`docs/decisions/`](docs/decisions/)
 - Перший запуск: [`docs/runbooks/getting-started.md`](docs/runbooks/getting-started.md)
 - Автозапуск після перезавантаження (macOS, Windows + WSL2): [`docs/runbooks/autostart.md`](docs/runbooks/autostart.md)
+- Віддалений доступ до ПК бота з ноутбука (Tailscale, SSH, RDP через тунель): [`docs/runbooks/remote-access.md`](docs/runbooks/remote-access.md)
 
 ## Структура
 
