@@ -121,10 +121,17 @@ sudo usermod -aG docker "$USER"
 - так дані БД (іменований volume Docker у WSL) і `.venv` не лежать на диску Windows (ТЗ §12.1);
 - далі — `uv sync`, `.env` з власним `HOST_ID`, `docker compose up -d timescaledb` і міграції, як у getting-started.
 
-**4. Linger** (команда власника). Без linger user-служби стартують лише після входу в консоль WSL:
+**4. Linger** (команда власника). Без linger user-служби стартують лише після входу в консоль WSL. У терміналі
+Ubuntu (WSL), не в PowerShell: там `sudo` — окрема функція Windows.
 
 ```bash
 sudo loginctl enable-linger "$USER"
+```
+
+Те саме з PowerShell без пароля Linux (`<користувач>` — ім'я користувача в Ubuntu):
+
+```powershell
+wsl -d <дистрибутив> -u root loginctl enable-linger <користувач>
 ```
 
 **5. Встановити служби.**
@@ -153,8 +160,10 @@ scripts/wsl/systemd_units.sh status
 - логи процесів — `logs/<процес>/`, вивід systemd — `logs/systemd/`;
 - перевірити юніти: `systemd-analyze --user verify ~/.config/systemd/user/backend.service`.
 
-**6. Задача Task Scheduler** (PowerShell від імені власника). Шлях до скрипту — через `\\wsl.localhost\`, а
-`<дистрибутив>` — назва з `wsl -l -v`:
+**6. Задача Task Scheduler.** Потрібен PowerShell «від імені адміністратора» під вашим обліковим записом. Задачу
+«при старті» без цього Windows не реєструє (`Access is denied`), але виконується вона все одно від вашого імені.
+Шлях до скрипту — через `\\wsl.localhost\` або з копії репозиторію на диску Windows, а `<дистрибутив>` — назва з
+`wsl -l -v`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File \\wsl.localhost\<дистрибутив>\home\<користувач>\<шлях до репозиторію>\scripts\windows\register-wsl-autostart.ps1 -Distro <дистрибутив>
@@ -162,15 +171,33 @@ powershell -ExecutionPolicy Bypass -File \\wsl.localhost\<дистрибутив
 
 Що робить задача:
 - при старті Windows, без входу користувача, запускає `wsl.exe -d <дистрибутив> --exec sleep infinity`;
-- не має ліміту часу й перезапускається, якщо `wsl.exe` завершився;
+- не має ліміту часу;
+- повторюється раз на 5 хв: якщо `wsl.exe` завершився (`wsl --shutdown`, збій WSL), задача стартує знову. Поки
+  вона працює, повтор нічого не робить. Перезапуск за кодом виходу Task Scheduler не робить: «перезапуск при збої»
+  спрацьовує лише тоді, коли задачу не вдалося запустити;
 - запустити одразу: `Start-ScheduledTask -TaskName 'CryptoTradingBot WSL'`;
 - прибрати: той самий скрипт із `-Unregister`.
 
-**TODO(verify-wsl, T5.13):** скрипти WSL і PowerShell ще не запускались на Windows; старт без входу (S4U)
-перевіряється на вашому ПК (розділ 3). Якщо WSL так не піднімається,
-зареєструйте задачу з `-Trigger Logon` і ввімкніть автоматичний вхід у Windows.
+Варіанти входу — пробуйте по черзі, доки перевірка з розділу 3 не пройде:
+1. **S4U** (за замовчуванням): пароль не зберігається. За повідомленнями користувачів, WSL так стартує не завжди.
+2. **Збережений пароль** — додайте `-LogonType Password`. Скрипт відкриє вікно Windows для пароля облікового запису
+   (для облікового запису Microsoft — пароль, не PIN). Пароль зберігає Task Scheduler, у файли й вивід він не
+   потрапляє. Після зміни пароля Windows зареєструйте задачу знову.
+3. **При вході** — `-Trigger Logon` разом з автоматичним входом у Windows.
 
-**7. Живлення** (PowerShell від адміністратора): без сну й гібернації від мережі, план «висока продуктивність».
+**Перевірено (T5.13, 2026-12-10):** Windows 11, WSL 3.0.5, Ubuntu 26.04, варіант S4U.
+- Після перезавантаження без входу WSL піднявся через 10 с після старту Windows, служби — ще через 4 с, за 5 хв до
+  входу власника.
+- Варіант Password на цьому ПК не знадобився і не перевірявся.
+- Повтор тригера, поки задача працює, Task Scheduler відхиляє з `Last Result` `-2147020576` (0x800710E0). Стан
+  задачі при цьому — `Running`, це норма.
+
+**7. Живлення** (PowerShell від адміністратора): план «висока продуктивність», без сну й гібернації від мережі.
+Порядок важливий: `/change` змінює лише **активну** схему. Тому спершу план, потім тайм-аути.
+
+```powershell
+powercfg /setactive SCHEME_MIN
+```
 
 ```powershell
 powercfg /change standby-timeout-ac 0
@@ -184,18 +211,43 @@ powercfg /change hibernate-timeout-ac 0
 powercfg /hibernate off
 ```
 
-```powershell
-powercfg /setactive SCHEME_MIN
-```
+`powercfg /hibernate off` вимикає й «Швидкий запуск» (Fast Startup). З ним «Завершення роботи» — це гібернація
+ядра, а не повний старт Windows. Перевірка:
+- `powercfg /a` не має показувати «Hibernate» і «Fast Startup» серед доступних станів;
+- `powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE` — `Current AC Power Setting Index: 0x00000000`.
 
 **8. Windows Update.** Налаштування → Windows Update → Додаткові параметри → «Активні години» — задайте години
 торгівлі. Повністю вимкнути автоматичне перезавантаження на Windows Home не вийде. Його покривають біржовий SL,
 dead-man's switch і звірка при старті (ТЗ §12.1).
 
-**9. Час.** Налаштування → Час і мова → «Установлювати час автоматично». Стан синхронізації в PowerShell:
-`w32tm /query /status`. WSL2 бере час від Windows. Якщо Windows усе ж засинала, годинник Linux може відстати:
+**9. Час.** Налаштування → Час і мова → «Установлювати час автоматично», потім «Синхронізувати зараз» (права
+адміністратора не потрібні). Стан синхронізації — `w32tm /query /status` у PowerShell від адміністратора, без них
+`w32tm` відповідає `Access is denied`:
+- має бути `Source:` з NTP-сервером (напр. `time.windows.com`);
+- `Source: Local CMOS Clock` чи `Leap Indicator: 3 (not synchronized)` означає, що синхронізації немає. Тоді
+  виконайте `w32tm /resync /force`, а якщо служба часу зупинена — спершу `net start w32time`.
+
+**Годинник WSL2** бере час від Windows, але великий зсув сам не виправляє. На ПК власника після синхронізації
+Windows WSL2 лишався на +2,7 с (рішення 0056). Тому в Ubuntu годинником має керувати chrony. Ubuntu вважає WSL контейнером і без цього параметра
+запускає chrony з `-x`, тобто без керування годинником. У терміналі Ubuntu:
+
+```bash
+sudo sed -i 's/^SYNC_IN_CONTAINER=.*/SYNC_IN_CONTAINER="yes"/' /etc/default/chrony
+```
+
+```bash
+sudo systemctl restart chrony
+```
+
+Перевірка:
+- `chronyc tracking` — `System time` у межах десятків мілісекунд;
+- `ps -o args= -C chronyd` — без `-x`;
+- у `journalctl -u chrony` немає `Could not step system clock`.
+
+Якщо Windows усе ж засинала, годинник Linux може відстати:
 - порівняйте `date -u` у WSL з годинником Windows;
-- обхід — `sudo hwclock -s` або `wsl --shutdown`;
+- обхід — `sudo hwclock -s` або `wsl --shutdown`. Після `wsl --shutdown` торговий процес зупиняється разом із WSL,
+  а задача з кроку 6 піднімає WSL за ≤ 5 хв. Щоб одразу — `Start-ScheduledTask -TaskName 'CryptoTradingBot WSL'`;
 - розбіжність понад 1 с блокує нові входи, стрибок годинника переводить ботів у звірку (ТЗ §4.3, T1.6).
 
 ## 3. Перевірка після перезавантаження («Готово, коли»: macOS — T5.10, Windows + WSL2 — T5.13)
@@ -228,4 +280,6 @@ dead-man's switch і звірка при старті (ТЗ §12.1).
 | `last_exit=16` | порт `API_PORT` зайнятий: інший процес слухає `127.0.0.1:8000` |
 | WSL: після перезавантаження служби не працюють | `wsl -l -v` (дистрибутив `Stopped`?) — задача Task Scheduler не стартувала: журнал задачі в «Планувальнику завдань»; запасний варіант — `-Trigger Logon` + автовхід; `loginctl show-user $USER -p Linger` має бути `yes` |
 | WSL: `systemctl --user` — «Failed to connect to bus» | systemd не ввімкнено (`/etc/wsl.conf`) або WSL не перезапущено (`wsl --shutdown`) |
+| WSL: `systemd_units.sh` падає одразу з `$'\r': command not found` чи схожим | скрипт або шаблони з CRLF — копія з Windows (`core.autocrlf`). `.gitattributes` тримає їх у LF; у старому checkout — `git checkout -- scripts infra` |
+| WSL: задача Task Scheduler — «Готово», а `wsl -l -v` показує `Stopped` | S4U не підняв WSL: зареєструйте задачу з `-LogonType Password` (розділ 2, крок 6) |
 | Mac: служби стартують лише після ручного входу | FileVault або вимкнено автовхід (розділ 1, крок 2) |

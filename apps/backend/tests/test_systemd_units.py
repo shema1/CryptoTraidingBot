@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -157,6 +158,52 @@ def test_windows_task_keeps_wsl_running_without_a_time_limit() -> None:
     assert "sleep infinity" in text
     assert "-ExecutionTimeLimit ([TimeSpan]::Zero)" in text
     assert "-RestartCount" in text
+
+
+def test_windows_task_is_restarted_after_wsl_exits() -> None:
+    """Task Scheduler не перезапускає задачу за кодом виходу дії — лише після невдалого запуску (T5.13).
+
+    Тому після `wsl --shutdown` чи падіння wsl.exe задачу повертає повтор тригера; поки вона працює, повтор
+    ігнорується (`IgnoreNew`), тож другого wsl.exe не буде.
+    """
+    text = PS_SCRIPT.read_text(encoding="utf-8")
+    assert "-RepetitionInterval (New-TimeSpan -Minutes 5)" in text
+    assert ".Repetition = " in text
+    assert "-MultipleInstances IgnoreNew" in text
+
+
+def test_windows_task_offers_stored_password_without_putting_it_in_files() -> None:
+    """Запасний варіант між S4U і автовходом — пароль у Task Scheduler; у скрипті й аргументах його немає."""
+    text = PS_SCRIPT.read_text(encoding="utf-8")
+    assert '[ValidateSet("S4U", "Password")]' in text
+    assert '[string]$LogonType = "S4U"' in text
+    # Пароль вводить власник у вікні Windows; параметра-пароля в скрипті немає (не лишиться в історії команд).
+    assert "Get-Credential" in text
+    assert "[string]$Password" not in text
+    assert "[securestring]" not in text.lower()
+    # Пароль іде лише в Register-ScheduledTask і ніде не друкується.
+    lines_with_plain = [line.strip() for line in text.splitlines() if "$plain" in line]
+    assert all(not line.startswith(("Write-", "echo")) for line in lines_with_plain), lines_with_plain
+    assert any("-Password $plain" in line for line in lines_with_plain)
+
+
+def test_windows_script_is_readable_by_windows_powershell_5() -> None:
+    """Windows PowerShell 5.1 читає UTF-8 без BOM як ANSI: кирилиця ламала розбір скрипту (T5.13)."""
+    raw = PS_SCRIPT.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "потрібен UTF-8 BOM"
+    text = raw.decode("utf-8-sig")
+    # `"$name:"` PowerShell читає як змінну з префіксом диска (як `$env:X`) і не розбирає скрипт: лише `${name}:`.
+    bad = [m.group(0) for m in re.finditer(r"\$([A-Za-z_]\w*):", text) if m.group(1).lower() != "env"]
+    assert bad == []
+
+
+def test_linux_scripts_and_templates_keep_lf_line_endings() -> None:
+    """Checkout на Windows з core.autocrlf=true дав CRLF, і `sh` відмовлявся виконувати скрипт (T5.13)."""
+    rules = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8").splitlines()
+    assert "*.sh text eol=lf" in rules
+    assert "infra/** text eol=lf" in rules
+    for path in [SCRIPT, *TEMPLATES.iterdir()]:
+        assert b"\r\n" not in path.read_bytes(), f"CRLF у {path}: перевипишіть файл з git (git checkout -- <файл>)"
 
 
 def test_files_exist() -> None:
