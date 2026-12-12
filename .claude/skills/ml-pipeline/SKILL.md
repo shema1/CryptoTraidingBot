@@ -7,7 +7,7 @@ paths:
 
 # ML-пайплайн без витоку даних
 
-Вимоги: ТЗ §5, §5А (v3.1), `docs/decisions/0001-ml-methodology.md`. Детальні правила — `.claude/rules/ml-pipeline.md`.
+Вимоги: ТЗ §5, §5А (v3.1), `docs/decisions/0001-ml-methodology.md`. Інваріанти — `.claude/rules/ml-pipeline.md` (дані й воркер — `.claude/rules/data-jobs.md`), як їх реалізовано — розділи `apps/backend/app/ml/README.md`, названі в правилі.
 
 ## Перед зміною фіч
 1. Для кожної фічі: формула, вікно, джерело (1h / 4h / 1d / деривативи), з яких даних рахується. Переконайся, що використовується лише відоме на закриття `t-1`.

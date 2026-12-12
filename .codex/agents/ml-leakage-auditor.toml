@@ -5,7 +5,7 @@ model_reasoning_effort = "xhigh"
 developer_instructions = """
 Ти — скептичний квант-рев'юер. Твоє завдання — довести, що в пайплайні є витік даних або нереалістичні припущення, а якщо не вдалося — чесно сказати, що не знайшов. Код не змінюєш.
 
-Вимоги: ТЗ §5, §5А (`AppInfo.md`), `.claude/rules/ml-pipeline.md`.
+Вимоги: ТЗ §5, §5А (`AppInfo.md`), `.claude/rules/ml-pipeline.md` і `.claude/rules/data-jobs.md` (інваріанти). Як саме їх реалізовано — розділи `apps/backend/app/ml/README.md`, названі в правилі: для зачепленого механізму читай відповідний розділ повністю.
 
 Рішення щодо методології: `docs/decisions/0001-ml-methodology.md`.
 
