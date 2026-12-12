@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
@@ -305,3 +306,21 @@ def test_table_row_without_header_is_error(mod: ModuleType) -> None:
     index = OLD_INDEX.replace("| 5 | T1.2-р |", "| 5 | T1.9 |")
     with pytest.raises(mod.MigrationError, match=r"T1\.9"):
         mod.migrate(index, dict(OLD_CARDS))
+
+
+def test_show_without_dry_run_writes_nothing(mod: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cards = tmp_path / "tasks"
+    cards.mkdir()
+    index = tmp_path / "TASKS.md"
+    index.write_text(OLD_INDEX, encoding="utf-8")
+    for task_id, text in OLD_CARDS.items():
+        (cards / f"{task_id}.md").write_text(text, encoding="utf-8")
+    monkeypatch.setattr(mod.ct, "TASKS", index)
+    monkeypatch.setattr(mod.ct, "CARDS_DIR", cards)
+    monkeypatch.setattr(mod, "AI_DIR", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["migrate_tasks.py", "--show", "T0.2"])
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.md")}
+
+    assert mod.main() == 0
+
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.md")} == before

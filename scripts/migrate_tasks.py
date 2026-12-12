@@ -469,7 +469,7 @@ def report(old_index: str, res: Result) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="лише показати, що зміниться")
-    ap.add_argument("--show", metavar="ID|ФАЙЛ", help="з --dry-run: вивести нову картку або файл")
+    ap.add_argument("--show", metavar="ID|ФАЙЛ", help="вивести нову картку або файл (нічого не записує)")
     args = ap.parse_args()
     old_index = ct.TASKS.read_text(encoding="utf-8")
     old_cards = ct.read_cards(ct.CARDS_DIR)
@@ -479,7 +479,7 @@ def main() -> int:
         print(f"migrate_tasks: {e}")
         return 1
     changed = {t for t, text in res.cards.items() if old_cards.get(t) != text}
-    if args.dry_run:
+    if args.dry_run or args.show:  # --show лише показує, ніколи не пише
         if args.show:
             shown = {"TASKS.md": res.index, **res.files, **res.cards}.get(args.show)
             if shown is None:

@@ -43,14 +43,14 @@ T5.6 іде першою: це низький ризик, на ньому пер
 | 3/4 | Кроки 7–13: `primary_side` зі свічкою входу (parity-тест проти дослідження), `compute_features` → `infer_entry` / `accept_primary`, перехоплення будь-якого винятку інференсу (fail-closed), `signals` `NEW` з UNIQUE, відкрита позиція, `SKIP` → `EXPIRED_UNEXECUTED` з причиною, stale signal (`max_signal_age_ms`), вимір затримки, годинник у `decision_log`; повторна обробка свічки без дублів (розділ 9) |
 | 4/4 | Кроки 14–16: `ensure_held`, `check_entry_allowed`, `gate.admit` → `create_order` → `submit_order`, повторна перевірка `stream.entries_confirmed` під локом входів перед write-ahead, `set_leverage`, вхід із пріоритетом `RECONCILE` і `ValueError` на вхід із `PROTECTION` (T4.8, рішення 0042); `entry_timeout_s` (30, 5…60: `Settings`, `.env.example`, довідка, тест діапазону); відновлення `NEW` / `EXECUTING` — тест падіння для всіх трьох гілок; документація й закриття T5.2 |
 
-Якщо в Plan mode Cursor бачить інше розбиття — спершу записує його приміткою `частина k/n` у блоці T5.2 в
-`docs/ai/TASKS.md`, а рев'ю частини 1 перевіряє й розбиття.
+Якщо в Plan mode Cursor бачить інше розбиття — спершу записує його приміткою `частина k/n` у картці
+`docs/ai/tasks/T5.2.md`, а рев'ю частини 1 перевіряє й розбиття.
 
 ## 3. Промпт для Cursor (одна частина)
 
 ```text
 Задача T<ID>, частина <k>/<n> (розбиття — docs/ai/cursor-handoff-T5.md, розділ 2).
-1. Прочитай: AGENTS.md; блок задачі в docs/ai/TASKS.md (grep -n '^#### T<ID> ', до наступного ####) з пунктами
+1. Прочитай: AGENTS.md; картку docs/ai/tasks/T<ID>.md до рядка «## Журнал» з пунктами
    «Передано»; потрібні розділи AppInfo.md повністю; для T5.2–T5.4 — docs/architecture/b2-bot.md (розділи 4–11 і
    ті, на які посилається частина); примітку попередньої частини; якщо є — docs/ai/reviews/T<ID>-*.md.
 2. Plan mode: план частини, я його затверджую.
@@ -61,9 +61,9 @@ T5.6 іде першою: це низький ризик, на ньому пер
 5. Перевірка: cd apps/backend && uv run ruff check . && uv run ruff format --check . && uv run mypy app &&
    uv run pytest -q -n auto -m "not slow"; для останньої частини R2/R3 — повний uv run pytest -q -n auto.
 6. Документація в тому самому коміті: README модулів, b2-bot.md (зняти «Заплановано: T<ID>» лише при закритті),
-   .env.example, довідка UI, getting-started. Примітка «частина k/n» у блоці задачі в TASKS.md.
+   .env.example, довідка UI, getting-started. Примітка «частина k/n» у картці задачі.
 7. Один коміт «T<ID> (<k>/<n>) <коротко>», без push. Закриття задачі — у коміті останньої частини
-   (статус [x], python3 scripts/split_task_notes.py).
+   (статус [x], python3 scripts/check_tasks.py).
 ```
 
 ## 4. Рев'ю в Claude Code

@@ -37,3 +37,9 @@ repos:
         language: system
         pass_filenames: false
         files: ^apps/(backend/app/.*\.py|web/(scripts/gen-api\.mjs|src/api/.*|src/help/openapi-fields\.json|package\.json|package-lock\.json))$
+      - id: check-tasks
+        name: check_tasks (індекс TASKS.md і картки задач)
+        entry: uv run --project apps/backend python scripts/check_tasks.py
+        language: system
+        pass_filenames: false
+        files: ^(docs/ai/(TASKS\.md|tasks/)|scripts/check_tasks\.py)

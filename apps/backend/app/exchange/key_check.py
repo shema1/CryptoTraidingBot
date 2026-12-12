@@ -68,7 +68,7 @@ WITHDRAW_PERMISSION: Final = "Withdraw"
 # `Derivatives: DerivativesTrade`, і він ставить і скасовує LIMIT linear. Ключа лише з однією парою в кабінеті не
 # створити; як він поводиться — не перевірялось. `ContractTrade: Position` — окрема галочка: без неї вхід може пройти,
 # а SL (`trading-stop`) і плече — ні (рев'ю T3.9; не перевірялось на біржі). Бракує хоча б одного — попередження
-# `no_trade_permission`, не блок (чи блокувати ботів — питання власнику, TASKS.md розділ 5).
+# `no_trade_permission`, не блок (чи блокувати ботів — питання власнику, docs/ai/OWNER_QUESTIONS.md).
 TRADE_PERMISSIONS: Final[frozenset[tuple[str, str]]] = frozenset(
     {("ContractTrade", "Order"), ("ContractTrade", "Position"), ("Derivatives", "DerivativesTrade")}
 )

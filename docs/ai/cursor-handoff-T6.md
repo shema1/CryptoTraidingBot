@@ -60,15 +60,15 @@ Opus/Sonnet за відомими обмеженнями (довгий конт�
 | 2/3 | Фронт: клієнт API і WS, зберігання токена (поза URL, не довше за сесію, не в `console`), дашборд: стан ботів, heartbeat і затримка даних, статус Risk Engine |
 | 3/3 | Фронт: позиції зі станом захисту, `decision_log`; всі поля й колонки з `<FieldHelp>`; закриття T6.7 |
 
-Якщо в Plan mode Cursor бачить інше розбиття — спершу записує його приміткою `частина k/n` у блоці задачі в
-`docs/ai/TASKS.md`, а рев'ю частини 1 перевіряє й розбиття.
+Якщо в Plan mode Cursor бачить інше розбиття — спершу записує його приміткою `частина k/n` у картці
+задачі (`docs/ai/tasks/T<ID>.md`), а рев'ю частини 1 перевіряє й розбиття.
 
 ## 3. Промпт для Cursor (одна частина)
 
 ```text
 Задача T<ID>, частина <k>/<n> (розбиття — docs/ai/cursor-handoff-T6.md, розділ 2).
 1. Прочитай: AGENTS.md; .cursor/rules/frontend.mdc (для apps/web) або backend-python.mdc + security.mdc (для
-   apps/backend); блок задачі в docs/ai/TASKS.md (grep -n '^#### T<ID> ', до наступного ####) з пунктами «Передано»;
+   apps/backend); картку docs/ai/tasks/T<ID>.md до рядка «## Журнал» з пунктами «Передано»;
    потрібні розділи AppInfo.md повністю (§12, §16, §16А — залежно від задачі); примітку попередньої частини; якщо є —
    docs/ai/reviews/T<ID>-*.md. Більше нічого цілком не читай.
 2. Plan mode: план частини, я його затверджую.
@@ -81,9 +81,9 @@ Opus/Sonnet за відомими обмеженнями (довгий конт�
 5. Перевірка. Backend: cd apps/backend && uv run ruff check . && uv run ruff format --check . && uv run mypy app &&
    uv run pytest -q -n auto -m "not slow". Frontend: cd apps/web && npm run gen:api && npm run typecheck && npm test.
 6. Документація в тому самому коміті: README модуля, apps/web/README.md, .env.example, довідка UI (help.uk.json),
-   docs/runbooks/getting-started.md (якщо змінено запуск чи .env), примітка «частина k/n» у блоці задачі в TASKS.md.
+   docs/runbooks/getting-started.md (якщо змінено запуск чи .env), примітка «частина k/n» у картці задачі.
 7. Один коміт «T<ID> (<k>/<n>) <коротко>», без push. Закриття задачі — у коміті останньої частини (статус [x],
-   python3 scripts/split_task_notes.py).
+   python3 scripts/check_tasks.py).
 ```
 
 ## 4. Рев'ю в Claude Code

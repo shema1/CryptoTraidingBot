@@ -1,7 +1,7 @@
 """Формат плану задач: `docs/ai/TASKS.md` — індекс, `docs/ai/tasks/T<ID>.md` — картки (T0.12).
 
 `scripts/check_tasks.py` перевіряє узгодженість індексу й карток і бюджети розміру. Тести тут — на
-синтетичному індексі; перевірка самого репозиторію з'являється разом із переносом (T0.12, частина 2/2).
+синтетичному індексі; останній тест перевіряє план самого репозиторію.
 """
 
 from __future__ import annotations
@@ -268,3 +268,8 @@ def test_live_summary(mod: ModuleType) -> None:
     assert summary.next_step == "частина 2/2."
     assert summary.has_questions
     assert not mod.live_summary(CARDS["T0.1"]).has_questions
+
+
+def test_repository_plan_passes(mod: ModuleType) -> None:
+    index = mod.TASKS.read_text(encoding="utf-8")
+    assert mod.check(index, mod.read_cards(mod.CARDS_DIR)) == []
