@@ -7,6 +7,11 @@
 - `backfill_candles` — свічки 1h і funding для торгового символу і всіх `RESEARCH_SYMBOLS`;
 - `backfill_derivatives` — open interest, premium, mark/index і long/short для `RESEARCH_SYMBOLS`.
 
+`python -m app.jobs.enqueue order-flow [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--symbol S ...]` ставить
+`backfill_order_flow` — годинні агрегати потоку ордерів з публічного архіву угод Bybit (T2.26, рішення 0060) для
+`RESEARCH_SYMBOLS` (або лише `--symbol`) від `ORDER_FLOW_START_MS` (або `--from`) до вчора включно (або `--to`
+включно); одночасно `ORDER_FLOW_PARALLEL_DAYS` діб. Звірка з `volume` потребує свічок 1h — спершу `market-data`.
+
 Backfill — від `BACKFILL_START_MS`. Задачі інкрементальні (курсор — `max(час)` у БД, вставка `ON CONFLICT DO NOTHING`),
 тож повторний запуск докачує лише нове й не створює дублів. Поки задача з тим самим `dedup_key` у `QUEUED`/`RUNNING`,
 друга не ставиться: повертається id наявної.
@@ -26,6 +31,7 @@ import asyncio
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Final
 
 from pydantic import ValidationError
@@ -37,14 +43,18 @@ from app.core.db import create_engine, session_factory
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.data.backfill import backfill_symbols, enqueue_backfill_job
 from app.data.derivatives import derivative_symbols, enqueue_derivatives_job
+from app.data.order_flow import enqueue_order_flow_job, order_flow_job_params, parse_order_flow_job_params
 from app.jobs.worker import enqueue_instruments_job
 
 EXIT_OK: Final = 0
 EXIT_UNCAUGHT: Final = 1
+EXIT_ARGS_INVALID: Final = 2
 EXIT_DB_UNAVAILABLE: Final = 11
 EXIT_CONFIG_INVALID: Final = 15
 
 COMMAND_MARKET_DATA: Final = "market-data"
+COMMAND_ORDER_FLOW: Final = "order-flow"
+_DAY_MS: Final = 86_400_000
 
 _LOG = get_logger("app.jobs.enqueue")
 
@@ -79,8 +89,38 @@ async def enqueue_market_data(session: AsyncSession, settings: Settings) -> Mark
     )
 
 
-async def run(settings: Settings) -> int:
-    """Одна транзакція: усі задачі або жодної."""
+@dataclass(frozen=True, slots=True)
+class OrderFlowRequest:
+    """Що просили в `order-flow`: символи, перша доба і кінець (виключно; `None` — до початку доби виконання)."""
+
+    symbols: tuple[str, ...]
+    start_ms: int
+    end_ms: int | None
+
+
+def order_flow_request(settings: Settings, args: argparse.Namespace) -> OrderFlowRequest:
+    """Аргументи `order-flow` поверх конфігу. Помилка (символ, межі) — `ValueError` до БД."""
+    symbols = derivative_symbols(args.symbol if args.symbol else settings.research_symbols)
+    start_ms = settings.order_flow_start_ms if args.date_from is None else _day_ms(args.date_from)
+    end_ms = None if args.date_to is None else _day_ms(args.date_to) + _DAY_MS
+    parse_order_flow_job_params(
+        order_flow_job_params(symbols, start_ms, end_ms, parallel_days=settings.order_flow_parallel_days)
+    )
+    return OrderFlowRequest(symbols=symbols, start_ms=start_ms, end_ms=end_ms)
+
+
+def _day_ms(value: str) -> int:
+    try:
+        day = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError as exc:
+        raise ValueError(f"дата має бути YYYY-MM-DD: {value!r}") from exc
+    return int(day.timestamp()) * 1000
+
+
+async def run(settings: Settings, args: argparse.Namespace | None = None) -> int:
+    """Одна транзакція: усі задачі або жодної. `args` без `order-flow` (або `None`) — `market-data`."""
+    if args is not None and args.command == COMMAND_ORDER_FLOW:
+        return await _run_order_flow(settings, args)
     try:
         url = settings.database_url()
     except ValueError:
@@ -109,9 +149,48 @@ async def run(settings: Settings) -> int:
     return EXIT_OK
 
 
+async def _run_order_flow(settings: Settings, args: argparse.Namespace) -> int:
+    try:
+        request = order_flow_request(settings, args)
+    except ValueError as exc:
+        _LOG.error("enqueue_args_invalid", command=COMMAND_ORDER_FLOW, error=str(exc))
+        return EXIT_ARGS_INVALID
+    try:
+        url = settings.database_url()
+    except ValueError:
+        _LOG.error("enqueue_config_invalid", reason="POSTGRES_PASSWORD")
+        return EXIT_CONFIG_INVALID
+    engine = create_engine(url)
+    try:
+        sessions = session_factory(engine)
+        async with sessions() as session, session.begin():
+            job_id = await enqueue_order_flow_job(
+                session,
+                symbols=request.symbols,
+                start_ms=request.start_ms,
+                end_ms=request.end_ms,
+                parallel_days=settings.order_flow_parallel_days,
+            )
+    except (OSError, SQLAlchemyError) as exc:
+        _LOG.error("enqueue_db_unavailable", error_type=type(exc).__name__)
+        return EXIT_DB_UNAVAILABLE
+    finally:
+        await engine.dispose()
+    _LOG.info(
+        "order_flow_enqueued",
+        job_id=str(job_id),
+        symbols=list(request.symbols),
+        start_ms=request.start_ms,
+        end_ms=request.end_ms,
+        parallel_days=settings.order_flow_parallel_days,
+        hint="виконає воркер: python -m app.jobs.worker",
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Точка входу `python -m app.jobs.enqueue`."""
-    _parse_args(argv)
+    args = _parse_args(argv)
     try:
         settings = Settings()
     except ValidationError:
@@ -119,7 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_CONFIG_INVALID
     configure_logging(settings, process="enqueue")
     try:
-        return asyncio.run(run(settings))
+        return asyncio.run(run(settings, args))
     except (SystemExit, KeyboardInterrupt):
         raise
     except BaseException:  # noqa: BLE001 — маскований лог і код 1; текст винятку в stderr без маски не потрапляє
@@ -139,6 +218,15 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     commands.add_parser(
         COMMAND_MARKET_DATA,
         help="кеш інструментів і історія свічок 1h, funding і деривативів від BACKFILL_START_MS (виконає воркер)",
+    )
+    flow = commands.add_parser(
+        COMMAND_ORDER_FLOW,
+        help="годинні агрегати потоку ордерів з архіву угод Bybit від ORDER_FLOW_START_MS до вчора (виконає воркер)",
+    )
+    flow.add_argument("--from", dest="date_from", metavar="YYYY-MM-DD", help="перша доба (UTC), замість конфігу")
+    flow.add_argument("--to", dest="date_to", metavar="YYYY-MM-DD", help="остання доба включно (UTC); без — вчора")
+    flow.add_argument(
+        "--symbol", action="append", metavar="SYMBOL", help="символ CCXT, напр. LTC/USDT:USDT; можна кілька разів"
     )
     return parser.parse_args(list(argv) if argv is not None else None)
 

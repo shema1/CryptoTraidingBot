@@ -32,6 +32,7 @@ uv run python -m app.api.schema_export           # OpenAPI JSON на stdout бе
 uv run python -m app.jobs.worker                  # воркер задач (backfill, далі Optuna); без торгових ключів і без API_TOKEN
 uv run python -m app.data.collector               # колектор ліквідацій і деривативів; без торгових ключів і без API_TOKEN
 uv run python -m app.jobs.enqueue market-data     # поставити воркеру кеш інструментів і історію ринку (лише БД, без мережі)
+uv run python -m app.jobs.enqueue order-flow      # потік ордерів з архіву угод Bybit (лише БД; виконує воркер, ≈ 12–17 год)
 uv run python -m app.jobs.backup dump             # резервна копія БД у BACKUP_DIR (pg_dump у контейнері) + ротація 7+4
 uv run python -m app.jobs.backup verify           # відновити найновішу копію в тимчасову БД і звірити кількості рядків
 uv run python -m app.jobs.backup status           # кількість і вік копій, місце на диску (код 24 — копія старша 26 год)
@@ -173,6 +174,10 @@ uv run python -m app.data.collector               # публічний WS лік
 - `python -m app.jobs.enqueue market-data` (T1.11, рішення 0023) — лише БД: ставить `refresh_instruments`,
   `backfill_candles` і `backfill_derivatives` (повтор повертає активні задачі або докачує нове). Коди: 0 — у черзі;
   1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 15 — немає `POSTGRES_PASSWORD`.
+- `python -m app.jobs.enqueue order-flow [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--symbol S ...]` (T2.26, рішення
+  0060) — лише БД: ставить одну задачу `backfill_order_flow` (архів угод Bybit → `order_flow_hourly`, лише
+  дослідження); без аргументів — `RESEARCH_SYMBOLS` від `ORDER_FLOW_START_MS` до вчора. Повний прохід — ≈ 12–17 годин
+  (`docs/runbooks/getting-started.md`, розділ 5А, крок 7). Коди ті самі; невірні дати чи символ — 2 до БД.
 - `python -m app.ml.research iteration-one [--variant baseline|A|B|C]` (T2.14, T2.19, рішення 0025) — завантаження
   з БД, нова розбивка (запечатаний hold-out лінії), `run_iteration_one`, звіт
   у `docs/research/`. Advisory lock `RESEARCH_LOCK_ID` = 4 (один прогін на БД). Коди: 0 — прогін завершено

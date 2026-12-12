@@ -23,6 +23,7 @@ HYPERTABLES = {
     "mark_index_candles",
     "long_short_ratio",
     "liquidations_hourly",
+    "order_flow_hourly",
 }
 APPEND_ONLY = {
     "order_events",
@@ -171,6 +172,15 @@ RISK_STATUS_0010_COLUMNS_SQL = (
 )
 
 
+async def _gap_source_check(url: URL) -> str:
+    rows = await _scalars(
+        url,
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_data_gaps_source'",
+    )
+    assert len(rows) == 1
+    return str(rows[0])
+
+
 async def _public_tables(url: URL) -> set[str]:
     rows = await _scalars(url, "SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
     return {str(r) for r in rows} - {"alembic_version"}
@@ -203,6 +213,16 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0019 (T2.26): відкат прибирає `order_flow_hourly` і джерело `order_flow` з CHECK `data_gaps.source`.
+    assert "order_flow_hourly" in await _public_tables(migrated_db)
+    assert "'order_flow'" in await _gap_source_check(migrated_db)
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0018"]
+    assert "order_flow_hourly" not in await _public_tables(migrated_db)
+    assert "'order_flow'" not in await _gap_source_check(migrated_db)
+    assert "'liquidations'" in await _gap_source_check(migrated_db)
+    expected -= {"order_flow_hourly"}
 
     # 0018 (T6.2 4/4): відкат прибирає підтвердження ручного ордера і повертає CHECK лише на TIME_STOP.
     assert "ctb_order_confirmed_audit" in await _functions(migrated_db)
@@ -386,8 +406,10 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
         "bot_model_swaps",
         "bot_trade_results",
         "drift_checks",
+        "order_flow_hourly",
     }
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0018"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0019"]
+    assert "'order_flow'" in await _gap_source_check(migrated_db)
     assert "ctb_order_confirmed_audit" in await _functions(migrated_db)
     assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
     assert await _scalars(migrated_db, TRADE_RESULTS_0016_SQL) == [

@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from sqlalchemy import CheckConstraint, Identity, Index, PrimaryKeyConstraint, Text, text
+from sqlalchemy import BigInteger, CheckConstraint, Identity, Index, PrimaryKeyConstraint, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base, CreatedMs, Money, TimeMs, enum_check, symbol_check
@@ -23,6 +23,7 @@ GAP_SOURCES: tuple[str, ...] = (
     "index_candles",
     "long_short",
     "liquidations",
+    "order_flow",
 )
 
 # Частковий UNIQUE відкритих прогалин ряду. `gaps.is_open_gap_conflict` за цим іменем відрізняє гонку двох процесів,
@@ -31,6 +32,10 @@ OPEN_GAP_INDEX = "uq_data_gaps_open"
 
 # Ряди `mark_index_candles`: mark-ціна (тригер SL, симулятор угоди) та index-ціна — окремі ендпоінти Bybit.
 PRICE_TYPES: tuple[str, ...] = ("mark", "index")
+
+# Звідки годинні агрегати потоку ордерів (рішення 0060): публічний архів угод або власний колектор WS (live, окрема
+# задача). Обидва джерела пишуть ту саму таблицю, тож рядок пам'ятає своє.
+ORDER_FLOW_SOURCES: tuple[str, ...] = ("archive", "ws")
 
 # Таймфрейм/інтервал: число + одиниця (`1h`, `4h`, `1d`, `5min` для long/short ratio).
 # Той самий вираз, що в CHECK схеми; `gaps.py` звіряє рядок із ним до запису.
@@ -253,3 +258,43 @@ class LiquidationsHourly(Base):
     short_count: Mapped[int]
     short_qty: Mapped[Money]
     short_notional: Mapped[Money]
+
+
+class OrderFlowHourly(Base):
+    """Потік ордерів за годину: угоди, розділені за стороною taker (ТЗ §4.4, рішення 0060, T2.26).
+
+    `open_time_ms` — початок години UTC. `*_qty` — у базовій валюті, `*_notional` — у USDT (`size × price` кожної угоди,
+    без округлення). `max_trade_notional` — найбільша угода години. `rpi_n_trades` — скільки угод години мають
+    позначку `RPI` (до перевірки в фічі не йдуть, рішення 0060 розділ 1 п. 2). Година без угод — рядок з нулями.
+    """
+
+    __tablename__ = "order_flow_hourly"
+    __table_args__ = (
+        PrimaryKeyConstraint("exchange", "symbol", "open_time_ms"),
+        enum_check("exchange", EXCHANGES),
+        symbol_check(),
+        enum_check("source", ORDER_FLOW_SOURCES),
+        CheckConstraint("open_time_ms >= 0 AND open_time_ms % 3600000 = 0", name="open_time_ms_hour"),
+        CheckConstraint(
+            "n_trades >= 0 AND rpi_n_trades >= 0 AND rpi_n_trades <= n_trades AND buy_qty >= 0 AND sell_qty >= 0"
+            " AND buy_notional >= 0 AND sell_notional >= 0 AND max_trade_notional >= 0",
+            name="non_negative",
+        ),
+        CheckConstraint(
+            "n_trades > 0 OR (buy_qty = 0 AND sell_qty = 0 AND buy_notional = 0 AND sell_notional = 0"
+            " AND max_trade_notional = 0)",
+            name="empty_hour_zero",
+        ),
+    )
+
+    exchange: Mapped[str] = mapped_column(Text)
+    symbol: Mapped[str] = mapped_column(Text)
+    open_time_ms: Mapped[TimeMs]
+    n_trades: Mapped[int] = mapped_column(BigInteger)
+    rpi_n_trades: Mapped[int] = mapped_column(BigInteger)
+    buy_qty: Mapped[Money]
+    sell_qty: Mapped[Money]
+    buy_notional: Mapped[Money]
+    sell_notional: Mapped[Money]
+    max_trade_notional: Mapped[Money]
+    source: Mapped[str] = mapped_column(Text)

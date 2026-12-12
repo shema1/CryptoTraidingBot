@@ -48,6 +48,7 @@
 | `FakeExchangeAdapter`, `Fault`, `FaultKind`, `FakeCall` | `fake.py` | in-memory біржа для тестів (нижче); **імпортується лише з `tests/`**; `FakeCall.priority` |
 | `RateLimiter`, `PublicRateLimiter`, `AccountRateLimiter`, `BybitHost`, `PUBLIC_HOST_FOR`, `RequestPriority`, `ProcessRole`, `EndpointGroup` | `rate_limit.py` | черга REST одного процесу: публічні черги хостів (`for_public`, T3.11) і черги акаунтів (`for_account`, T3.8; нижче); числа лімітів — константи модуля |
 | `BybitAdapter`, `ExchangeMode`, `BybitPublicClient`, `exchange_symbol`, `PRIVATE_HOSTS`, `PUBLIC_HOSTS` | `bybit.py` | публічні REST і `fetch_time` (нижче); хости режиму (`BybitHost`) — приватний і публічних даних; `exchange_symbol` — `BTC/USDT:USDT` → `BTCUSDT` без мережі; імпорт `from app.exchange.bybit import …` (пакет `app.exchange` CCXT не тягне) |
+| `TradeArchiveClient`, `ArchiveDayMissing`, `archive_day_name`, `BybitAdapter.open_trade_archive_day` | `trade_archive.py`, `bybit.py` | публічний архів угод `public.bybit.com/trading` (T2.26, нижче): сирі gzip-шматки доби через публічну чергу mainnet; 404 — `ArchiveDayMissing` |
 | `liquidation_stream_url`, `liquidation_topic`, `parse_liquidation_message`, `read_liquidation_session`, `AiohttpLiquidationConnector` | `liquidations.py` | публічний WS ліквідацій (нижче); сирий aiohttp за модуль не виходить |
 | `BybitPrivateStream`, `private_stream_url`, `auth_signature`, `ping_interval_ms`, `PRIVATE_TOPICS`, `PRIVATE_WS_URLS`, `AiohttpPrivateConnector`, `PrivateConnector`, `PrivateSocket` | `bybit_private_ws.py` | приватний WS Bybit (T3.5, нижче): auth, підписка order/execution/position/wallet, розбір у `PrivateStreamEvent`, ping і «тиша» (`ws_stale_s`) |
 | `BybitKlineStream`, `public_stream_url`, `kline_topic`, `parse_kline_frame`, `PUBLIC_WS_URLS`, `KLINE_TOPIC_PREFIX`, `AiohttpPublicConnector`, `PublicConnector`, `PublicSocket` | `bybit_public_ws.py` | публічний WS свічок Bybit (T5.2, нижче): підписка `kline.{interval}.{SYMBOL}`, розбір у `KlineUpdate`, ping і «тиша» (`ws_stale_s`); одне з'єднання на виклик |
@@ -414,6 +415,22 @@ Testnet — testnet) з тим самим `ws_stale_ms`, що й приватн�
 і Testnet (T5.2 1/5, `docs/bybit-assumptions.md` розділ 17: `confirm` = REST; 2/5, розділ 18: наскрізний прогін
 `CandleFeed`).
 
+## Архів угод (`trade_archive.py`, T2.26, рішення 0060)
+
+`https://public.bybit.com/trading/<SYMBOL>/<SYMBOL><YYYY-MM-DD>.csv.gz` — файл доби UTC з усіма угодами (роздає
+CloudFront/S3, не `api.bybit.com`). Ключів немає, лише GET. `BybitAdapter.open_trade_archive_day(symbol=, day_ms=)`
+(не в протоколі `ExchangeAdapter`, як методи деривативів) бере канонічний символ і повертає async context manager з
+ітератором сирих байтів; клієнт `TradeArchiveClient` створюється ліниво і закривається в `aclose` адаптера. Лише з
+`PublicRateLimiter` хоста `MAINNET` (воркер, `open_worker_market`), інакше `AdapterConfigError` до мережі.
+
+Один файл — один токен черги (пріоритет `DATA`, група `MARKET`, `retry=True`); тіло читається вже поза токеном.
+Власного ліміту архіву Bybit не публікує — токен на файл консервативний і не дає архіву забрати частку REST того
+самого процесу. 200 — тіло; 404 — `ArchiveDayMissing` (доби ще немає чи символ не торгувався, повтор нічого не
+змінить); 429 — `RateLimited` (пауза черги, повтор лімітера); інше — `ExchangeUnavailable`; таймаут з'єднання 30 с,
+тиша між шматками понад 60 с — `ExchangeTimeout`. Автодекомпресію aiohttp вимкнено (`Accept-Encoding: identity`):
+файл — gzip сам, його розбирає `app/data/order_flow.py`. Тести — локальний сервер на `127.0.0.1`
+(`tests/exchange/test_trade_archive.py`), без мережі.
+
 ## Публічний потік ліквідацій (`liquidations.py`, T1.10)
 
 Окремо від CCXT: тема `allLiquidation.{symbol}` на `wss://stream.bybit.com/v5/public/linear` (demo і live — той самий
@@ -725,6 +742,7 @@ kline і кожне зламане поле, підписка й відмова,
 | T1.2 | `[x]` | `rate_limit.py`: черга з пріоритетами, частка IP, backoff, заголовки Bybit |
 | T1.3 | `[x]` | `bybit.py`: `fetch_time`, свічки, інструменти, funding; `category=linear`; група `MARKET` |
 | T1.7 | `[x]` | кеш `instruments`, округлення qty/ціни, пауза `INSTRUMENT_NOT_TRADING`, початок скану свічок від `launchTime` |
+| T2.26 | `[~]` | `trade_archive.py`: публічний архів угод через чергу mainnet; `BybitAdapter.open_trade_archive_day` |
 | T1.10 | `[x]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора — за рішенням 0058 |
 | T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |
 | T3.4 | `[x]` | `fetch_transactions` (журнал транзакцій акаунта для `ledger`): тип, Bybit, фейк, contract-набір (Testnet) |

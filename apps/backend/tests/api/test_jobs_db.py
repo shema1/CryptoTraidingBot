@@ -12,6 +12,7 @@ from sqlalchemy import insert, select
 from app.core.clock import now_ms
 from app.data.backfill import JOB_KIND_BACKFILL
 from app.data.derivatives import JOB_KIND_DERIVATIVES
+from app.data.order_flow import JOB_KIND_ORDER_FLOW
 from app.jobs.drift import JOB_KIND_DRIFT
 from app.jobs.models import Job
 from tests.api.dbapi import Api, error_of
@@ -204,7 +205,7 @@ async def test_restart_requires_failed_status(api_factory: Any, status: str) -> 
     assert await api.audit("job.restart", target=str(job)) == []
 
 
-@pytest.mark.parametrize("kind", [JOB_KIND_BACKFILL, JOB_KIND_DERIVATIVES])
+@pytest.mark.parametrize("kind", [JOB_KIND_BACKFILL, JOB_KIND_DERIVATIVES, JOB_KIND_ORDER_FLOW])
 async def test_backfill_jobs_are_not_restartable(api_factory: Any, kind: str) -> None:
     """Backfill ставить наступний прохід (`POST /data/backfill` чи розклад), а не ручний перезапуск (T1.8)."""
     api: Api = await api_factory()

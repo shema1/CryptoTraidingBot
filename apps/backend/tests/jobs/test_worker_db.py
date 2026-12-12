@@ -25,11 +25,12 @@ from app.data.backfill import (
     enqueue_backfill_job,
 )
 from app.data.derivatives import JOB_KIND_DERIVATIVES, derivatives_job_params
-from app.data.models import Candle, DataGap, FundingRate
+from app.data.models import Candle, DataGap, FundingRate, OrderFlowHourly
 from app.data.models import LongShortRatio as StoredRatio
 from app.data.models import MarkIndexCandle as StoredMark
 from app.data.models import OpenInterest as StoredOpenInterest
 from app.data.models import PremiumIndex as StoredPremium
+from app.data.order_flow import JOB_KIND_ORDER_FLOW, ORDER_FLOW_DEDUP_KEY, order_flow_job_params
 from app.exchange.types import Candle as ExchangeCandle
 from app.exchange.types import FundingRate as ExchangeFunding
 from app.exchange.types import Timeframe
@@ -48,16 +49,19 @@ from app.jobs.worker import (
     claim_next,
     handle_backfill,
     handle_derivatives,
+    handle_order_flow,
     report_progress,
     run_worker,
     touch_heartbeat,
 )
 from tests.data.test_derivatives_backfill import Book, _fill
+from tests.data.test_order_flow_backfill import TRADES, Archive
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL, hourly_candle, make_fake
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 HOUR_MS = 3_600_000
+DAY_MS = 86_400_000
 UNKNOWN_SYMBOL = "SOL/USDT:USDT"
 
 
@@ -78,6 +82,7 @@ async def _wipe(engine: AsyncEngine) -> None:
         await conn.execute(delete(StoredPremium))
         await conn.execute(delete(StoredMark))
         await conn.execute(delete(StoredRatio))
+        await conn.execute(delete(OrderFlowHourly))
         await conn.execute(delete(Job))
 
 
@@ -400,6 +405,64 @@ async def test_incomplete_derivatives_job_is_failed_and_keeps_the_other_symbol(
     assert row["result"]["failed_symbols"] == [SYMBOL]
     assert row["result"]["open_interest"] == 1
     assert row["result"]["premium_index"] == 1
+
+
+async def test_incomplete_order_flow_job_is_failed_with_progress_and_keeps_loaded_days(
+    db: tuple[AsyncEngine, SessionFactory], fake_clock: FakeClock
+) -> None:
+    _engine, sessions = db
+    day = FAKE_NOW_MS - 2 * DAY_MS
+    archive = Archive()
+    archive.put(OTHER_SYMBOL, day, TRADES)  # у SYMBOL доби немає (404) — збій лише його
+    job_id = await _add(
+        sessions,
+        kind=JOB_KIND_ORDER_FLOW,
+        params=order_flow_job_params((SYMBOL, OTHER_SYMBOL), day, day + DAY_MS, parallel_days=1),
+        dedup_key=ORDER_FLOW_DEDUP_KEY,
+    )
+    stop = asyncio.Event()
+
+    async def routed(ctx: JobContext) -> dict[str, Any]:
+        try:
+            return await handle_order_flow(ctx)
+        finally:
+            stop.set()
+
+    source = cast(MarketDataSource, archive)  # обробник сам перевіряє метод архіву (`_as_order_flow`)
+    await run_worker(sessions, source, handlers={JOB_KIND_ORDER_FLOW: routed}, stop=stop, sleep=_instant(fake_clock))
+    row = await _load(sessions, job_id)
+    assert row["status"] == "FAILED"
+    assert row["error"] == ERROR_BACKFILL_INCOMPLETE
+    assert row["progress"] == Decimal(1)
+    assert row["result"]["failed_symbols"] == [SYMBOL]
+    assert row["result"]["hours_inserted"] == 24
+    assert row["result"]["failed_days"] == [{"symbol": SYMBOL, "day_ms": day, "reason": "missing"}]
+
+
+async def test_order_flow_handler_refuses_a_source_without_the_archive(
+    db: tuple[AsyncEngine, SessionFactory], fake_clock: FakeClock
+) -> None:
+    _engine, sessions = db
+    job_id = await _add(
+        sessions,
+        kind=JOB_KIND_ORDER_FLOW,
+        params=order_flow_job_params((SYMBOL,), FAKE_NOW_MS - DAY_MS, FAKE_NOW_MS),
+        dedup_key=ORDER_FLOW_DEDUP_KEY,
+    )
+    stop = asyncio.Event()
+
+    async def routed(ctx: JobContext) -> dict[str, Any]:
+        try:
+            return await handle_order_flow(ctx)
+        finally:
+            stop.set()
+
+    await run_worker(
+        sessions, make_fake(), handlers={JOB_KIND_ORDER_FLOW: routed}, stop=stop, sleep=_instant(fake_clock)
+    )
+    row = await _load(sessions, job_id)
+    assert row["status"] == "FAILED"
+    assert row["error"] == ERROR_HANDLER
 
 
 async def test_handler_error_is_failed_without_the_exception_text(

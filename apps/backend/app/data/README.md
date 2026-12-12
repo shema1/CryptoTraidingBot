@@ -1,4 +1,4 @@
-# `app/data` — Свічки, дані деривативів, колектор, прогалини, час
+# `app/data` — Свічки, дані деривативів, потік ордерів, колектор, прогалини, час
 
 ## Призначення
 
@@ -11,6 +11,7 @@
 > Прогалини й постановка backfill через API — `GET /data/gaps`, `POST /data/backfill` (T6.1 3/4, `app/api/data.py`).
 > Читання свічок для графіка — `GET /data/chart` (T6.8, `app/api/chart.py`): лише закриті рядки `candles`, без інтерполяції.
 > Колектор ліквідацій — T1.10 (`collector.py`): процес працює постійно під агентом launchd; критерій готовності — рішення 0058.
+> Потік ордерів з публічного архіву угод Bybit — T2.26 (`order_flow.py`, рішення 0060; лише дослідження, задача воркера).
 > Прогалини — T1.5 (`gaps.py`).
 > Контроль часу — T1.6 (`time_sync.py`); запуск у торговому процесі (`guard_clock`, `app/trading/runtime.py`) і перехід ботів у `RECONCILING` — T5.1 (є).
 
@@ -19,7 +20,7 @@
 - ТЗ §4.1 — зберігання свічок
 - ТЗ §4.2 — політика пропусків
 - ТЗ §4.3 — час (UTC, мс)
-- ТЗ §4.4 — кілька символів і дані деривативів
+- ТЗ §4.4 — кілька символів, дані деривативів і потік ордерів (рішення 0060)
 - ТЗ §6.5 — backfill довгої історії не сидить на частці ліміту торгового процесу
 
 ## Публічний інтерфейс
@@ -43,6 +44,10 @@
 | `DerivativesSync`, `DerivativesSync.from_settings` | `derivatives.py` | той самий розклад, що в `MarketDataSync`, але лише `research_symbols` і п'ять рядів деривативів |
 | `JOB_KIND_DERIVATIVES`, `DERIVATIVES_DEDUP_KEY`, `DERIVATIVES_JOB_PRIORITY`, `DERIVATIVES_TIMEFRAME` | `derivatives.py` | `backfill_derivatives`, ключ дедуплікації, пріоритет 210 (після свічок з пріоритетом 200), інтервал `1h` |
 | `DerivativesStats`, `DerivativesSyncResult`, `DerivativesBackfillIncomplete` | `derivatives.py` | скільки рядків додано по рядах; id задачі, символи воркера і `failed_symbols`; виняток задачі |
+| `run_order_flow_job`, `enqueue_order_flow_job`, `order_flow_job_params`, `parse_order_flow_job_params` | `order_flow.py` | задача воркера `backfill_order_flow`: доби архіву угод → `order_flow_hourly` і прогалини `order_flow`; поставити її (активна з цим ключем лише одна); параметри `symbols`, `start_ms`, `end_ms` (`None` — до початку сьогоднішньої доби), `parallel_days` |
+| `JOB_KIND_ORDER_FLOW`, `ORDER_FLOW_DEDUP_KEY`, `ORDER_FLOW_JOB_PRIORITY`, `ORDER_FLOW_GAP_SOURCE` | `order_flow.py` | `backfill_order_flow`, ключ дедуплікації, пріоритет 220 (після свічок 200 і деривативів 210), `source` прогалин `order_flow` |
+| `DayParser`, `HourFlow`, `parse_archive_timestamp_ms`, `ArchiveFormatError`, `fetch_archive_day` | `order_flow.py` | потоковий розбір gzip-файлу доби в 24 години (колонки за назвою, Decimal, час без float); пошкоджена доба — `ArchiveFormatError` |
+| `OrderFlowStats`, `OrderFlowBackfillIncomplete`, `TradeArchiveSource` | `order_flow.py` | лічильники (`hours_inserted`, `days_loaded`, `failed_days`, `gap_hours` за причинами); виняток задачі; протокол джерела (`BybitAdapter.open_trade_archive_day`) |
 | `detect_candle_gaps`, `sync_open_gaps`, `GapSync` | `gaps.py` | записати дірки свічок; звести відкриті рядки будь-якого `source` (деривативи і ліквідації викликають його); що змінилось за прохід |
 | `LiquidationBook`, `SealedHour`, `save_liquidations`, `sync_liquidation_gaps` | `liquidations.py` | години в пам'яті (підписка по символу, стан годинника); запис `liquidations_hourly` (`ON CONFLICT DO NOTHING`); прогалини `source = liquidations` |
 | `SEAL_MARGIN_MS`, `CLOCK_MARGIN_MS`, `liquidation_scan_end_ms`, `hour_start_ms` | `liquidations.py` | 30 с після кінця години; 1 с запасу на зсув годинника (`CLOCK_DRIFT_LIMIT_MS`); кінець сітки прогалин; початок години UTC |
@@ -156,6 +161,42 @@
 `[low, high]`), неузгоджений OHLC і недодатну ціну mark/index адаптер не виправляє і не повертає: у БД дірка, у лог
 `derivative_point_rejected`. Зберігається `openInterest` (сума сторін), не `singleOpenInterest`. Mark і index —
 окремі `price_type` в одній таблиці й окремі прогалини.
+
+## Потік ордерів (T2.26, ТЗ §4.4, рішення 0060)
+
+Лише дослідження (фічі — T2.27, прогін — T2.28); live-колектора `publicTrade` немає, розкладу теж: задачу ставить
+`python -m app.jobs.enqueue order-flow` (`docs/runbooks/getting-started.md`, розділ 5А, крок 7).
+
+**Джерело.** Публічний архів `https://public.bybit.com/trading/<SYMBOL>/<SYMBOL><YYYY-MM-DD>.csv.gz` — один gzip на добу
+UTC з усіма угодами (рядок — одна угода). Ключів немає; запит — `BybitAdapter.open_trade_archive_day` →
+`app/exchange/trade_archive.py`, один токен публічної черги mainnet лімітера воркера (пріоритет `DATA`, група `MARKET`).
+404 — `ArchiveDayMissing` (не повторюється), 429 — пауза черги, інше — `ExchangeError` (до трьох спроб доби з паузою
+5 с і 10 с). Сирий файл не зберігається: шматки тіла розпаковує `zlib.decompressobj(wbits=31)` (і кілька gzip-членів
+підряд), рядки розбираються в потоці (`asyncio.to_thread`), тож heartbeat воркера не блокується.
+
+**Розбір.** Колонки — за назвою з заголовка: обов'язкові `timestamp, symbol, side, size, price`, `RPI` необов'язкова
+(з'явилась пізніше: у файлах 2021–2023 її немає, у 2026 — є). `timestamp` — секунди з дробом 0–4 знаки рядком → ціле мс без `float`
+(дріб обрізається; година — від цілих секунд, тож дріб її не зсуває). `size` і `price` — `Decimal` (точність 60,
+неточна операція — помилка). `side` — `Buy`/`Sell` = сторона taker (перевірка — `docs/bybit-assumptions.md`, розділ 19).
+Рядок поза добою, чужий символ, інша сторона, `size`/`price` ≤ 0, `RPI` ∉ {0, 1}, обрізаний чи зіпсований gzip, порожній
+файл — уся доба пошкоджена (`ArchiveFormatError`), нічого не пишеться. Порядок рядків не важливий (у 2021 — спадний,
+з 2023 — зростаючий).
+
+**Години.** На годину: `n_trades`, `rpi_n_trades`, `buy_qty`, `sell_qty`, `buy_notional`, `sell_notional` (сума
+`size × price`), `max_trade_notional`; година без угод — рядок нулів. До лістингу (`_series_floor`, як у деривативів)
+рядків немає. Доба пишеться **однією транзакцією** (24 рядки, `ON CONFLICT DO NOTHING`) лише після повного розбору:
+перервана доба не лишає частини; повтор задачі пропускає доби з повним набором рядків (без мережі) і качає решту по
+`parallel_days` (`ORDER_FLOW_PARALLEL_DAYS`, 1…8) одночасно. Збій однієї доби не зупиняє інші доби й символи: наприкінці
+`OrderFlowBackfillIncomplete` (`BACKFILL_INCOMPLETE`, у `result` — `failed_days` з причиною `missing`/`corrupt`/
+`unavailable`).
+
+**Прогалини `order_flow`** (timeframe `1h`) зводяться авторитетно через `sync_open_gaps` на діапазоні задачі
+`[start_ms, end)` після кожного проходу (до лістингу — не дірка). Година — прогалина, якщо: немає рядка (`missing_row`), немає свічки 1h (`candle_missing`),
+`buy_qty + sell_qty ≠ candles.volume` точно (`volume_mismatch`), `rpi_n_trades > 0` (`rpi_trades` — угоди RPI не
+відокремлено від решти, у фічі така година не йде). Колонки причини в `data_gaps` немає: кількість годин за причиною —
+`jobs.result.gap_hours` і лог `order_flow_gap_reasons` (з першими годинами); перевірені години — `order_flow_hours_verified`.
+Свічки, докачані пізніше, закривають прогалину наступним проходом без повторного завантаження доби. На реальних добах
+сума збігається з `volume` точно, крім ADA у 2021 (рішення 0060, розділ «Результат перевірок»).
 
 ## Ліквідації (T1.10, ТЗ §4.4)
 
@@ -301,7 +342,7 @@ T3.2); правило біржі `server_time − recv_window ≤ timestamp < se
   `volume ≥ 0`. Chunk — 7 днів, **compression після 7 днів** (`segmentby` = exchange, symbol, timeframe), retention
   немає (ТЗ §4.1). Вставка — `ON CONFLICT DO NOTHING`.
 - `data_gaps` — `[from_ms, to_ms)` з `source` (`candles`, `open_interest`, `premium_index`, `mark_candles`,
-  `index_candles`, `long_short`, `liquidations`; mark і index — окремі ряди з окремими прогалинами),
+  `index_candles`, `long_short`, `liquidations`, `order_flow`; mark і index — окремі ряди з окремими прогалинами),
   `detected_at_ms`, `resolved_at_ms` (дані докачано й перевірено). Частковий `UNIQUE (source, exchange, symbol,
   timeframe, from_ms) WHERE resolved_at_ms IS NULL` (`uq_data_gaps_open`): відкрита прогалина не дублюється
   (рядок зберігає id і `detected_at_ms`, межі оновлюються, T1.5), а закрита не заважає зареєструвати нову.
@@ -312,6 +353,11 @@ T3.2); правило біржі `server_time − recv_window ≤ timestamp < se
   (`buy_ratio`, `sell_ratio` ∈ [0, 1]), `liquidations_hourly` (`long_/short_` `count`, `qty` у базовій валюті,
   `notional` у USDT, усе ≥ 0; `ts_ms` — початок години). `mark_index_candles` — PK
   `(exchange, symbol, price_type, interval, ts_ms)`, `price_type` = `mark` / `index` (`docs/decisions/0005-schema-t0-4.md`).
+- `order_flow_hourly` (T2.26, міграція 0019) — hypertable (chunk 30 днів, без compression), PK
+  `(exchange, symbol, open_time_ms)` (початок години, `% 3600000 = 0`); `n_trades`, `rpi_n_trades` — `BIGINT`
+  (`rpi_n_trades ≤ n_trades`); `buy_qty`, `sell_qty` (базова валюта), `buy_notional`, `sell_notional`,
+  `max_trade_notional` (USDT) — `NUMERIC ≥ 0`; `n_trades = 0` ⇒ усі суми 0; `source` ∈ (`archive`, `ws`). Вставка —
+  `ON CONFLICT DO NOTHING`.
 - Таймфрейм/інтервал — `^[0-9]+(m|min|h|d|w)$`; символ — канонічний CCXT (`app.core.db.SYMBOL_RE`).
 
 Схема створюється міграцією `migrations/versions/0001_initial_schema.py`; CHECK-и `premium_index` замінює
@@ -328,3 +374,4 @@ T3.2); правило біржі `server_time − recv_window ≤ timestamp < se
 | T1.7 | `[x]` | початок сітки свічок від `launch_time_ms` (найраніший серед режимів); funding без цього зсуву |
 | T1.9 | `[x]` | інкрементальний backfill п'яти рядів деривативів 1h для `research_symbols`; довга історія — `backfill_derivatives`; прогалини в `data_gaps` |
 | T1.10 | `[x]` | колектор `python -m app.data.collector`: публічний WS `allLiquidation`, агрегат 1h long/short, реконект, прогалини; добова перевірка — за рішенням 0058 |
+| T2.26 | `[~]` | архів угод Bybit → `order_flow_hourly`, прогалини `order_flow`, задача `backfill_order_flow`; повний backfill — частина 2/2 |

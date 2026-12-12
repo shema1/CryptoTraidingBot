@@ -66,6 +66,12 @@ from app.data.derivatives import (
     DerivativesSource,
     run_derivatives_job,
 )
+from app.data.order_flow import (
+    JOB_KIND_ORDER_FLOW,
+    OrderFlowBackfillIncomplete,
+    TradeArchiveSource,
+    run_order_flow_job,
+)
 from app.exchange.bybit import PUBLIC_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.instruments import RESEARCH_INSTRUMENTS_MODE, InstrumentCache, InstrumentSource
 from app.exchange.rate_limit import ProcessRole, RateLimiter
@@ -305,6 +311,23 @@ async def handle_derivatives(ctx: JobContext) -> dict[str, int]:
     return stats.as_dict()
 
 
+async def handle_order_flow(ctx: JobContext) -> dict[str, Any]:
+    """`backfill_order_flow` (T2.26, рішення 0060). `OrderFlowBackfillIncomplete` летить далі: цикл запише `FAILED`.
+
+    Прогрес — частка вже оброблених діб (`ctx.report` після кожної). `CANCELED` знімає обробник через heartbeat;
+    записані доби лишаються, недочитана — ні (доба пишеться однією транзакцією).
+    """
+
+    async def on_progress(done: int, total: int) -> None:
+        try:
+            await ctx.report(Decimal(done) / Decimal(total), f"{done}/{total} діб")
+        except JobLost:
+            return
+
+    stats = await run_order_flow_job(ctx.sessions, _as_order_flow(ctx.source), ctx.params, on_progress=on_progress)
+    return stats.as_dict()
+
+
 async def handle_optuna(ctx: JobContext) -> dict[str, Any]:
     """`optuna_meta`. Довгий пошук іде по одній спробі; `CANCELED` знімає обробник, перервана спроба не пишеться.
 
@@ -381,6 +404,7 @@ def default_handlers() -> dict[str, JobHandler]:
         JOB_KIND_INSTRUMENTS: handle_instruments,
         JOB_KIND_BACKFILL: handle_backfill,
         JOB_KIND_DERIVATIVES: handle_derivatives,
+        JOB_KIND_ORDER_FLOW: handle_order_flow,
         JOB_KIND_OPTUNA: handle_optuna,
         JOB_KIND_DRIFT: handle_drift,
     }
@@ -411,7 +435,7 @@ async def cancel_job(session: AsyncSession, job_id: uuid.UUID) -> bool:
 
 # Види, які вручну не перезапускаються: backfill ставить новий рядок наступний прохід (`enqueue_*_job`, розклад чи
 # `POST /data/backfill`), а старий `FAILED` лишається історією (T1.8).
-RESTART_REFUSED_KINDS: Final = (JOB_KIND_BACKFILL, JOB_KIND_DERIVATIVES)
+RESTART_REFUSED_KINDS: Final = (JOB_KIND_BACKFILL, JOB_KIND_DERIVATIVES, JOB_KIND_ORDER_FLOW)
 
 
 class JobRestartRefused(Exception):
@@ -476,6 +500,13 @@ _DERIVATIVE_METHODS: Final = (
     "fetch_index_price_candles",
     "fetch_long_short_ratio",
 )
+
+
+def _as_order_flow(source: object) -> TradeArchiveSource:
+    """`BybitAdapter` вміє і архів угод. Джерело без нього — помилка обробника, не тихий пропуск."""
+    if not callable(getattr(source, "open_trade_archive_day", None)):
+        raise TypeError("джерело воркера не вміє читати архів угод")
+    return cast(TradeArchiveSource, source)
 
 
 def _as_instruments(source: object) -> InstrumentSource:
@@ -940,6 +971,23 @@ async def _finish_ok(sessions: SessionFactory, claimed: ClaimedJob, result: Mapp
 
 
 async def _finish_exc(sessions: SessionFactory, claimed: ClaimedJob, exc: BaseException) -> None:
+    if isinstance(exc, OrderFlowBackfillIncomplete):
+        _LOG.error(
+            "job_failed",
+            job_id=str(claimed.id),
+            kind=claimed.kind,
+            error=ERROR_BACKFILL_INCOMPLETE,
+            failed_symbols=list(exc.failed_symbols),
+            failed_days=len(exc.stats.failed_days),
+        )
+        await _finish_failed(
+            sessions,
+            claimed.id,
+            attempt=claimed.attempt,
+            error=ERROR_BACKFILL_INCOMPLETE,
+            result={**exc.stats.as_dict(), "failed_symbols": list(exc.failed_symbols)},
+        )
+        return
     if isinstance(exc, DerivativesBackfillIncomplete):
         _LOG.error(
             "job_failed",

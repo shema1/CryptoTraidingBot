@@ -47,7 +47,8 @@ import asyncio
 import contextlib
 import random
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Mapping
+from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -113,6 +114,7 @@ from app.exchange.rate_limit import (
     parse_limit_headers,
     retry_after_ms_from,
 )
+from app.exchange.trade_archive import TradeArchiveClient
 from app.exchange.types import (
     CLIENT_ORDER_ID_LEN,
     AccountTransaction,
@@ -433,6 +435,7 @@ class BybitAdapter:
         else:
             kline_stream = BybitKlineStream(mode, stale_ms=stale)
         self._kline_stream = kline_stream
+        self._trade_archive: TradeArchiveClient | None = None
         self._closed = False
 
     @property
@@ -460,6 +463,24 @@ class BybitAdapter:
         if self._private_stream is not None:
             await self._private_stream.aclose()
         await self._kline_stream.aclose()
+        if self._trade_archive is not None:
+            await self._trade_archive.aclose()
+
+    def open_trade_archive_day(self, *, symbol: str, day_ms: int) -> AbstractAsyncContextManager[AsyncIterator[bytes]]:
+        """Сирі gzip-шматки файлу доби публічного архіву угод (T2.26, рішення 0060; `app/exchange/trade_archive.py`).
+
+        Лише публічний адаптер даних mainnet (без ключів, `limiter.for_public(BybitHost.MAINNET)`): архів — дані
+        mainnet, і GET іде токеном тієї самої публічної черги (`DATA`). Інакше — `AdapterConfigError` без мережі.
+        404 — `ArchiveDayMissing`. У протокол `ExchangeAdapter` не входить (як методи деривативів).
+        """
+        self._ensure_open()
+        raw_symbol = _canonical_symbol(symbol)
+        if self._trade_archive is None:
+            limiter = self._limiter
+            if not isinstance(limiter, PublicRateLimiter) or limiter.host is not BybitHost.MAINNET:
+                raise AdapterConfigError("архів угод — лише через публічну чергу mainnet без ключів")
+            self._trade_archive = TradeArchiveClient(limiter)
+        return self._trade_archive.open_day(raw_symbol, day_ms)
 
     async def fetch_time(self) -> int:
         """Час біржі, мс UTC. Пріоритет `RECONCILE`. Береться поле `time`, звірене з `timeNano`."""

@@ -80,6 +80,13 @@ RESEARCH_SYMBOLS_MAX: Final = 8
 # 2020-01-01T00:00:00Z — раніше за лістинг USDT-perpetual Bybit backfill не ходить.
 DEFAULT_BACKFILL_START_MS: Final = 1_577_836_800_000
 DEFAULT_BACKFILL_INTERVAL_S: Final = 600
+DAY_MS: Final = 86_400_000
+# 2021-08-21T00:00:00Z — початок архіву угод для потоку ордерів (рішення 0060, T2.26): навчальний діапазон з
+# 2021-10-15 мінус прогрів фіч `FEATURE_LOOKBACK_BARS` (1300 год → 2021-08-21 20:00), вирівняно вниз до доби.
+DEFAULT_ORDER_FLOW_START_MS: Final = 1_629_504_000_000
+# Скільки діб архіву качати одночасно: CDN дає ~3 МБ/с на з'єднання (замір T2.26, 2026-12-12), з'єднання складаються.
+DEFAULT_ORDER_FLOW_PARALLEL_DAYS: Final = 4
+ORDER_FLOW_PARALLEL_DAYS_MAX: Final = 8
 BACKFILL_INTERVAL_MIN_S: Final = 60
 BACKFILL_INTERVAL_MAX_S: Final = 86_400
 # recvWindow приватних запитів Bybit (ТЗ §4.3). Біржа приймає запит, лише коли
@@ -263,6 +270,12 @@ class Settings(BaseSettings):
     research_symbols: Annotated[tuple[str, ...], NoDecode] = DEFAULT_RESEARCH_SYMBOLS
     # Початок історії, мс UTC, кратний 1h. Backfill не запитує дані раніше за цю мить.
     backfill_start_ms: Annotated[int, Field(ge=0)] = DEFAULT_BACKFILL_START_MS
+    # Перша доба архіву угод для `order_flow_hourly`, мс UTC, кратна добі (рішення 0060, T2.26).
+    order_flow_start_ms: Annotated[int, Field(ge=0)] = DEFAULT_ORDER_FLOW_START_MS
+    # Скільки діб архіву угод воркер качає й розбирає одночасно (1 … 8, за замовчуванням 4).
+    order_flow_parallel_days: Annotated[int, Field(ge=1, le=ORDER_FLOW_PARALLEL_DAYS_MAX)] = (
+        DEFAULT_ORDER_FLOW_PARALLEL_DAYS
+    )
     # Як часто повторювати інкрементальне докачування, секунди (60 … 86400).
     backfill_interval_s: Annotated[int, Field(ge=BACKFILL_INTERVAL_MIN_S, le=BACKFILL_INTERVAL_MAX_S)] = (
         DEFAULT_BACKFILL_INTERVAL_S
@@ -504,6 +517,13 @@ class Settings(BaseSettings):
     def _backfill_start_aligned(cls, value: int) -> int:
         if value % H1_MS != 0:
             raise ValueError("BACKFILL_START_MS має бути вирівняний за 1h (кратний 3600000)")
+        return value
+
+    @field_validator("order_flow_start_ms")
+    @classmethod
+    def _order_flow_start_aligned(cls, value: int) -> int:
+        if value % DAY_MS != 0:
+            raise ValueError("ORDER_FLOW_START_MS має бути початком доби UTC (кратний 86400000)")
         return value
 
     @model_validator(mode="after")

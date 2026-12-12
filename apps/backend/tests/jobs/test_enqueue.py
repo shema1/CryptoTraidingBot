@@ -16,13 +16,22 @@ from sqlalchemy import delete, select
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from app.core.config import DEFAULT_BACKFILL_START_MS, Settings
+from app.core.config import DEFAULT_BACKFILL_START_MS, DEFAULT_ORDER_FLOW_START_MS, Settings
 from app.core.db import create_engine, session_factory
 from app.data.backfill import BACKFILL_DEDUP_KEY, JOB_KIND_BACKFILL, SessionFactory, backfill_job_params
 from app.data.derivatives import DERIVATIVES_DEDUP_KEY, JOB_KIND_DERIVATIVES, derivatives_job_params
+from app.data.order_flow import JOB_KIND_ORDER_FLOW, ORDER_FLOW_DEDUP_KEY, order_flow_job_params
 from app.exchange.models import ExchangeAccount
 from app.exchange.models import Instrument as StoredInstrument
-from app.jobs.enqueue import COMMAND_MARKET_DATA, enqueue_market_data, main
+from app.jobs.enqueue import (
+    COMMAND_MARKET_DATA,
+    COMMAND_ORDER_FLOW,
+    OrderFlowRequest,
+    _parse_args,
+    enqueue_market_data,
+    main,
+    order_flow_request,
+)
 from app.jobs.models import Job
 from app.jobs.worker import (
     INSTRUMENTS_DEDUP_KEY,
@@ -279,3 +288,73 @@ async def test_enqueue_with_an_unreachable_db_exits_without_a_traceback() -> Non
 
     # Порт 1 на loopback ніхто не слухає: з'єднання відхиляється одразу.
     assert await run(_settings(postgres_password="x" * 12, postgres_port=1)) == EXIT_DB_UNAVAILABLE
+
+
+def _flow(settings: Settings, *argv: str) -> OrderFlowRequest:
+    return order_flow_request(settings, _parse_args([COMMAND_ORDER_FLOW, *argv]))
+
+
+def test_order_flow_defaults_to_research_symbols_from_the_configured_start_until_today() -> None:
+    request = _flow(_settings())
+    assert request == OrderFlowRequest(symbols=RESEARCH, start_ms=DEFAULT_ORDER_FLOW_START_MS, end_ms=None)
+
+
+def test_order_flow_dates_are_utc_days_and_to_is_inclusive() -> None:
+    request = _flow(_settings(), "--from", "2026-12-09", "--to", "2026-12-10", "--symbol", "LTC/USDT:USDT")
+    # 2026-12-09T00:00Z … 2026-12-11T00:00Z (кінець виключно): обидві доби.
+    assert request == OrderFlowRequest(symbols=("LTC/USDT:USDT",), start_ms=1_796_774_400_000, end_ms=1_796_947_200_000)
+
+
+@pytest.mark.parametrize(
+    ("argv", "match"),
+    [
+        (("--from", "2026-12-10", "--to", "2026-12-09"), "пізніше"),
+        (("--from", "2026-13-01"), "YYYY-MM-DD"),
+        (("--from", "09.12.2026"), "YYYY-MM-DD"),
+        (("--symbol", "LTCUSDT"), "канонічному"),
+    ],
+    ids=["to-before-from", "bad-month", "bad-format", "exchange-symbol"],
+)
+def test_order_flow_bad_arguments_are_refused_before_the_db(argv: tuple[str, ...], match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        _flow(_settings(), *argv)
+
+
+def test_order_flow_repeated_symbol_is_taken_once() -> None:
+    request = _flow(_settings(), "--symbol", "LTC/USDT:USDT", "--symbol", "LTC/USDT:USDT")
+    assert request.symbols == ("LTC/USDT:USDT",)
+
+
+@pytest.mark.asyncio
+async def test_order_flow_bad_arguments_exit_2_without_touching_the_db() -> None:
+    from app.jobs.enqueue import EXIT_ARGS_INVALID, run
+
+    # Без пароля БД `run` повернув би код конфігу: 2 означає, що до БД справа не дійшла.
+    args = _parse_args([COMMAND_ORDER_FLOW, "--from", "2026-12-10", "--to", "2026-12-09"])
+    assert await run(_settings(postgres_password=None), args) == EXIT_ARGS_INVALID
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_order_flow_command_queues_one_job_and_repeats_idempotently(
+    db: tuple[AsyncEngine, SessionFactory], migrated_db: URL
+) -> None:
+    from app.jobs.enqueue import EXIT_OK, run
+
+    _engine, sessions = db
+    settings = _settings(
+        postgres_host=migrated_db.host,
+        postgres_port=migrated_db.port,
+        postgres_db=migrated_db.database,
+        postgres_user=migrated_db.username,
+        postgres_password=migrated_db.password,
+        order_flow_parallel_days=2,
+    )
+    args = _parse_args([COMMAND_ORDER_FLOW, "--from", "2026-12-09", "--to", "2026-12-10", "--symbol", SYMBOL])
+    assert await run(settings, args) == EXIT_OK
+    assert await run(settings, args) == EXIT_OK
+    stored = await _jobs(sessions)
+    assert [(job.kind, job.dedup_key, job.status) for job in stored] == [
+        (JOB_KIND_ORDER_FLOW, ORDER_FLOW_DEDUP_KEY, "QUEUED")
+    ]
+    assert stored[0].params == order_flow_job_params((SYMBOL,), 1_796_774_400_000, 1_796_947_200_000, parallel_days=2)
