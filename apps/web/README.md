@@ -11,7 +11,7 @@ React + Vite + TypeScript. Лише відображення й команди: 
 | `npm ci` | встановити рівно за `package-lock.json` |
 | `npm run dev` | dev-сервер на `http://127.0.0.1:5173` |
 | `npm run typecheck` | перевірка типів (`tsc --noEmit`) — обов'язкова перевірка фронтенду, включно з `src/api/schema.ts` |
-| `npm test` | vitest: покриття довідки (`src/help/help-coverage.test.ts`). Інших тестів фронтенду немає |
+| `npm test` | vitest: покриття довідки (`src/help/help-coverage.test.ts`) і доступність команд (`src/shell/link.test.ts`). Інших тестів фронтенду немає |
 | `npm run gen:api` | згенерувати `src/api/schema.ts` і `src/help/openapi-fields.json` з OpenAPI бекенду (`openapi-typescript`; схема — `python -m app.api.schema_export`, без сервера і без `.env`) |
 | `npm run gen:api -- --check` | код 1, якщо `src/api/schema.ts` або `src/help/openapi-fields.json` відстали від схеми (ту саму перевірку робить pre-commit) |
 | `npm run build` | перевірка типів + production-збірка в `dist/` |
@@ -37,9 +37,42 @@ Popover (налаштування і небезпечні дії) має п'ят
 уже отримав. Тоді popover числового ліміту показує рядок «Зараз»: ілюстрація формули з `risk/limits.py`
 (стеля збитку, поріг дня, поріг просадки), не розмір ордера. Без `value` рядок не з'являється.
 
+## Каркас (T6.16)
+
+Тема лише темна: токени кольорів — `:root` у `src/app.css`, кольори полотна графіка — `CHART_COLORS` у
+`src/chart/plot.ts`. Каркас усіх екранів — `src/shell/`.
+
+**Навігація** (`nav.ts`): «Огляд»; «Торгівля» — «Боти», «Позиції», «Графік», «Журнал рішень»; «Дослідження» —
+«ML Studio»; «Захист» — «Ризики»; «Довідка». Вибраний розділ зберігається в `localStorage` (`tb.screen`, без даних
+акаунта).
+
+**Шапка** (`Header.tsx`, дані — `useShellData.ts`): зв'язок (`GET /system/health`, тіло читається і на 503
+`degraded`; канал WebSocket `alerts`), чипи акаунтів з режимом (Live виділено кольором), `EMERGENCY_STOP` і `HALTED`
+(`GET /risk/status`), критичні сповіщення (`GET /system/alerts`), кнопка «Emergency Stop», «Вийти». Опитування — раз
+на 5 с. Коли дані не вдалося отримати, чип пише «не вдалося перевірити», а не «немає»; під шапкою банер пояснює, що
+сталося (коли бекенд не відповідає — і з якого часу дані на екрані).
+
+**Emergency Stop** — один діалог (`src/confirm/StopDialog.tsx`) з шапки і з «Ризиків»: вибір «усі акаунти» або один,
+наслідки з довідки, без токена підтвердження.
+
+**Доступність команд** (`link.ts`, чиста функція `commandAllowed`): захисні й ті, що ризик не збільшують (Emergency
+Stop, закриття позиції, підтвердження сповіщення, пауза, зупинка бота тощо), від зв'язку не залежать. Команди, що
+збільшують ризик або запускають роботу (старт, продовження, вихід з Emergency Stop, послаблення лімітів, зміна
+моделі, тестовий вхід, пошук Optuna тощо), вимкнені, коли `health` не `ok` або WebSocket не відкритий. Повний список —
+`COMMANDS`. Це лише відображення: кожну команду перевіряє бекенд.
+
+**Помилки** (`errors.ts`, `ui/ErrorBanner.tsx`): текст простою мовою за `error.code` — записи `error.<КОД>` у
+`help.uk.json`, поруч повідомлення бекенду, код — у підказці. `ERROR_HELP` типізований за `Schemas["ErrorCode"]`,
+тому новий код без тексту не проходить `typecheck`; невідомий код показується як є.
+
+**Час** (`ui/Time.tsx`) — локальний зі зсувом від UTC, UTC — у підказці. Шкала графіка лишається в UTC.
+
+**Списки:** `apiList` читає до 20 сторінок; якщо є ще, екран пише, що список обрізаний (`ui/States.tsx`,
+`Truncated`). `Loading` і `Empty` звідти ж екрани отримають у частинах 3–4 задачі T6.16.
+
 ## Екрани (T6.7–T6.12)
 
-Дашборд, боти, позиції і журнал рішень. Усі числа й статуси приходять з API або WebSocket: екран їх не рахує.
+Огляд, боти, позиції і журнал рішень. Усі числа й статуси приходять з API або WebSocket: екран їх не рахує.
 
 Вхід: людина вводить `API_TOKEN` і порт (`API_PORT`, за замовчуванням 8000). Токен лишається в пам'яті
 вкладки. Він не пишеться в адресу, у `localStorage` / `sessionStorage` і не потрапляє в `console`.
@@ -52,15 +85,15 @@ WebSocket іде на `ws://127.0.0.1:<порт>/ws` з підпротокола
 
 | Екран | Звідки дані |
 | --- | --- |
-| Дашборд | `GET /bots` і канал `bots`; `GET /risk/status`; `GET /system/heartbeat`; `GET /system/data-delay`. «Зняти» — `DELETE /bots/{id}/pause-reasons/{reason}` |
+| Огляд | `GET /bots` і канал `bots`; `GET /risk/status`; `GET /system/heartbeat`; `GET /system/data-delay`. «Зняти» — `DELETE /bots/{id}/pause-reasons/{reason}` |
 | Боти | `GET /bots` і канал `bots`; `GET /bots/{id}` (картка); `GET /system/accounts`; `GET /models`. Команди — `POST /bots`, `POST /bots/{id}/start`, `…/pause`, `…/resume`, `…/stop`; `PUT` і `DELETE /bots/{id}/pending-model`, `POST …/pending-model/rollback`; `POST /bots/{id}/test` |
 | Графік | `GET /system/data-delay` (список рядів); `GET /data/chart` (закриті свічки, позначки, рівні відкритих позицій) |
 | Позиції | `GET /positions` і канал `positions`. Стан захисту — поле `protection_status`. «Закрити» — `POST /positions/{id}/close` |
-| Журнал | `GET /decisions` |
+| Журнал рішень | `GET /decisions` |
 | ML Studio | Дослідження (T6.13): `GET /models/research` (шапка журналу і список з вердиктом), `GET /models/research/{id}` (сторінка), `GET /models/research/{id}/trials/{trial_id}/gate` («Перевірити G1»). Інструменти: `GET /jobs/optuna/spec`, `POST /jobs/optuna`, `POST /jobs/{id}/resume`, `GET /jobs?kind=optuna_meta` і канал `jobs`; `GET /models/journal`, `GET /models/experiments`, `GET /models/experiments/{id}/trials`; `GET /models`, картка і `GET /models/{version}/slippage`. Затвердження — `POST /models/{version}/approve` з токеном підтвердження. Позначка спроби — `POST /models/trials/{id}/invalidate` |
 | Ризики | `GET /risk/status`, `GET/PUT /risk/accounts/{id}/config`; `POST …/halt/release`, `POST …/anchors/reset`; `POST /system/accounts/{id}/emergency-stop`, `POST /system/emergency-stop` і відповідні `…/release`; `GET …/emergency-stop/steps`; `GET /system/alerts`, `POST /system/alerts/{id}/ack` і канал `alerts` |
 
-Час на екрані — UTC. Вкладка «Довідка» лишає список текстів (`HelpReview`) для перевірки.
+Вкладка «Довідка» лишає список текстів (`HelpReview`) для перевірки.
 
 Кнопка «Зняти» (T6.11) стоїть у списку ботів лише біля `DRIFT`, `MODEL_UNDERPERFORMS`, `UNKNOWN_POSITION` і
 `FOREIGN_HOST_ORDERS`. Demo і Testnet відправляють `DELETE` без токена. Live спершу йде без заголовків
@@ -129,9 +162,10 @@ ML Studio (T6.9) ставить пошук Optuna для символів нал
 лише тоді відкривається діалог: фраза з `details.phrase` не підставлена в поле, кнопка неактивна, доки введена фраза
 не збігається і токен непорожній. Токен після команди стирається.
 
-Emergency Stop акаунта і «Зупинити все» спершу показують наслідки. Запит іде після кнопки в діалозі і без токена:
-зупинка лише зменшує ризик. Кнопки зупинки неактивні лише поки відкрите інше вікно: вони не чекають іншої команди,
-що ще в дорозі, а «Зупинити все» працює й тоді, коли список акаунтів (`GET /risk/status`) не завантажився. Якщо
+Emergency Stop акаунта і «Зупинити все» відкривають той самий діалог, що кнопка в шапці, і спершу показують
+наслідки. Запит іде після кнопки в діалозі і без токена: зупинка лише зменшує ризик. Кнопки зупинки неактивні лише
+поки відкрите інше вікно: вони не чекають іншої команди, що ще в дорозі, і не залежать від стану зв'язку, а «Зупинити
+все» працює й тоді, коли список акаунтів (`GET /risk/status`) не завантажився. Якщо
 послаблення чи вихід попросить підтвердження, поки відкрите вікно зупинки, воно вікно не підміняє: екран просить
 повторити дію. Вихід (акаунт і всі), зняття `HALTED` і перезакріплення якорів ідуть тим самим діалогом
 фрази. Вихід акаунта й «Вийти з усіх» активні, коли запуск уже `COMPLETED`. «Вийти з HALTED» — коли статус `HALTED` і
@@ -141,7 +175,9 @@ Emergency Stop акаунта і «Зупинити все» спершу пок
 
 ## Тести
 
-Лише `npm run typecheck` і тест покриття підказок. Тест падає, якщо поля з `openapi-fields.json` немає в довідці,
+`npm run typecheck`, тест покриття підказок і тест доступності команд (`src/shell/link.test.ts`: захисні команди не
+вимикаються станом зв'язку, ризикові чекають на справний зв'язок). Тест покриття падає, якщо поля з
+`openapi-fields.json` немає в довідці,
 якщо `default`/`range` записані числом, а не `from-openapi`, якщо бракує id з `catalog.ts`, якщо в popover
 ризику немає однієї з п'яти частин, або якщо екран (`*.tsx`) пише рядком id довідки, якого в `help.uk.json` немає
 (T6.12). Команди ботів, позицій і спроб мають popover із поясненням наслідків і попередженням. Окремо перевіряються формули рядка «Зараз». E2E, snapshot- і компонентних
