@@ -154,7 +154,24 @@ ssh pc            # вікно не закривати, поки працюєт�
 - **Після перезавантаження ПК** SSH працює одразу (`ssh` і `tailscaled` — системні служби), а екран — лише після
   входу в сеанс на самому ПК: спільний доступ показує вже відкритий сеанс. Бот від цього не залежить
   ([`autostart.md`](autostart.md)).
-- **Заблокований екран** може показуватися чорним або сірим. Розблокуйте його через RDP, а якщо не виходить — на ПК.
+- **Заблокований екран — RDP не підключається.** GNOME (перевірено на GNOME Shell 50) не віддає заблокований
+  сеанс у спільний доступ: Windows App доходить до «Configuring remote PC» і падає з `Unable to connect`,
+  `Error code: 0x1`. Екран блокується сам після бездіяльності, тому це трапляється щоразу, коли ви не біля ПК.
+  Розблокуйте сеанс через SSH і підключайтеся знову:
+
+  ```bash
+  ssh pc 'loginctl unlock-session "$(loginctl show-user "$USER" -p Display --value)"'
+  ```
+
+  Номер графічного сеансу береться автоматично (`Display` користувача), тож команда не залежить від перезавантажень.
+  Екран розблокується й на моніторі ПК, тому після роботи заблокуйте його назад:
+
+  ```bash
+  ssh pc 'loginctl lock-session "$(loginctl show-user "$USER" -p Display --value)"'
+  ```
+
+  Перевірка стану: `ssh pc 'loginctl show-session "$(loginctl show-user "$USER" -p Display --value)" -p LockedHint'`
+  (`yes` — заблоковано).
 - **Без світла чи інтернету вдома** доступу немає, і сам бот про це не повідомить: у Telegram пише процес бота на
   цьому ПК. Сигнал дасть лише зовнішній сервіс dead-man's switch (`HEARTBEAT_URL`), і лише якщо з цього ПК раніше
   йшли ping-и ([`getting-started.md`](getting-started.md), розділ 2, «Dead-man's switch»).
@@ -168,6 +185,7 @@ ssh pc            # вікно не закривати, поки працюєт�
 | `ssh` висне до тайм-ауту | Tailscale вимкнений на ноутбуці чи ПК, або немає правила ufw | `tailscale status` на обох; крок 4 |
 | `Permission denied (publickey)` | ключ ноутбука не додано, а пароль вимкнено | додати публічний ключ у `~/.ssh/authorized_keys` на ПК (з консолі ПК) |
 | Windows App: `0x104`, «the PC can't be found» | неправильне ім'я ПК або немає тунелю | PC name — `127.0.0.1:3390`, спершу `ssh pc`; System Settings → Privacy & Security → Local Network → Windows App |
+| Windows App: `Unable to connect`, «Your admin might have ended your session», `Error code: 0x1` (після «Configuring remote PC») | екран ПК заблоковано; у журналі ПК (`journalctl --user -u gnome-remote-desktop.service`) — `Session creation inhibited` | розблокувати сеанс через SSH, розділ 6, «Заблокований екран» |
 | Windows App не пускає з правильним паролем | облікові дані RDP не збереглися | `grdctl status` → `Username: (hidden)`; крок 3 |
 | попередження про сертифікат | сертифікат власний, без центру сертифікації | звірити SHA-256 з `TLS fingerprint` у `grdctl status`; якщо не збігається — Cancel |
 | `ssh pc` → `bind … Address already in use` | порт 3390, 5173 чи 8000 на ноутбуці вже зайнятий (наприклад, локальний `npm run dev`) | зупинити локальну програму або змінити лівий порт у `LocalForward` |
