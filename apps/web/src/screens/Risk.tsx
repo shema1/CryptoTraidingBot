@@ -1,49 +1,47 @@
-import { useEffect, useId, useRef, useState } from "react";
+// «Захист → Ризики»: the account's Risk Engine state, leaving HALTED, re-anchoring and the limits (T6.10).
+// Emergency Stop and alerts have their own screens (T6.16).
+import { useCallback, useEffect, useState } from "react";
 
-import {
-  ApiCallError,
-  apiGet,
-  apiSend,
-  confirmationDemand,
-  type Schemas,
-  type Session,
-} from "../api/client";
-import { openUiSocket } from "../api/socket";
+import { ApiCallError, apiGet, type Schemas, type Session } from "../api/client";
+import { ConfirmDialog } from "../confirm/ConfirmDialog";
+import { useConfirmedCommands } from "../confirm/command";
 import { asError, type UiError } from "../errors";
-import { formatText } from "../format";
+import { formatPercent, formatText, formatUsdt } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
-import { formatLiveRisk, smallerDecimal, type LiveBasis } from "../help/live";
-import { fieldConstraints, resolveFieldHelp } from "../help/resolve";
-import { emergencyRunHelp, emergencyStepHelp, riskStatusHelp } from "../labels";
+import { formatLiveRisk, multiplyDecimal, smallerDecimal, type LiveBasis } from "../help/live";
+import { fieldConstraints, helpEntries } from "../help/resolve";
+import { emergencyRunHelp, riskStatusHelp } from "../labels";
 import { useShell } from "../shell/context";
-import type { CommandKind } from "../shell/link";
-import { readAlerts } from "../shell/useShellData";
 import { ErrorBanner } from "../ui/ErrorBanner";
 import { ModeChip } from "../ui/ModeChip";
+import { Empty, Loading, Running, SourceState } from "../ui/States";
 import { Time } from "../ui/Time";
+import { Word } from "../ui/Word";
+import { AccountSelect, useRiskStatus, useSelectedAccount, type Risk } from "./protection/shared";
 
-type Risk = Schemas["RiskStatusOut"];
 type Limits = Schemas["RiskLimitsOut"];
-type LimitKey = keyof Limits;
+type LimitName = keyof Limits;
 type Alert = Schemas["AlertItem"];
-type Progress = Schemas["EmergencyStepsOut"];
 type Equity = Schemas["EquityOut"];
 type Kind = "decimal" | "int" | "optional";
 
 type LimitField = {
-  key: LimitKey;
+  name: LimitName;
   help: string;
   kind: Kind;
+  // Written as a share of 1: the form shows the same number in percent next to it.
+  fraction?: true;
 };
 
-// A dialog for a command the backend holds for a phrase and a token. Emergency Stop has its own dialog in the shell.
-type Action = {
-  title: string;
-  helpId: string;
-  command: CommandKind;
-  phrase: string;
-  fields: readonly string[];
-  run: (headers: Record<string, string>) => Promise<void>;
+type Draft = Record<LimitName, string>;
+
+// The editable limits of one account, as loaded.
+type LimitsForm = {
+  accountId: string;
+  draft: Draft;
+  missing: boolean;
+  version: number | null;
+  loosening: boolean;
 };
 
 type Props = {
@@ -52,151 +50,58 @@ type Props = {
 };
 
 const LIMIT_FIELDS: readonly LimitField[] = [
-  { key: "risk_per_trade_pct", help: "risk.risk_per_trade_pct", kind: "decimal" },
-  { key: "max_leverage", help: "risk.max_leverage", kind: "decimal" },
-  { key: "max_open_positions", help: "risk.max_open_positions", kind: "int" },
-  { key: "max_total_exposure_pct", help: "risk.max_total_exposure_pct", kind: "decimal" },
-  { key: "max_notional_per_symbol_usd", help: "risk.max_notional_per_symbol_usd", kind: "decimal" },
-  { key: "daily_loss_limit_pct", help: "risk.daily_loss_limit_pct", kind: "decimal" },
-  { key: "max_drawdown_pct", help: "risk.max_drawdown_pct", kind: "decimal" },
-  { key: "max_consecutive_losses", help: "risk.max_consecutive_losses", kind: "int" },
-  { key: "cooldown_bars", help: "risk.cooldown_bars", kind: "int" },
-  { key: "max_trades_per_day", help: "risk.max_trades_per_day", kind: "int" },
-  { key: "min_liq_distance_sl_multiple", help: "risk.min_liq_distance_sl_multiple", kind: "decimal" },
-  { key: "max_slippage_bps", help: "risk.max_slippage_bps", kind: "decimal" },
-  { key: "min_equity_usd", help: "risk.min_equity_usd", kind: "decimal" },
-  { key: "max_funding_rate_abs", help: "risk.max_funding_rate_abs", kind: "optional" },
+  { name: "risk_per_trade_pct", help: "risk.risk_per_trade_pct", kind: "decimal", fraction: true },
+  { name: "max_leverage", help: "risk.max_leverage", kind: "decimal" },
+  { name: "max_open_positions", help: "risk.max_open_positions", kind: "int" },
+  { name: "max_total_exposure_pct", help: "risk.max_total_exposure_pct", kind: "decimal", fraction: true },
+  { name: "max_notional_per_symbol_usd", help: "risk.max_notional_per_symbol_usd", kind: "decimal" },
+  { name: "daily_loss_limit_pct", help: "risk.daily_loss_limit_pct", kind: "decimal", fraction: true },
+  { name: "max_drawdown_pct", help: "risk.max_drawdown_pct", kind: "decimal", fraction: true },
+  { name: "max_consecutive_losses", help: "risk.max_consecutive_losses", kind: "int" },
+  { name: "cooldown_bars", help: "risk.cooldown_bars", kind: "int" },
+  { name: "max_trades_per_day", help: "risk.max_trades_per_day", kind: "int" },
+  { name: "min_liq_distance_sl_multiple", help: "risk.min_liq_distance_sl_multiple", kind: "decimal" },
+  { name: "max_slippage_bps", help: "risk.max_slippage_bps", kind: "decimal" },
+  { name: "min_equity_usd", help: "risk.min_equity_usd", kind: "decimal" },
+  { name: "max_funding_rate_abs", help: "risk.max_funding_rate_abs", kind: "optional", fraction: true },
 ];
-
-const STEP_TITLES = [
-  "1. Запис зупинки, нові входи заблоковано",
-  "2. Скасування вхідних ордерів",
-  "3. Закриття позицій",
-  "4. Перевірка, що позицій немає",
-  "5. Скасування захисних ордерів",
-  "6. Звіт і завершення",
-] as const;
 
 const DECIMAL = /^\d+(\.\d+)?$/u;
 const INTEGER = /^[1-9]\d*$/u;
 
 export function RiskScreen({ session, onUnauthorized }: Props) {
-  const [risks, setRisks] = useState<Risk[]>([]);
-  const [accountId, setAccountId] = useState<string | null>(null);
-  const [draft, setDraft] = useState<Record<LimitKey, string>>(emptyDraft);
-  const [missingConfig, setMissingConfig] = useState(false);
-  const [configVersion, setConfigVersion] = useState<number | null>(null);
-  const [loosening, setLoosening] = useState(false);
-  const [progress, setProgress] = useState<Progress | null>(null);
-  const [alerts, setAlerts] = useState<Alert[]>([]);
-  const [alertsNote, setAlertsNote] = useState<string | null>(null);
-  const [error, setError] = useState<UiError | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [action, setAction] = useState<Action | null>(null);
   const [tick, setTick] = useState(0);
   const [configTick, setConfigTick] = useState(0);
-  const inflight = useRef(false);
-  // The open dialog, read synchronously: a slow probe must not replace one opened meanwhile.
-  const actionRef = useRef<Action | null>(null);
-  const shell = useShell();
-  const { allowed, stopTick } = shell;
-
-  function openAction(next: Action | null) {
-    actionRef.current = next;
-    setAction(next);
-  }
-
-  useEffect(() => {
-    const first = risks[0];
-    if (first === undefined) return;
-    const fallback = first.account_id;
-    setAccountId((current) =>
-      current !== null && risks.some((row) => row.account_id === current) ? current : fallback,
-    );
-  }, [risks]);
-
-  useEffect(() => {
-    let stop = false;
-    const fail = (caught: unknown) => {
-      if (stop) return;
-      if (caught instanceof ApiCallError && caught.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setError(asError(caught, "Не вдалося оновити ризики"));
-    };
-    const load = () => {
-      void apiGet<Schemas["RiskStatusList"]>(session, "/risk/status")
-        .then((body) => {
-          if (!stop) setRisks(body.accounts);
-        })
-        .catch(fail);
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
-  }, [session, onUnauthorized, tick, stopTick]);
-
-  useEffect(() => {
-    let stop = false;
-    const load = () => {
-      void apiGet<Schemas["AlertsResponse"]>(session, "/system/alerts")
-        .then((body) => {
-          if (stop) return;
-          setAlerts(body.alerts);
-          setAlertsNote(null);
-        })
-        .catch((caught: unknown) => {
-          if (stop) return;
-          if (caught instanceof ApiCallError && caught.status === 401) {
-            onUnauthorized();
-            return;
-          }
-          if (caught instanceof ApiCallError && caught.code === "ALERTS_UNAVAILABLE") {
-            setAlerts([]);
-            setAlertsNote(caught.message);
-            return;
-          }
-          setError(asError(caught, "Не вдалося прочитати сповіщення"));
-        });
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
-    const close = openUiSocket(
-      session,
-      ["alerts"],
-      (_channel, data) => {
-        const rows = readAlerts(data);
-        if (rows !== null) {
-          setAlerts(rows);
-          setAlertsNote(null);
-        }
-      },
-      () => {
-        if (!stop) onUnauthorized();
-      },
-    );
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-      close();
-    };
-  }, [session, onUnauthorized, tick, stopTick]);
+  const { allowed, stopTick, alerts } = useShell();
+  const risks = useRiskStatus(session, onUnauthorized, tick + stopTick);
+  const accounts = risks.data?.accounts ?? [];
+  const { selected, choose } = useSelectedAccount(accounts);
+  const accountId = selected?.account_id ?? null;
+  const [loaded, setLoaded] = useState<LimitsForm | null>(null);
+  const [configError, setConfigError] = useState<UiError | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
+    setNotice(null);
+    setError(text);
+  });
+  // Never show (or save) the limits of the previously chosen account.
+  const form = loaded !== null && loaded.accountId === accountId ? loaded : null;
 
   useEffect(() => {
     if (accountId === null) return;
     let stop = false;
+    setConfigError(null);
     void apiGet<Schemas["RiskConfigOut"]>(session, `/risk/accounts/${accountId}/config`)
       .then((body) => {
         if (stop) return;
-        setDraft(draftFrom(body.limits));
-        setConfigVersion(body.version);
-        setLoosening(body.loosening);
-        setMissingConfig(false);
+        setLoaded({
+          accountId,
+          draft: draftFrom(body.limits),
+          missing: false,
+          version: body.version,
+          loosening: body.loosening,
+        });
       })
       .catch((caught: unknown) => {
         if (stop) return;
@@ -205,307 +110,160 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
           return;
         }
         if (caught instanceof ApiCallError && caught.code === "RISK_CONFIG_NOT_FOUND") {
-          setDraft(emptyDraft());
-          setConfigVersion(null);
-          setLoosening(false);
-          setMissingConfig(true);
+          setLoaded({ accountId, draft: emptyDraft(), missing: true, version: null, loosening: false });
           return;
         }
-        setError(asError(caught, "Не вдалося прочитати ліміти"));
+        setConfigError(asError(caught, "Не вдалося прочитати ліміти"));
       });
     return () => {
       stop = true;
     };
   }, [session, accountId, configTick, onUnauthorized]);
 
-  useEffect(() => {
-    if (accountId === null) return;
-    let stop = false;
-    const load = () => {
-      void apiGet<Progress>(session, `/system/accounts/${accountId}/emergency-stop/steps`)
-        .then((body) => {
-          if (!stop) setProgress(body);
-        })
-        .catch((caught: unknown) => {
-          if (stop) return;
-          if (caught instanceof ApiCallError && caught.status === 401) onUnauthorized();
-        });
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
-  }, [session, accountId, tick, stopTick, onUnauthorized]);
-
-  const selected = risks.find((row) => row.account_id === accountId) ?? null;
   const basis = basisOf(selected?.equity ?? null);
-  const activeStops = risks.filter((row) => row.emergency_stop !== null);
-  const exitAllReady =
-    activeStops.length > 0 && activeStops.every((row) => row.emergency_stop?.status === "COMPLETED");
-  const stalled = selected !== null && snapshotsStalled(alerts, selected.account_id);
+  const stalled = selected !== null && snapshotsStalled(alerts ?? [], selected.account_id);
 
-  function changed(text: string, reloadConfig: boolean) {
+  const changed = useCallback((text: string, reloadConfig: boolean) => {
     setNotice(text);
     setError(null);
     setTick((value) => value + 1);
     if (reloadConfig) setConfigTick((value) => value + 1);
+  }, []);
+
+  function choosePicked(next: string) {
+    choose(next);
+    setNotice(null);
+    setError(null);
   }
 
-  function failAction(caught: unknown) {
-    if (caught instanceof ApiCallError && caught.status === 401) {
-      onUnauthorized();
-      return;
-    }
-    setError(asError(caught, "Запит не виконано"));
-  }
-
-  function probe<T>(
-    method: "POST" | "PUT",
-    path: string,
-    body: unknown,
-    title: string,
-    helpId: string,
-    // What the confirmation of this command does: the dialog may not send it over a bad link.
-    command: CommandKind,
-    done: (value: T) => void,
-  ) {
-    if (inflight.current) return;
-    inflight.current = true;
-    setBusy(true);
-    void apiSend<T>(session, method, path, body)
-      .then((value) => {
-        done(value);
-      })
-      .catch((caught: unknown) => {
-        if (caught instanceof ApiCallError && caught.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
-        if (demand !== null && caught instanceof ApiCallError) {
-          if (actionRef.current !== null || shell.stopIsOpen()) {
-            setError(`${title}: потрібне підтвердження. Закрийте відкрите вікно і повторіть дію.`);
-            return;
-          }
-          openAction({
-            title,
-            helpId,
-            command,
-            phrase: demand.phrase,
-            fields: demand.fields,
-            run: async (headers) => {
-              const value = await apiSend<T>(session, method, path, body, headers);
-              done(value);
-            },
-          });
-          return;
-        }
-        failAction(caught);
-      })
-      .finally(() => {
-        inflight.current = false;
-        setBusy(false);
-      });
-  }
-
-  function save() {
-    if (selected === null) return;
+  function save(row: Risk, draft: Draft) {
     const body = limitBody(draft);
     if (typeof body === "string") {
       setError(body);
       return;
     }
-    probe<Schemas["RiskConfigSaved"]>(
-      "PUT",
-      `/risk/accounts/${selected.account_id}/config`,
+    commands.send<Schemas["RiskConfigSaved"]>({
+      // What the confirmation does: tightening never reaches the dialog.
+      command: "loosen_limits",
+      method: "PUT",
+      path: `/risk/accounts/${row.account_id}/config`,
       body,
-      "Послабити ліміти",
-      "action.loosen_limits",
-      "loosen_limits",
-      (saved) => changed(`${selected.account_name}: ${savedText(saved)}`, true),
-    );
+      title: `Зберегти ліміти: ${row.account_name}`,
+      confirmTitle: `Послабити ліміти: ${row.account_name}`,
+      helpId: "action.loosen_limits",
+      facts: [`Акаунт: ${row.account_name} (${row.mode})`],
+      done: (saved) => changed(`${row.account_name}: ${savedText(saved)}`, true),
+    });
   }
 
-  const locked = busy || action !== null;
+  function anchors(row: Risk, command: "release_halt" | "reset_anchors") {
+    const halt = command === "release_halt";
+    commands.send<Schemas["RiskAnchorsOut"]>({
+      command,
+      method: "POST",
+      path: `/risk/accounts/${row.account_id}/${halt ? "halt/release" : "anchors/reset"}`,
+      title: `${halt ? "Вийти з HALTED" : "Перезакріпити якорі"}: ${row.account_name}`,
+      helpId: halt ? "action.release_halt" : "action.reset_anchors",
+      facts: [`Акаунт: ${row.account_name} (${row.mode})`],
+      done: (body) => changed(anchorsText(body), false),
+    });
+  }
 
   return (
     <div className="stack">
-      <ErrorBanner error={error} />
+      <h2>Ризики</h2>
+      <ErrorBanner error={error} onDismiss={() => setError(null)} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
         </p>
       ) : null}
-      <section className="card">
-        <h2>
-          Emergency Stop <FieldHelp id="action.emergency_stop" />
-        </h2>
-        <div className="row-controls">
-          <button type="button" className="button-danger" disabled={action !== null} onClick={() => shell.openStop("all")}>
-            Зупинити все
-          </button>
-          <FieldHelp id="action.stop_all" />
-          <button
-            type="button"
-            disabled={locked || !exitAllReady || !allowed("exit_emergency_stop")}
-            onClick={() => {
-              probe<Schemas["EmergencyReleaseAllResult"]>(
-                "POST",
-                "/system/emergency-stop/release",
-                undefined,
-                "Вийти з Emergency Stop на цьому комп'ютері",
-                "action.exit_emergency_stop",
-                "exit_emergency_stop",
-                (body) => changed(releaseAllText(body), false),
-              );
-            }}
-          >
-            Вийти з усіх
-          </button>
-          <FieldHelp id="action.exit_emergency_stop" />
-        </div>
-        {activeStops.length === 0 ? <p className="muted">Активної аварійної зупинки немає.</p> : null}
-        {activeStops.length > 0 && !exitAllReady ? (
-          <p className="muted">
-            Вихід усіх доступний, коли кожен активний запуск у статусі COMPLETED. Завершений акаунт можна відпустити
-            окремо.
-          </p>
-        ) : null}
-      </section>
-
-      {risks.length === 0 ? <p className="muted">Акаунтів немає.</p> : null}
-      {risks.length > 0 ? (
-        <label>
-          Акаунт
-          <select
-            value={accountId ?? ""}
-            onChange={(event) => {
-              setAccountId(event.target.value);
-              setDraft(emptyDraft());
-              setProgress(null);
-              setConfigVersion(null);
-              setMissingConfig(false);
-              setNotice(null);
-              setError(null);
-            }}
-          >
-            {risks.map((row) => (
-              <option key={row.account_id} value={row.account_id}>
-                {row.account_name} ({row.mode})
-              </option>
-            ))}
-          </select>
-        </label>
+      <Running title={commands.running} />
+      <SourceState data={risks.data} error={risks.error} />
+      {risks.data !== null && accounts.length === 0 ? (
+        <Empty title="Акаунтів ще немає">
+          Акаунт біржі поки створюється лише запитом до API: docs/runbooks/getting-started.md, розділ 2. Без лімітів
+          нових входів немає.
+        </Empty>
       ) : null}
-
       {selected !== null ? (
         <>
+          <AccountSelect accounts={accounts} value={selected.account_id} onChange={choosePicked} />
           <AccountStatus
             row={selected}
             stalled={stalled}
-            locked={locked}
-            stopLocked={action !== null}
-            onStop={() => shell.openStop(selected.account_id)}
-            exitAllowed={allowed("exit_emergency_stop")}
+            locked={commands.locked}
             haltAllowed={allowed("release_halt")}
             reanchorAllowed={allowed("reset_anchors")}
-            onExit={() =>
-              probe<Schemas["EmergencyReleased"]>(
-                "POST",
-                `/system/accounts/${selected.account_id}/emergency-stop/release`,
-                undefined,
-                `Вийти з Emergency Stop: ${selected.account_name}`,
-                "action.exit_emergency_stop",
-                "exit_emergency_stop",
-                (body) => changed(releasedText(body), false),
-              )
-            }
-            onHalt={() =>
-              probe<Schemas["RiskAnchorsOut"]>(
-                "POST",
-                `/risk/accounts/${selected.account_id}/halt/release`,
-                undefined,
-                `Вийти з HALTED: ${selected.account_name}`,
-                "action.release_halt",
-                "release_halt",
-                (body) => changed(anchorsText(body), false),
-              )
-            }
-            onReanchor={() =>
-              probe<Schemas["RiskAnchorsOut"]>(
-                "POST",
-                `/risk/accounts/${selected.account_id}/anchors/reset`,
-                undefined,
-                `Перезакріпити якорі: ${selected.account_name}`,
-                "action.reset_anchors",
-                "reset_anchors",
-                (body) => changed(anchorsText(body), false),
-              )
-            }
+            onHalt={() => anchors(selected, "release_halt")}
+            onReanchor={() => anchors(selected, "reset_anchors")}
           />
-          <ProgressView progress={progress} />
           <section>
             <h2>Ліміти</h2>
-            {missingConfig ? (
-              <p className="banner banner--warn">Лімітів ще немає: нових входів немає. Перше збереження створить версію.</p>
-            ) : (
-              <p className="muted">
-                Версія {formatText(configVersion === null ? null : String(configVersion))}
-                {loosening ? " · ця версія була послабленням" : ""} <FieldHelp id="column.risk.version" />
-              </p>
-            )}
-            <p className="muted">Рядок «Зараз» — ілюстрація за капіталом зі знімка. Розмір ордера рахує Risk Engine.</p>
-            <div className="limit-grid">
-              {LIMIT_FIELDS.map((field) => {
-                const value = draft[field.key];
-                const live = formatLiveRisk(field.help, liveValue(field, value), basis);
-                return (
-                  <label key={field.key}>
-                    <span className="label-line">
-                      {field.key} <FieldHelp id={field.help} value={liveValue(field, value) ?? ""} basis={basis} />
-                    </span>
-                    <input
-                      type="text"
-                      inputMode={field.kind === "int" ? "numeric" : "decimal"}
-                      autoComplete="off"
-                      spellCheck={false}
-                      value={value}
-                      onChange={(event) =>
-                        setDraft((current) => ({
-                          ...current,
-                          [field.key]: event.target.value,
-                        }))
-                      }
-                    />
-                    {live !== undefined ? <p className="live">{live}</p> : null}
-                  </label>
-                );
-              })}
-            </div>
-            <div className="row-controls">
-              <button type="button" disabled={locked} onClick={save}>
-                Зберегти ліміти
-              </button>
-              <FieldHelp id="action.loosen_limits" />
-            </div>
-            <p className="muted">
-              Посилення зберігається одразу. Послаблення цей крок не підтверджує: бекенд відхилить його, і тоді
-              з'явиться діалог із фразою.
-            </p>
+            <ErrorBanner error={configError} />
+            {form === null && configError === null ? <Loading /> : null}
+            {form !== null ? (
+              <>
+                {form.missing ? (
+                  <p className="banner banner--warn">
+                    Лімітів ще немає: нових входів немає. Перше збереження створить версію.
+                  </p>
+                ) : (
+                  <p className="muted">
+                    Версія {formatText(form.version === null ? null : String(form.version))}
+                    {form.loosening ? " · ця версія була послабленням" : ""} <FieldHelp id="column.risk.version" />
+                  </p>
+                )}
+                <p className="muted">Рядок «Зараз» — ілюстрація за капіталом зі знімка. Розмір ордера рахує Risk Engine.</p>
+                <div className="limit-grid">
+                  {LIMIT_FIELDS.map((field) => {
+                    const value = form.draft[field.name];
+                    const live = formatLiveRisk(field.help, liveValue(field, value), basis);
+                    const percent = field.fraction === true ? percentOf(value) : null;
+                    return (
+                      <label key={field.name}>
+                        <span className="label-line">
+                          <span title={field.name}>{helpEntries[field.help]?.label ?? field.name}</span>{" "}
+                          <FieldHelp id={field.help} value={liveValue(field, value) ?? ""} basis={basis} />
+                        </span>
+                        <input
+                          type="text"
+                          inputMode={field.kind === "int" ? "numeric" : "decimal"}
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={value}
+                          onChange={(event) => {
+                            const next = event.target.value;
+                            setLoaded((current) =>
+                              current === null
+                                ? current
+                                : { ...current, draft: { ...current.draft, [field.name]: next } },
+                            );
+                          }}
+                        />
+                        {percent !== null ? <span className="live">= {percent}</span> : null}
+                        {live !== undefined ? <span className="live">{live}</span> : null}
+                      </label>
+                    );
+                  })}
+                </div>
+                <div className="row-controls">
+                  <button type="button" disabled={commands.locked} onClick={() => save(selected, form.draft)}>
+                    Зберегти ліміти
+                  </button>
+                  <FieldHelp id="action.loosen_limits" />
+                </div>
+                <p className="muted">
+                  Посилення зберігається одразу. Послаблення цей крок не підтверджує: бекенд відхилить його, і тоді
+                  з'явиться діалог із фразою.
+                </p>
+              </>
+            ) : null}
           </section>
         </>
       ) : null}
-
-      <Alerts alerts={alerts} note={alertsNote} locked={locked} session={session} onUnauthorized={onUnauthorized} onDone={() => setTick((value) => value + 1)} onError={setError} />
-
-      {action !== null ? (
-        <ActionDialog
-          action={action}
-          onClose={() => openAction(null)}
-          onUnauthorized={onUnauthorized}
-        />
+      {commands.prompt !== null ? (
+        <ConfirmDialog prompt={commands.prompt} onClose={commands.close} onUnauthorized={onUnauthorized} />
       ) : null}
     </div>
   );
@@ -515,29 +273,20 @@ function AccountStatus({
   row,
   stalled,
   locked,
-  stopLocked,
-  onStop,
-  onExit,
   onHalt,
   onReanchor,
-  exitAllowed,
   haltAllowed,
   reanchorAllowed,
 }: {
   row: Risk;
   stalled: boolean;
   locked: boolean;
-  stopLocked: boolean;
-  onStop: () => void;
-  onExit: () => void;
   onHalt: () => void;
   onReanchor: () => void;
-  exitAllowed: boolean;
   haltAllowed: boolean;
   reanchorAllowed: boolean;
 }) {
   const stop = row.emergency_stop;
-  const exitReady = stop?.status === "COMPLETED";
   const haltReady = row.risk_status === "HALTED" && stop === null;
   return (
     <section className="card">
@@ -545,61 +294,50 @@ function AccountStatus({
         {row.account_name} <ModeChip mode={row.mode} />
       </h2>
       <p>
-        {row.risk_status} <StatusHelp id={riskStatusHelp(row.risk_status)} />
+        <strong>
+          <Word id={riskStatusHelp(row.risk_status)} code={row.risk_status} />
+        </strong>
       </p>
       <p className="muted">
-        Зміна статусу: <Time ms={row.risk_status_changed_at_ms} /> <FieldHelp id="column.risk.changed" />
+        Зміна стану: <Time ms={row.risk_status_changed_at_ms} /> <FieldHelp id="column.risk.changed" />
       </p>
       <p>
-        Капітал {formatText(row.equity?.equity ?? null)} <FieldHelp id="metric.equity" /> · баланс{" "}
-        {formatText(row.equity?.wallet_balance ?? null)} <FieldHelp id="metric.wallet_balance" /> · нереалізований PnL{" "}
-        {formatText(row.equity?.unrealized_pnl ?? null)} <FieldHelp id="metric.unrealized_pnl" />
+        Капітал {formatUsdt(row.equity?.equity)} <FieldHelp id="metric.equity" /> · баланс{" "}
+        {formatUsdt(row.equity?.wallet_balance)} <FieldHelp id="metric.wallet_balance" /> · нереалізований PnL{" "}
+        {formatUsdt(row.equity?.unrealized_pnl)} <FieldHelp id="metric.unrealized_pnl" />
       </p>
       <p>
-        Просадка {formatText(row.equity?.drawdown_pct ?? null)} <FieldHelp id="metric.drawdown" /> · день{" "}
-        {formatText(row.equity?.day_pnl_pct ?? null)} <FieldHelp id="metric.day_pnl" />
+        Просадка {formatPercent(row.equity?.drawdown_pct)} <FieldHelp id="metric.drawdown" /> · результат за день{" "}
+        {formatPercent(row.equity?.day_pnl_pct)} <FieldHelp id="metric.day_pnl" />
       </p>
       <p className="muted">
         Звірка: <Time ms={row.last_reconcile_at_ms} /> <FieldHelp id="column.risk.reconcile" />
       </p>
       {stop !== null ? (
-        <p>
-          Emergency Stop {stop.status} <StatusHelp id={emergencyRunHelp(stop.status)} /> · крок {stop.current_step} ·
-          тригер {stop.trigger} <FieldHelp id="column.emergency.trigger" /> · з <Time ms={stop.started_at_ms} />
-          {stop.completed_at_ms !== null ? (
+        <p className="banner banner--error">
+          Emergency Stop: <Word id={emergencyRunHelp(stop.status)} code={stop.status} />. Кроки й вихід — у розділі
+          «Emergency Stop».
+        </p>
+      ) : null}
+      {row.risk_status === "HALTED" || stalled ? (
+        <div className="row-controls">
+          {row.risk_status === "HALTED" ? (
             <>
-              {" "}
-              · завершено <Time ms={stop.completed_at_ms} />
+              <button type="button" disabled={locked || !haltReady || !haltAllowed} onClick={onHalt}>
+                Вийти з HALTED
+              </button>
+              <FieldHelp id="action.release_halt" />
             </>
           ) : null}
-        </p>
-      ) : (
-        <p className="muted">Emergency Stop не активний.</p>
-      )}
-      <div className="row-controls">
-        <button type="button" className="button-danger" disabled={stopLocked} onClick={onStop}>
-          Зупинити акаунт
-        </button>
-        <FieldHelp id="action.emergency_stop" />
-        <button type="button" disabled={locked || !exitReady || !exitAllowed} onClick={onExit}>
-          Вийти з Emergency Stop
-        </button>
-        <FieldHelp id="action.exit_emergency_stop" />
-        <button type="button" disabled={locked || !haltReady || !haltAllowed} onClick={onHalt}>
-          Вийти з HALTED
-        </button>
-        <FieldHelp id="action.release_halt" />
-        {stalled ? (
-          <>
-            <button type="button" disabled={locked || !reanchorAllowed} onClick={onReanchor}>
-              Перезакріпити якорі
-            </button>
-            <FieldHelp id="action.reset_anchors" />
-          </>
-        ) : null}
-      </div>
-      {stop !== null && !exitReady ? (
-        <p className="muted">Вихід з'явиться, коли статус запуску стане COMPLETED. Підтвердження до того не питаємо.</p>
+          {stalled ? (
+            <>
+              <button type="button" disabled={locked || !reanchorAllowed} onClick={onReanchor}>
+                Перезакріпити якорі
+              </button>
+              <FieldHelp id="action.reset_anchors" />
+            </>
+          ) : null}
+        </div>
       ) : null}
       {row.risk_status === "HALTED" && stop !== null ? (
         <p className="muted">HALTED знімається окремо, і лише після виходу з Emergency Stop.</p>
@@ -608,319 +346,31 @@ function AccountStatus({
   );
 }
 
-function ProgressView({ progress }: { progress: Progress | null }) {
-  if (progress === null || progress.run_id === null) return null;
-  return (
-    <section>
-      <h2>
-        Кроки <FieldHelp id="column.emergency.step" />
-      </h2>
-      <ol className="steps">
-        {STEP_TITLES.map((title, index) => (
-          <li key={title} data-current={progress.current_step === index + 1 ? "true" : "false"}>
-            {title}
-            {progress.current_step === index + 1 ? " — зараз" : ""}
-          </li>
-        ))}
-      </ol>
-      {progress.truncated ? <p className="muted">Показано останні 48 спроб.</p> : null}
-      {progress.steps.length === 0 ? <p className="muted">Спроб у журналі ще немає.</p> : null}
-      {progress.steps.length > 0 ? (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>
-                  Крок <FieldHelp id="column.emergency.step" />
-                </th>
-                <th>
-                  Спроба <FieldHelp id="column.emergency.attempt" />
-                </th>
-                <th>
-                  Стан <FieldHelp id="column.emergency.status" />
-                </th>
-                <th>Код</th>
-                <th>Початок</th>
-                <th>Кінець</th>
-              </tr>
-            </thead>
-            <tbody>
-              {progress.steps.map((step) => (
-                <tr key={`${step.step_no}-${step.attempt}`}>
-                  <td>{step.step_no}</td>
-                  <td>{step.attempt}</td>
-                  <td>
-                    {step.status} <StatusHelp id={emergencyStepHelp(step.status)} />
-                  </td>
-                  <td>{step.error ?? (step.status === "FAILED" ? "текст приховано" : "—")}</td>
-                  <td><Time ms={step.started_at_ms} /></td>
-                  <td><Time ms={step.finished_at_ms} /></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
-function Alerts({
-  alerts,
-  note,
-  locked,
-  session,
-  onUnauthorized,
-  onDone,
-  onError,
-}: {
-  alerts: Alert[];
-  note: string | null;
-  locked: boolean;
-  session: Session;
-  onUnauthorized: () => void;
-  onDone: () => void;
-  onError: (error: UiError) => void;
-}) {
-  return (
-    <section>
-      <h2>
-        Критичні сповіщення <FieldHelp id="action.ack_alert" />
-      </h2>
-      {note !== null ? <p className="muted">{note}</p> : null}
-      {note === null && alerts.length === 0 ? <p className="muted">Активних критичних сповіщень немає.</p> : null}
-      {alerts.length > 0 ? (
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>
-                  Ключ <FieldHelp id="column.alert.key" />
-                </th>
-                <th>
-                  Текст <FieldHelp id="column.alert.text" />
-                </th>
-                <th>Повтори</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {alerts.map((alert) => (
-                <tr key={alert.alert_id}>
-                  <td>{alert.key}</td>
-                  <td>{alert.text}</td>
-                  <td>
-                    {alert.deliveries} / {alert.occurrences}
-                  </td>
-                  <td>
-                    {alert.acknowledged ? (
-                      "підтверджено"
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={locked}
-                        onClick={() => {
-                          void apiSend<Schemas["AlertAcknowledged"]>(
-                            session,
-                            "POST",
-                            `/system/alerts/${encodeURIComponent(alert.alert_id)}/ack`,
-                          )
-                            .then(() => onDone())
-                            .catch((caught: unknown) => {
-                              if (caught instanceof ApiCallError && caught.status === 401) {
-                                onUnauthorized();
-                                return;
-                              }
-                              onError(asError(caught, "Запит не виконано"));
-                            });
-                        }}
-                      >
-                        Підтвердити
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
-function ActionDialog({
-  action,
-  onClose,
-  onUnauthorized,
-}: {
-  action: Action;
-  onClose: () => void;
-  onUnauthorized: () => void;
-}) {
-  const titleId = useId();
-  const help = resolveFieldHelp(action.helpId);
-  const phraseRef = useRef<HTMLInputElement>(null);
-  const [typed, setTyped] = useState("");
-  const [token, setToken] = useState("");
-  const [localError, setLocalError] = useState<UiError | null>(null);
-  const [pending, setPending] = useState(false);
-  const sent = useRef(false);
-  const phraseReady = normalizePhrase(typed) === normalizePhrase(action.phrase);
-  const allowed = useShell().allowed(action.command);
-  const ready = phraseReady && token.trim() !== "" && !pending && allowed;
-
-  useEffect(() => {
-    phraseRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || pending) return;
-      event.preventDefault();
-      onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose, pending]);
-
-  function submit() {
-    if (!ready || sent.current) return;
-    sent.current = true;
-    setPending(true);
-    setLocalError(null);
-    void action
-      .run({
-        "X-Confirm-Token": token.trim(),
-        "X-Confirm-Phrase": encodeURIComponent(normalizePhrase(typed)),
-      })
-      .then(() => onClose())
-      .catch((caught: unknown) => {
-        sent.current = false;
-        if (caught instanceof ApiCallError && caught.status === 401) {
-          onUnauthorized();
-          return;
-        }
-        setLocalError(asError(caught, "Запит не виконано"));
-        setToken("");
-      })
-      .finally(() => setPending(false));
-  }
-
-  return (
-    <div
-      className="dialog-back"
-      role="presentation"
-      onClick={() => {
-        if (!pending) onClose();
-      }}
-    >
-      <div
-        className="dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <h2 id={titleId}>
-          {action.title} <FieldHelp id={action.helpId} />
-        </h2>
-        {help?.long !== undefined ? <p>{help.long}</p> : null}
-        {help?.example !== undefined ? <p>{help.example}</p> : null}
-        {help?.warning !== undefined ? <p className="banner banner--warn">{help.warning}</p> : null}
-        {action.fields.length > 0 ? (
-          <p>
-            Поля, які стають ризиковішими:{" "}
-            {action.fields.map((name) => (
-              <span key={name} className="chip">
-                {name} <FieldHelp id={`risk.${name}`} />
-              </span>
-            ))}
-          </p>
-        ) : null}
-        <ErrorBanner error={localError} />
-        {allowed ? null : (
-          <p className="banner banner--warn">Зв'язок із бекендом неповний: підтвердити цю дію зараз не можна.</p>
-        )}
-        <p>
-          Введіть фразу точно: <strong>{action.phrase}</strong>
-        </p>
-        <label>
-          Фраза
-          <input
-            ref={phraseRef}
-            type="text"
-            autoComplete="off"
-            spellCheck={false}
-            value={typed}
-            onChange={(event) => setTyped(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                submit();
-              }
-            }}
-          />
-        </label>
-        <label>
-          Токен підтвердження
-          <input
-            type="password"
-            autoComplete="off"
-            value={token}
-            onChange={(event) => setToken(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                submit();
-              }
-            }}
-          />
-        </label>
-        <p className="muted">Токен лишається лише в цьому вікні і після команди стирається.</p>
-        <div className="row-controls">
-          <button type="button" onClick={onClose} disabled={pending}>
-            Скасувати
-          </button>
-          <button type="button" disabled={!ready} onClick={submit}>
-            Підтвердити
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function StatusHelp({ id }: { id: string | undefined }) {
-  if (id === undefined) return null;
-  return <FieldHelp id={id} />;
-}
-
-function emptyDraft(): Record<LimitKey, string> {
-  const draft = {} as Record<LimitKey, string>;
+function emptyDraft(): Draft {
+  const draft = {} as Draft;
   for (const field of LIMIT_FIELDS) {
     const value = fieldConstraints[field.help]?.default;
-    draft[field.key] = value === undefined || value === null ? "" : String(value);
+    draft[field.name] = value === undefined || value === null ? "" : String(value);
   }
   return draft;
 }
 
-function draftFrom(limits: Limits): Record<LimitKey, string> {
-  const draft = {} as Record<LimitKey, string>;
+function draftFrom(limits: Limits): Draft {
+  const draft = {} as Draft;
   for (const field of LIMIT_FIELDS) {
-    const value = limits[field.key];
-    draft[field.key] = value === null || value === undefined ? "" : String(value);
+    const value = limits[field.name];
+    draft[field.name] = value === null || value === undefined ? "" : String(value);
   }
   return draft;
 }
 
-function limitBody(draft: Record<LimitKey, string>): Schemas["RiskLimitsIn"] | string {
-  const decimal = (key: LimitKey): string | null => {
-    const raw = draft[key].trim();
+function limitBody(draft: Draft): Schemas["RiskLimitsIn"] | string {
+  const decimal = (name: LimitName): string | null => {
+    const raw = draft[name].trim();
     return DECIMAL.test(raw) ? raw : null;
   };
-  const integer = (key: LimitKey): number | null => {
-    const raw = draft[key].trim();
+  const integer = (name: LimitName): number | null => {
+    const raw = draft[name].trim();
     return INTEGER.test(raw) && raw.length <= 5 ? Number(raw) : null;
   };
   const riskPerTrade = decimal("risk_per_trade_pct");
@@ -973,6 +423,14 @@ function limitBody(draft: Record<LimitKey, string>): Schemas["RiskLimitsIn"] | s
   };
 }
 
+// Exact, not rounded: a small limit must not read as «0 %».
+function percentOf(raw: string): string | null {
+  const text = raw.trim();
+  if (!DECIMAL.test(text)) return null;
+  const percent = multiplyDecimal(text, "100");
+  return percent === undefined ? null : `${percent} %`;
+}
+
 function liveValue(field: LimitField, raw: string): string | undefined {
   if (field.kind === "optional") return raw.trim();
   const text = raw.trim();
@@ -992,19 +450,6 @@ function snapshotsStalled(alerts: readonly Alert[], accountId: string): boolean 
   return alerts.some((alert) => alert.key.includes("equity_snapshots_stalled") && alert.key.includes(accountId));
 }
 
-function normalizePhrase(value: string): string {
-  return value.trim().split(/\s+/u).filter((part) => part !== "").join(" ");
-}
-
-function releasedText(body: Schemas["EmergencyReleased"]): string {
-  const left = body.left.length === 0 ? "" : ` Ботів ще в EMERGENCY_STOP: ${body.left.length}.`;
-  return `Акаунт вийшов з Emergency Stop.${left} Боти, що зупинились, самі не стартують.`;
-}
-
-function releaseAllText(body: Schemas["EmergencyReleaseAllResult"]): string {
-  return `Вийшли: ${body.released.length}. Відхилено: ${body.refused.length}. Пропущено: ${body.skipped.length}.`;
-}
-
 function savedText(body: Schemas["RiskConfigSaved"]): string {
   if (!body.changed) return "Ліміти збігаються з чинною версією. Нової версії немає.";
   return body.loosening
@@ -1013,5 +458,5 @@ function savedText(body: Schemas["RiskConfigSaved"]): string {
 }
 
 function anchorsText(body: Schemas["RiskAnchorsOut"]): string {
-  return `Якорі: пік ${body.peak_equity} USDT, початок дня ${body.day_start_equity} USDT.`;
+  return `Якорі: пік ${formatUsdt(body.peak_equity)}, початок дня ${formatUsdt(body.day_start_equity)}.`;
 }

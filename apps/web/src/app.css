@@ -364,6 +364,7 @@ button.release {
   gap: 0.25rem;
 }
 
+.stack label.check,
 .check {
   flex-direction: row;
   align-items: center;

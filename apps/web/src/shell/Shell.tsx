@@ -4,10 +4,12 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import type { Session } from "../api/client";
 import { StopDialog } from "../confirm/StopDialog";
 import { HelpReview } from "../help/HelpReview";
+import { AlertsScreen } from "../screens/Alerts";
 import { Bots } from "../screens/Bots";
 import { ChartScreen } from "../screens/Chart";
 import { Dashboard } from "../screens/Dashboard";
 import { Decisions } from "../screens/Decisions";
+import { EmergencyStopScreen } from "../screens/EmergencyStop";
 import { Positions } from "../screens/Positions";
 import { RiskScreen } from "../screens/Risk";
 import { Studio } from "../screens/Studio";
@@ -43,8 +45,9 @@ export function Shell({ session, onLeave }: { session: Session; onLeave: () => v
       openStop,
       stopIsOpen: () => stopOpen.current,
       stopTick,
+      alerts: data.alerts,
     };
-  }, [data.health, data.socket, openStop, stopTick]);
+  }, [data.health, data.socket, data.alerts, openStop, stopTick]);
 
   function go(next: Screen) {
     saveScreen(next);
@@ -53,7 +56,7 @@ export function Shell({ session, onLeave }: { session: Session; onLeave: () => v
 
   return (
     <ShellContext.Provider value={value}>
-      <Header data={data} onStop={() => openStop("all")} onOpenRisk={() => go("risk")} onLeave={onLeave} />
+      <Header data={data} onStop={() => openStop("all")} onOpen={go} onLeave={onLeave} />
       <LinkBanner data={data} />
       <div className="layout">
         <nav className="nav" aria-label="Розділи">
@@ -89,6 +92,8 @@ export function Shell({ session, onLeave }: { session: Session; onLeave: () => v
           {screen === "decisions" ? <Decisions session={session} onUnauthorized={onLeave} /> : null}
           {screen === "studio" ? <Studio session={session} onUnauthorized={onLeave} /> : null}
           {screen === "risk" ? <RiskScreen session={session} onUnauthorized={onLeave} /> : null}
+          {screen === "stop" ? <EmergencyStopScreen session={session} onUnauthorized={onLeave} /> : null}
+          {screen === "alerts" ? <AlertsScreen session={session} onUnauthorized={onLeave} /> : null}
           {screen === "help" ? <HelpReview /> : null}
         </main>
       </div>

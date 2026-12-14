@@ -1,12 +1,12 @@
-// Confirmation dialog for bot, position and trial commands (T6.12). Same contract as ReleaseDialog (T6.11)
-// and ActionDialog (T6.10): the phrase is shown, not filled in; the button stays disabled until the typed
-// phrase matches and the token is not empty; the token lives only in this dialog and is wiped after a try.
+// The one confirmation dialog for commands the backend holds for a phrase and a token (T6.10–T6.12, T6.16):
+// the phrase is shown, not filled in; the button stays disabled until the typed phrase matches and the token is
+// not empty; the token lives only in this dialog and is wiped after a try.
 import { useEffect, useId, useRef, useState } from "react";
 
 import { ApiCallError, confirmationDemand } from "../api/client";
 import { asError, type UiError } from "../errors";
 import { FieldHelp } from "../help/FieldHelp";
-import { resolveFieldHelp } from "../help/resolve";
+import { helpEntries, resolveFieldHelp } from "../help/resolve";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
 import { normalizePhrase, type ConfirmPrompt } from "./command";
@@ -22,6 +22,7 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
   const help = resolveFieldHelp(prompt.helpId);
   const phraseRef = useRef<HTMLInputElement>(null);
   const [phrase, setPhrase] = useState(prompt.phrase);
+  const [fields, setFields] = useState(prompt.fields);
   const [typed, setTyped] = useState("");
   const [token, setToken] = useState("");
   const [localError, setLocalError] = useState<UiError | null>(null);
@@ -67,6 +68,7 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
         const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
         if (demand !== null && normalizePhrase(demand.phrase) !== normalizePhrase(phrase)) {
           setPhrase(demand.phrase);
+          setFields(demand.fields);
           setTyped("");
           setLocalError("Стан змінився, тож фраза тепер інша. Перевірте дані й введіть нову фразу.");
           phraseRef.current?.focus();
@@ -97,6 +99,7 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
         </h2>
         {help !== undefined ? <p>{help.short}</p> : null}
         {help?.long !== undefined ? <p>{help.long}</p> : null}
+        {help?.example !== undefined ? <p className="muted">{help.example}</p> : null}
         {help?.warning !== undefined ? <p className="banner banner--warn">{help.warning}</p> : null}
         {prompt.facts.length > 0 ? (
           <ul>
@@ -104,6 +107,16 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
               <li key={line}>{line}</li>
             ))}
           </ul>
+        ) : null}
+        {fields.length > 0 ? (
+          <p>
+            Поля, які стають ризиковішими:{" "}
+            {fields.map((name) => (
+              <span key={name} className="chip" title={name}>
+                {helpEntries[`risk.${name}`]?.label ?? name} <FieldHelp id={`risk.${name}`} />
+              </span>
+            ))}
+          </p>
         ) : null}
         <ErrorBanner error={localError} />
         {allowed ? null : (
@@ -152,7 +165,7 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
             Скасувати
           </button>
           <button type="button" disabled={!ready} onClick={submit}>
-            Підтвердити
+            {pending ? "Підтверджую…" : "Підтвердити"}
           </button>
         </div>
       </div>

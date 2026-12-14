@@ -2,21 +2,23 @@
 // Every rule lives in the backend (app/trading/bot_control.py): buttons only hide what the row already rules out,
 // and a refusal comes back as text. Live start and model changes open the phrase dialog only after the backend
 // answers CONFIRMATION_REQUIRED to a first request without confirm headers.
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
-import { ApiCallError, apiGet, apiList, type Schemas, type Session } from "../api/client";
+import { apiGet, apiList, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
+import { usePolled } from "../api/usePolled";
 import { ConfirmDialog } from "../confirm/ConfirmDialog";
 import { useConfirmedCommands } from "../confirm/command";
-import { asError, type UiError } from "../errors";
+import type { UiError } from "../errors";
 import { formatText } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
-import { botStatusHelp, modelStatusHelp, pauseHelp } from "../labels";
+import { botStatusHelp, modelStatusHelp, orderStateHelp, pauseHelp, positionStatusHelp } from "../labels";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
 import { ModeChip } from "../ui/ModeChip";
-import { Truncated } from "../ui/States";
+import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
+import { Word, wordFor } from "../ui/Word";
 
 type Bot = Schemas["BotOut"];
 type BotCard = Schemas["BotCard"];
@@ -32,6 +34,8 @@ type TestSide = "LONG" | "SHORT";
 // The only value the schema allows (`BotCreate.timeframe` is a constant).
 const TIMEFRAME: BotCreate["timeframe"] = "1h";
 const MAX_HOLD = /^[1-9]\d*$/u;
+// Accounts and models change rarely; they are still re-read so that a failed first answer is retried.
+const SLOW_POLL_MS = 30_000;
 
 type Draft = {
   accountId: string;
@@ -46,65 +50,57 @@ type Props = {
 };
 
 export function Bots({ session, onUnauthorized }: Props) {
-  const [bots, setBots] = useState<Bot[]>([]);
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [models, setModels] = useState<Model[]>([]);
+  const botList = usePolled(
+    useCallback(() => apiList<Bot>(session, "/bots"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати ботів",
+  );
+  const accountList = usePolled(
+    useCallback(() => apiList<Account>(session, "/system/accounts"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати акаунти",
+    { intervalMs: SLOW_POLL_MS },
+  );
+  const modelList = usePolled(
+    useCallback(() => apiList<Model>(session, "/models"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати моделі",
+    { intervalMs: SLOW_POLL_MS },
+  );
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [card, setCard] = useState<BotCard | null>(null);
   const [cardTick, setCardTick] = useState(0);
+  const cardSource = usePolled(
+    useCallback(
+      () =>
+        selectedId === null
+          ? Promise.resolve(null)
+          : apiGet<BotCard>(session, `/bots/${encodeURIComponent(selectedId)}`),
+      [session, selectedId],
+    ),
+    onUnauthorized,
+    "Не вдалося прочитати картку бота",
+    { tick: cardTick },
+  );
   const [draft, setDraft] = useState<Draft>({ accountId: "", modelVersion: "", symbol: "", maxHoldBars: "" });
   const [pendingTarget, setPendingTarget] = useState("");
+  // What a command (or the form check) answered; the lists keep their own failures.
   const [error, setError] = useState<UiError | null>(null);
-  // Lists the server did not give in full (more pages than the client reads).
-  const [partial, setPartial] = useState({ bots: false, accounts: false, models: false });
   const { allowed } = useShell();
   const [notice, setNotice] = useState<string | null>(null);
   const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
     setNotice(null);
     setError(text);
   });
+  const updateBots = botList.update;
 
   useEffect(() => {
     let stop = false;
-    const fail = (caught: unknown) => {
-      if (stop) return;
-      if (caught instanceof ApiCallError && caught.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setError(asError(caught, "Не вдалося прочитати ботів"));
-    };
-    const load = () => {
-      void apiList<Bot>(session, "/bots")
-        .then((listing) => {
-          if (stop) return;
-          setBots(listing.items);
-          setPartial((current) => ({ ...current, bots: listing.truncated }));
-        })
-        .catch(fail);
-    };
-    load();
-    void apiList<Account>(session, "/system/accounts")
-      .then((listing) => {
-        if (stop) return;
-        setAccounts(listing.items);
-        setPartial((current) => ({ ...current, accounts: listing.truncated }));
-      })
-      .catch(fail);
-    void apiList<Model>(session, "/models")
-      .then((listing) => {
-        if (stop) return;
-        setModels(listing.items);
-        setPartial((current) => ({ ...current, models: listing.truncated }));
-      })
-      .catch(fail);
-    const timer = window.setInterval(load, 5000);
     const close = openUiSocket(
       session,
       ["bots"],
       (channel, data) => {
         if (channel !== "bots" || !isBot(data)) return;
-        setBots((rows) => merge(rows, data));
+        updateBots((listing) => ({ ...listing, items: merge(listing.items, data) }));
       },
       () => {
         if (!stop) onUnauthorized();
@@ -112,49 +108,22 @@ export function Bots({ session, onUnauthorized }: Props) {
     );
     return () => {
       stop = true;
-      window.clearInterval(timer);
       close();
     };
-  }, [session, onUnauthorized]);
+  }, [session, onUnauthorized, updateBots]);
 
-  useEffect(() => {
-    if (selectedId === null) {
-      setCard(null);
-      return;
-    }
-    let stop = false;
-    const load = () => {
-      void apiGet<BotCard>(session, `/bots/${encodeURIComponent(selectedId)}`)
-        .then((body) => {
-          if (!stop) setCard(body);
-        })
-        .catch((caught: unknown) => {
-          if (stop) return;
-          if (caught instanceof ApiCallError && caught.status === 401) {
-            onUnauthorized();
-            return;
-          }
-          setError(asError(caught, "Не вдалося прочитати картку бота"));
-        });
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
-  }, [session, onUnauthorized, selectedId, cardTick]);
+  const bots = botList.data?.items ?? [];
+  const accounts = accountList.data?.items ?? [];
+  const models = modelList.data?.items ?? [];
+  const card = cardSource.data;
 
   function select(id: string) {
-    if (id !== selectedId) {
-      setCard(null);
-      setPendingTarget("");
-    }
+    if (id !== selectedId) setPendingTarget("");
     setSelectedId(id);
   }
 
   function applyBot(next: Bot, text: string) {
-    setBots((rows) => merge(rows, next));
+    updateBots((listing) => ({ ...listing, items: merge(listing.items, next) }));
     setCardTick((value) => value + 1);
     setNotice(text);
     setError(null);
@@ -175,7 +144,7 @@ export function Bots({ session, onUnauthorized }: Props) {
     const raw = draft.maxHoldBars.trim();
     if (raw !== "" && !MAX_HOLD.test(raw)) {
       setNotice(null);
-      setError("max_hold_bars — ціле число від 1 або порожньо");
+      setError("«Тримати не довше, барів» — ціле число від 1 або порожньо");
       return;
     }
     const body: BotCreate = {
@@ -193,7 +162,7 @@ export function Bots({ session, onUnauthorized }: Props) {
       title: `Створити бота ${body.symbol}`,
       helpId: "action.create_bot",
       done: (bot) => {
-        applyBot(bot, `Бота створено: ${bot.symbol} (${bot.mode}), ${bot.status}`);
+        applyBot(bot, `Бота створено: ${bot.symbol} (${bot.mode}), ${statusWord(bot)}`);
         select(bot.id);
       },
     });
@@ -216,7 +185,7 @@ export function Bots({ session, onUnauthorized }: Props) {
       // Display only: the dialog opens when the backend asks, whatever the mode.
       helpId: action === "start" && target.mode === "live" ? "action.start_live" : helpId,
       facts: botFacts(target, card, accountName(target.account_id)),
-      done: (next) => applyBot(next, `${next.symbol}: ${label.toLowerCase()} — ${next.status}`),
+      done: (next) => applyBot(next, `${next.symbol}: ${label.toLowerCase()} — ${statusWord(next)}`),
     });
   }
 
@@ -284,15 +253,18 @@ export function Bots({ session, onUnauthorized }: Props) {
 
   return (
     <div className="stack">
-      <ErrorBanner error={error} />
+      <ErrorBanner error={error} onDismiss={() => setError(null)} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
         </p>
       ) : null}
+      <Running title={commands.running} />
 
-      {partial.accounts ? <Truncated what="акаунти" /> : null}
-      {partial.models ? <Truncated what="моделі" /> : null}
+      {accountList.error !== null ? <SourceState data={accountList.data} error={accountList.error} /> : null}
+      {modelList.error !== null ? <SourceState data={modelList.data} error={modelList.error} /> : null}
+      {accountList.data?.truncated === true ? <Truncated what="акаунти" /> : null}
+      {modelList.data?.truncated === true ? <Truncated what="моделі" /> : null}
 
       <section className="card">
         <h2>
@@ -336,7 +308,7 @@ export function Bots({ session, onUnauthorized }: Props) {
               <option value="">—</option>
               {models.map((row) => (
                 <option key={row.model_version} value={row.model_version}>
-                  {row.model_version} · {row.trade_symbol} · {row.timeframe} · {row.status}
+                  {row.model_version} · {row.trade_symbol} · {row.timeframe} · {modelWord(row)}
                 </option>
               ))}
             </select>
@@ -361,7 +333,7 @@ export function Bots({ session, onUnauthorized }: Props) {
           </label>
           <label>
             <span className="label-line">
-              max_hold_bars <FieldHelp id="bot.max_hold_bars" />
+              Тримати не довше, барів <FieldHelp id="bot.max_hold_bars" />
             </span>
             <input
               inputMode="numeric"
@@ -374,13 +346,25 @@ export function Bots({ session, onUnauthorized }: Props) {
             Створити
           </button>
         </div>
+        {accountList.data !== null && accounts.length === 0 ? (
+          <p className="muted">
+            Акаунтів ще немає. Акаунт біржі поки створюється лише запитом до API: docs/runbooks/getting-started.md,
+            розділ 2.
+          </p>
+        ) : null}
+        {modelList.data !== null && models.length === 0 ? (
+          <p className="muted">Моделей ще немає: вони з'являються після досліджень у «ML Studio».</p>
+        ) : null}
       </section>
 
       <section>
         <h2>Боти</h2>
-        {partial.bots ? <Truncated what="ботів" /> : null}
-        {bots.length === 0 ? <p className="muted">Ботів немає.</p> : null}
-        <div className="table-wrap">
+        <SourceState data={botList.data} error={botList.error} />
+        {botList.data?.truncated === true ? <Truncated what="ботів" /> : null}
+        {botList.data !== null && bots.length === 0 ? (
+          <Empty title="Ботів ще немає">Заповніть «Новий бот» вище: акаунт, модель і символ.</Empty>
+        ) : null}
+        <div className="table-wrap" hidden={bots.length === 0}>
           <table>
             <thead>
               <tr>
@@ -394,7 +378,7 @@ export function Bots({ session, onUnauthorized }: Props) {
                   Режим <FieldHelp id="bot.mode" />
                 </th>
                 <th>
-                  Статус <FieldHelp id="column.bot.status" />
+                  Стан <FieldHelp id="column.bot.status" />
                 </th>
                 <th>
                   Пауза <FieldHelp id="column.bot.pause_reasons" />
@@ -423,14 +407,14 @@ export function Bots({ session, onUnauthorized }: Props) {
                     <ModeChip mode={row.mode} />
                   </td>
                   <td>
-                    {row.status} <Hint id={botStatusHelp(row.status)} />
+                    <Word id={botStatusHelp(row.status)} code={row.status} />
                   </td>
                   <td>
                     {row.pause_reasons.length === 0
                       ? "—"
                       : row.pause_reasons.map((reason) => (
                           <span key={reason} className="chip">
-                            {reason} <Hint id={pauseHelp(reason)} />
+                            <Word id={pauseHelp(reason)} code={reason} />
                           </span>
                         ))}
                   </td>
@@ -447,8 +431,9 @@ export function Bots({ session, onUnauthorized }: Props) {
       {bot !== null ? (
         <section className="card">
           <h2>
-            {bot.symbol} <ModeChip mode={bot.mode} /> {bot.status} <Hint id={botStatusHelp(bot.status)} />
+            {bot.symbol} <ModeChip mode={bot.mode} /> <Word id={botStatusHelp(bot.status)} code={bot.status} />
           </h2>
+          <SourceState data={card} error={cardSource.error} />
           <ul>
             <li>
               Акаунт <FieldHelp id="column.bot.account" />:{" "}
@@ -464,7 +449,7 @@ export function Bots({ session, onUnauthorized }: Props) {
               Попередня <FieldHelp id="column.bot.previous_model" />: {formatText(bot.previous_model_version)}
             </li>
             <li>
-              max_hold_bars <FieldHelp id="bot.max_hold_bars" />:{" "}
+              Тримати не довше, барів <FieldHelp id="bot.max_hold_bars" />:{" "}
               {bot.max_hold_bars === null ? "горизонт моделі" : bot.max_hold_bars}
             </li>
             <li>
@@ -523,7 +508,7 @@ export function Bots({ session, onUnauthorized }: Props) {
                 <option value="">—</option>
                 {models.map((row) => (
                   <option key={row.model_version} value={row.model_version}>
-                    {row.model_version} · {row.trade_symbol} · {row.status}
+                    {row.model_version} · {row.trade_symbol} · {modelWord(row)}
                   </option>
                 ))}
               </select>
@@ -580,9 +565,9 @@ export function Bots({ session, onUnauthorized }: Props) {
             </div>
           )}
         </section>
-      ) : (
+      ) : bots.length > 0 ? (
         <p className="muted">Оберіть бота в таблиці, щоб керувати ним.</p>
-      )}
+      ) : null}
 
       {commands.prompt !== null ? (
         <ConfirmDialog prompt={commands.prompt} onClose={commands.close} onUnauthorized={onUnauthorized} />
@@ -596,14 +581,17 @@ function ModelStatus({ models, version }: { models: readonly Model[]; version: s
   if (model === undefined) return null;
   return (
     <span className="chip">
-      {model.status} <Hint id={modelStatusHelp(model.status)} />
+      <Word id={modelStatusHelp(model.status)} code={model.status} />
     </span>
   );
 }
 
-function Hint({ id }: { id: string | undefined }) {
-  if (id === undefined) return null;
-  return <FieldHelp id={id} />;
+function statusWord(bot: Bot): string {
+  return wordFor(botStatusHelp(bot.status), bot.status);
+}
+
+function modelWord(model: Model): string {
+  return wordFor(modelStatusHelp(model.status), model.status);
 }
 
 // Lines for the dialog: values the API already returned, no arithmetic.
@@ -615,12 +603,13 @@ function botFacts(bot: Bot, card: BotCard | null, account: string): string[] {
 
 function positionText(position: BotCard["open_position"]): string {
   if (position === null) return "немає";
-  return `${position.side} ${position.qty} · ${position.status}`;
+  return `${position.side} ${position.qty} · ${wordFor(positionStatusHelp(position.status), position.status)}`;
 }
 
 function orderText(order: ManualOrder): string {
   const sl = order.sl_price === null ? "" : `, SL ${order.sl_price}`;
-  return `${order.side} ${order.qty} ${order.symbol} — ${order.state}${sl} (${order.client_order_id})`;
+  const state = wordFor(orderStateHelp(order.state), order.state);
+  return `${order.side} ${order.qty} ${order.symbol} — ${state}${sl} (${order.client_order_id})`;
 }
 
 function isBot(data: unknown): data is Bot {

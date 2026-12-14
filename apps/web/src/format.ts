@@ -1,4 +1,6 @@
-// Display of UTC milliseconds. No trading arithmetic. The API gives UTC; local time is for reading only,
+import { multiplyDecimal } from "./help/live";
+
+// Display of UTC milliseconds, units and rounding. No trading arithmetic. The API gives UTC; local time is for reading only,
 // with the zone offset written next to it and UTC in the tooltip (<Time>).
 
 export function formatUtc(ms: number | null): string {
@@ -66,4 +68,16 @@ export function formatDecimal(value: string | null | undefined, digits: number):
   }
   const text = format.format(number);
   return text === "-0" ? "0" : text;
+}
+
+export function formatUsdt(value: string | null | undefined): string {
+  if (value === null || value === undefined || value === "") return "—";
+  return `${formatDecimal(value, 2)} USDT`;
+}
+
+// The API gives fractions of 1 (`0.034`). A value the exact multiplication does not take stays a fraction.
+export function formatPercent(fraction: string | null | undefined): string {
+  if (fraction === null || fraction === undefined || fraction === "") return "—";
+  const percent = multiplyDecimal(fraction, "100");
+  return percent === undefined ? `${fraction} (частка)` : `${formatDecimal(percent, 2)} %`;
 }

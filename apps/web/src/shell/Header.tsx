@@ -1,15 +1,16 @@
 // Header of every screen (b3-ui.md section 4): link, account chips, protection state, CRITICAL, Emergency Stop.
 import { FieldHelp } from "../help/FieldHelp";
+import type { Screen } from "./nav";
 import type { Account, ShellData } from "./useShellData";
 
 type Props = {
   data: ShellData;
   onStop: () => void;
-  onOpenRisk: () => void;
+  onOpen: (screen: Screen) => void;
   onLeave: () => void;
 };
 
-export function Header({ data, onStop, onOpenRisk, onLeave }: Props) {
+export function Header({ data, onStop, onOpen, onLeave }: Props) {
   const link = linkChip(data);
   const protection = protectionChip(data);
   const critical = criticalChip(data);
@@ -26,13 +27,17 @@ export function Header({ data, onStop, onOpenRisk, onLeave }: Props) {
       </span>
       <span className="header__spacer" />
       <span className="header__item">
-        <button type="button" className={`chip chip--button chip--${protection.tone}`} onClick={onOpenRisk}>
+        <button
+          type="button"
+          className={`chip chip--button chip--${protection.tone}`}
+          onClick={() => onOpen(protection.screen)}
+        >
           {protection.text}
         </button>
         <FieldHelp id="status.header.protection" />
       </span>
       <span className="header__item">
-        <button type="button" className={`chip chip--button chip--${critical.tone}`} onClick={onOpenRisk}>
+        <button type="button" className={`chip chip--button chip--${critical.tone}`} onClick={() => onOpen("alerts")}>
           {critical.text}
         </button>
         <FieldHelp id="status.header.critical" />
@@ -71,9 +76,9 @@ function accountClass(row: Account, fresh: boolean): string {
   return ["chip", row.mode === "live" ? "chip--live" : "", fresh ? "" : "chip--stale"].filter(Boolean).join(" ");
 }
 
-function protectionChip(data: ShellData): Chip {
+function protectionChip(data: ShellData): Chip & { screen: Screen } {
   if (!data.accountsFresh || data.accounts === null) {
-    return { text: "Emergency Stop: не вдалося перевірити", tone: "warn" };
+    return { text: "Emergency Stop: не вдалося перевірити", tone: "warn", screen: "stop" };
   }
   const stopped = data.accounts.filter((row) => row.emergency_stop !== null).map((row) => row.account_name);
   const halted = data.accounts.filter((row) => row.risk_status === "HALTED").map((row) => row.account_name);
@@ -81,8 +86,10 @@ function protectionChip(data: ShellData): Chip {
     stopped.length > 0 ? `Emergency Stop: ${stopped.join(", ")}` : "",
     halted.length > 0 ? `HALTED: ${halted.join(", ")}` : "",
   ].filter(Boolean);
-  if (parts.length > 0) return { text: parts.join(" · "), tone: "bad" };
-  return { text: "Emergency Stop: немає", tone: "plain" };
+  // HALTED alone is left on the Risk screen; a running stop is handled on its own screen.
+  const screen: Screen = stopped.length === 0 && halted.length > 0 ? "risk" : "stop";
+  if (parts.length > 0) return { text: parts.join(" · "), tone: "bad", screen };
+  return { text: "Emergency Stop: немає", tone: "plain", screen };
 }
 
 function criticalChip(data: ShellData): Chip {

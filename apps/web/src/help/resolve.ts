@@ -8,6 +8,8 @@ export const FROM_OPENAPI = "from-openapi";
 export type HelpLevel = "tooltip" | "popover";
 
 export type HelpEntry = {
+  // The word a screen shows instead of the code of a status, reason or field.
+  label?: string;
   short: string;
   long?: string;
   example?: string;
@@ -32,7 +34,7 @@ export type ResolvedHelp = HelpEntry & {
   rangeLabel?: string;
 };
 
-const ENTRY_KEYS = new Set(["short", "long", "example", "warning", "level", "default", "range"]);
+const ENTRY_KEYS = new Set(["label", "short", "long", "example", "warning", "level", "default", "range"]);
 const RANGE_KEYS = ["exclusiveMinimum", "minimum", "exclusiveMaximum", "maximum"] as const;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -65,9 +67,11 @@ export function parseHelp(raw: unknown): Record<string, HelpEntry> {
       throw new Error(`help.uk.json: ${id}.level must be tooltip or popover`);
     }
     const entry: HelpEntry = { short: requireString(value, "short", id), level };
+    const label = optionalString(value, "label", id);
     const long = optionalString(value, "long", id);
     const example = optionalString(value, "example", id);
     const warning = optionalString(value, "warning", id);
+    if (label !== undefined) entry.label = label;
     if (long !== undefined) entry.long = long;
     if (example !== undefined) entry.example = example;
     if (warning !== undefined) entry.warning = warning;

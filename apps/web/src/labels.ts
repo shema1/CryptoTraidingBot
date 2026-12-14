@@ -62,6 +62,24 @@ export function trialStateHelp(state: string): string | undefined {
   return known(state, TRIAL_STATES) ? `status.trial.${state}` : undefined;
 }
 
+export function orderStateHelp(state: string): string | undefined {
+  const id = state === "SUBMISSION_UNKNOWN" ? "status.SUBMISSION_UNKNOWN" : `status.order.${state}`;
+  return helpEntries[id] === undefined ? undefined : id;
+}
+
+export function triggerHelp(trigger: string): string | undefined {
+  const id = `status.emergency.trigger.${trigger}`;
+  return helpEntries[id] === undefined ? undefined : id;
+}
+
+// Decision journal (`decision_log`): stage, decision and reason code. The backend test
+// `tests/trading/test_decision_help.py` keeps every code it can write covered.
+export function decisionHelp(group: "stage" | "value" | "reason", code: string | null): string | undefined {
+  if (code === null) return undefined;
+  const id = `status.decision.${group}.${code}`;
+  return helpEntries[id] === undefined ? undefined : id;
+}
+
 export function positionStatusHelp(status: string): string | undefined {
   return known(status, POSITION_STATUSES) ? `status.position.${status}` : undefined;
 }

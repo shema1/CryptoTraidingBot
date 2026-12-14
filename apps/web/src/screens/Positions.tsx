@@ -1,17 +1,19 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
-import { ApiCallError, apiList, type Schemas, type Session } from "../api/client";
+import { apiList, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
+import { usePolled } from "../api/usePolled";
 import { ConfirmDialog } from "../confirm/ConfirmDialog";
 import { useConfirmedCommands } from "../confirm/command";
-import { asError, type UiError } from "../errors";
-import { formatText } from "../format";
+import type { UiError } from "../errors";
+import { formatText, formatUsdt } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
-import { positionStatusHelp, protectionHelp } from "../labels";
+import { orderStateHelp, positionStatusHelp, protectionHelp } from "../labels";
 import { ErrorBanner } from "../ui/ErrorBanner";
 import { ModeChip } from "../ui/ModeChip";
-import { Truncated } from "../ui/States";
+import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
+import { Word, wordFor } from "../ui/Word";
 
 type Position = Schemas["PositionOut"];
 type ManualOrder = Schemas["ManualOrderOut"];
@@ -22,45 +24,32 @@ type Props = {
 };
 
 export function Positions({ session, onUnauthorized }: Props) {
-  const [rows, setRows] = useState<Position[]>([]);
   const [openOnly, setOpenOnly] = useState(true);
+  const positions = usePolled(
+    useCallback(
+      () => apiList<Position>(session, openOnly ? "/positions?status=OPEN" : "/positions"),
+      [session, openOnly],
+    ),
+    onUnauthorized,
+    "Не вдалося прочитати позиції",
+  );
+  // What a close command answered; the list keeps its own failure.
   const [error, setError] = useState<UiError | null>(null);
-  const [partial, setPartial] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
     setNotice(null);
     setError(text);
   });
+  const updatePositions = positions.update;
 
   useEffect(() => {
     let stop = false;
-    const path = openOnly ? "/positions?status=OPEN" : "/positions";
-    const load = () => {
-      void apiList<Position>(session, path)
-        .then((listing) => {
-          if (!stop) {
-            setRows(listing.items);
-            setPartial(listing.truncated);
-            setError(null);
-          }
-        })
-        .catch((caught: unknown) => {
-          if (stop) return;
-          if (caught instanceof ApiCallError && caught.status === 401) {
-            onUnauthorized();
-            return;
-          }
-          setError(asError(caught, "Не вдалося прочитати позиції"));
-        });
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
     const close = openUiSocket(
       session,
       ["positions"],
       (channel, data) => {
         if (channel !== "positions" || !isPosition(data)) return;
-        setRows((current) => apply(current, data, openOnly));
+        updatePositions((listing) => ({ ...listing, items: apply(listing.items, data, openOnly) }));
       },
       () => {
         if (!stop) onUnauthorized();
@@ -68,10 +57,11 @@ export function Positions({ session, onUnauthorized }: Props) {
     );
     return () => {
       stop = true;
-      window.clearInterval(timer);
       close();
     };
-  }, [session, onUnauthorized, openOnly]);
+  }, [session, onUnauthorized, openOnly, updatePositions]);
+
+  const rows = positions.data?.items ?? [];
 
   // POST /positions/{id}/close: market reduceOnly. The first request has no confirm headers; the backend answers
   // CONFIRMATION_REQUIRED with CLOSE <symbol>, and the dialog sends the phrase and token in a new request.
@@ -85,13 +75,12 @@ export function Positions({ session, onUnauthorized }: Props) {
       facts: [
         `Позиція: ${position.side} ${position.qty} ${position.symbol} (${position.mode})`,
         `Вхід: ${formatText(position.entry_price)} · SL: ${formatText(position.sl_price)} · TP: ${formatText(position.tp_price)}`,
-        `Захист: ${formatText(position.protection_status)}`,
+        `Захист: ${position.protection_status === null ? "—" : wordFor(protectionHelp(position.protection_status), position.protection_status)}`,
       ],
       done: (order) => {
         const sl = order.sl_price === null ? "" : `, SL ${order.sl_price}`;
-        setNotice(
-          `Закриття ${order.symbol}: ${order.side} ${order.qty} — ${order.state}${sl} (${order.client_order_id})`,
-        );
+        const state = wordFor(orderStateHelp(order.state), order.state);
+        setNotice(`Закриття ${order.symbol}: ${order.side} ${order.qty} — ${state}${sl} (${order.client_order_id})`);
         setError(null);
       },
     });
@@ -104,15 +93,22 @@ export function Positions({ session, onUnauthorized }: Props) {
         <input type="checkbox" checked={openOnly} onChange={(event) => setOpenOnly(event.target.checked)} />
         Лише відкриті
       </label>
-      <ErrorBanner error={error} />
+      <ErrorBanner error={error} onDismiss={() => setError(null)} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
         </p>
       ) : null}
-      {partial ? <Truncated what="позиції" /> : null}
-      {rows.length === 0 ? <p className="muted">Позицій немає.</p> : null}
-      <div className="table-wrap">
+      <Running title={commands.running} />
+      <SourceState data={positions.data} error={positions.error} />
+      {positions.data?.truncated === true ? <Truncated what="позиції" /> : null}
+      {positions.data !== null && rows.length === 0 ? (
+        <Empty title={openOnly ? "Відкритих позицій немає" : "Позицій ще не було"}>
+          Позиція з'являється, коли працюючий бот отримав сигнал і Risk Engine дозволив вхід. Чому входу не було,
+          видно в «Журналі рішень».
+        </Empty>
+      ) : null}
+      <div className="table-wrap" hidden={rows.length === 0}>
         <table>
           <thead>
             <tr>
@@ -123,7 +119,7 @@ export function Positions({ session, onUnauthorized }: Props) {
                 Сторона <FieldHelp id="column.position.side" />
               </th>
               <th>
-                Статус <FieldHelp id="column.position.status" />
+                Стан <FieldHelp id="column.position.status" />
               </th>
               <th>
                 Захист <FieldHelp id="column.position.protection" />
@@ -132,13 +128,13 @@ export function Positions({ session, onUnauthorized }: Props) {
                 Кількість <FieldHelp id="column.position.qty" />
               </th>
               <th>
-                Вхід <FieldHelp id="column.position.entry" />
+                Вхід, USDT <FieldHelp id="column.position.entry" />
               </th>
               <th>
-                SL <FieldHelp id="column.position.sl" />
+                SL, USDT <FieldHelp id="column.position.sl" />
               </th>
               <th>
-                TP <FieldHelp id="column.position.tp" />
+                TP, USDT <FieldHelp id="column.position.tp" />
               </th>
               <th>
                 PnL <FieldHelp id="column.position.pnl" />
@@ -159,16 +155,16 @@ export function Positions({ session, onUnauthorized }: Props) {
                 </td>
                 <td>{row.side}</td>
                 <td>
-                  {row.status} <Hint id={positionStatusHelp(row.status)} />
+                  <Word id={positionStatusHelp(row.status)} code={row.status} />
                 </td>
                 <td>
-                  {formatText(row.protection_status)} <Hint id={protectionHelp(row.protection_status)} />
+                  <Word id={protectionHelp(row.protection_status)} code={row.protection_status} />
                 </td>
                 <td>{row.qty}</td>
                 <td>{formatText(row.entry_price)}</td>
                 <td>{formatText(row.sl_price)}</td>
                 <td>{formatText(row.tp_price)}</td>
-                <td>{formatText(row.realized_pnl)}</td>
+                <td>{formatUsdt(row.realized_pnl)}</td>
                 <td><Time ms={row.opened_at_ms} /></td>
                 <td>
                   {row.status === "OPEN" ? (
@@ -195,11 +191,6 @@ export function Positions({ session, onUnauthorized }: Props) {
       ) : null}
     </section>
   );
-}
-
-function Hint({ id }: { id: string | undefined }) {
-  if (id === undefined) return null;
-  return <FieldHelp id={id} />;
 }
 
 function isPosition(data: unknown): data is Position {

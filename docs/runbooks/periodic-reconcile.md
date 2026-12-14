@@ -12,7 +12,7 @@
 Події рівня `critical` (лог `logs/backend/`) надходять і в Telegram, якщо задано `TELEGRAM_*`
 (`apps/backend/app/notify/README.md`).
 
-Зняття причин «лише вручну» — кнопка «Зняти» на дашборді (`DELETE /bots/{id}/pause-reasons/{reason}`, T6.11).
+Зняття причин «лише вручну» — кнопка «Зняти» на «Огляді» (`DELETE /bots/{id}/pause-reasons/{reason}`, T6.11).
 Live просить підтвердження. Що робити з розбіжністю до зняття — абзац «Рішення людини через API» в
 [`startup-reconcile.md`](startup-reconcile.md).
 

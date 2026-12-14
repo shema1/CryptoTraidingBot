@@ -2,6 +2,7 @@
 import { createContext, useContext } from "react";
 
 import type { CommandKind, LinkState } from "./link";
+import type { Alert } from "./useShellData";
 
 export type ShellValue = {
   link: LinkState;
@@ -12,6 +13,8 @@ export type ShellValue = {
   stopIsOpen: () => boolean;
   // Grows after a stop was sent: screens reload their state.
   stopTick: number;
+  // The last known CRITICAL alerts; null until the first answer.
+  alerts: Alert[] | null;
 };
 
 export const ShellContext = createContext<ShellValue | null>(null);

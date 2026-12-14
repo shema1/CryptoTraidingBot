@@ -1,4 +1,5 @@
-// Commands that the backend may hold for a human confirmation (T6.12, decision 0054).
+// Commands that the backend may hold for a human confirmation (T6.12, decision 0054); every screen with such a
+// command uses this module (T6.16).
 // The first request never carries X-Confirm-* headers. A 403 CONFIRMATION_REQUIRED opens the dialog
 // with details.phrase; the headers go out only from the dialog, in a new request with a new Idempotency-Key.
 // The backend decides which commands need the phrase: the screen does not guess by mode.
@@ -17,6 +18,8 @@ export type ConfirmPrompt = {
   phrase: string;
   // Lines the screen already got from the API (symbol, model, side, qty). Shown above the phrase.
   facts: readonly string[];
+  // Risk limits the backend names as loosened.
+  fields: readonly string[];
   run: (headers: Record<string, string>) => Promise<void>;
 };
 
@@ -26,6 +29,8 @@ export type Command<T> = {
   path: string;
   body?: unknown;
   title: string;
+  // Heading of the dialog when the confirmed thing is narrower than the command ("save" → "loosen").
+  confirmTitle?: string;
   helpId: string;
   facts?: readonly string[];
   done: (value: T) => void;
@@ -34,6 +39,8 @@ export type Command<T> = {
 export type ConfirmedCommands = {
   // True while a request is in flight or the dialog is open: buttons stay disabled.
   locked: boolean;
+  // Title of the command on its way: the screen says what it is waiting for.
+  running: string | null;
   prompt: ConfirmPrompt | null;
   send: <T>(command: Command<T>) => void;
   close: () => void;
@@ -46,14 +53,14 @@ export function useConfirmedCommands(
 ): ConfirmedCommands {
   const shell = useShell();
   const [prompt, setPrompt] = useState<ConfirmPrompt | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState<string | null>(null);
   const inflight = useRef(false);
   const open = useRef(false);
 
   function send<T>(command: Command<T>) {
     if (inflight.current || open.current) return;
     inflight.current = true;
-    setBusy(true);
+    setRunning(command.title);
     const { method, path, body } = command;
     void apiSend<T>(session, method, path, body)
       .then((value) => command.done(value))
@@ -70,11 +77,12 @@ export function useConfirmedCommands(
           }
           open.current = true;
           setPrompt({
-            title: command.title,
+            title: command.confirmTitle ?? command.title,
             helpId: command.helpId,
             command: command.command,
             phrase: demand.phrase,
             facts: command.facts ?? [],
+            fields: demand.fields,
             run: async (headers) => {
               const value = await apiSend<T>(session, method, path, body, headers);
               command.done(value);
@@ -86,7 +94,7 @@ export function useConfirmedCommands(
       })
       .finally(() => {
         inflight.current = false;
-        setBusy(false);
+        setRunning(null);
       });
   }
 
@@ -95,7 +103,7 @@ export function useConfirmedCommands(
     setPrompt(null);
   }
 
-  return { locked: busy || prompt !== null, prompt, send, close };
+  return { locked: running !== null || prompt !== null, running, prompt, send, close };
 }
 
 export function normalizePhrase(value: string): string {

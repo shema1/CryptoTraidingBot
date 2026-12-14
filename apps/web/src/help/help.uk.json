@@ -6,7 +6,8 @@
     "warning": "Скорочення паузи — послаблення і потребує підтвердження. Без нього зміна не збережеться.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Пауза після серії збитків, барів"
   },
   "risk.daily_loss_limit_pct": {
     "short": "Найбільший денний збиток від капіталу на 00:00 UTC. Рахується і закритий результат, і плаваючий.",
@@ -15,7 +16,8 @@
     "warning": "Збільшення — послаблення і потребує підтвердження. Пауза сама позиції не закриває.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Денний ліміт збитку, частка капіталу"
   },
   "risk.max_consecutive_losses": {
     "short": "Скільки збиткових угод поспіль дозволено, перш ніж почнеться пауза.",
@@ -24,7 +26,8 @@
     "warning": "Збільшення — послаблення і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Збитків поспіль до паузи"
   },
   "risk.max_drawdown_pct": {
     "short": "Найбільша просадка від піку повного капіталу, разом із плаваючим результатом.",
@@ -33,7 +36,8 @@
     "warning": "Це не пауза до півночі, а повна зупинка акаунта. Збільшення потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Найбільша просадка, частка піку"
   },
   "risk.max_funding_rate_abs": {
     "short": "Не входити, коли плата за утримання позиції проти вас вища за це. Порожньо — перевірку вимкнено.",
@@ -42,7 +46,8 @@
     "warning": "Збільшення або вимкнення потребує підтвердження. Порожнє поле не означає нуль.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Найбільша ставка фінансування, частка"
   },
   "risk.max_leverage": {
     "short": "Верхня межа ефективного плеча: у скільки разів номінал може перевищити капітал для розміру.",
@@ -51,7 +56,8 @@
     "warning": "Високе плече наближає ліквідацію. Збільшення — послаблення і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Найбільше плече, ×"
   },
   "risk.max_notional_per_symbol_usd": {
     "short": "Найбільший номінал однієї позиції на символ, у USDT. Число задаєте ви.",
@@ -60,7 +66,8 @@
     "warning": "Збільшення — послаблення і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Номінал на один символ, USDT"
   },
   "risk.max_open_positions": {
     "short": "Скільки позицій акаунт може тримати одночасно.",
@@ -69,7 +76,8 @@
     "warning": "Збільшення — послаблення і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Відкритих позицій одночасно"
   },
   "risk.max_slippage_bps": {
     "short": "Наскільки ціна входу може відійти від очікуваної, у базисних пунктах. 100 пунктів — це 1%.",
@@ -78,7 +86,8 @@
     "warning": "Збільшення пускає дорожчий вхід і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Прослизання входу, базисні пункти"
   },
   "risk.max_total_exposure_pct": {
     "short": "Стеля сумарного номіналу всіх позицій як частка капіталу для розміру.",
@@ -87,7 +96,8 @@
     "warning": "Збільшення — послаблення і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Сумарний номінал, частка капіталу"
   },
   "risk.max_trades_per_day": {
     "short": "Скільки угод можна відкрити за добу UTC.",
@@ -96,7 +106,8 @@
     "warning": "Збільшення — послаблення і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Угод за добу UTC"
   },
   "risk.min_equity_usd": {
     "short": "Нижче цього капіталу в USDT нові входи заборонені. Число задаєте ви.",
@@ -105,7 +116,8 @@
     "warning": "Зменшення порога — послаблення і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Найменший капітал для входів, USDT"
   },
   "risk.min_liq_distance_sl_multiple": {
     "short": "У скільки разів ціна ліквідації має бути далі від входу, ніж стоп-лос.",
@@ -114,7 +126,8 @@
     "warning": "Зменшення множника — послаблення і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Відстань до ліквідації, у стопах"
   },
   "risk.risk_per_trade_pct": {
     "short": "Частка капіталу для розміру, яку можна втратити в одній угоді, якщо спрацює стоп-лос.",
@@ -123,7 +136,8 @@
     "warning": "Верх діапазону — межа, далі якої значення вже небезпечне і не зберігається. Збільшення в межах діапазону теж збільшує збиток і потребує підтвердження.",
     "level": "popover",
     "default": "from-openapi",
-    "range": "from-openapi"
+    "range": "from-openapi",
+    "label": "Ризик на угоду, частка капіталу"
   },
   "bot.symbol": {
     "short": "Контракт, яким торгує цей бот. Один бот — один символ на акаунті.",
@@ -156,7 +170,8 @@
     "long": "Довше за горизонт моделі обрізається до горизонту. Порожнє поле означає горизонт моделі. Нуль або не ціле число — входу не буде: скільки тримати позицію, невідомо. На межі позиція закривається ринковим ордером лише в бік зменшення. Поки вона відкрита, нові сигнали лише записуються.",
     "example": "Горизонт моделі 24 свічки і тут 10: позиція закриється після 10 свічок. Тут 30 — все одно після 24.",
     "warning": "Коротший строк закриває угоду раніше, ніж розраховувала модель. Довше за горизонт поставити не можна.",
-    "level": "popover"
+    "level": "popover",
+    "label": "Тримати не довше, барів"
   },
   "ml.tp_atr_mult": {
     "short": "На скільки середніх розмахів свічки (ATR) ціль далі за ціну входу. Число з рецепта моделі, не з бота.",
@@ -264,163 +279,203 @@
   },
   "status.STOPPED": {
     "short": "Бот вимкнений. Нових угод немає. Запуск спершу звіряє стан із біржею.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Зупинений"
   },
   "status.STARTING": {
     "short": "Бот запускається і ще звіряється з біржею. Нових входів немає, доки звірка не закінчиться успішно.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Запускається"
   },
   "status.RUNNING": {
     "short": "Бот працює і може відкривати нові угоди, якщо ризик дозволить. Захист відкритих позицій теж працює.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Працює"
   },
   "status.PAUSED": {
     "short": "Бот не відкриває нові угоди. Закриття і стоп лишаються. Пауза знімається, коли не лишиться жодної причини, або вручну — дивіться код причини.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "На паузі"
   },
   "status.RECONCILING": {
     "short": "Бот звіряє свої записи з біржею. Нових входів немає. Стоп і закриття працюють. Після успішної звірки повертається попередній стан.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Звіряється"
   },
   "status.ERROR": {
     "short": "Бот зупинив нові входи через збій. Захист і закриття лишаються. Далі лише після того, як ви розберете причину.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Помилка"
   },
   "status.EMERGENCY_STOP": {
     "short": "Аварійна зупинка: нові входи заборонені, позиції закриваються. Стоп лишається, доки закриття не підтверджене. Вийти можна лише вручну.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Аварійно зупинений"
   },
   "status.pause.DAILY_LOSS": {
     "short": "Пауза через денний ліміт збитку. Знімається сама о 00:00 UTC. Позиції під стопом не закриваються цією паузою.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Денний ліміт збитку"
   },
   "status.pause.COOLDOWN": {
     "short": "Пауза після серії збитків. Знімається сама, коли мине задана кількість барів.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Пауза після збитків"
   },
   "status.pause.DATA_GAP": {
     "short": "Пауза через дірку в даних. Знімається сама, коли дані докачані і перевірені. Поки дірка є, нового входу немає.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Дірка в даних"
   },
   "status.pause.INSTRUMENT_NOT_TRADING": {
     "short": "Інструмент зараз не торгується. Пауза знімається сама, коли біржа знову приймає угоди по ньому.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Інструмент не торгується"
   },
   "status.pause.MODEL_SWAP": {
     "short": "Йде заміна моделі. Пауза знімається сама, коли процедура закінчиться. Посеред заміни нова угода не відкривається.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Заміна моделі"
   },
   "status.pause.DRIFT": {
-    "short": "Фічі розійшлися з тими, на яких модель училась. На дашборді кнопка «Зняти». Поки перевірка дрейфу каже «пауза», зняття не пройде.",
-    "level": "tooltip"
+    "short": "Фічі розійшлися з тими, на яких модель училась. На «Огляді» кнопка «Зняти». Поки перевірка дрейфу каже «пауза», зняття не пройде.",
+    "level": "tooltip",
+    "label": "Дрейф фіч"
   },
   "status.pause.MODEL_UNDERPERFORMS": {
-    "short": "Живий результат вийшов нижче за смугу, записану разом із моделлю. На дашборді кнопка «Зняти».",
-    "level": "tooltip"
+    "short": "Живий результат вийшов нижче за смугу, записану разом із моделлю. На «Огляді» кнопка «Зняти».",
+    "level": "tooltip",
+    "label": "Модель гірша за коридор"
   },
   "status.pause.UNKNOWN_POSITION": {
-    "short": "На біржі є позиція, яку бот не відкривав. Кнопка «Зняти» на дашборді біржу не перевіряє: якщо позиція лишилась, пауза повернеться.",
-    "level": "tooltip"
+    "short": "На біржі є позиція, яку бот не відкривав. Кнопка «Зняти» на «Огляді» біржу не перевіряє: якщо позиція лишилась, пауза повернеться.",
+    "level": "tooltip",
+    "label": "Чужа позиція на біржі"
   },
   "status.pause.FOREIGN_HOST_ORDERS": {
     "short": "Знайдено ордер цього бота з іншого комп'ютера. Його не чіпають. Кнопка «Зняти» знімає паузу, лише коли ви вже розібрались.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Ордер з іншого комп'ютера"
   },
   "status.pause.LEVERAGE_MISMATCH": {
     "short": "Плече на біржі не збігається з розрахованим. Якщо виправлення вдасться, пауза зніметься сама. Якщо ні — лише вручну.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Плече не збігається"
   },
   "status.pause.MANUAL": {
     "short": "Паузу поставили ви. Знімається лише вручну. Інші причини, якщо вони є, теж мають зникнути.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Ручна пауза"
   },
   "status.order.CREATED": {
     "short": "Ордер записаний локально і ще не відправлявся. На біржі його немає.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Записаний, не відправлений"
   },
   "status.order.SUBMITTING": {
     "short": "Ордер уже записаний і саме відправляється. Поки відповідь не відома, новий вхід цього бота не ставиться.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Відправляється"
   },
   "status.SUBMISSION_UNKNOWN": {
     "short": "Біржа не підтвердила, чи прийняла ордер. Нові входи цього бота стоять, поки це не з'ясується. Закриття і стоп не чекають. Вхід, якого на біржі немає, не повторюється.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Відповідь біржі невідома"
   },
   "status.order.OPEN": {
     "short": "Біржа прийняла ордер, він ще не виконаний повністю. Скасування йде окремим кроком, не зникненням із списку.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "На біржі"
   },
   "status.order.PARTIALLY_FILLED": {
     "short": "Виконана лише частина ордера. Позиція вже є на виконаний розмір і має стояти під стопом.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Виконаний частково"
   },
   "status.order.FILLED": {
     "short": "Ордер виконано. Середня ціна і комісія беруться з угод біржі, не з наміру.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Виконаний"
   },
   "status.order.PENDING_CANCEL": {
     "short": "Скасування відправлено і ще не підтверджене. Ордер міг встигнути виконатись — тоді це не помилка.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Скасовується"
   },
   "status.order.CANCELED": {
     "short": "Ордер скасовано. Якщо частина вже виконалась, вона лишається позицією. Повторити цей самий ордер не можна.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Скасований"
   },
   "status.order.REJECTED": {
     "short": "Ордер відхилено або він не пішов на біржу. Вхід із цього сигналу не повторюється. Вихід із позиції, якщо він потрібен, ставиться новим ордером.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Відхилений"
   },
   "status.order.EXPIRED": {
     "short": "Біржа сама зняла ордер, бо минув його строк дії. Це не таймер бота: свій таймаут входу бот скасовує окремо.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Строк минув"
   },
   "status.position.OPEN": {
     "short": "Позиція відкрита. Новий сигнал її не перевертає і не доливає: він лише записується.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Відкрита"
   },
   "status.position.CLOSED": {
     "short": "Позиція закрита ботом. Результат пораховано з угод біржі.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Закрита"
   },
   "status.position.CLOSED_EXTERNALLY": {
     "short": "Позиція зникла не ордером бота. Для серії збитків це збиток, навіть якщо наявні угоди в плюсі. Перевірте біржу.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Закрита поза ботом"
   },
   "status.protection.PROTECTED": {
     "short": "Стоп на біржі підтверджено. Позиція під захистом, доки біржа показує ненульовий стоп.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Захищена стопом"
   },
   "status.ENTRY_FILLED_UNPROTECTED": {
     "short": "Позиція вже відкрита, а стоп на біржі ще не підтверджено. Нові входи заборонені. Якщо стоп не з'явиться вчасно, позицію закриють примусово.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Без стопа"
   },
   "status.risk.NORMAL": {
     "short": "Ліміти акаунта в нормі. Нові входи може дозволити ризик, якщо решта перевірок теж проходить.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Норма"
   },
   "status.risk.RESTRICTED": {
     "short": "Спрацював денний ліміт збитку. Нові входи акаунта на паузі до 00:00 UTC, потім статус сам стає NORMAL, якщо немає зупинки через просадку.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Обмежено на добу"
   },
   "status.risk.HALTED": {
     "short": "Просадка досягла ліміту. Акаунт зупинено, запущена аварійна зупинка. Зняти може лише людина, і не опівночі.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Зупинено (HALTED)"
   },
   "status.model.TRAINED": {
     "short": "Модель навчена і ще не допущена. Торгувати нею не можна.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Навчена"
   },
   "status.model.CANDIDATE": {
     "short": "Модель пройшла перевірку на історії. Нею можна торгувати в Demo і Testnet, не в Live.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Кандидат"
   },
   "status.model.APPROVED": {
     "short": "Модель затверджена для Live. Без цього статусу реальних угод не буде.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Затверджена"
   },
   "status.model.RETIRED": {
     "short": "Модель знята. Нові боти на ній не запускаються.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Знята"
   },
   "keys.check": {
     "short": "Перевірка прав ключа для кожного режиму окремо: Demo, Testnet і Live.",
@@ -564,7 +619,7 @@
     "level": "tooltip"
   },
   "column.bot.updated": {
-    "short": "Коли рядок бота востаннє змінився. Час показано в UTC.",
+    "short": "Коли рядок бота востаннє змінився. Час показано у вашій зоні; UTC — у підказці.",
     "level": "tooltip"
   },
   "column.position.side": {
@@ -592,7 +647,7 @@
     "level": "tooltip"
   },
   "column.position.protection": {
-    "short": "Чи підтверджено біржовий стоп. PROTECTED — так. ENTRY_FILLED_UNPROTECTED — позиція вже є, а стоп ще ні.",
+    "short": "Чи підтверджено біржовий стоп. «Захищена стопом» — так. «Без стопа» — позиція вже є, а стоп ще ні.",
     "level": "tooltip"
   },
   "column.position.pnl": {
@@ -600,7 +655,7 @@
     "level": "tooltip"
   },
   "column.position.opened": {
-    "short": "Коли позицію відкрито. Час показано в UTC.",
+    "short": "Коли позицію відкрито. Час показано у вашій зоні; UTC — у підказці.",
     "level": "tooltip"
   },
   "column.decision.stage": {
@@ -612,7 +667,7 @@
     "level": "tooltip"
   },
   "column.decision.reason": {
-    "short": "Код причини відмови або виходу. Порожньо — окремої причини немає.",
+    "short": "Причина відмови або виходу. Код — у підказці слова. Порожньо — окремої причини немає.",
     "level": "tooltip"
   },
   "column.decision.slippage": {
@@ -620,7 +675,7 @@
     "level": "tooltip"
   },
   "column.decision.time": {
-    "short": "Коли рядок журналу записано. Час показано в UTC.",
+    "short": "Коли рядок журналу записано. Час показано у вашій зоні; UTC — у підказці.",
     "level": "tooltip"
   },
   "column.risk.status": {
@@ -731,8 +786,8 @@
   },
   "action.release_pause": {
     "short": "Зняти одну причину паузи, яку бот сам не знімає.",
-    "long": "Кнопка є лише біля DRIFT, MODEL_UNDERPERFORMS, UNKNOWN_POSITION і FOREIGN_HOST_ORDERS. Інші причини лишаються. Бот знову бере нові входи, лише коли причин не лишилось і акаунт допущений. DRIFT не знімається, поки остання перевірка дрейфу каже «пауза». Зняття на біржу не дивиться: якщо розбіжність лишилась, наступна звірка поставить паузу знову.",
-    "example": "Demo з UNKNOWN_POSITION: «Зняти» відправляє запит без токена. Live спершу йде без заголовків, потім людина вводить фразу RESUME LIVE ETHUSDT UNKNOWN_POSITION і токен.",
+    "long": "Кнопка є лише біля причин «Дрейф фіч», «Модель гірша за коридор», «Чужа позиція на біржі» і «Ордер з іншого комп'ютера». Інші причини лишаються. Бот знову бере нові входи, лише коли причин не лишилось і акаунт допущений. «Дрейф фіч» не знімається, поки остання перевірка дрейфу каже «пауза». Зняття на біржу не дивиться: якщо розбіжність лишилась, наступна звірка поставить паузу знову.",
+    "example": "Demo з причиною «Чужа позиція на біржі»: «Зняти» відправляє запит без токена. Live спершу йде без заголовків, потім людина вводить фразу RESUME LIVE ETHUSDT UNKNOWN_POSITION і токен.",
     "warning": "На Live без підтвердження заголовки не відправляються. Не знімайте причину, доки позицію чи ордер на біржі не розібрано.",
     "level": "popover"
   },
@@ -768,23 +823,28 @@
   },
   "status.emergency.RUNNING": {
     "short": "Цикл ще йде, доки на символах ботів не буде нуль позицій і нуль ордерів. Вихід ще недоступний.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Триває"
   },
   "status.emergency.COMPLETED": {
     "short": "Ціль досягнута, але стан триває. Вихід — окреме підтвердження після чистої звірки.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Виконана"
   },
   "status.emergency.STARTED": {
     "short": "Ця спроба кроку ще не закінчена.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Триває"
   },
   "status.emergency.SUCCEEDED": {
     "short": "Ця спроба кроку завершилась успішно. Наступний прохід може повторити крок, якщо ціль знову не виконана.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Вдалася"
   },
   "status.emergency.FAILED": {
     "short": "Ця спроба не вдалась. Протокол повторить крок або піде далі сам. Код помилки — якщо він короткий.",
-    "level": "tooltip"
+    "level": "tooltip",
+    "label": "Не вдалася"
   },
   "column.alert.key": {
     "short": "Ключ події. Однаковий ключ — те саме сповіщення, яке повторюється, а не нова подія.",
@@ -795,7 +855,7 @@
     "level": "tooltip"
   },
   "column.risk.changed": {
-    "short": "Коли статус Risk Engine востаннє змінився. Час показано в UTC.",
+    "short": "Коли статус Risk Engine востаннє змінився. Час показано у вашій зоні; UTC — у підказці.",
     "level": "tooltip"
   },
   "column.risk.version": {
@@ -803,7 +863,7 @@
     "level": "tooltip"
   },
   "metric.day_pnl": {
-    "short": "Результат від капіталу на 00:00 UTC з останнього знімка, частка від 1. Число рахує API.",
+    "short": "Результат від капіталу на 00:00 UTC з останнього знімка, у відсотках. Число рахує API.",
     "level": "tooltip"
   },
   "bot.account": {
@@ -1543,6 +1603,431 @@
   "error.HTTP": {
     "short": "Бекенд повернув помилку без пояснення.",
     "long": "Повторіть; якщо не минає, дивіться лог бекенду.",
+    "level": "tooltip"
+  },
+  "status.emergency.trigger.UI": {
+    "label": "Кнопка в інтерфейсі",
+    "short": "Зупинку запустила людина з веб-інтерфейсу або API.",
+    "level": "tooltip"
+  },
+  "status.emergency.trigger.RISK_HALTED": {
+    "label": "Просадка досягла ліміту",
+    "short": "Зупинку запустив Risk Engine: акаунт перейшов у HALTED.",
+    "level": "tooltip"
+  },
+  "status.emergency.trigger.CRITICAL_ERROR": {
+    "label": "Критична помилка",
+    "short": "Зупинку запустив бот: захистити або закрити позицію звичайним шляхом не вдалося.",
+    "level": "tooltip"
+  },
+  "status.emergency.trigger.TELEGRAM": {
+    "label": "Команда з Telegram",
+    "short": "Зупинку запустила людина командою в Telegram.",
+    "level": "tooltip"
+  },
+  "status.decision.stage.SIGNAL": {
+    "label": "Сигнал",
+    "short": "Модель або правило оцінили закриту свічку.",
+    "level": "tooltip"
+  },
+  "status.decision.stage.RISK": {
+    "label": "Ризик",
+    "short": "Risk Engine перевірив вхід.",
+    "level": "tooltip"
+  },
+  "status.decision.stage.ORDER": {
+    "label": "Ордер",
+    "short": "Постановка входу на біржу.",
+    "level": "tooltip"
+  },
+  "status.decision.stage.RESULT": {
+    "label": "Результат",
+    "short": "Що вийшло після ордера, зокрема фактичне прослизання.",
+    "level": "tooltip"
+  },
+  "status.decision.value.ENTER": {
+    "label": "Увійти",
+    "short": "Сигнал пройшов поріг: бот пробує увійти.",
+    "level": "tooltip"
+  },
+  "status.decision.value.SKIP": {
+    "label": "Пропустити",
+    "short": "Сигнал нижче за поріг: входу немає.",
+    "level": "tooltip"
+  },
+  "status.decision.value.APPROVE": {
+    "label": "Дозволено",
+    "short": "Risk Engine дозволив вхід.",
+    "level": "tooltip"
+  },
+  "status.decision.value.REJECT": {
+    "label": "Відхилено",
+    "short": "Risk Engine відхилив вхід.",
+    "level": "tooltip"
+  },
+  "status.decision.value.EXPIRED_UNEXECUTED": {
+    "label": "Не виконано",
+    "short": "Сигнал закрито без угоди. Вхід з нього не повторюється.",
+    "level": "tooltip"
+  },
+  "status.decision.value.DONE": {
+    "label": "Виконано",
+    "short": "Сигнал дійшов до виконаного входу.",
+    "level": "tooltip"
+  },
+  "status.decision.value.SLIPPAGE": {
+    "label": "Прослизання",
+    "short": "Рядок з фактичним прослизанням виконаного ордера.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_MIN_EQUITY": {
+    "label": "Замалий капітал",
+    "short": "Капітал нижчий за найменший дозволений для нових входів.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_MAX_DRAWDOWN": {
+    "label": "Ліміт просадки",
+    "short": "Просадка від піку досягла ліміту.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_DAILY_LOSS": {
+    "label": "Денний ліміт збитку",
+    "short": "Збиток за добу UTC досяг ліміту.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_MAX_POSITIONS": {
+    "label": "Забагато позицій",
+    "short": "На акаунті вже стільки відкритих позицій, скільки дозволено.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_MAX_TRADES_PER_DAY": {
+    "label": "Ліміт угод за добу",
+    "short": "За добу UTC вже відкрито дозволену кількість угод.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_COOLDOWN": {
+    "label": "Пауза після збитків",
+    "short": "Ще триває пауза після серії збиткових угод.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_FUNDING": {
+    "label": "Дорогий фандинг",
+    "short": "Ставка фінансування проти напряму вища за дозволену.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_MAX_SLIPPAGE": {
+    "label": "Ціна відійшла",
+    "short": "Ціна відійшла від очікуваної більше, ніж дозволяє ліміт прослизання.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_EXPOSURE": {
+    "label": "Ліміт номіналу",
+    "short": "Номінал позицій перевищив би стелю.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_LIQ_DISTANCE": {
+    "label": "Ліквідація занадто близько",
+    "short": "Ціна ліквідації ближча до входу, ніж дозволяє ліміт.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_QTY_ZERO": {
+    "label": "Кількість вийшла нульовою",
+    "short": "Після округлення вниз кількість стала нулем: ризик на угоду замалий для цього символу.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_BELOW_MIN_QTY": {
+    "label": "Нижче мінімальної кількості",
+    "short": "Кількість менша за найменшу, яку приймає біржа.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_BELOW_MIN_NOTIONAL": {
+    "label": "Нижче мінімального номіналу",
+    "short": "Номінал менший за найменший, який приймає біржа.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_PRICE_INVALID": {
+    "label": "Непридатна ціна",
+    "short": "Ціни для розрахунку немає або вона непридатна.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_STOP_INVALID": {
+    "label": "Непридатний стоп",
+    "short": "Ціна стоп-лоса не підходить для цього напряму.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_TARGET_INVALID": {
+    "label": "Непридатна ціль",
+    "short": "Ціна тейк-профіту не підходить для цього напряму.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_LOCK": {
+    "label": "Немає блокування процесу",
+    "short": "Процес не тримає блокування одного екземпляра: входів немає.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_BOT_NOT_RUNNING": {
+    "label": "Бот не працює",
+    "short": "Бот не в стані «Працює».",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_EMERGENCY_STOP": {
+    "label": "Emergency Stop",
+    "short": "Акаунт в аварійній зупинці.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_HALTED": {
+    "label": "Акаунт зупинено",
+    "short": "Акаунт у стані HALTED через просадку.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_RESTRICTED": {
+    "label": "Акаунт обмежено на добу",
+    "short": "Спрацював денний ліміт: входи на паузі до 00:00 UTC.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_HOST_MISMATCH": {
+    "label": "Чужий комп'ютер",
+    "short": "Акаунтом торгує інший комп'ютер.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_RECONCILE_PENDING": {
+    "label": "Звірка не завершена",
+    "short": "Стартова звірка з біржею ще не пройшла.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_SIGNAL_STALE": {
+    "label": "Сигнал застарів",
+    "short": "Сигнал старший за дозволений вік.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_SIGNAL_INVALID": {
+    "label": "Непридатний сигнал",
+    "short": "Сигнал не відповідає запису бота.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_MODEL_STATUS": {
+    "label": "Модель не допущена",
+    "short": "Статус моделі не дозволяє торгувати в цьому режимі.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_DATA_GAP": {
+    "label": "Дірка в даних",
+    "short": "У свічках є прогалина.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_CLOCK": {
+    "label": "Годинник розсинхронізований",
+    "short": "Час комп'ютера розходиться з біржею більше дозволеного.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_INSTRUMENT": {
+    "label": "Інструмент недоступний",
+    "short": "Інструмент не торгується або його дані застарілі.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_UNPROTECTED": {
+    "label": "Є позиція без стопа",
+    "short": "Доки позиція без підтвердженого стоп-лоса, нових входів немає.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_RISK_LIMIT_TIER": {
+    "label": "Рівень ризик-ліміту біржі",
+    "short": "Номінал не вміщується в рівень ризик-ліміту біржі для цього плеча.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_UNRESOLVED_ORDER": {
+    "label": "Є ордер з невідомим станом",
+    "short": "Доки біржа не підтвердила попередній ордер, нових входів немає.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_RECONCILE_STALE": {
+    "label": "Звірка застаріла",
+    "short": "Остання успішна звірка надто давня.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_EQUITY_STALE": {
+    "label": "Знімок капіталу застарів",
+    "short": "Свіжого знімка капіталу з біржі немає.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_CONFIG": {
+    "label": "Немає або хибні ліміти",
+    "short": "Ліміти ризику не задані або непридатні.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.RISK_ERROR": {
+    "label": "Помилка перевірки ризику",
+    "short": "Перевірка впала з помилкою, тож входу немає.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.TIME_STOP": {
+    "label": "Вихід за часом",
+    "short": "Позиція дійшла до найдовшого строку утримання. Для прослизання — рядок про вихід за часом.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.CONFIDENCE_BELOW_MIN": {
+    "label": "Замала впевненість",
+    "short": "Ймовірність моделі нижча за поріг входу.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.EDGE_BELOW_MIN": {
+    "label": "Замала вигода",
+    "short": "Очікувана вигода нижча за поріг входу.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.UNUSABLE_EXIT": {
+    "label": "Непридатний вихід",
+    "short": "Для таких цілі й стопа не виходить придатної ціни виконання.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.CORRIDOR_PENDING": {
+    "label": "Попередня угода не оцінена",
+    "short": "Закриту угоду ще не порівняно з коридором моделі, тож входу немає.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.MODEL_UNDERPERFORMS": {
+    "label": "Модель гірша за коридор",
+    "short": "Живий результат нижчий за коридор моделі.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.POSITION_OPEN": {
+    "label": "Позиція вже відкрита",
+    "short": "У бота вже є відкрита позиція або живий вхідний ордер.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.SIGNAL_STALE": {
+    "label": "Сигнал застарів",
+    "short": "Сигнал старший за дозволений вік.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.SIGNAL_SKIPPED": {
+    "label": "Сигнал пропущено",
+    "short": "Рішення по сигналу було не входити.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.BOT_NOT_RUNNING": {
+    "label": "Бот не працює",
+    "short": "Бот не в стані «Працює».",
+    "level": "tooltip"
+  },
+  "status.decision.reason.CLOCK_BLOCKED": {
+    "label": "Годинник розсинхронізований",
+    "short": "Час комп'ютера розходиться з біржею або не перевірений.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.INSTRUMENT_BLOCKED": {
+    "label": "Інструмент недоступний",
+    "short": "Інструмент не торгується або його дані застарілі.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.MAX_HOLD_BARS_INVALID": {
+    "label": "Хибний строк утримання",
+    "short": "Налаштування строку утримання бота непридатне.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.OPEN_PRICE_UNAVAILABLE": {
+    "label": "Немає ціни відкриття",
+    "short": "Не вдалося отримати ціну відкриття нової свічки вчасно.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.NO_ATR": {
+    "label": "Немає ATR",
+    "short": "Замало свічок, щоб порахувати ATR.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.LEVERAGE_FAILED": {
+    "label": "Плече не виставлено",
+    "short": "Біржа не підтвердила плече, тож ордер не ставився.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.ENTRIES_NOT_CONFIRMED": {
+    "label": "Біржові дані не підтверджені",
+    "short": "Немає підтверджених даних біржі по акаунту: входи закриті.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.ENTRY_BLOCKED": {
+    "label": "Вхід заблоковано",
+    "short": "Стан процесу змінився перед відправкою ордера.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.PERMIT_EXPIRED": {
+    "label": "Дозвіл прострочений",
+    "short": "Дозвіл Risk Engine минув, перш ніж ордер пішов.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.STARTUP_SIGNAL_STALE": {
+    "label": "Застарів до запуску",
+    "short": "Після перезапуску сигнал виявився застарілим.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.NOT_SENT": {
+    "label": "Ордер не відправлявся",
+    "short": "Ордер не дійшов до біржі. Вхід не повторюється.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.NOT_FOUND": {
+    "label": "Біржа ордера не знає",
+    "short": "Після перевірки біржа не знайшла ордер. Вхід не повторюється.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.EXCHANGE_REJECTED": {
+    "label": "Біржа відхилила",
+    "short": "Біржа відхилила ордер. Вхід не повторюється.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.ENTRY_ORDER_FILLED": {
+    "label": "Вхідний ордер виконаний",
+    "short": "Вхідний ордер дійшов до кінцевого стану «виконаний» без обсягу.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.ENTRY_ORDER_CANCELED": {
+    "label": "Вхідний ордер скасовано",
+    "short": "Вхідний ордер скасовано без виконання.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.ENTRY_ORDER_REJECTED": {
+    "label": "Вхідний ордер відхилено",
+    "short": "Вхідний ордер відхилено без виконання.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.ENTRY_ORDER_EXPIRED": {
+    "label": "Строк входу минув",
+    "short": "Біржа зняла вхідний ордер без виконання.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.STARTUP_ORDER_FILLED": {
+    "label": "Виконаний до запуску",
+    "short": "Стартова звірка: вхідний ордер у кінцевому стані без обсягу.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.STARTUP_ORDER_CANCELED": {
+    "label": "Скасований до запуску",
+    "short": "Стартова звірка: вхідний ордер скасовано без виконання.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.STARTUP_ORDER_REJECTED": {
+    "label": "Відхилений до запуску",
+    "short": "Стартова звірка: вхідний ордер відхилено без виконання.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.STARTUP_ORDER_EXPIRED": {
+    "label": "Строк минув до запуску",
+    "short": "Стартова звірка: біржа зняла вхідний ордер без виконання.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.ENTRY": {
+    "label": "Вхід",
+    "short": "Прослизання вхідного ордера.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.STOP_LOSS": {
+    "label": "Стоп-лос",
+    "short": "Прослизання виходу по стоп-лосу.",
+    "level": "tooltip"
+  },
+  "status.decision.reason.TAKE_PROFIT": {
+    "label": "Тейк-профіт",
+    "short": "Прослизання виходу по тейк-профіту.",
     "level": "tooltip"
   }
 }
