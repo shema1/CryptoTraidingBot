@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Прототип UI — блок Б3</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#0f131a; --panel:#171d27; --panel-2:#1e2531; --line:#2c3545;
+  --text:#e6eaf0; --muted:#94a0b2; --accent:#5b9dff;
+  --ok:#3fb67b; --warn:#e2a63d; --bad:#ef6461; --live:#ff8a3d;
+  font-family:system-ui,-apple-system,"Segoe UI",sans-serif; font-size:15px; line-height:1.45;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text)}
+button,select{font:inherit;color:inherit}
+h1{font-size:1.35rem;margin:0 0 .25rem}
+h2{font-size:1rem;margin:0 0 .6rem}
+p{margin:.25rem 0}
+.muted{color:var(--muted)}
+.small{font-size:.85rem}
+.note{background:#2a2440;border-bottom:1px solid #4a3f70;padding:.4rem 1rem;display:flex;flex-wrap:wrap;gap:.5rem 1rem;align-items:center;font-size:.85rem}
+.note select{background:var(--panel-2);border:1px solid var(--line);border-radius:.3rem;padding:.1rem .3rem}
+header{display:flex;flex-wrap:wrap;gap:.5rem .9rem;align-items:center;padding:.55rem 1rem;background:var(--panel);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
+header .brand{font-weight:700}
+header .spacer{flex:1}
+.chip{display:inline-flex;align-items:center;gap:.35rem;border:1px solid var(--line);border-radius:999px;padding:.1rem .6rem;font-size:.85rem;white-space:nowrap}
+.chip b{font-size:.72rem;letter-spacing:.06em}
+.chip.live{border:2px solid var(--live);color:var(--live);background:#2b1b10}
+.chip.ok{color:var(--ok);border-color:#24503b}
+.chip.warn{color:var(--warn);border-color:#5a4620}
+.chip.bad{color:var(--bad);border-color:#5d2c2c;background:#2a1718}
+.chip.info{color:var(--accent);border-color:#24406b}
+.es{background:#8f2422;border:1px solid var(--bad);border-radius:.4rem;padding:.35rem .9rem;font-weight:700;cursor:pointer}
+.layout{display:grid;grid-template-columns:13rem 1fr;min-height:calc(100vh - 6rem)}
+nav{background:var(--panel);border-right:1px solid var(--line);padding:.75rem .5rem}
+nav .group{margin-bottom:.7rem}
+nav .title{font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);padding:0 .5rem .2rem}
+nav button{display:block;width:100%;text-align:left;background:none;border:0;border-radius:.35rem;padding:.3rem .5rem;cursor:pointer}
+nav button[aria-current="page"]{background:var(--panel-2);box-shadow:inset 3px 0 0 var(--accent)}
+nav button[disabled]{color:#5f6a7d;cursor:default}
+main{padding:1rem 1.25rem;max-width:68rem;width:100%}
+.stack>*+*{margin-top:1rem}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(15rem,1fr));gap:.8rem}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:.6rem;padding:.8rem 1rem}
+.big{font-size:1.5rem;font-weight:650}
+.btn{background:var(--panel-2);border:1px solid #45516a;border-radius:.4rem;padding:.3rem .75rem;cursor:pointer}
+.btn.primary{background:#1f4f94;border-color:var(--accent)}
+.btn.danger{border-color:var(--bad);color:var(--bad)}
+.btn[disabled]{opacity:.45;cursor:default}
+.item{display:grid;grid-template-columns:auto 1fr auto;gap:.3rem .8rem;align-items:start;padding:.65rem 0;border-top:1px solid var(--line)}
+.item:first-of-type{border-top:0}
+.table{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:32rem}
+th,td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:500;font-size:.82rem;white-space:nowrap}
+.info-i{display:inline-block;width:1.15rem;height:1.15rem;border:1px solid var(--muted);border-radius:50%;text-align:center;font-size:.75rem;line-height:1.05rem;color:var(--muted)}
+.bar{height:.45rem;background:var(--panel-2);border-radius:1rem;overflow:hidden;margin:.3rem 0;min-width:8rem}
+.bar i{display:block;height:100%;background:var(--accent)}
+.banner{border-radius:.45rem;padding:.6rem .85rem;border:1px solid}
+.banner.bad{background:#2a1718;border-color:#6d3030}
+.banner.warn{background:#2a2213;border-color:#6b5222}
+.steps{list-style:none;margin:0;padding:0}
+.steps li{display:grid;grid-template-columns:2rem 1fr auto;gap:.3rem .8rem;padding:.75rem 0;border-top:1px solid var(--line)}
+.steps li:first-child{border-top:0}
+.mark{width:1.8rem;height:1.8rem;border-radius:50%;display:grid;place-items:center;font-weight:700;border:2px solid var(--line);color:var(--muted)}
+.mark.ok{border-color:var(--ok);color:var(--ok)} .mark.bad{border-color:var(--bad);color:var(--bad)}
+.mark.warn{border-color:var(--warn);color:var(--warn)} .mark.run{border-color:var(--accent);color:var(--accent)}
+.field{display:inline-flex;flex-direction:column;gap:.2rem}
+.field select{background:var(--panel-2);border:1px solid #45516a;border-radius:.4rem;padding:.35rem .5rem;min-width:12rem}
+.row{display:flex;flex-wrap:wrap;gap:.6rem 1rem;align-items:end}
+.skeleton{height:1rem;background:linear-gradient(90deg,var(--panel-2),#2a3344,var(--panel-2));border-radius:.3rem;margin:.6rem 0}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:.7rem;max-width:32rem;padding:1.1rem}
+dialog::backdrop{background:rgba(5,8,12,.7)}
+abbr{text-decoration:underline dotted;text-underline-offset:3px;cursor:help}
+[hidden]{display:none!important}
+@media (max-width:60rem){
+  .layout{grid-template-columns:1fr}
+  nav{display:flex;flex-wrap:wrap;gap:.3rem;border-right:0;border-bottom:1px solid var(--line)}
+  nav .group{display:flex;flex-wrap:wrap;align-items:center;margin:0 .4rem 0 0}
+  nav .title{padding:0 .3rem}
+  nav button{width:auto}
+  .item{grid-template-columns:auto 1fr}
+  .item>:last-child{grid-column:2}
+}
+</style>
+</head>
+<body>
+
+<div class="note">
+  <strong>Прототип: усі дані вигадані, нічого нікуди не відправляється.</strong>
+  <label>Стан екрана
+    <select id="state">
+      <option value="ok">є дані</option>
+      <option value="offline">немає зв'язку</option>
+      <option value="loading">завантаження</option>
+      <option value="empty">порожньо</option>
+    </select>
+  </label>
+  <span class="muted">Екрани прототипу: Огляд, Задачі, Старт.</span>
+</div>
+
+<header>
+  <span class="brand">TradingBot</span>
+  <span class="chip ok" id="link">● Зв'язок є</span>
+  <span class="chip">Мій demo <b>DEMO</b></span>
+  <span class="chip live">Основний <b>LIVE</b></span>
+  <span class="spacer"></span>
+  <span class="chip" id="prot">Emergency Stop: немає</span>
+  <span class="chip bad" id="crit">CRITICAL: 2 · не підтверджено 1</span>
+  <button class="es" id="es">■ Emergency Stop</button>
+</header>
+
+<div class="layout">
+  <nav aria-label="Розділи">
+    <div class="group"><button data-go="overview" aria-current="page">Огляд</button></div>
+    <div class="group"><div class="title">Торгівля</div>
+      <button disabled>Боти</button><button disabled>Позиції</button><button disabled>Ордери</button>
+      <button disabled>Графік</button><button disabled>Журнал рішень</button></div>
+    <div class="group"><div class="title">Дослідження</div><button disabled>ML Studio</button></div>
+    <div class="group"><div class="title">Дані</div>
+      <button data-go="jobs">Задачі</button><button disabled>Покриття</button><button disabled>Розклад</button></div>
+    <div class="group"><div class="title">Захист</div>
+      <button disabled>Ризики</button><button disabled>Emergency Stop</button><button disabled>Сповіщення</button></div>
+    <div class="group"><button data-go="wizard">Старт</button><button disabled>Довідка</button></div>
+  </nav>
+
+  <main>
+    <div class="banner bad" id="offline" hidden>
+      <strong>Немає зв'язку з бекендом.</strong> Дані нижче — на 18:41, вони застарілі. Перевірте, чи запущений
+      процес бота. Біржовий stop-loss діє й без нього. Кнопки Emergency Stop і закриття лишаються активними.
+    </div>
+
+    <!-- ОГЛЯД -->
+    <section class="stack" data-screen="overview">
+      <div><h1>Огляд</h1><p class="muted">Чи все гаразд і що зробити зараз.</p></div>
+      <div data-when="loading" class="card"><p class="muted">Завантаження…</p><div class="skeleton"></div><div class="skeleton"></div></div>
+      <div data-when="empty" class="card">
+        <h2>Тут поки порожньо</h2>
+        <p>Акаунтів і ботів ще немає. Майстер проведе від порожньої бази до першого бота на Demo.</p>
+        <p><button class="btn primary" data-go="wizard">Почати</button></p>
+      </div>
+      <div data-when="data" class="stack">
+        <div class="card">
+          <h2>Потребує уваги · 3 <span class="muted small">(наповнення — задача T6.17)</span></h2>
+          <div class="item"><span class="chip bad">Терміново</span>
+            <div><strong>Позиція BTCUSDT без підтвердженого stop-loss</strong>
+              <p class="muted">Основний · LIVE. Бот намагається поставити захист; якщо не вийде за 40 с — закриє позицію сам.</p></div>
+            <button class="btn">Відкрити позицію</button></div>
+          <div class="item"><span class="chip warn">Увага</span>
+            <div><strong>Бот ETHUSDT на паузі: денний ліміт збитку</strong>
+              <p class="muted">Мій demo · DEMO. Нових входів немає до 02:00 (00:00 UTC). Знімається само.</p></div>
+            <button class="btn">Відкрити бота</button></div>
+          <div class="item"><span class="chip info">Інфо</span>
+            <div><strong>Колектор ліквідацій не працює</strong>
+              <p class="muted">Запустіть на комп'ютері з ботом: <code>python -m app.data.collector</code></p></div>
+            <button class="btn">Задачі</button></div>
+        </div>
+        <div class="cards">
+          <div class="card"><h2>Боти <span class="info-i">i</span></h2><div class="big">1 з 2 торгує</div><p class="muted">1 на паузі · 0 з помилкою</p></div>
+          <div class="card"><h2>Цикл бота <span class="info-i">i</span></h2><div class="big" style="color:var(--ok)">живий</div><p class="muted">ping доставлено 40 с тому</p></div>
+          <div class="card"><h2>Затримка даних <span class="info-i">i</span></h2><div class="big">12 с</div><p class="muted">найгірший ряд: ETHUSDT 1h</p></div>
+        </div>
+        <div class="card">
+          <h2>Ризик по акаунтах</h2>
+          <div class="table"><table>
+            <thead><tr><th>Акаунт</th><th>Стан <span class="info-i">i</span></th><th>Капітал</th><th>Просадка</th><th>PnL відкритий</th><th>Звірка</th></tr></thead>
+            <tbody>
+              <tr><td>Основний <span class="chip live"><b>LIVE</b></span></td><td><span class="chip ok">Норма</span></td><td>1 204.50 USDT</td><td>3.4 %</td><td>+8.12 USDT</td><td><abbr title="2026-12-14 16:40:12 UTC">2 хв тому</abbr></td></tr>
+              <tr><td>Мій demo <span class="chip"><b>DEMO</b></span></td><td><span class="chip warn">Обмежено</span></td><td>9 871.00 USDT</td><td>5.1 %</td><td>0 USDT</td><td><abbr title="2026-12-14 16:41:50 UTC">30 с тому</abbr></td></tr>
+            </tbody>
+          </table></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ЗАДАЧІ -->
+    <section class="stack" data-screen="jobs" hidden>
+      <div><h1>Задачі</h1><p class="muted">Довгі роботи воркера: докачування даних, пошук, перевірки. <span class="small">(задача T6.18)</span></p></div>
+      <div class="row">
+        <span class="chip ok">● Воркер працює · версія 35b1121</span>
+        <span class="chip bad">● Колектор не працює</span>
+      </div>
+      <div data-when="loading" class="card"><p class="muted">Завантаження…</p><div class="skeleton"></div><div class="skeleton"></div></div>
+      <div data-when="empty" class="card"><h2>Задач ще не було</h2><p>Поставте докачування нижче — тут з'явиться його прогрес.</p></div>
+      <div data-when="data" class="card">
+        <div class="table"><table>
+          <thead><tr><th>Задача</th><th>Стан</th><th>Прогрес</th><th>Почато</th><th>Дії</th></tr></thead>
+          <tbody>
+            <tr><td>Потік ордерів · ETHUSDT<br><span class="muted small">2024-01-01 — 2026-12-13</span></td><td><span class="chip info">Виконується</span></td>
+              <td>42 %<div class="bar"><i style="width:42%"></i></div><span class="muted small">доба 452 з 1078 · ще ≈ 1 год 10 хв</span></td>
+              <td><abbr title="2026-12-14 15:55:00 UTC">17:55</abbr></td><td><button class="btn">Скасувати</button></td></tr>
+            <tr><td>Свічки й funding · усі пари</td><td><span class="chip">У черзі</span></td><td class="muted">чекає, доки звільниться воркер</td><td>—</td><td><button class="btn">Скасувати</button></td></tr>
+            <tr><td>Пошук Optuna · ETHUSDT<br><span class="muted small">пише спроби в журнал</span></td><td><span class="chip bad">Не вдалася</span></td>
+              <td>обірвано на спробі 37 з 100</td><td><abbr title="2026-12-13 20:10:00 UTC">учора 22:10</abbr></td><td><button class="btn">Відкрити в ML Studio</button></td></tr>
+            <tr><td>Перевірка drift</td><td><span class="chip ok">Готово</span></td><td>відхилень немає</td><td><abbr title="2026-12-14 00:05:00 UTC">02:05</abbr></td><td>—</td></tr>
+          </tbody>
+        </table></div>
+      </div>
+      <div class="card">
+        <h2>Поставити задачу</h2>
+        <div class="row">
+          <label class="field">Що докачати<select><option>Свічки, funding, деривативи</option><option>Потік ордерів</option></select></label>
+          <label class="field">Пара<select><option>Усі з налаштувань</option><option>ETHUSDT</option><option>BTCUSDT</option></select></label>
+          <button class="btn primary" data-needs-link>Поставити</button>
+        </div>
+        <p class="muted small">Перед запуском довгої задачі тут буде ціна: скільки діб, обсяг і орієнтовний час.</p>
+      </div>
+    </section>
+
+    <!-- СТАРТ -->
+    <section class="stack" data-screen="wizard" hidden>
+      <div><h1>Від нуля до торгівлі</h1><p class="muted">Кроки для однієї пари. Зелений крок нічого не запускає сам. <span class="small">(задача T6.21)</span></p></div>
+      <div class="row">
+        <label class="field">Пара<select><option>ETHUSDT</option><option>BTCUSDT</option></select></label>
+        <label class="field">Режим<select><option>Demo</option><option>Testnet</option><option>Live</option></select></label>
+      </div>
+      <div data-when="loading" class="card"><p class="muted">Перевіряю кроки…</p><div class="skeleton"></div><div class="skeleton"></div></div>
+      <div data-when="data empty" class="card">
+        <ol class="steps">
+          <li><span class="mark ok">✓</span><div><strong>Середовище</strong><p class="muted">Бот, база й воркер працюють, годинник синхронний.</p></div><span></span></li>
+          <li><span class="mark ok">✓</span><div><strong>Ключі Demo</strong><p class="muted">Перевірені під час цього запуску, права виводу немає.</p></div><span></span></li>
+          <li><span class="mark ok">✓</span><div><strong>Акаунт і ліміти</strong><p class="muted">«Мій demo», ризик на угоду 0.5 %, денний ліміт 2 %.</p></div><button class="btn">Переглянути ліміти</button></li>
+          <li><span class="mark run">↻</span><div><strong>Дані</strong><p class="muted">Іде докачування: 42 %, ще ≈ 1 год 10 хв.</p><div class="bar"><i style="width:42%"></i></div></div><button class="btn">Задачі</button></li>
+          <li><span class="mark bad">✕</span><div><strong>Модель</strong><p class="muted">Немає моделі для ETHUSDT зі статусом CANDIDATE чи APPROVED.</p></div><button class="btn primary">ML Studio</button></li>
+          <li><span class="mark warn">?</span><div><strong>Бот</strong><p class="muted">Не вдалося перевірити: спершу потрібна модель.</p></div><button class="btn" disabled>Створити бота</button></li>
+          <li><span class="mark">·</span><div><strong>Live</strong><p class="muted">Недоступно, доки не пройдено чекліст перед Live (задача T8.1).</p></div><span></span></li>
+        </ol>
+      </div>
+    </section>
+  </main>
+</div>
+
+<dialog id="es-dialog" aria-labelledby="es-title">
+  <h2 id="es-title">Emergency Stop <span class="info-i">i</span></h2>
+  <p>Скасовує вхідні ордери, закриває позиції ринковими ордерами і зупиняє ботів. Це не пауза.</p>
+  <div class="banner warn">Вийти можна лише окремо: з фразою й токеном підтвердження.</div>
+  <p class="row" style="margin-top:.8rem">
+    <label class="field">Що зупинити<select><option>Усі акаунти цього комп'ютера</option><option>Основний · LIVE</option><option>Мій demo · DEMO</option></select></label>
+  </p>
+  <form method="dialog" class="row"><button class="btn">Скасувати</button><button class="btn danger">Зупинити</button></form>
+</dialog>
+
+<script>
+const $ = (selector) => Array.from(document.querySelectorAll(selector));
+function go(name) {
+  $("[data-screen]").forEach((node) => { node.hidden = node.dataset.screen !== name; });
+  $("nav [data-go]").forEach((node) => {
+    if (node.dataset.go === name) node.setAttribute("aria-current", "page");
+    else node.removeAttribute("aria-current");
+  });
+  history.replaceState(null, "", "#" + name);
+}
+function state(value) {
+  const offline = value === "offline";
+  const shown = offline ? "data" : value === "ok" ? "data" : value;
+  $("[data-when]").forEach((node) => { node.hidden = !node.dataset.when.split(" ").includes(shown); });
+  document.getElementById("offline").hidden = !offline;
+  $("[data-needs-link]").forEach((node) => { node.disabled = offline; });
+  const link = document.getElementById("link");
+  link.textContent = offline ? "● Немає зв'язку" : "● Зв'язок є";
+  link.className = "chip " + (offline ? "bad" : "ok");
+  const prot = document.getElementById("prot");
+  prot.textContent = offline ? "Emergency Stop: не вдалося перевірити" : "Emergency Stop: немає";
+  const crit = document.getElementById("crit");
+  crit.textContent = offline ? "CRITICAL: не вдалося перевірити" : value === "empty" ? "CRITICAL: немає" : "CRITICAL: 2 · не підтверджено 1";
+  crit.className = "chip " + (offline ? "warn" : value === "empty" ? "" : "bad");
+}
+document.addEventListener("click", (event) => {
+  const target = event.target.closest("[data-go]");
+  if (target) go(target.dataset.go);
+});
+document.getElementById("state").addEventListener("change", (event) => state(event.target.value));
+document.getElementById("es").addEventListener("click", () => document.getElementById("es-dialog").showModal());
+go(["jobs", "wizard"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview");
+state("ok");
+</script>
+</body>
+</html>
