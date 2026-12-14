@@ -17,9 +17,20 @@ export type ChartCandle = Schemas["ChartCandleOut"];
 export type ChartMark = Schemas["ChartMarkOut"];
 export type ChartOpen = Schemas["ChartOpenOut"];
 
-const LONG = "#1b7f4a";
-const SHORT = "#b42318";
-const ENTRY = "#3d4a5c";
+// The canvas cannot read CSS variables: these repeat the tokens of app.css.
+export const CHART_COLORS = {
+  background: "#171d27",
+  text: "#e6eaf0",
+  grid: "#232c3b",
+  border: "#2c3545",
+  up: "#3fb67b",
+  down: "#ef6461",
+  entry: "#94a0b2",
+} as const;
+
+const LONG = CHART_COLORS.up;
+const SHORT = CHART_COLORS.down;
+const ENTRY = CHART_COLORS.entry;
 
 export function barTime(openTimeMs: number): UTCTimestamp {
   return Math.floor(openTimeMs / 1000) as UTCTimestamp;

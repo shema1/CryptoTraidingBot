@@ -1318,5 +1318,231 @@
     "long": "G1 рахується тією самою функцією, що й відкриття hold-out, на поточному журналі: N — усі спроби на цю мить. Так видно, чому інша спроба пошуку теж не пройшла. Розрахунок триває кілька секунд; поки журнал пишеться, сервер може попросити повторити.",
     "example": "Пошук Optuna судять за найкращою спробою №17. «Перевірити G1» для №5 покаже її DSR, PBO і причини окремо.",
     "level": "popover"
+  },
+  "status.header.link": {
+    "short": "Чи відповідає бекенд і чи йдуть живі оновлення. Без зв'язку вимкнено лише команди, що збільшують ризик або запускають роботу.",
+    "level": "tooltip"
+  },
+  "status.header.accounts": {
+    "short": "Акаунти біржі та їхні режими. LIVE — реальні гроші, DEMO і TESTNET — ні.",
+    "level": "tooltip"
+  },
+  "status.header.protection": {
+    "short": "Чи є акаунти в Emergency Stop або HALTED. «Не вдалося перевірити» означає, що свіжої відповіді немає.",
+    "level": "tooltip"
+  },
+  "status.header.critical": {
+    "short": "Активні критичні сповіщення і скільки з них ще не підтверджено. Підтвердження зупиняє повтори в Telegram, а не сам стан.",
+    "level": "tooltip"
+  },
+  "error.HOST_NOT_ALLOWED": {
+    "short": "API відхилив адресу, з якою прийшов запит.",
+    "long": "Відкрийте інтерфейс за адресою 127.0.0.1 і перевірте порт API на екрані входу.",
+    "level": "tooltip"
+  },
+  "error.ORIGIN_NOT_ALLOWED": {
+    "short": "API не приймає запити з цієї сторінки.",
+    "long": "Відкрийте інтерфейс за адресою http://127.0.0.1:5173.",
+    "level": "tooltip"
+  },
+  "error.AUTH_REQUIRED": {
+    "short": "Запит пішов без токена API.",
+    "long": "Вийдіть і увійдіть знову.",
+    "level": "tooltip"
+  },
+  "error.AUTH_INVALID": {
+    "short": "Токен API не підходить.",
+    "long": "Увійдіть з API_TOKEN із файлу .env; після його зміни перезапустіть бекенд.",
+    "level": "tooltip"
+  },
+  "error.IDEMPOTENCY_KEY_REQUIRED": {
+    "short": "Команда пішла без захисту від повтору.",
+    "long": "Оновіть сторінку. Якщо повториться, це помилка інтерфейсу.",
+    "level": "tooltip"
+  },
+  "error.IDEMPOTENCY_KEY_INVALID": {
+    "short": "Команда пішла з неправильним ключем захисту від повтору.",
+    "long": "Оновіть сторінку. Якщо повториться, це помилка інтерфейсу.",
+    "level": "tooltip"
+  },
+  "error.IDEMPOTENCY_KEY_REUSED": {
+    "short": "Ключ захисту від повтору вже використано для іншої команди.",
+    "long": "Оновіть сторінку, перевірте стан і повторіть дію.",
+    "level": "tooltip"
+  },
+  "error.IDEMPOTENCY_REQUEST_IN_PROGRESS": {
+    "short": "Така сама команда ще виконується.",
+    "long": "Зачекайте й перевірте стан, перш ніж повторювати.",
+    "level": "tooltip"
+  },
+  "error.IDEMPOTENCY_RESULT_UNKNOWN": {
+    "short": "Результат команди невідомий: під час виконання стався збій.",
+    "long": "Перевірте стан на екрані й на біржі. Лише потім виконайте дію ще раз.",
+    "level": "tooltip"
+  },
+  "error.IDEMPOTENCY_STORE_UNAVAILABLE": {
+    "short": "Команду не виконано: бекенд не зміг записати її в базу.",
+    "long": "Перевірте, чи працює база даних (Docker), і повторіть.",
+    "level": "tooltip"
+  },
+  "error.REQUEST_TOO_LARGE": {
+    "short": "Запит завеликий.",
+    "long": "Скоротіть введене й повторіть.",
+    "level": "tooltip"
+  },
+  "error.VALIDATION_ERROR": {
+    "short": "Бекенд не прийняв введені значення.",
+    "long": "Перевірте поля форми: формат і межі.",
+    "level": "tooltip"
+  },
+  "error.NOT_FOUND": {
+    "short": "Бекенд не знає такої адреси.",
+    "long": "Найчастіше бекенд старішої версії, ніж інтерфейс: перезапустіть його.",
+    "level": "tooltip"
+  },
+  "error.METHOD_NOT_ALLOWED": {
+    "short": "Бекенд не підтримує цю команду.",
+    "long": "Перезапустіть бекенд: його версія відрізняється від інтерфейсу.",
+    "level": "tooltip"
+  },
+  "error.HTTP_ERROR": {
+    "short": "Бекенд повернув помилку.",
+    "long": "Повторіть; якщо не минає, дивіться лог бекенду.",
+    "level": "tooltip"
+  },
+  "error.INSTANCE_LOCK_LOST": {
+    "short": "Торговий процес втратив блокування одного екземпляра й завершується.",
+    "long": "Перевірте, чи не запущено другий бот, і перезапустіть бекенд. Позиції перевірте на біржі.",
+    "level": "tooltip"
+  },
+  "error.DATABASE_UNAVAILABLE": {
+    "short": "База даних недоступна.",
+    "long": "Перевірте Docker і контейнер timescaledb.",
+    "level": "tooltip"
+  },
+  "error.TRADING_UNAVAILABLE": {
+    "short": "Торговий процес не запущено.",
+    "long": "Запустіть бекенд і перевірте його лог.",
+    "level": "tooltip"
+  },
+  "error.ACCOUNT_NOT_ASSEMBLED": {
+    "short": "Цей процес не веде вибраний акаунт.",
+    "long": "Перевірте ключі режиму в .env і комп'ютер акаунта, потім перезапустіть бекенд.",
+    "level": "tooltip"
+  },
+  "error.ALERTS_UNAVAILABLE": {
+    "short": "Центр сповіщень не запущено, тож про критичні стани дізнатися звідси не можна.",
+    "long": "Задайте TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID і HOST_ID у .env та перезапустіть бекенд.",
+    "level": "tooltip"
+  },
+  "error.ALERT_NOT_FOUND": {
+    "short": "Такого сповіщення вже немає.",
+    "long": "Оновіть список: стан міг минути.",
+    "level": "tooltip"
+  },
+  "error.BOT_NOT_FOUND": {
+    "short": "Такого бота немає.",
+    "long": "Оновіть список ботів.",
+    "level": "tooltip"
+  },
+  "error.ACCOUNT_NOT_FOUND": {
+    "short": "Такого акаунта немає.",
+    "long": "Оновіть сторінку.",
+    "level": "tooltip"
+  },
+  "error.MODEL_NOT_FOUND": {
+    "short": "Такої моделі немає.",
+    "long": "Оновіть список моделей.",
+    "level": "tooltip"
+  },
+  "error.EXPERIMENT_NOT_FOUND": {
+    "short": "Такого дослідження немає.",
+    "long": "Оновіть список.",
+    "level": "tooltip"
+  },
+  "error.TRIAL_NOT_FOUND": {
+    "short": "Такої спроби немає.",
+    "long": "Оновіть список спроб.",
+    "level": "tooltip"
+  },
+  "error.POSITION_NOT_FOUND": {
+    "short": "Такої позиції немає.",
+    "long": "Оновіть список: вона могла закритися.",
+    "level": "tooltip"
+  },
+  "error.ORDER_NOT_FOUND": {
+    "short": "Такого ордера немає.",
+    "long": "Оновіть список.",
+    "level": "tooltip"
+  },
+  "error.JOB_NOT_FOUND": {
+    "short": "Такої задачі немає.",
+    "long": "Оновіть список задач.",
+    "level": "tooltip"
+  },
+  "error.RISK_CONFIG_NOT_FOUND": {
+    "short": "Ліміти цього акаунта ще не задано.",
+    "long": "Задайте їх на екрані «Ризики»: без них нових входів немає.",
+    "level": "tooltip"
+  },
+  "error.ACCOUNT_EXISTS": {
+    "short": "Такий акаунт уже є.",
+    "long": "Виберіть наявний.",
+    "level": "tooltip"
+  },
+  "error.HOST_ID_NOT_CONFIGURED": {
+    "short": "На цьому комп'ютері не задано HOST_ID.",
+    "long": "Додайте HOST_ID у .env і перезапустіть бекенд.",
+    "level": "tooltip"
+  },
+  "error.COMMAND_REFUSED": {
+    "short": "Бекенд відмовив у команді: її умови не виконано.",
+    "long": "Причина написана нижче. Усуньте її й повторіть.",
+    "level": "tooltip"
+  },
+  "error.CONFIRMATION_REQUIRED": {
+    "short": "Ця дія потребує підтвердження.",
+    "long": "Повторіть дію і введіть фразу й токен у вікні.",
+    "level": "tooltip"
+  },
+  "error.CONFIRMATION_INVALID": {
+    "short": "Підтвердження не прийнято.",
+    "long": "Перевірте фразу й CONFIRM_TOKEN і введіть ще раз.",
+    "level": "tooltip"
+  },
+  "error.CONFIRMATION_UNAVAILABLE": {
+    "short": "Підтвердження небезпечних дій вимкнене.",
+    "long": "Задайте CONFIRM_TOKEN у .env і перезапустіть бекенд.",
+    "level": "tooltip"
+  },
+  "error.CONFIRMATION_LOCKED": {
+    "short": "Забагато невдалих токенів: підтвердження тимчасово заблоковані.",
+    "long": "Зачекайте, доки мине блокування, і введіть токен уважно.",
+    "level": "tooltip"
+  },
+  "error.INTERNAL_ERROR": {
+    "short": "Внутрішня помилка бекенду.",
+    "long": "Перевірте стан, перш ніж повторювати команду, і дивіться лог бекенду.",
+    "level": "tooltip"
+  },
+  "error.NETWORK": {
+    "short": "Немає відповіді від бекенду.",
+    "long": "Перевірте, чи запущено процес бота і чи правильний порт.",
+    "level": "tooltip"
+  },
+  "error.TIMEOUT": {
+    "short": "Бекенд не відповів вчасно.",
+    "long": "Якщо це була команда, її результат невідомий: перевірте стан, перш ніж повторювати.",
+    "level": "tooltip"
+  },
+  "error.BAD_RESPONSE": {
+    "short": "Відповідь бекенду не вдалося прочитати.",
+    "long": "Перевірте порт: за ним може бути інша програма.",
+    "level": "tooltip"
+  },
+  "error.HTTP": {
+    "short": "Бекенд повернув помилку без пояснення.",
+    "long": "Повторіть; якщо не минає, дивіться лог бекенду.",
+    "level": "tooltip"
   }
 }

@@ -9,11 +9,18 @@ import {
   type Session,
 } from "../api/client";
 import { openUiSocket } from "../api/socket";
-import { formatText, formatUtc } from "../format";
+import { asError, type UiError } from "../errors";
+import { formatText } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { formatLiveRisk, smallerDecimal, type LiveBasis } from "../help/live";
 import { fieldConstraints, resolveFieldHelp } from "../help/resolve";
 import { emergencyRunHelp, emergencyStepHelp, riskStatusHelp } from "../labels";
+import { useShell } from "../shell/context";
+import type { CommandKind } from "../shell/link";
+import { readAlerts } from "../shell/useShellData";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { ModeChip } from "../ui/ModeChip";
+import { Time } from "../ui/Time";
 
 type Risk = Schemas["RiskStatusOut"];
 type Limits = Schemas["RiskLimitsOut"];
@@ -29,24 +36,15 @@ type LimitField = {
   kind: Kind;
 };
 
-type PhraseAction = {
-  mode: "phrase";
+// A dialog for a command the backend holds for a phrase and a token. Emergency Stop has its own dialog in the shell.
+type Action = {
   title: string;
   helpId: string;
+  command: CommandKind;
   phrase: string;
   fields: readonly string[];
   run: (headers: Record<string, string>) => Promise<void>;
 };
-
-type StopAction = {
-  mode: "stop";
-  title: string;
-  helpId: string;
-  confirmLabel: string;
-  run: () => Promise<void>;
-};
-
-type Action = PhraseAction | StopAction;
 
 type Props = {
   session: Session;
@@ -92,15 +90,17 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
   const [progress, setProgress] = useState<Progress | null>(null);
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [alertsNote, setAlertsNote] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [action, setAction] = useState<Action | null>(null);
   const [tick, setTick] = useState(0);
   const [configTick, setConfigTick] = useState(0);
   const inflight = useRef(false);
-  // The open dialog, read synchronously: a slow probe must not replace an Emergency Stop dialog opened meanwhile.
+  // The open dialog, read synchronously: a slow probe must not replace one opened meanwhile.
   const actionRef = useRef<Action | null>(null);
+  const shell = useShell();
+  const { allowed, stopTick } = shell;
 
   function openAction(next: Action | null) {
     actionRef.current = next;
@@ -124,7 +124,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
         onUnauthorized();
         return;
       }
-      setError(caught instanceof ApiCallError ? caught.message : "Не вдалося оновити ризики");
+      setError(asError(caught, "Не вдалося оновити ризики"));
     };
     const load = () => {
       void apiGet<Schemas["RiskStatusList"]>(session, "/risk/status")
@@ -139,7 +139,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       stop = true;
       window.clearInterval(timer);
     };
-  }, [session, onUnauthorized, tick]);
+  }, [session, onUnauthorized, tick, stopTick]);
 
   useEffect(() => {
     let stop = false;
@@ -161,7 +161,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
             setAlertsNote(caught.message);
             return;
           }
-          setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати сповіщення");
+          setError(asError(caught, "Не вдалося прочитати сповіщення"));
         });
     };
     load();
@@ -185,7 +185,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       window.clearInterval(timer);
       close();
     };
-  }, [session, onUnauthorized, tick]);
+  }, [session, onUnauthorized, tick, stopTick]);
 
   useEffect(() => {
     if (accountId === null) return;
@@ -211,7 +211,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
           setMissingConfig(true);
           return;
         }
-        setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати ліміти");
+        setError(asError(caught, "Не вдалося прочитати ліміти"));
       });
     return () => {
       stop = true;
@@ -237,7 +237,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       stop = true;
       window.clearInterval(timer);
     };
-  }, [session, accountId, tick, onUnauthorized]);
+  }, [session, accountId, tick, stopTick, onUnauthorized]);
 
   const selected = risks.find((row) => row.account_id === accountId) ?? null;
   const basis = basisOf(selected?.equity ?? null);
@@ -258,7 +258,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       onUnauthorized();
       return;
     }
-    setError(messageOf(caught));
+    setError(asError(caught, "Запит не виконано"));
   }
 
   function probe<T>(
@@ -267,6 +267,8 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
     body: unknown,
     title: string,
     helpId: string,
+    // What the confirmation of this command does: the dialog may not send it over a bad link.
+    command: CommandKind,
     done: (value: T) => void,
   ) {
     if (inflight.current) return;
@@ -283,14 +285,14 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
         }
         const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
         if (demand !== null && caught instanceof ApiCallError) {
-          if (actionRef.current !== null) {
+          if (actionRef.current !== null || shell.stopIsOpen()) {
             setError(`${title}: потрібне підтвердження. Закрийте відкрите вікно і повторіть дію.`);
             return;
           }
           openAction({
-            mode: "phrase",
             title,
             helpId,
+            command,
             phrase: demand.phrase,
             fields: demand.fields,
             run: async (headers) => {
@@ -321,18 +323,16 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       body,
       "Послабити ліміти",
       "action.loosen_limits",
+      "loosen_limits",
       (saved) => changed(`${selected.account_name}: ${savedText(saved)}`, true),
     );
   }
 
   const locked = busy || action !== null;
-  // Emergency Stop waits only for an open dialog (it is modal anyway): not for another command in flight and not for
-  // the risk list, which may fail to load while the stop itself would still work.
-  const stopLocked = action !== null;
 
   return (
     <div className="stack">
-      {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      <ErrorBanner error={error} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
@@ -343,29 +343,13 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
           Emergency Stop <FieldHelp id="action.emergency_stop" />
         </h2>
         <div className="row-controls">
-          <button
-            type="button"
-            className="button-danger"
-            disabled={stopLocked}
-            onClick={() =>
-              openAction({
-                mode: "stop",
-                title: "Зупинити все",
-                helpId: "action.stop_all",
-                confirmLabel: "Зупинити все",
-                run: async () => {
-                  const body = await apiSend<Schemas["EmergencyStopAllResult"]>(session, "POST", "/system/emergency-stop");
-                  changed(allStoppedText(body), false);
-                },
-              })
-            }
-          >
+          <button type="button" className="button-danger" disabled={action !== null} onClick={() => shell.openStop("all")}>
             Зупинити все
           </button>
           <FieldHelp id="action.stop_all" />
           <button
             type="button"
-            disabled={locked || !exitAllReady}
+            disabled={locked || !exitAllReady || !allowed("exit_emergency_stop")}
             onClick={() => {
               probe<Schemas["EmergencyReleaseAllResult"]>(
                 "POST",
@@ -373,6 +357,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
                 undefined,
                 "Вийти з Emergency Stop на цьому комп'ютері",
                 "action.exit_emergency_stop",
+                "exit_emergency_stop",
                 (body) => changed(releaseAllText(body), false),
               );
             }}
@@ -421,23 +406,11 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
             row={selected}
             stalled={stalled}
             locked={locked}
-            stopLocked={stopLocked}
-            onStop={() =>
-              openAction({
-                mode: "stop",
-                title: `Emergency Stop: ${selected.account_name}`,
-                helpId: "action.emergency_stop",
-                confirmLabel: "Зупинити акаунт",
-                run: async () => {
-                  const body = await apiSend<Schemas["EmergencyStopStarted"]>(
-                    session,
-                    "POST",
-                    `/system/accounts/${selected.account_id}/emergency-stop`,
-                  );
-                  changed(startedText(body, selected.account_name), false);
-                },
-              })
-            }
+            stopLocked={action !== null}
+            onStop={() => shell.openStop(selected.account_id)}
+            exitAllowed={allowed("exit_emergency_stop")}
+            haltAllowed={allowed("release_halt")}
+            reanchorAllowed={allowed("reset_anchors")}
             onExit={() =>
               probe<Schemas["EmergencyReleased"]>(
                 "POST",
@@ -445,6 +418,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
                 undefined,
                 `Вийти з Emergency Stop: ${selected.account_name}`,
                 "action.exit_emergency_stop",
+                "exit_emergency_stop",
                 (body) => changed(releasedText(body), false),
               )
             }
@@ -455,6 +429,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
                 undefined,
                 `Вийти з HALTED: ${selected.account_name}`,
                 "action.release_halt",
+                "release_halt",
                 (body) => changed(anchorsText(body), false),
               )
             }
@@ -465,6 +440,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
                 undefined,
                 `Перезакріпити якорі: ${selected.account_name}`,
                 "action.reset_anchors",
+                "reset_anchors",
                 (body) => changed(anchorsText(body), false),
               )
             }
@@ -544,6 +520,9 @@ function AccountStatus({
   onExit,
   onHalt,
   onReanchor,
+  exitAllowed,
+  haltAllowed,
+  reanchorAllowed,
 }: {
   row: Risk;
   stalled: boolean;
@@ -553,6 +532,9 @@ function AccountStatus({
   onExit: () => void;
   onHalt: () => void;
   onReanchor: () => void;
+  exitAllowed: boolean;
+  haltAllowed: boolean;
+  reanchorAllowed: boolean;
 }) {
   const stop = row.emergency_stop;
   const exitReady = stop?.status === "COMPLETED";
@@ -560,13 +542,13 @@ function AccountStatus({
   return (
     <section className="card">
       <h2>
-        {row.account_name} <span className="muted">{row.mode}</span>
+        {row.account_name} <ModeChip mode={row.mode} />
       </h2>
       <p>
         {row.risk_status} <StatusHelp id={riskStatusHelp(row.risk_status)} />
       </p>
       <p className="muted">
-        Зміна статусу: {formatUtc(row.risk_status_changed_at_ms)} <FieldHelp id="column.risk.changed" />
+        Зміна статусу: <Time ms={row.risk_status_changed_at_ms} /> <FieldHelp id="column.risk.changed" />
       </p>
       <p>
         Капітал {formatText(row.equity?.equity ?? null)} <FieldHelp id="metric.equity" /> · баланс{" "}
@@ -578,13 +560,18 @@ function AccountStatus({
         {formatText(row.equity?.day_pnl_pct ?? null)} <FieldHelp id="metric.day_pnl" />
       </p>
       <p className="muted">
-        Звірка: {formatUtc(row.last_reconcile_at_ms)} <FieldHelp id="column.risk.reconcile" />
+        Звірка: <Time ms={row.last_reconcile_at_ms} /> <FieldHelp id="column.risk.reconcile" />
       </p>
       {stop !== null ? (
         <p>
           Emergency Stop {stop.status} <StatusHelp id={emergencyRunHelp(stop.status)} /> · крок {stop.current_step} ·
-          тригер {stop.trigger} <FieldHelp id="column.emergency.trigger" /> · з {formatUtc(stop.started_at_ms)}
-          {stop.completed_at_ms !== null ? ` · завершено ${formatUtc(stop.completed_at_ms)}` : ""}
+          тригер {stop.trigger} <FieldHelp id="column.emergency.trigger" /> · з <Time ms={stop.started_at_ms} />
+          {stop.completed_at_ms !== null ? (
+            <>
+              {" "}
+              · завершено <Time ms={stop.completed_at_ms} />
+            </>
+          ) : null}
         </p>
       ) : (
         <p className="muted">Emergency Stop не активний.</p>
@@ -594,17 +581,17 @@ function AccountStatus({
           Зупинити акаунт
         </button>
         <FieldHelp id="action.emergency_stop" />
-        <button type="button" disabled={locked || !exitReady} onClick={onExit}>
+        <button type="button" disabled={locked || !exitReady || !exitAllowed} onClick={onExit}>
           Вийти з Emergency Stop
         </button>
         <FieldHelp id="action.exit_emergency_stop" />
-        <button type="button" disabled={locked || !haltReady} onClick={onHalt}>
+        <button type="button" disabled={locked || !haltReady || !haltAllowed} onClick={onHalt}>
           Вийти з HALTED
         </button>
         <FieldHelp id="action.release_halt" />
         {stalled ? (
           <>
-            <button type="button" disabled={locked} onClick={onReanchor}>
+            <button type="button" disabled={locked || !reanchorAllowed} onClick={onReanchor}>
               Перезакріпити якорі
             </button>
             <FieldHelp id="action.reset_anchors" />
@@ -666,8 +653,8 @@ function ProgressView({ progress }: { progress: Progress | null }) {
                     {step.status} <StatusHelp id={emergencyStepHelp(step.status)} />
                   </td>
                   <td>{step.error ?? (step.status === "FAILED" ? "текст приховано" : "—")}</td>
-                  <td>{formatUtc(step.started_at_ms)}</td>
-                  <td>{formatUtc(step.finished_at_ms)}</td>
+                  <td><Time ms={step.started_at_ms} /></td>
+                  <td><Time ms={step.finished_at_ms} /></td>
                 </tr>
               ))}
             </tbody>
@@ -693,7 +680,7 @@ function Alerts({
   session: Session;
   onUnauthorized: () => void;
   onDone: () => void;
-  onError: (text: string) => void;
+  onError: (error: UiError) => void;
 }) {
   return (
     <section>
@@ -744,7 +731,7 @@ function Alerts({
                                 onUnauthorized();
                                 return;
                               }
-                              onError(messageOf(caught));
+                              onError(asError(caught, "Запит не виконано"));
                             });
                         }}
                       >
@@ -774,19 +761,18 @@ function ActionDialog({
   const titleId = useId();
   const help = resolveFieldHelp(action.helpId);
   const phraseRef = useRef<HTMLInputElement>(null);
-  const cancelRef = useRef<HTMLButtonElement>(null);
   const [typed, setTyped] = useState("");
   const [token, setToken] = useState("");
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<UiError | null>(null);
   const [pending, setPending] = useState(false);
   const sent = useRef(false);
-  const phraseReady = action.mode === "phrase" && normalizePhrase(typed) === normalizePhrase(action.phrase);
-  const ready = action.mode === "stop" ? !pending : phraseReady && token.trim() !== "" && !pending;
+  const phraseReady = normalizePhrase(typed) === normalizePhrase(action.phrase);
+  const allowed = useShell().allowed(action.command);
+  const ready = phraseReady && token.trim() !== "" && !pending && allowed;
 
   useEffect(() => {
-    if (action.mode === "phrase") phraseRef.current?.focus();
-    else cancelRef.current?.focus();
-  }, [action.mode]);
+    phraseRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -803,14 +789,11 @@ function ActionDialog({
     sent.current = true;
     setPending(true);
     setLocalError(null);
-    const work =
-      action.mode === "stop"
-        ? action.run()
-        : action.run({
-            "X-Confirm-Token": token.trim(),
-            "X-Confirm-Phrase": encodeURIComponent(normalizePhrase(typed)),
-          });
-    void work
+    void action
+      .run({
+        "X-Confirm-Token": token.trim(),
+        "X-Confirm-Phrase": encodeURIComponent(normalizePhrase(typed)),
+      })
       .then(() => onClose())
       .catch((caught: unknown) => {
         sent.current = false;
@@ -818,7 +801,7 @@ function ActionDialog({
           onUnauthorized();
           return;
         }
-        setLocalError(messageOf(caught));
+        setLocalError(asError(caught, "Запит не виконано"));
         setToken("");
       })
       .finally(() => setPending(false));
@@ -845,7 +828,7 @@ function ActionDialog({
         {help?.long !== undefined ? <p>{help.long}</p> : null}
         {help?.example !== undefined ? <p>{help.example}</p> : null}
         {help?.warning !== undefined ? <p className="banner banner--warn">{help.warning}</p> : null}
-        {action.mode === "phrase" && action.fields.length > 0 ? (
+        {action.fields.length > 0 ? (
           <p>
             Поля, які стають ризиковішими:{" "}
             {action.fields.map((name) => (
@@ -855,58 +838,52 @@ function ActionDialog({
             ))}
           </p>
         ) : null}
-        {localError !== null ? <p className="banner banner--error">{localError}</p> : null}
-        {action.mode === "phrase" ? (
-          <>
-            <p>
-              Введіть фразу точно: <strong>{action.phrase}</strong>
-            </p>
-            <label>
-              Фраза
-              <input
-                ref={phraseRef}
-                type="text"
-                autoComplete="off"
-                spellCheck={false}
-                value={typed}
-                onChange={(event) => setTyped(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    submit();
-                  }
-                }}
-              />
-            </label>
-            <label>
-              Токен підтвердження
-              <input
-                type="password"
-                autoComplete="off"
-                value={token}
-                onChange={(event) => setToken(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter") {
-                    event.preventDefault();
-                    submit();
-                  }
-                }}
-              />
-            </label>
-            <p className="muted">Токен лишається лише в цьому вікні і після команди стирається.</p>
-          </>
-        ) : null}
+        <ErrorBanner error={localError} />
+        {allowed ? null : (
+          <p className="banner banner--warn">Зв'язок із бекендом неповний: підтвердити цю дію зараз не можна.</p>
+        )}
+        <p>
+          Введіть фразу точно: <strong>{action.phrase}</strong>
+        </p>
+        <label>
+          Фраза
+          <input
+            ref={phraseRef}
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            value={typed}
+            onChange={(event) => setTyped(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                submit();
+              }
+            }}
+          />
+        </label>
+        <label>
+          Токен підтвердження
+          <input
+            type="password"
+            autoComplete="off"
+            value={token}
+            onChange={(event) => setToken(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                submit();
+              }
+            }}
+          />
+        </label>
+        <p className="muted">Токен лишається лише в цьому вікні і після команди стирається.</p>
         <div className="row-controls">
-          <button ref={cancelRef} type="button" onClick={onClose} disabled={pending}>
+          <button type="button" onClick={onClose} disabled={pending}>
             Скасувати
           </button>
-          <button
-            type="button"
-            className={action.mode === "stop" ? "button-danger" : undefined}
-            disabled={!ready}
-            onClick={submit}
-          >
-            {action.mode === "stop" ? action.confirmLabel : "Підтвердити"}
+          <button type="button" disabled={!ready} onClick={submit}>
+            Підтвердити
           </button>
         </div>
       </div>
@@ -1019,29 +996,6 @@ function normalizePhrase(value: string): string {
   return value.trim().split(/\s+/u).filter((part) => part !== "").join(" ");
 }
 
-function messageOf(caught: unknown): string {
-  if (!(caught instanceof ApiCallError)) return "Запит не виконано";
-  if (caught.code === "CONFIRMATION_LOCKED" && isRecord(caught.details)) {
-    const wait = caught.details.retry_after_ms;
-    if (typeof wait === "number") return `${caught.message} Повтор через ${wait} мс.`;
-  }
-  return caught.message;
-}
-
-function startedText(body: Schemas["EmergencyStopStarted"], name: string): string {
-  const tail = body.unattended
-    ? " Процес цей акаунт не веде: позиції закрийте на біржі."
-    : " Протокол продовжить сам.";
-  return `Emergency Stop для ${name} записано.${tail}`;
-}
-
-function allStoppedText(body: Schemas["EmergencyStopAllResult"]): string {
-  const failed = body.failed.length === 0 ? "" : ` Не записано: ${body.failed.length}.`;
-  const alone =
-    body.unattended.length === 0 ? "" : ` Без задачі протоколу: ${body.unattended.length} — закрийте позиції на біржі.`;
-  return `Зупинку записано для ${body.started.length} акаунтів.${failed}${alone}`;
-}
-
 function releasedText(body: Schemas["EmergencyReleased"]): string {
   const left = body.left.length === 0 ? "" : ` Ботів ще в EMERGENCY_STOP: ${body.left.length}.`;
   return `Акаунт вийшов з Emergency Stop.${left} Боти, що зупинились, самі не стартують.`;
@@ -1060,30 +1014,4 @@ function savedText(body: Schemas["RiskConfigSaved"]): string {
 
 function anchorsText(body: Schemas["RiskAnchorsOut"]): string {
   return `Якорі: пік ${body.peak_equity} USDT, початок дня ${body.day_start_equity} USDT.`;
-}
-
-function readAlerts(data: unknown): Alert[] | null {
-  if (!isRecord(data) || !Array.isArray(data.alerts)) return null;
-  const rows: Alert[] = [];
-  for (const item of data.alerts) {
-    if (!isAlert(item)) return null;
-    rows.push(item);
-  }
-  return rows;
-}
-
-function isAlert(value: unknown): value is Alert {
-  return (
-    isRecord(value) &&
-    typeof value.alert_id === "string" &&
-    typeof value.key === "string" &&
-    typeof value.text === "string" &&
-    typeof value.acknowledged === "boolean" &&
-    typeof value.deliveries === "number" &&
-    typeof value.occurrences === "number"
-  );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

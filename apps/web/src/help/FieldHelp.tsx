@@ -139,37 +139,37 @@ export function FieldHelp({ id, value, basis }: Props) {
         data-open={open ? "true" : "false"}
         className="field-help__panel"
       >
-        <p className="field-help__short">{help.short}</p>
-        {popover && help.long !== undefined ? <p>{help.long}</p> : null}
+        <span className="field-help__line field-help__short">{help.short}</span>
+        {popover && help.long !== undefined ? <span className="field-help__line">{help.long}</span> : null}
         {popover && live !== undefined ? (
-          <p>
+          <span className="field-help__line">
             <span className="field-help__label">Зараз. </span>
             {live}
-          </p>
+          </span>
         ) : null}
         {popover && help.example !== undefined ? (
-          <p>
+          <span className="field-help__line">
             <span className="field-help__label">Приклад. </span>
             {help.example}
-          </p>
+          </span>
         ) : null}
         {popover && help.defaultLabel !== undefined ? (
-          <p>
+          <span className="field-help__line">
             <span className="field-help__label">За замовчуванням: </span>
             {help.defaultLabel}
-          </p>
+          </span>
         ) : null}
         {popover && help.rangeLabel !== undefined ? (
-          <p>
+          <span className="field-help__line">
             <span className="field-help__label">Діапазон: </span>
             {help.rangeLabel}
-          </p>
+          </span>
         ) : null}
         {popover && help.warning !== undefined ? (
-          <p className="field-help__warning">
+          <span className="field-help__line field-help__warning">
             <span className="field-help__label">Попередження. </span>
             {help.warning}
-          </p>
+          </span>
         ) : null}
       </span>
     </span>

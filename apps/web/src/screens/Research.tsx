@@ -6,7 +6,10 @@ import { useCallback, useEffect, useState } from "react";
 
 import { ApiCallError, apiGet, type Schemas, type Session } from "../api/client";
 import { ApproveModelDialog } from "../confirm/ApproveModelDialog";
+import { asError, type UiError } from "../errors";
 import { formatDecimal, formatUtc } from "../format";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { Time } from "../ui/Time";
 import { FieldHelp } from "../help/FieldHelp";
 import { modelStatusHelp, researchHelp, researchMetricHelp, researchText, trialStateHelp } from "../labels";
 
@@ -102,15 +105,11 @@ const LABEL_TYPE: Record<string, string> = {
   rule_only: "rule_only (правило без ML)",
 };
 
-function failText(caught: unknown, fallback: string): string {
-  return caught instanceof ApiCallError ? caught.message : fallback;
-}
-
 // ---- List ----------------------------------------------------------------------------------------------------
 
 export function ResearchOverview({ session, onUnauthorized, onOpen }: Common & { onOpen: (id: string) => void }) {
   const [list, setList] = useState<ResearchList | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
 
   useEffect(() => {
     let stop = false;
@@ -127,7 +126,7 @@ export function ResearchOverview({ session, onUnauthorized, onOpen }: Common & {
             onUnauthorized();
             return;
           }
-          setError(failText(caught, "Не вдалося прочитати дослідження"));
+          setError(asError(caught, "Не вдалося прочитати дослідження"));
         });
     };
     load();
@@ -141,7 +140,7 @@ export function ResearchOverview({ session, onUnauthorized, onOpen }: Common & {
 
   return (
     <section className="stack">
-      {error !== null ? <div className="p banner banner--error">{error}</div> : null}
+      <ErrorBanner error={error} />
       <JournalHeader list={list} />
       <h2>Дослідження</h2>
       {list === null && error === null ? <div className="p muted">Завантаження…</div> : null}
@@ -179,7 +178,7 @@ export function ResearchOverview({ session, onUnauthorized, onOpen }: Common & {
                       {item.experiment_id} · {typeLabel(item)}
                     </div>
                   </td>
-                  <td>{formatUtc(item.created_at_ms)}</td>
+                  <td><Time ms={item.created_at_ms} /></td>
                   <td className="verdict-cell">
                     <VerdictChip verdict={item.verdict} />
                     <div>{verdictSentence(item)}</div>
@@ -247,7 +246,7 @@ export function ResearchPage({
   onBack,
 }: Common & { experimentId: string; onBack: () => void }) {
   const [detail, setDetail] = useState<Detail | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
   const [loading, setLoading] = useState(false);
   const [checked, setChecked] = useState<Gate | null>(null);
   const [checking, setChecking] = useState<number | null>(null);
@@ -259,7 +258,7 @@ export function ResearchPage({
         onUnauthorized();
         return;
       }
-      setError(failText(caught, fallback));
+      setError(asError(caught, fallback));
     },
     [onUnauthorized],
   );
@@ -304,7 +303,7 @@ export function ResearchPage({
           {loading ? "Оновлення…" : "Оновити"}
         </button>
       </div>
-      {error !== null ? <div className="p banner banner--error">{error}</div> : null}
+      <ErrorBanner error={error} />
       {detail === null || item === null ? (
         <div className="p muted">{loading ? "Рахую вердикт…" : "Дослідження не завантажено."}</div>
       ) : (
@@ -312,7 +311,7 @@ export function ResearchPage({
           <header>
             <h2>{researchName(item)}</h2>
             <div className="p muted">
-              {item.experiment_id} · {typeLabel(item)} · створено {formatUtc(item.created_at_ms)} · спроб{" "}
+              {item.experiment_id} · {typeLabel(item)} · створено <Time ms={item.created_at_ms} /> · спроб{" "}
               {item.trial_count} <FieldHelp id="column.research.trial_count" />
             </div>
           </header>
@@ -357,7 +356,7 @@ export function ResearchPage({
               <div className="p muted">Розбивки hold-out в експерименті немає.</div>
             ) : (
               <div className="p">
-                {formatUtc(detail.holdout_from_ms)} — {formatUtc(detail.holdout_to_ms)} · відкривали{" "}
+                <Time ms={detail.holdout_from_ms} /> — <Time ms={detail.holdout_to_ms} /> · відкривали{" "}
                 {detail.segment_openings} з {detail.opening_limit} <FieldHelp id="ml.holdout_openings" />
               </div>
             )}
@@ -394,7 +393,7 @@ export function ResearchPage({
                           {trial.baseline ? <span className="muted"> · бейзлайн</span> : null}
                         </td>
                         <td>{formatDecimal(trial.optuna_value, 4)}</td>
-                        <td>{formatUtc(trial.created_at_ms)}</td>
+                        <td><Time ms={trial.created_at_ms} /></td>
                         <td>
                           <button
                             type="button"
@@ -448,7 +447,7 @@ export function ResearchPage({
                           {model.status} <StatusHelp id={modelStatusHelp(model.status)} />
                         </td>
                         <td>{model.validated_by ?? "—"}</td>
-                        <td>{formatUtc(model.created_at_ms)}</td>
+                        <td><Time ms={model.created_at_ms} /></td>
                         <td>
                           {model.status === "CANDIDATE" && item.label_type !== "direct" ? (
                             <button type="button" onClick={() => setApproveVersion(model.model_version)}>
@@ -835,7 +834,7 @@ function EquitySection({ points }: { points: EquityPoint[] }) {
           <EquityChart points={points} />
           <div className="p muted">
             Угод: {points.length} · підсумок {formatDecimal(points[points.length - 1]?.cum_r, 2)} R ·{" "}
-            {formatUtc(points[0]?.entry_ms ?? null)} — {formatUtc(points[points.length - 1]?.entry_ms ?? null)}
+            <Time ms={points[0]?.entry_ms ?? null} /> — <Time ms={points[points.length - 1]?.entry_ms ?? null} />
           </div>
         </>
       )}

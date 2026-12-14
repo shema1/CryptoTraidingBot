@@ -8,9 +8,15 @@ import { ApiCallError, apiGet, apiList, type Schemas, type Session } from "../ap
 import { openUiSocket } from "../api/socket";
 import { ConfirmDialog } from "../confirm/ConfirmDialog";
 import { useConfirmedCommands } from "../confirm/command";
-import { formatText, formatUtc } from "../format";
+import { asError, type UiError } from "../errors";
+import { formatText } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { botStatusHelp, modelStatusHelp, pauseHelp } from "../labels";
+import { useShell } from "../shell/context";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { ModeChip } from "../ui/ModeChip";
+import { Truncated } from "../ui/States";
+import { Time } from "../ui/Time";
 
 type Bot = Schemas["BotOut"];
 type BotCard = Schemas["BotCard"];
@@ -48,7 +54,10 @@ export function Bots({ session, onUnauthorized }: Props) {
   const [cardTick, setCardTick] = useState(0);
   const [draft, setDraft] = useState<Draft>({ accountId: "", modelVersion: "", symbol: "", maxHoldBars: "" });
   const [pendingTarget, setPendingTarget] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
+  // Lists the server did not give in full (more pages than the client reads).
+  const [partial, setPartial] = useState({ bots: false, accounts: false, models: false });
+  const { allowed } = useShell();
   const [notice, setNotice] = useState<string | null>(null);
   const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
     setNotice(null);
@@ -63,24 +72,30 @@ export function Bots({ session, onUnauthorized }: Props) {
         onUnauthorized();
         return;
       }
-      setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати ботів");
+      setError(asError(caught, "Не вдалося прочитати ботів"));
     };
     const load = () => {
       void apiList<Bot>(session, "/bots")
-        .then((rows) => {
-          if (!stop) setBots(rows);
+        .then((listing) => {
+          if (stop) return;
+          setBots(listing.items);
+          setPartial((current) => ({ ...current, bots: listing.truncated }));
         })
         .catch(fail);
     };
     load();
     void apiList<Account>(session, "/system/accounts")
-      .then((rows) => {
-        if (!stop) setAccounts(rows);
+      .then((listing) => {
+        if (stop) return;
+        setAccounts(listing.items);
+        setPartial((current) => ({ ...current, accounts: listing.truncated }));
       })
       .catch(fail);
     void apiList<Model>(session, "/models")
-      .then((rows) => {
-        if (!stop) setModels(rows);
+      .then((listing) => {
+        if (stop) return;
+        setModels(listing.items);
+        setPartial((current) => ({ ...current, models: listing.truncated }));
       })
       .catch(fail);
     const timer = window.setInterval(load, 5000);
@@ -119,7 +134,7 @@ export function Bots({ session, onUnauthorized }: Props) {
             onUnauthorized();
             return;
           }
-          setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати картку бота");
+          setError(asError(caught, "Не вдалося прочитати картку бота"));
         });
     };
     load();
@@ -171,6 +186,7 @@ export function Bots({ session, onUnauthorized }: Props) {
       max_hold_bars: raw === "" ? null : Number(raw),
     };
     commands.send<Bot>({
+      command: "create_bot",
       method: "POST",
       path: "/bots",
       body,
@@ -193,6 +209,7 @@ export function Bots({ session, onUnauthorized }: Props) {
   function botCommand(target: Bot, action: "start" | "pause" | "resume" | "stop", label: string, helpId: string) {
     const path = `/bots/${encodeURIComponent(target.id)}/${action}`;
     commands.send<Bot>({
+      command: `${action}_bot`,
       method: "POST",
       path,
       title: `${label}: ${target.symbol} (${target.mode})`,
@@ -211,6 +228,7 @@ export function Bots({ session, onUnauthorized }: Props) {
     }
     const body: PendingBody = { model_version: pendingTarget };
     commands.send<Bot>({
+      command: "swap_model",
       method: "PUT",
       path: `/bots/${encodeURIComponent(target.id)}/pending-model`,
       body,
@@ -226,6 +244,7 @@ export function Bots({ session, onUnauthorized }: Props) {
 
   function rollback(target: Bot) {
     commands.send<Bot>({
+      command: "rollback_model",
       method: "POST",
       path: `/bots/${encodeURIComponent(target.id)}/pending-model/rollback`,
       title: `Відкотити модель: ${target.symbol}`,
@@ -240,6 +259,7 @@ export function Bots({ session, onUnauthorized }: Props) {
 
   function clearPending(target: Bot) {
     commands.send<Bot>({
+      command: "clear_pending",
       method: "DELETE",
       path: `/bots/${encodeURIComponent(target.id)}/pending-model`,
       title: `Скасувати pending: ${target.symbol}`,
@@ -251,6 +271,7 @@ export function Bots({ session, onUnauthorized }: Props) {
   function testEntry(target: Bot, side: TestSide) {
     const body: TestBody = { side };
     commands.send<ManualOrder>({
+      command: "test_entry",
       method: "POST",
       path: `/bots/${encodeURIComponent(target.id)}/test`,
       body,
@@ -263,12 +284,15 @@ export function Bots({ session, onUnauthorized }: Props) {
 
   return (
     <div className="stack">
-      {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      <ErrorBanner error={error} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
         </p>
       ) : null}
+
+      {partial.accounts ? <Truncated what="акаунти" /> : null}
+      {partial.models ? <Truncated what="моделі" /> : null}
 
       <section className="card">
         <h2>
@@ -296,7 +320,7 @@ export function Bots({ session, onUnauthorized }: Props) {
             <span className="label-line">
               Режим <FieldHelp id="bot.mode" />
             </span>
-            {draftAccount === null ? "—" : draftAccount.mode}
+            {draftAccount === null ? "—" : <ModeChip mode={draftAccount.mode} />}
           </p>
           <label>
             <span className="label-line">
@@ -354,6 +378,7 @@ export function Bots({ session, onUnauthorized }: Props) {
 
       <section>
         <h2>Боти</h2>
+        {partial.bots ? <Truncated what="ботів" /> : null}
         {bots.length === 0 ? <p className="muted">Ботів немає.</p> : null}
         <div className="table-wrap">
           <table>
@@ -394,7 +419,9 @@ export function Bots({ session, onUnauthorized }: Props) {
                     </button>
                   </td>
                   <td>{accountName(row.account_id)}</td>
-                  <td>{row.mode}</td>
+                  <td>
+                    <ModeChip mode={row.mode} />
+                  </td>
                   <td>
                     {row.status} <Hint id={botStatusHelp(row.status)} />
                   </td>
@@ -409,7 +436,7 @@ export function Bots({ session, onUnauthorized }: Props) {
                   </td>
                   <td>{formatText(row.model_version)}</td>
                   <td>{formatText(row.pending_model_version)}</td>
-                  <td>{formatUtc(row.updated_at_ms)}</td>
+                  <td><Time ms={row.updated_at_ms} /></td>
                 </tr>
               ))}
             </tbody>
@@ -420,7 +447,7 @@ export function Bots({ session, onUnauthorized }: Props) {
       {bot !== null ? (
         <section className="card">
           <h2>
-            {bot.symbol} · {bot.mode} · {bot.status} <Hint id={botStatusHelp(bot.status)} />
+            {bot.symbol} <ModeChip mode={bot.mode} /> {bot.status} <Hint id={botStatusHelp(bot.status)} />
           </h2>
           <ul>
             <li>
@@ -454,7 +481,7 @@ export function Bots({ session, onUnauthorized }: Props) {
           <div className="row-controls">
             <button
               type="button"
-              disabled={locked || bot.status !== "STOPPED" || bot.model_version === null}
+              disabled={locked || !allowed("start_bot") || bot.status !== "STOPPED" || bot.model_version === null}
               onClick={() => botCommand(bot, "start", "Старт", "action.start_bot")}
             >
               Старт
@@ -470,7 +497,7 @@ export function Bots({ session, onUnauthorized }: Props) {
             <FieldHelp id="action.pause_bot" />
             <button
               type="button"
-              disabled={locked || !bot.pause_reasons.includes("MANUAL")}
+              disabled={locked || !allowed("resume_bot") || !bot.pause_reasons.includes("MANUAL")}
               onClick={() => botCommand(bot, "resume", "Продовжити", "action.resume_bot")}
             >
               Продовжити
@@ -504,7 +531,7 @@ export function Bots({ session, onUnauthorized }: Props) {
             <ModelStatus models={models} version={pendingTarget} />
             <button
               type="button"
-              disabled={locked || bot.status === "STOPPED" || pendingTarget === ""}
+              disabled={locked || !allowed("swap_model") || bot.status === "STOPPED" || pendingTarget === ""}
               onClick={() => swap(bot)}
             >
               Призначити pending
@@ -520,7 +547,7 @@ export function Bots({ session, onUnauthorized }: Props) {
             <FieldHelp id="action.clear_pending" />
             <button
               type="button"
-              disabled={locked || bot.status === "STOPPED" || bot.previous_model_version === null}
+              disabled={locked || !allowed("rollback_model") || bot.status === "STOPPED" || bot.previous_model_version === null}
               onClick={() => rollback(bot)}
             >
               Відкотити до {formatText(bot.previous_model_version)}
@@ -537,14 +564,14 @@ export function Bots({ session, onUnauthorized }: Props) {
             <div className="row-controls">
               <button
                 type="button"
-                disabled={locked || bot.status !== "RUNNING"}
+                disabled={locked || !allowed("test_entry") || bot.status !== "RUNNING"}
                 onClick={() => testEntry(bot, "LONG")}
               >
                 [Test Long]
               </button>
               <button
                 type="button"
-                disabled={locked || bot.status !== "RUNNING"}
+                disabled={locked || !allowed("test_entry") || bot.status !== "RUNNING"}
                 onClick={() => testEntry(bot, "SHORT")}
               >
                 [Test Short]

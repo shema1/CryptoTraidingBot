@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 
 import { ApiCallError, apiGet, apiList, type Schemas, type Session } from "../api/client";
-import { formatText, formatUtc } from "../format";
+import { asError, type UiError } from "../errors";
+import { formatText } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { Truncated } from "../ui/States";
+import { Time } from "../ui/Time";
 
 type Decision = Schemas["DecisionOut"];
 type Bot = Schemas["BotOut"];
@@ -17,14 +21,17 @@ export function Decisions({ session, onUnauthorized }: Props) {
   const [botId, setBotId] = useState("");
   const [rows, setRows] = useState<Decision[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
+  const [botsPartial, setBotsPartial] = useState(false);
   const expanded = useRef(false);
 
   useEffect(() => {
     let stop = false;
     void apiList<Bot>(session, "/bots")
-      .then((items) => {
-        if (!stop) setBots(items);
+      .then((listing) => {
+        if (stop) return;
+        setBots(listing.items);
+        setBotsPartial(listing.truncated);
       })
       .catch((caught: unknown) => {
         if (stop) return;
@@ -54,7 +61,7 @@ export function Decisions({ session, onUnauthorized }: Props) {
             onUnauthorized();
             return;
           }
-          setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати журнал");
+          setError(asError(caught, "Не вдалося прочитати журнал"));
         });
     };
     load();
@@ -82,13 +89,14 @@ export function Decisions({ session, onUnauthorized }: Props) {
         onUnauthorized();
         return;
       }
-      setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати наступну сторінку");
+      setError(asError(caught, "Не вдалося прочитати наступну сторінку"));
     }
   }
 
   return (
     <section className="stack">
       <h2>Журнал рішень</h2>
+      {botsPartial ? <Truncated what="ботів у фільтрі" /> : null}
       <label>
         Бот
         <select value={botId} onChange={(event) => setBotId(event.target.value)}>
@@ -100,7 +108,7 @@ export function Decisions({ session, onUnauthorized }: Props) {
           ))}
         </select>
       </label>
-      {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      <ErrorBanner error={error} />
       {rows.length === 0 ? <p className="muted">Записів немає.</p> : null}
       <div className="table-wrap">
         <table>
@@ -135,7 +143,7 @@ export function Decisions({ session, onUnauthorized }: Props) {
           <tbody>
             {rows.map((row) => (
               <tr key={row.id}>
-                <td>{formatUtc(row.ts_ms)}</td>
+                <td><Time ms={row.ts_ms} /></td>
                 <td>{row.symbol}</td>
                 <td>{row.stage}</td>
                 <td>{row.decision}</td>

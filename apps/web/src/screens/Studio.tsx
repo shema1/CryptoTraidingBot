@@ -5,9 +5,14 @@ import { openUiSocket } from "../api/socket";
 import { ApproveModelDialog } from "../confirm/ApproveModelDialog";
 import { ConfirmDialog } from "../confirm/ConfirmDialog";
 import { useConfirmedCommands } from "../confirm/command";
-import { formatText, formatUtc } from "../format";
+import { asError, type UiError } from "../errors";
+import { formatText } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { jobStatusHelp, modelStatusHelp, trialStateHelp } from "../labels";
+import { useShell } from "../shell/context";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { Truncated } from "../ui/States";
+import { Time } from "../ui/Time";
 import { ResearchOverview, ResearchPage } from "./Research";
 
 type Spec = Schemas["OptunaSpec"];
@@ -50,7 +55,9 @@ export function Studio({ session, onUnauthorized }: Props) {
   const [modelVersion, setModelVersion] = useState<string | null>(null);
   const [card, setCard] = useState<Card | null>(null);
   const [slippage, setSlippage] = useState<Slippage | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
+  const [partial, setPartial] = useState({ jobs: false, experiments: false, models: false, trials: false });
+  const { allowed } = useShell();
   const [busy, setBusy] = useState(false);
   const [approveOpen, setApproveOpen] = useState(false);
   const [reason, setReason] = useState("");
@@ -69,7 +76,7 @@ export function Studio({ session, onUnauthorized }: Props) {
         onUnauthorized();
         return;
       }
-      setError(caught instanceof ApiCallError ? caught.message : "Не вдалося оновити ML Studio");
+      setError(asError(caught, "Не вдалося оновити ML Studio"));
     };
     const load = () => {
       void apiGet<Spec>(session, "/jobs/optuna/spec")
@@ -80,8 +87,10 @@ export function Studio({ session, onUnauthorized }: Props) {
         })
         .catch(fail);
       void apiList<Job>(session, "/jobs?kind=optuna_meta")
-        .then((rows) => {
-          if (!stop) setJobs(rows);
+        .then((listing) => {
+          if (stop) return;
+          setJobs(listing.items);
+          setPartial((current) => ({ ...current, jobs: listing.truncated }));
         })
         .catch(fail);
       void apiGet<Journal>(session, "/models/journal")
@@ -90,14 +99,17 @@ export function Studio({ session, onUnauthorized }: Props) {
         })
         .catch(fail);
       void apiList<Experiment>(session, "/models/experiments")
-        .then((rows) => {
-          if (!stop) setExperiments(rows);
+        .then((listing) => {
+          if (stop) return;
+          setExperiments(listing.items);
+          setPartial((current) => ({ ...current, experiments: listing.truncated }));
         })
         .catch(fail);
       void apiList<Model>(session, "/models")
-        .then((rows) => {
+        .then((listing) => {
           if (!stop) {
-            setModels(rows);
+            setModels(listing.items);
+            setPartial((current) => ({ ...current, models: listing.truncated }));
             setError(null);
           }
         })
@@ -131,15 +143,16 @@ export function Studio({ session, onUnauthorized }: Props) {
     }
     let stop = false;
     void apiList<Trial>(session, `/models/experiments/${encodeURIComponent(experimentId)}/trials`)
-      .then((rows) => {
+      .then((listing) => {
         if (stop) return;
-        setTrials(rows);
-        setTrialId(rows[0]?.id ?? null);
+        setTrials(listing.items);
+        setPartial((current) => ({ ...current, trials: listing.truncated }));
+        setTrialId(listing.items[0]?.id ?? null);
       })
       .catch((caught: unknown) => {
         if (stop) return;
         if (caught instanceof ApiCallError && caught.status === 401) onUnauthorized();
-        else setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати спроби");
+        else setError(asError(caught, "Не вдалося прочитати спроби"));
       });
     return () => {
       stop = true;
@@ -159,7 +172,7 @@ export function Studio({ session, onUnauthorized }: Props) {
         if (!stop) setCard(body);
       })
       .catch((caught: unknown) => {
-        if (!stop) setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати модель");
+        if (!stop) setError(asError(caught, "Не вдалося прочитати модель"));
       });
     void apiGet<Slippage>(session, `/models/${version}/slippage`)
       .then((body) => {
@@ -169,7 +182,7 @@ export function Studio({ session, onUnauthorized }: Props) {
         if (stop) return;
         setSlippage(null);
         if (caught instanceof ApiCallError && caught.status !== 404 && caught.status !== 409) {
-          setError(caught.message);
+          setError(caught);
         }
       });
     return () => {
@@ -182,7 +195,7 @@ export function Studio({ session, onUnauthorized }: Props) {
       onUnauthorized();
       return;
     }
-    setError(caught instanceof ApiCallError ? caught.message : "Команда не виконалась");
+    setError(asError(caught, "Команда не виконалась"));
   };
 
   const enqueue = () => {
@@ -234,6 +247,7 @@ export function Studio({ session, onUnauthorized }: Props) {
     }
     const body: InvalidateBody = { reason };
     commands.send<Invalidated>({
+      command: "invalidate_trial",
       method: "POST",
       path: `/models/trials/${encodeURIComponent(String(trial.id))}/invalidate`,
       body,
@@ -266,11 +280,14 @@ export function Studio({ session, onUnauthorized }: Props) {
 
   return (
     <div className="stack">
-      {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      <ErrorBanner error={error} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
         </p>
+      ) : null}
+      {partial.jobs || partial.experiments || partial.models || partial.trials ? (
+        <Truncated what="задачі, експерименти, спроби чи моделі в «Інструментах»" />
       ) : null}
       <ResearchOverview session={session} onUnauthorized={onUnauthorized} onOpen={setResearchId} />
       <details className="tools">
@@ -295,7 +312,7 @@ export function Studio({ session, onUnauthorized }: Props) {
               <ul>
                 {journal?.openings.map((item) => (
                   <li key={`${item.holdout_from_ms}:${item.holdout_to_ms}`}>
-                    {item.openings} із {item.limit} · {formatUtc(item.holdout_from_ms)} — {formatUtc(item.holdout_to_ms)}
+                    {item.openings} із {item.limit} · <Time ms={item.holdout_from_ms} /> — <Time ms={item.holdout_to_ms} />
                   </li>
                 ))}
               </ul>
@@ -375,7 +392,7 @@ export function Studio({ session, onUnauthorized }: Props) {
                       onChange={(event) => setForm({ ...form, max_notional_per_symbol_usd: event.target.value })}
                     />
                   </label>
-                  <button type="button" disabled={busy} onClick={enqueue}>
+                  <button type="button" disabled={busy || !allowed("start_search")} onClick={enqueue}>
                     Поставити пошук
                   </button>
                 </div>
@@ -413,7 +430,7 @@ export function Studio({ session, onUnauthorized }: Props) {
                         {job.progress_message !== null ? <span className="muted"> {job.progress_message}</span> : null}
                       </td>
                       <td>{job.attempt}</td>
-                      <td>{formatUtc(job.created_at_ms)}</td>
+                      <td><Time ms={job.created_at_ms} /></td>
                       <td>
                         {job.status === "QUEUED" || job.status === "RUNNING" ? (
                           <button type="button" disabled={busy} onClick={() => command(job.id, "cancel")}>
@@ -421,7 +438,7 @@ export function Studio({ session, onUnauthorized }: Props) {
                           </button>
                         ) : null}
                         {job.status === "FAILED" || job.status === "CANCELED" ? (
-                          <button type="button" disabled={busy} onClick={() => command(job.id, "resume")}>
+                          <button type="button" disabled={busy || !allowed("resume_job")} onClick={() => command(job.id, "resume")}>
                             Продовжити
                           </button>
                         ) : null}
@@ -542,7 +559,7 @@ export function Studio({ session, onUnauthorized }: Props) {
                       <tr key={fold.fold_index}>
                         <td>
                           {fold.fold_index}
-                          <div className="muted">{formatUtc(fold.test_start_ms)}</div>
+                          <div className="muted"><Time ms={fold.test_start_ms} /></div>
                         </td>
                         <td>
                           <Metrics metrics={fold.all_symbols} />

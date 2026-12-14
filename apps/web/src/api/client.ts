@@ -8,6 +8,9 @@ export type Session = {
 
 export type Schemas = components["schemas"];
 
+// Codes the client raises itself; the rest come from the API (`Schemas["ErrorCode"]`).
+export type ClientErrorCode = "NETWORK" | "TIMEOUT" | "BAD_RESPONSE" | "HTTP";
+
 export class ApiCallError extends Error {
   readonly status: number;
   readonly code: string;
@@ -82,12 +85,27 @@ export async function apiGet<T>(session: Session, path: string, timeoutMs: numbe
   );
 }
 
+export const HEALTH_TIMEOUT_MS = 5_000;
+
+// A degraded process answers 503 with the same body as a healthy one: that is a state, not a failed request.
+export async function apiHealth(session: Session): Promise<Schemas["HealthResponse"]> {
+  return request<Schemas["HealthResponse"]>(
+    session,
+    "/system/health",
+    { headers: { Authorization: `Bearer ${session.token}` }, cache: "no-store" },
+    HEALTH_TIMEOUT_MS,
+    false,
+    (status, body) => status === 503 && isRecord(body) && body.status === "degraded" && isRecord(body.checks),
+  );
+}
+
 async function request<T>(
   session: Session,
   path: string,
   init: RequestInit,
   timeoutMs: number,
   command: boolean,
+  accept?: Accept,
 ): Promise<T> {
   const url = `http://127.0.0.1:${session.port}${path}`;
   const controller = new AbortController();
@@ -101,7 +119,7 @@ async function request<T>(
       throw new ApiCallError(0, "NETWORK", `API на 127.0.0.1:${session.port} не відповідає`);
     }
     try {
-      return await readOk<T>(response);
+      return await readOk<T>(response, accept);
     } catch (caught) {
       // The body read was cut by the timer (an HTTP error from the API is an ApiCallError and passes through).
       if (controller.signal.aborted && !(caught instanceof ApiCallError)) {
@@ -122,9 +140,12 @@ function timeoutError(timeoutMs: number, command: boolean): ApiCallError {
   return new ApiCallError(0, "TIMEOUT", message);
 }
 
-async function readOk<T>(response: Response): Promise<T> {
+// Which non-2xx answers still carry a normal body.
+type Accept = (status: number, body: unknown) => boolean;
+
+async function readOk<T>(response: Response, accept?: Accept): Promise<T> {
   const body = await readBody(response);
-  if (!response.ok) {
+  if (!response.ok && accept?.(response.status, body) !== true) {
     throw new ApiCallError(response.status, errorCode(body), errorMessage(body, response.status), errorDetails(body));
   }
   if (typeof body !== "object" || body === null) {
@@ -135,18 +156,24 @@ async function readOk<T>(response: Response): Promise<T> {
 
 type Page<U> = { next_cursor: string | null; items: U[] };
 
-export async function apiList<U>(session: Session, path: string): Promise<U[]> {
+// `truncated`: the server still had pages when the client stopped. A screen must say so (fail-closed, M5).
+export type Listing<U> = { items: U[]; truncated: boolean };
+
+const MAX_PAGES = 20;
+
+export async function apiList<U>(session: Session, path: string): Promise<Listing<U>> {
   const items: U[] = [];
   let cursor: string | null = null;
   const joiner = path.includes("?") ? "&" : "?";
-  for (let page = 0; page < 20; page += 1) {
+  for (let page = 0; page < MAX_PAGES; page += 1) {
     const suffix: string = cursor === null ? "" : `${joiner}cursor=${encodeURIComponent(cursor)}`;
     const body: Page<U> = await apiGet<Page<U>>(session, `${path}${suffix}`);
     items.push(...body.items);
-    if (body.next_cursor === null || body.next_cursor === cursor) return items;
+    if (body.next_cursor === null) return { items, truncated: false };
+    if (body.next_cursor === cursor) break;
     cursor = body.next_cursor;
   }
-  return items;
+  return { items, truncated: true };
 }
 
 async function readBody(response: Response): Promise<unknown> {

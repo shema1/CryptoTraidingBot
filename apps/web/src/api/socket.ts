@@ -18,6 +18,8 @@ export function openUiSocket(
   channels: readonly string[],
   onEvent: (channel: string, data: unknown) => void,
   onAuthFail: () => void,
+  // Whether live updates flow right now; the shell shows it and gates risk-raising commands on it.
+  onState?: (open: boolean) => void,
 ): () => void {
   let socket: WebSocket | null = null;
   let closed = false;
@@ -29,6 +31,7 @@ export function openUiSocket(
     socket = next;
     next.addEventListener("open", () => {
       if (socket !== next) return;
+      onState?.(true);
       for (const channel of channels) {
         next.send(JSON.stringify({ op: "subscribe", channel }));
       }
@@ -40,6 +43,7 @@ export function openUiSocket(
     });
     next.addEventListener("close", (event) => {
       if (closed || socket !== next) return;
+      onState?.(false);
       if (event.code === AUTH_CLOSE) {
         onAuthFail();
         return;

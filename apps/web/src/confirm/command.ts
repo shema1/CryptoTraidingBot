@@ -5,10 +5,15 @@
 import { useRef, useState } from "react";
 
 import { ApiCallError, apiSend, confirmationDemand, type Session } from "../api/client";
+import { asError, type UiError } from "../errors";
+import { useShell } from "../shell/context";
+import type { CommandKind } from "../shell/link";
 
 export type ConfirmPrompt = {
   title: string;
   helpId: string;
+  // Decides whether the dialog may confirm while the link is bad (shell/link.ts).
+  command: CommandKind;
   phrase: string;
   // Lines the screen already got from the API (symbol, model, side, qty). Shown above the phrase.
   facts: readonly string[];
@@ -16,6 +21,7 @@ export type ConfirmPrompt = {
 };
 
 export type Command<T> = {
+  command: CommandKind;
   method: "POST" | "PUT" | "DELETE";
   path: string;
   body?: unknown;
@@ -36,8 +42,9 @@ export type ConfirmedCommands = {
 export function useConfirmedCommands(
   session: Session,
   onUnauthorized: () => void,
-  onError: (text: string) => void,
+  onError: (error: UiError) => void,
 ): ConfirmedCommands {
+  const shell = useShell();
   const [prompt, setPrompt] = useState<ConfirmPrompt | null>(null);
   const [busy, setBusy] = useState(false);
   const inflight = useRef(false);
@@ -57,10 +64,15 @@ export function useConfirmedCommands(
         }
         const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
         if (demand !== null) {
+          if (shell.stopIsOpen()) {
+            onError(`${command.title}: потрібне підтвердження. Закрийте вікно Emergency Stop і повторіть дію.`);
+            return;
+          }
           open.current = true;
           setPrompt({
             title: command.title,
             helpId: command.helpId,
+            command: command.command,
             phrase: demand.phrase,
             facts: command.facts ?? [],
             run: async (headers) => {
@@ -70,7 +82,7 @@ export function useConfirmedCommands(
           });
           return;
         }
-        onError(commandError(caught));
+        onError(asError(caught, "Запит не виконано"));
       })
       .finally(() => {
         inflight.current = false;
@@ -88,17 +100,4 @@ export function useConfirmedCommands(
 
 export function normalizePhrase(value: string): string {
   return value.trim().split(/\s+/u).filter((part) => part !== "").join(" ");
-}
-
-export function commandError(caught: unknown): string {
-  if (!(caught instanceof ApiCallError)) return "Запит не виконано";
-  if (caught.code === "CONFIRMATION_LOCKED" && isRecord(caught.details)) {
-    const wait = caught.details.retry_after_ms;
-    if (typeof wait === "number") return `${caught.message} Повтор через ${wait} мс.`;
-  }
-  return caught.message;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

@@ -2,10 +2,16 @@ import { useEffect, useId, useRef, useState } from "react";
 
 import { ApiCallError, apiGet, apiList, apiSend, confirmationDemand, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
-import { formatDelay, formatText, formatUtc } from "../format";
+import { asError, type UiError } from "../errors";
+import { formatDelay, formatText } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { resolveFieldHelp } from "../help/resolve";
 import { botStatusHelp, pauseHelp, riskStatusHelp } from "../labels";
+import { useShell } from "../shell/context";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { ModeChip } from "../ui/ModeChip";
+import { Truncated } from "../ui/States";
+import { Time } from "../ui/Time";
 
 // Reasons the DELETE endpoint accepts. MANUAL is a different command; the rest exit on their own.
 const RELEASABLE_PAUSE_REASONS = new Set(["DRIFT", "MODEL_UNDERPERFORMS", "UNKNOWN_POSITION", "FOREIGN_HOST_ORDERS"]);
@@ -31,11 +37,14 @@ export function Dashboard({ session, onUnauthorized }: Props) {
   const [risks, setRisks] = useState<Risk[]>([]);
   const [heartbeat, setHeartbeat] = useState<Heartbeat | null>(null);
   const [delay, setDelay] = useState<Delay | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
+  const [botsPartial, setBotsPartial] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [release, setRelease] = useState<ReleasePrompt | null>(null);
   const [busy, setBusy] = useState(false);
   const inflight = useRef(false);
+  const shell = useShell();
+  const releaseAllowed = shell.allowed("release_pause");
 
   useEffect(() => {
     let stop = false;
@@ -45,12 +54,14 @@ export function Dashboard({ session, onUnauthorized }: Props) {
         onUnauthorized();
         return;
       }
-      setError(caught instanceof ApiCallError ? caught.message : "Не вдалося оновити дашборд");
+      setError(asError(caught, "Не вдалося оновити дашборд"));
     };
     const load = () => {
       void apiList<Bot>(session, "/bots")
-        .then((rows) => {
-          if (!stop) setBots(rows);
+        .then((listing) => {
+          if (stop) return;
+          setBots(listing.items);
+          setBotsPartial(listing.truncated);
         })
         .catch(fail);
       void apiGet<Schemas["RiskStatusList"]>(session, "/risk/status")
@@ -116,6 +127,10 @@ export function Dashboard({ session, onUnauthorized }: Props) {
         }
         const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
         if (bot.mode === "live" && demand !== null) {
+          if (shell.stopIsOpen()) {
+            setError("Потрібне підтвердження. Закрийте вікно Emergency Stop і повторіть дію.");
+            return;
+          }
           setRelease({
             title: `Зняти ${reason}: ${bot.symbol}`,
             phrase: demand.phrase,
@@ -127,7 +142,7 @@ export function Dashboard({ session, onUnauthorized }: Props) {
           return;
         }
         setNotice(null);
-        setError(messageOf(caught));
+        setError(asError(caught, "Запит не виконано"));
       })
       .finally(() => {
         inflight.current = false;
@@ -135,11 +150,11 @@ export function Dashboard({ session, onUnauthorized }: Props) {
       });
   }
 
-  const locked = busy || release !== null;
+  const locked = busy || release !== null || !releaseAllowed;
 
   return (
     <div className="stack">
-      {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      <ErrorBanner error={error} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
@@ -181,7 +196,7 @@ export function Dashboard({ session, onUnauthorized }: Props) {
               {risks.map((row) => (
                 <tr key={row.account_id}>
                   <td>
-                    {row.account_name} <span className="muted">{row.mode}</span>
+                    {row.account_name} <ModeChip mode={row.mode} />
                   </td>
                   <td>
                     {row.risk_status} <StatusHelp id={riskStatusHelp(row.risk_status)} />
@@ -190,7 +205,7 @@ export function Dashboard({ session, onUnauthorized }: Props) {
                   <td>{formatText(row.equity?.wallet_balance ?? null)}</td>
                   <td>{formatText(row.equity?.unrealized_pnl ?? null)}</td>
                   <td>{formatText(row.equity?.drawdown_pct ?? null)}</td>
-                  <td>{formatUtc(row.last_reconcile_at_ms)}</td>
+                  <td><Time ms={row.last_reconcile_at_ms} /></td>
                 </tr>
               ))}
             </tbody>
@@ -199,6 +214,7 @@ export function Dashboard({ session, onUnauthorized }: Props) {
       </section>
       <section>
         <h2>Боти</h2>
+        {botsPartial ? <Truncated what="ботів" /> : null}
         {bots.length === 0 ? <p className="muted">Ботів немає.</p> : null}
         <div className="table-wrap">
           <table>
@@ -232,7 +248,9 @@ export function Dashboard({ session, onUnauthorized }: Props) {
                 <tr key={bot.id}>
                   <td>{bot.symbol}</td>
                   <td>{bot.timeframe}</td>
-                  <td>{bot.mode}</td>
+                  <td>
+                    <ModeChip mode={bot.mode} />
+                  </td>
                   <td>
                     {bot.status} <StatusHelp id={botStatusHelp(bot.status)} />
                   </td>
@@ -262,7 +280,7 @@ export function Dashboard({ session, onUnauthorized }: Props) {
                         ))}
                   </td>
                   <td>{formatText(bot.model_version)}</td>
-                  <td>{formatUtc(bot.updated_at_ms)}</td>
+                  <td><Time ms={bot.updated_at_ms} /></td>
                 </tr>
               ))}
             </tbody>
@@ -294,11 +312,12 @@ function ReleaseDialog({
   const phraseRef = useRef<HTMLInputElement>(null);
   const [typed, setTyped] = useState("");
   const [token, setToken] = useState("");
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<UiError | null>(null);
   const [pending, setPending] = useState(false);
   const sent = useRef(false);
   const phraseReady = normalizePhrase(typed) === normalizePhrase(prompt.phrase);
-  const ready = phraseReady && token.trim() !== "" && !pending;
+  const allowed = useShell().allowed("release_pause");
+  const ready = phraseReady && token.trim() !== "" && !pending && allowed;
 
   useEffect(() => {
     phraseRef.current?.focus();
@@ -331,7 +350,7 @@ function ReleaseDialog({
           onUnauthorized();
           return;
         }
-        setLocalError(messageOf(caught));
+        setLocalError(asError(caught, "Запит не виконано"));
         setToken("");
       })
       .finally(() => setPending(false));
@@ -357,7 +376,10 @@ function ReleaseDialog({
         </h2>
         {help?.long !== undefined ? <p>{help.long}</p> : null}
         {help?.warning !== undefined ? <p className="banner banner--warn">{help.warning}</p> : null}
-        {localError !== null ? <p className="banner banner--error">{localError}</p> : null}
+        <ErrorBanner error={localError} />
+        {allowed ? null : (
+          <p className="banner banner--warn">Зв'язок із бекендом неповний: підтвердити цю дію зараз не можна.</p>
+        )}
         <p>
           Введіть фразу точно: <strong>{prompt.phrase}</strong>
         </p>
@@ -421,7 +443,7 @@ function HeartbeatCard({ heartbeat }: { heartbeat: Heartbeat | null }) {
             {heartbeat.enabled ? "Ping увімкнено" : "Ping вимкнено"}{" "}
             {heartbeat.enabled ? null : <FieldHelp id="status.heartbeat.disabled" />}
           </p>
-          <p>Останній доставлений ping: {formatUtc(heartbeat.last_delivered_at_ms)}</p>
+          <p>Останній доставлений ping: <Time ms={heartbeat.last_delivered_at_ms} /></p>
           <p>
             {liveness.label} <FieldHelp id={liveness.help} />
           </p>
@@ -453,7 +475,7 @@ function DelayCard({ delay }: { delay: Delay | null }) {
       {delay === null ? <p className="muted">Ще немає відповіді.</p> : null}
       {delay !== null ? (
         <>
-          <p className="muted">На {formatUtc(delay.as_of_ms)}</p>
+          <p className="muted">На <Time ms={delay.as_of_ms} /></p>
           <ul>
             {delay.items.map((item) => (
               <li key={`${item.symbol}:${item.timeframe}`}>
@@ -482,15 +504,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function normalizePhrase(value: string): string {
   return value.trim().split(/\s+/u).filter((part) => part !== "").join(" ");
-}
-
-function messageOf(caught: unknown): string {
-  if (!(caught instanceof ApiCallError)) return "Запит не виконано";
-  if (caught.code === "CONFIRMATION_LOCKED" && isRecord(caught.details)) {
-    const wait = caught.details.retry_after_ms;
-    if (typeof wait === "number") return `${caught.message} Повтор через ${wait} мс.`;
-  }
-  return caught.message;
 }
 
 function merge(rows: Bot[], incoming: Bot): Bot[] {

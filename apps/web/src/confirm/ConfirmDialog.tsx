@@ -4,9 +4,12 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import { ApiCallError, confirmationDemand } from "../api/client";
+import { asError, type UiError } from "../errors";
 import { FieldHelp } from "../help/FieldHelp";
 import { resolveFieldHelp } from "../help/resolve";
-import { commandError, normalizePhrase, type ConfirmPrompt } from "./command";
+import { useShell } from "../shell/context";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { normalizePhrase, type ConfirmPrompt } from "./command";
 
 type Props = {
   prompt: ConfirmPrompt;
@@ -21,11 +24,12 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
   const [phrase, setPhrase] = useState(prompt.phrase);
   const [typed, setTyped] = useState("");
   const [token, setToken] = useState("");
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<UiError | null>(null);
   const [pending, setPending] = useState(false);
   const sent = useRef(false);
   const phraseReady = normalizePhrase(typed) === normalizePhrase(phrase);
-  const ready = phraseReady && token.trim() !== "" && !pending;
+  const allowed = useShell().allowed(prompt.command);
+  const ready = phraseReady && token.trim() !== "" && !pending && allowed;
 
   useEffect(() => {
     phraseRef.current?.focus();
@@ -68,7 +72,7 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
           phraseRef.current?.focus();
           return;
         }
-        setLocalError(commandError(caught));
+        setLocalError(asError(caught, "Запит не виконано"));
       })
       .finally(() => setPending(false));
   }
@@ -101,7 +105,10 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
             ))}
           </ul>
         ) : null}
-        {localError !== null ? <p className="banner banner--error">{localError}</p> : null}
+        <ErrorBanner error={localError} />
+        {allowed ? null : (
+          <p className="banner banner--warn">Зв'язок із бекендом неповний: підтвердити цю дію зараз не можна.</p>
+        )}
         <p>
           Введіть фразу точно: <strong>{phrase}</strong>
         </p>

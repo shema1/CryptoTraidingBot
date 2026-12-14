@@ -1,7 +1,9 @@
 import { useState, type FormEvent } from "react";
 
-import { ApiCallError, apiGet, type Schemas, type Session } from "../api/client";
+import { apiGet, type Schemas, type Session } from "../api/client";
+import { asError, type UiError } from "../errors";
 import { FieldHelp } from "../help/FieldHelp";
+import { ErrorBanner } from "../ui/ErrorBanner";
 
 const DEFAULT_PORT = 8000;
 
@@ -12,7 +14,7 @@ type Props = {
 export function Gate({ onEnter }: Props) {
   const [port, setPort] = useState(String(DEFAULT_PORT));
   const [token, setToken] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
   const [pending, setPending] = useState(false);
 
   async function submit(event: FormEvent) {
@@ -33,7 +35,7 @@ export function Gate({ onEnter }: Props) {
       await apiGet<Schemas["HeartbeatResponse"]>(session, "/system/heartbeat");
       onEnter(session);
     } catch (caught) {
-      setError(caught instanceof ApiCallError ? caught.message : "Не вдалося звернутися до API");
+      setError(asError(caught, "Не вдалося звернутися до API"));
     } finally {
       setPending(false);
     }
@@ -66,7 +68,7 @@ export function Gate({ onEnter }: Props) {
           onChange={(event) => setToken(event.target.value)}
         />
       </label>
-      {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      <ErrorBanner error={error} />
       <button type="submit" disabled={pending}>
         {pending ? "Перевірка…" : "Увійти"}
       </button>

@@ -1,4 +1,5 @@
-// Display of UTC milliseconds. No trading arithmetic.
+// Display of UTC milliseconds. No trading arithmetic. The API gives UTC; local time is for reading only,
+// with the zone offset written next to it and UTC in the tooltip (<Time>).
 
 export function formatUtc(ms: number | null): string {
   if (ms === null) return "—";
@@ -7,11 +8,31 @@ export function formatUtc(ms: number | null): string {
   return date.toISOString().replace("T", " ").replace("Z", " UTC");
 }
 
+export function formatLocal(ms: number | null): string {
+  if (ms === null) return "—";
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return String(ms);
+  const day = `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
+  const clock = `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+  return `${day} ${clock} ${zoneLabel(-date.getTimezoneOffset())}`;
+}
+
+function zoneLabel(offsetMinutes: number): string {
+  if (offsetMinutes === 0) return "UTC";
+  const sign = offsetMinutes > 0 ? "+" : "−";
+  const abs = Math.abs(offsetMinutes);
+  const minutes = abs % 60;
+  return `UTC${sign}${Math.floor(abs / 60)}${minutes === 0 ? "" : `:${two(minutes)}`}`;
+}
+
+function two(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
 export function formatDelay(delayMs: number | null): string {
   if (delayMs === null) return "немає свічок";
   const sign = delayMs < 0 ? "−" : "";
-  const abs = Math.abs(delayMs);
-  return `${sign}${abs} мс (${sign}${formatSpan(abs)})`;
+  return `${sign}${formatSpan(Math.abs(delayMs))}`;
 }
 
 export function formatText(value: string | null): string {
@@ -19,7 +40,8 @@ export function formatText(value: string | null): string {
   return value;
 }
 
-function formatSpan(ms: number): string {
+export function formatSpan(ms: number): string {
+  if (ms < 1000) return `${ms} мс`;
   const seconds = Math.floor(ms / 1000);
   const hours = Math.floor(seconds / 3600);
   const minutes = Math.floor((seconds % 3600) / 60);

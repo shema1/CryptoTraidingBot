@@ -12,6 +12,7 @@ import {
 
 import { ApiCallError, apiGet, type Schemas, type Session } from "../api/client";
 import {
+  CHART_COLORS,
   candleBars,
   mergeChart,
   priceLevels,
@@ -20,8 +21,12 @@ import {
   utcTick,
   type ChartBody,
 } from "../chart/plot";
-import { formatText, formatUtc } from "../format";
+import { asError, type UiError } from "../errors";
+import { formatText } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { ModeChip } from "../ui/ModeChip";
+import { Time as LocalTime } from "../ui/Time";
 import { positionStatusHelp, protectionHelp } from "../labels";
 
 type DelayItem = Schemas["DataDelayItem"];
@@ -38,7 +43,7 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
   const [seriesList, setSeriesList] = useState<DelayItem[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<ChartBody | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
   const [olderExhausted, setOlderExhausted] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const ticket = useRef(0);
@@ -61,7 +66,7 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
             onUnauthorized();
             return;
           }
-          setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати ряди свічок");
+          setError(asError(caught, "Не вдалося прочитати ряди свічок"));
         });
     };
     load();
@@ -90,7 +95,7 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
             onUnauthorized();
             return;
           }
-          setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати графік");
+          setError(asError(caught, "Не вдалося прочитати графік"));
         });
     };
     setView(null);
@@ -126,7 +131,7 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
         onUnauthorized();
         return;
       }
-      setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати раніші свічки");
+      setError(asError(caught, "Не вдалося прочитати раніші свічки"));
     } finally {
       if (ticket.current === mine) setLoadingOlder(false);
     }
@@ -180,7 +185,7 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
           <span className="swatch swatch--tp" /> TP <FieldHelp id="chart.tp" />
         </li>
       </ul>
-      {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      <ErrorBanner error={error} />
       {chosen === null ? <p className="muted">Рядів свічок немає.</p> : null}
       {view === null && chosen !== null && error === null ? <p className="muted">Завантаження…</p> : null}
       {view !== null && view.candles.length === 0 ? <p className="muted">Свічок для цього ряду ще немає.</p> : null}
@@ -206,11 +211,11 @@ function CandleChart({ view }: { view: ChartBody }) {
     if (host === null) return;
     const chart = createChart(host, {
       autoSize: true,
-      layout: { background: { color: "#ffffff" }, textColor: "#1a2332" },
-      grid: { vertLines: { color: "#e6ebf1" }, horzLines: { color: "#e6ebf1" } },
-      rightPriceScale: { borderColor: "#d5dbe3" },
+      layout: { background: { color: CHART_COLORS.background }, textColor: CHART_COLORS.text },
+      grid: { vertLines: { color: CHART_COLORS.grid }, horzLines: { color: CHART_COLORS.grid } },
+      rightPriceScale: { borderColor: CHART_COLORS.border },
       timeScale: {
-        borderColor: "#d5dbe3",
+        borderColor: CHART_COLORS.border,
         timeVisible: true,
         secondsVisible: false,
         tickMarkFormatter: (time: Time) => utcTick(time),
@@ -218,11 +223,11 @@ function CandleChart({ view }: { view: ChartBody }) {
       localization: { timeFormatter: (time: Time) => utcLabel(time) },
     });
     const series = chart.addSeries(CandlestickSeries, {
-      upColor: "#1b7f4a",
-      downColor: "#b42318",
+      upColor: CHART_COLORS.up,
+      downColor: CHART_COLORS.down,
       borderVisible: false,
-      wickUpColor: "#1b7f4a",
-      wickDownColor: "#b42318",
+      wickUpColor: CHART_COLORS.up,
+      wickDownColor: CHART_COLORS.down,
     });
     chartRef.current = chart;
     seriesRef.current = series;
@@ -340,7 +345,7 @@ function LegendTable({ view }: { view: ChartBody }) {
           {rows.map((row) => (
             <tr key={row.id}>
               <td>
-                {row.side} <span className="muted">{row.mode}</span>
+                {row.side} <ModeChip mode={row.mode} />
               </td>
               <td>
                 {row.status} <Hint id={positionStatusHelp(row.status)} />
@@ -352,7 +357,7 @@ function LegendTable({ view }: { view: ChartBody }) {
               <td>{formatText(row.sl)}</td>
               <td>{formatText(row.tp)}</td>
               <td>{formatText(row.pnl)}</td>
-              <td>{formatUtc(row.opened)}</td>
+              <td><LocalTime ms={row.opened} /></td>
             </tr>
           ))}
         </tbody>

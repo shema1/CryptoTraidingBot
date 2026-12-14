@@ -4,9 +4,14 @@ import { ApiCallError, apiList, type Schemas, type Session } from "../api/client
 import { openUiSocket } from "../api/socket";
 import { ConfirmDialog } from "../confirm/ConfirmDialog";
 import { useConfirmedCommands } from "../confirm/command";
-import { formatText, formatUtc } from "../format";
+import { asError, type UiError } from "../errors";
+import { formatText } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { positionStatusHelp, protectionHelp } from "../labels";
+import { ErrorBanner } from "../ui/ErrorBanner";
+import { ModeChip } from "../ui/ModeChip";
+import { Truncated } from "../ui/States";
+import { Time } from "../ui/Time";
 
 type Position = Schemas["PositionOut"];
 type ManualOrder = Schemas["ManualOrderOut"];
@@ -19,7 +24,8 @@ type Props = {
 export function Positions({ session, onUnauthorized }: Props) {
   const [rows, setRows] = useState<Position[]>([]);
   const [openOnly, setOpenOnly] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<UiError | null>(null);
+  const [partial, setPartial] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
     setNotice(null);
@@ -31,9 +37,10 @@ export function Positions({ session, onUnauthorized }: Props) {
     const path = openOnly ? "/positions?status=OPEN" : "/positions";
     const load = () => {
       void apiList<Position>(session, path)
-        .then((items) => {
+        .then((listing) => {
           if (!stop) {
-            setRows(items);
+            setRows(listing.items);
+            setPartial(listing.truncated);
             setError(null);
           }
         })
@@ -43,7 +50,7 @@ export function Positions({ session, onUnauthorized }: Props) {
             onUnauthorized();
             return;
           }
-          setError(caught instanceof ApiCallError ? caught.message : "Не вдалося прочитати позиції");
+          setError(asError(caught, "Не вдалося прочитати позиції"));
         });
     };
     load();
@@ -70,6 +77,7 @@ export function Positions({ session, onUnauthorized }: Props) {
   // CONFIRMATION_REQUIRED with CLOSE <symbol>, and the dialog sends the phrase and token in a new request.
   function close(position: Position) {
     commands.send<ManualOrder>({
+      command: "close_position",
       method: "POST",
       path: `/positions/${encodeURIComponent(position.id)}/close`,
       title: `Закрити позицію ${position.symbol}`,
@@ -96,12 +104,13 @@ export function Positions({ session, onUnauthorized }: Props) {
         <input type="checkbox" checked={openOnly} onChange={(event) => setOpenOnly(event.target.checked)} />
         Лише відкриті
       </label>
-      {error !== null ? <p className="banner banner--error">{error}</p> : null}
+      <ErrorBanner error={error} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
         </p>
       ) : null}
+      {partial ? <Truncated what="позиції" /> : null}
       {rows.length === 0 ? <p className="muted">Позицій немає.</p> : null}
       <div className="table-wrap">
         <table>
@@ -146,7 +155,7 @@ export function Positions({ session, onUnauthorized }: Props) {
             {rows.map((row) => (
               <tr key={row.id}>
                 <td>
-                  {row.symbol} <span className="muted">{row.mode}</span>
+                  {row.symbol} <ModeChip mode={row.mode} />
                 </td>
                 <td>{row.side}</td>
                 <td>
@@ -160,7 +169,7 @@ export function Positions({ session, onUnauthorized }: Props) {
                 <td>{formatText(row.sl_price)}</td>
                 <td>{formatText(row.tp_price)}</td>
                 <td>{formatText(row.realized_pnl)}</td>
-                <td>{formatUtc(row.opened_at_ms)}</td>
+                <td><Time ms={row.opened_at_ms} /></td>
                 <td>
                   {row.status === "OPEN" ? (
                     <button

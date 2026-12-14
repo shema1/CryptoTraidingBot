@@ -1,7 +1,9 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 
 import { ApiCallError, apiSend, type Schemas, type Session } from "../api/client";
+import { asError, type UiError } from "../errors";
 import { FieldHelp } from "../help/FieldHelp";
+import { ErrorBanner } from "../ui/ErrorBanner";
 
 type Card = Schemas["ModelCard"];
 
@@ -26,7 +28,7 @@ export function ApproveModelDialog({
   const [typed, setTyped] = useState("");
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<UiError | null>(null);
   // The person types the phrase themselves, as in the other confirmation dialogs (the API checks it again).
   const phrase = normalizePhrase(`APPROVE MODEL ${version}`);
   const ready = normalizePhrase(typed) === phrase && token.trim() !== "" && !busy;
@@ -60,7 +62,7 @@ export function ApproveModelDialog({
           onError(caught);
           return;
         }
-        setLocalError(caught instanceof ApiCallError ? caught.message : "Запит не виконано");
+        setLocalError(asError(caught, "Запит не виконано"));
       })
       .finally(() => {
         sent.current = false;
@@ -91,7 +93,7 @@ export function ApproveModelDialog({
         <h2 id={titleId}>
           Затвердити модель <FieldHelp id="action.approve_model" />
         </h2>
-        {localError !== null ? <p className="banner banner--error">{localError}</p> : null}
+        <ErrorBanner error={localError} />
         <p>
           Введіть фразу точно: <strong>{phrase}</strong>
         </p>
