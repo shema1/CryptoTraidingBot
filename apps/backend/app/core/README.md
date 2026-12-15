@@ -34,6 +34,7 @@
 | `SYMBOL_RE`, `symbol_check(column)` | `db.py` | канонічний символ CCXT (`BTC/USDT:USDT`) і його `CHECK` — в усіх таблицях із символом |
 | `MODEL_MODULES`, `load_models()` | `db.py` | перелік модулів `app/*/models.py`; імпорт усіх і спільний `MetaData` (Alembic, тести) |
 | `create_engine(url, **kw)`, `session_factory(engine)` | `db.py` | async engine (asyncpg, `pool_pre_ping`) і фабрика `AsyncSession` (`expire_on_commit=False`) |
+| `CodeVersion`, `read_code_version`, `detect_code_version`, `UNKNOWN_VERSION` | `code_version.py` | версія коду процесу (T6.18, Е2): `git rev-parse HEAD` і `git status --porcelain` у теці `apps/backend` (зміни й нові не ігноровані файли там = `dirty`), таймаут 5 с, `GIT_OPTIONAL_LOCKS=0`. Будь-який збій git — обидва поля `None` («невідомо»), процес працює далі. `detect_code_version` — те саме в потоці; процеси викликають один раз на старті |
 | `now_ms()`, `monotonic_ms()` | `clock.py` | системний час (UTC epoch, `int` мс) і монотонний годинник (`int` мс, лише для інтервалів) |
 | `CLOCK_DRIFT_LIMIT_MS` | `clock.py` | 1000 мс — допуск розбіжності з часом біржі (ТЗ §4.3); одне джерело для контролю часу (`app/data/time_sync.py`), запасу детектора прогалин, допуску `signals` і нижньої межі `RECV_WINDOW_MS` |
 | `Clock`, `SystemClock`, `FakeClock` | `clock.py` | протокол годинника, реальний і фейковий; `FakeClock.advance(ms)` рухає обидва, `jump_wall(delta_ms)` / `set_now(ms)` — лише системний (імітація стрибка) |

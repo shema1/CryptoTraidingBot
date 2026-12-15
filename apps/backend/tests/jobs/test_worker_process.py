@@ -33,7 +33,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.core.db import create_engine, session_factory
 from app.core.instance_lock import LOCK_NAMESPACE, WORKER_LOCK_ID
 from app.data.backfill import SessionFactory
-from app.jobs.models import Job
+from app.jobs.models import Job, ProcessStatus
+from app.jobs.processes import load_processes
 from app.jobs.worker import ERROR_STALE_HEARTBEAT, EXIT_LOCK_HELD, EXIT_LOCK_LOST, EXIT_OK
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow, pytest.mark.asyncio]
@@ -113,6 +114,7 @@ class Start(Protocol):
 async def _wipe(engine: AsyncEngine) -> None:
     async with engine.begin() as conn:
         await conn.execute(delete(Job))
+        await conn.execute(delete(ProcessStatus))
 
 
 async def _insert(sessions: SessionFactory) -> uuid.UUID:
@@ -271,6 +273,33 @@ async def test_kill_9_stays_running_until_the_next_start_fails_it(
 
     recovery.proc.send_signal(signal.SIGTERM)
     assert await recovery.finish() == EXIT_OK
+
+
+async def test_worker_records_its_code_version_and_job_kinds(
+    pool: tuple[AsyncEngine, SessionFactory, Start],
+) -> None:
+    """T6.18 (2/3), b3-ui.md Е2: воркер під lock записує себе, і запис дійсний для сесії-власника lock."""
+    _engine, sessions, start = pool
+    await _insert(sessions)
+    holder = await start("status", HOLD)
+    recorded = await holder.wait_event("process_status_recorded")
+    await holder.wait_event("job_started")
+    assert recorded["job_kinds"] == ["hold"]
+    async with sessions() as session:
+        states = {info.role: info for info in await load_processes(session)}
+    worker = states["worker"]
+    assert worker.state == "RUNNING"
+    assert worker.os_pid == holder.proc.pid
+    assert worker.job_kinds == ("hold",)
+    assert worker.session_pid == recorded["session_pid"]
+    # Тест біжить у git-checkout проєкту: версія відома.
+    assert worker.code_commit is not None
+    assert worker.code_dirty is not None
+
+    holder.proc.send_signal(signal.SIGTERM)
+    assert await holder.finish() == EXIT_OK
+    async with sessions() as session:
+        assert {info.role: info for info in await load_processes(session)}["worker"].state == "NOT_RUNNING"
 
 
 async def test_sigterm_requeues_the_running_job(

@@ -18,6 +18,7 @@ from app.api.idempotency import IdempotencyStore
 from app.api.realtime import ChannelHub
 from app.api.research_cache import ResearchCache
 from app.core.clock import monotonic_ms, now_ms
+from app.core.code_version import UNKNOWN_VERSION, CodeVersion
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
 from app.exchange.accounts import AccountKeyStatus
@@ -76,6 +77,8 @@ class ApiContext:
     # Власник записів `api_idempotency_keys`: новий на кожен запуск процесу.
     instance_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     started_ms: int = field(default_factory=now_ms)
+    # Версія коду торгового процесу на старті (`app/core/code_version.py`, T6.18 Е2); невідома — обидва поля `None`.
+    code_version: CodeVersion = UNKNOWN_VERSION
     started_monotonic_ms: int = field(default_factory=monotonic_ms)
 
 

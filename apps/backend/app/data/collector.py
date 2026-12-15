@@ -29,6 +29,7 @@ import asyncpg
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.clock import monotonic_ms, now_ms
+from app.core.code_version import detect_code_version
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
 from app.core.instance_lock import (
@@ -66,6 +67,7 @@ from app.exchange.liquidations import (
     read_liquidation_session,
 )
 from app.exchange.rate_limit import ProcessRole, RateLimiter
+from app.jobs.processes import record_process_start
 
 _LOG = get_logger(__name__)
 
@@ -534,9 +536,20 @@ async def serve(
                 derivatives_interval_s=settings.backfill_interval_s,
                 lock_wait_s=settings.lock_wait_s,
             )
+            version = await detect_code_version()
             if not await _acquire_unless_stopped(lock, settings.lock_wait_s * 1000, stop):
                 return EXIT_OK
-            await run_exclusive(lock, lambda: collect_with_clock(clock, book, collect), on_stuck=_exit_stuck)
+
+            async def body() -> None:
+                # Запис `process_status` (b3-ui.md Е2): версія коду для UI. Збій запису збору не зупиняє.
+                session_pid = lock.session_pid
+                if session_pid is not None:
+                    await record_process_start(
+                        sessions, role="collector", session_pid=session_pid, os_pid=os.getpid(), version=version
+                    )
+                await collect_with_clock(clock, book, collect)
+
+            await run_exclusive(lock, body, on_stuck=_exit_stuck)
             return EXIT_OK
     except InstanceLockHeld:
         return EXIT_LOCK_HELD

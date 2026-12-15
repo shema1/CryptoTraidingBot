@@ -54,7 +54,7 @@
 | `LiquidationBook`, `SealedHour`, `save_liquidations`, `sync_liquidation_gaps` | `liquidations.py` | години в пам'яті (підписка по символу, стан годинника); запис `liquidations_hourly` (`ON CONFLICT DO NOTHING`); прогалини `source = liquidations` |
 | `SEAL_MARGIN_MS`, `CLOCK_MARGIN_MS`, `liquidation_scan_end_ms`, `hour_start_ms` | `liquidations.py` | 30 с після кінця години; 1 с запасу на зсув годинника (`CLOCK_DRIFT_LIMIT_MS`); кінець сітки прогалин; початок години UTC |
 | `ClockView`, `clock_trusted` | `liquidations.py` | стан годинника для книги (`ClockGuard`); чи можна рахувати межі години (немає `CLOCK_UNVERIFIED` / `CLOCK_DRIFT`) |
-| `run_collector`, `serve`, `main`, `reconnect_delay_ms` | `collector.py` | цикл підписки й окрема задача запису в БД; процес до SIGTERM; пауза реконекту (1 с, ×2, стеля 60 с, jitter) |
+| `run_collector`, `serve`, `main`, `reconnect_delay_ms` | `collector.py` | цикл підписки й окрема задача запису в БД; процес до SIGTERM; одразу після взяття lock — запис `process_status` (версія коду, T6.18, `app/jobs/processes.py`; збій запису збору не зупиняє); пауза реконекту (1 с, ×2, стеля 60 с, jitter) |
 | `watch_clock`, `collect_with_clock` | `collector.py` | `ClockGuard.run` з `book.observe_clock()` після кожного тіку; колектор поруч із ним (збій контролю часу зупиняє колектор) |
 | `run_derivatives`, `DERIVATIVES_POLL_MS` | `collector.py` | хвіст деривативів за розкладом `DerivativesSync` (опитування раз на 5000 мс), лише коли годиннику вірять; збій — у лог, ліквідації не зупиняє |
 | `RECONNECT_BASE_MS`, `RECONNECT_CAP_MS`, `GAP_SYNC_INTERVAL_MS` | `collector.py` | 1000 мс, 60 000 мс, зведення прогалин під час сесії раз на 60 с |

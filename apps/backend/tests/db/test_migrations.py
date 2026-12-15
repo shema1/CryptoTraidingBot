@@ -214,6 +214,13 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
 
+    # 0020 (T6.18 2/3): відкат прибирає `process_status`.
+    assert "process_status" in await _public_tables(migrated_db)
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0019"]
+    assert "process_status" not in await _public_tables(migrated_db)
+    expected -= {"process_status"}
+
     # 0019 (T2.26): відкат прибирає `order_flow_hourly` і джерело `order_flow` з CHECK `data_gaps.source`.
     assert "order_flow_hourly" in await _public_tables(migrated_db)
     assert "'order_flow'" in await _gap_source_check(migrated_db)
@@ -407,8 +414,9 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
         "bot_trade_results",
         "drift_checks",
         "order_flow_hourly",
+        "process_status",
     }
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0019"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0020"]
     assert "'order_flow'" in await _gap_source_check(migrated_db)
     assert "ctb_order_confirmed_audit" in await _functions(migrated_db)
     assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017

@@ -15,6 +15,9 @@
 рядок лишається `RUNNING`, доки heartbeat не прострочиться. Скасування людиною ставить `CANCELED`
 (`cancel_job`): фініш `DONE`/`FAILED` такий рядок уже не переписує.
 
+Одразу після взяття lock воркер записує себе в `process_status` (`app/jobs/processes.py`, T6.18): версію коду й
+види задач, які бере. Задачу виду, якого воркер не знає, `claim_next` не бере: вона лишається `QUEUED`.
+
 Публічні свічки воркер читає з mainnet (режим `demo`: той самий публічний хост, що й live, без ключів).
 Testnet для історії навчання не використовується.
 """
@@ -29,17 +32,19 @@ import os
 import signal
 import sys
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Final, Literal, cast
 
 import asyncpg
-from sqlalchemy import func, select, text, update
+from sqlalchemy import Text, bindparam, func, select, text, update
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import monotonic_ms, now_ms
+from app.core.code_version import CodeVersion, detect_code_version
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
 from app.core.instance_lock import (
@@ -76,6 +81,7 @@ from app.exchange.bybit import PUBLIC_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.instruments import RESEARCH_INSTRUMENTS_MODE, InstrumentCache, InstrumentSource
 from app.exchange.rate_limit import ProcessRole, RateLimiter
 from app.jobs.models import Job
+from app.jobs.processes import record_process_start
 from app.trading.models import Bot
 
 _LOG = get_logger("app.jobs.worker")
@@ -117,7 +123,7 @@ SET status = 'RUNNING',
 WHERE id = (
     SELECT id
     FROM jobs
-    WHERE status = 'QUEUED'
+    WHERE status = 'QUEUED' AND kind = ANY(:kinds)
     ORDER BY priority, created_at_ms, id
     FOR UPDATE SKIP LOCKED
     LIMIT 1
@@ -601,14 +607,21 @@ async def fail_stale_jobs(session: AsyncSession, *, stale_after_ms: int = STALE_
     return failed
 
 
-async def claim_next(session: AsyncSession) -> tuple[ClaimedJob | None, bool]:
-    """Взяти одну `QUEUED` задачу (`FOR UPDATE SKIP LOCKED`) і позначити `RUNNING`.
+async def claim_next(session: AsyncSession, *, kinds: Collection[str]) -> tuple[ClaimedJob | None, bool]:
+    """Взяти одну `QUEUED` задачу з видів `kinds` (`FOR UPDATE SKIP LOCKED`) і позначити `RUNNING`.
+
+    Задачу виду, якого воркер не знає, він не бере: вона лишається `QUEUED` і чекає воркера на новому коді
+    (рішення власника T6.18, 2026-12-15; раніше — `FAILED` `UNKNOWN_KIND`). UI попереджає за переліком видів
+    воркера (`GET /system/processes`).
 
     Повертає `(задача, False)`, `(None, False)` коли черга порожня, або `(None, True)` коли рядок
     був непридатний і вже записаний як `FAILED` — викликач бере наступний без паузи.
     Викликати всередині транзакції.
     """
-    row = (await session.execute(text(_CLAIM_SQL), {"now": now_ms()})).mappings().one_or_none()
+    if isinstance(kinds, str):
+        raise TypeError("kinds — набір видів, а не рядок")
+    claim = text(_CLAIM_SQL).bindparams(bindparam("kinds", type_=ARRAY(Text)))
+    row = (await session.execute(claim, {"now": now_ms(), "kinds": sorted(set(kinds))})).mappings().one_or_none()
     if row is None:
         return None, False
     job_id = _as_uuid(row["id"])
@@ -685,6 +698,7 @@ async def run_worker(
     """
     _check_intervals(heartbeat_ms, stale_after_ms, poll_ms)
     registry = dict(default_handlers() if handlers is None else handlers)
+    known_kinds = tuple(registry)
     stopping = asyncio.Event() if stop is None else stop
     first = True
     scheduled_mono: int | None = None
@@ -706,7 +720,7 @@ async def run_worker(
             scheduled_mono = monotonic_ms()
             await _run_schedule(schedule, sessions)
         try:
-            claimed, discarded = await _claim_one(sessions)
+            claimed, discarded = await _claim_one(sessions, kinds=known_kinds)
         except _DB_ERRORS as exc:
             _db_down(exc, first=False)
             if stopping.is_set():
@@ -761,6 +775,7 @@ async def serve(
         else:
             installed.append(sig)
     lock = InstanceLock(url, lock_id=WORKER_LOCK_ID, application_name_prefix=WORKER_APPLICATION_NAME_PREFIX)
+    registry = dict(default_handlers() if handlers is None else handlers)
     engine = create_engine(url)
     sessions = session_factory(engine)
     market: WorkerMarket | None = None
@@ -771,17 +786,19 @@ async def serve(
             heartbeat_ms=HEARTBEAT_INTERVAL_MS,
             stale_after_ms=STALE_AFTER_MS,
         )
+        version = await detect_code_version()
         if not await _acquire_unless_stopped(lock, settings.lock_wait_s * 1000, stop):
             return EXIT_OK
         if source is None:
             market = open_worker_market(settings)
             source = market.adapter
         jobs_source = source
-        await run_exclusive(
-            lock,
-            lambda: run_worker(sessions, jobs_source, handlers=handlers, stop=stop, schedule=schedule),
-            on_stuck=_exit_stuck,
-        )
+
+        async def body() -> None:
+            await _record_start(lock, sessions, version, registry)
+            await run_worker(sessions, jobs_source, handlers=registry, stop=stop, schedule=schedule)
+
+        await run_exclusive(lock, body, on_stuck=_exit_stuck)
         return EXIT_OK
     except InstanceLockHeld:
         return EXIT_LOCK_HELD
@@ -845,6 +862,18 @@ async def _acquire_unless_stopped(lock: InstanceLock, wait_ms: int, stop: asynci
     return True
 
 
+async def _record_start(
+    lock: InstanceLock, sessions: SessionFactory, version: CodeVersion, registry: Mapping[str, JobHandler]
+) -> None:
+    """Запис `process_status` воркера (b3-ui.md Е2): версія коду й види задач. Збій чергу не зупиняє."""
+    session_pid = lock.session_pid
+    if session_pid is None:
+        return
+    await record_process_start(
+        sessions, role="worker", session_pid=session_pid, os_pid=os.getpid(), version=version, job_kinds=registry
+    )
+
+
 def _exit_stuck(reason: str) -> None:
     """Робота не зупинилась після скасування: аварійний вихід (ОС закриє сокет, сервер звільнить lock)."""
     code = EXIT_LOCK_LOST if reason == "lock_lost" else EXIT_STOP_TIMEOUT
@@ -873,9 +902,9 @@ async def _sweep(sessions: SessionFactory, stale_after_ms: int) -> list[uuid.UUI
         return await fail_stale_jobs(session, stale_after_ms=stale_after_ms)
 
 
-async def _claim_one(sessions: SessionFactory) -> tuple[ClaimedJob | None, bool]:
+async def _claim_one(sessions: SessionFactory, *, kinds: Collection[str]) -> tuple[ClaimedJob | None, bool]:
     async with sessions() as session, session.begin():
-        return await claim_next(session)
+        return await claim_next(session, kinds=kinds)
 
 
 async def _dispatch(

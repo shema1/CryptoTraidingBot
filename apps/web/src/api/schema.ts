@@ -1142,6 +1142,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/system/processes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Стан торгового процесу, воркера й колектора
+         * @description Чи тримає процес свій lock, відколи, pid і версію коду (git-коміт і ознака змін), для воркера — види задач. Запис воркера чи колектора дійсний, лише якщо його зробила сесія, що зараз тримає lock; інакше `UNKNOWN` (b3-ui.md Е2). Лише читання БД.
+         */
+        get: operations["processes_system_processes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3604,6 +3624,86 @@ export interface components {
              * @description `null` — це остання сторінка.
              */
             next_cursor: string | null;
+        };
+        /** ProcessesResponse */
+        ProcessesResponse: {
+            /**
+             * As Of Ms
+             * @description Час відповіді, мс UTC.
+             */
+            as_of_ms: number;
+            /**
+             * Processes
+             * @description Торговий процес, воркер і колектор — у цьому порядку.
+             */
+            processes: components["schemas"]["ProcessOut"][];
+            /**
+             * Queued Unknown Kinds
+             * @description Види задач у `QUEUED`, яких воркер не знає (не візьме, доки не оновиться). `null` — воркер не `RUNNING`,
+             *     перевірити неможливо.
+             */
+            queued_unknown_kinds: string[] | null;
+        };
+        /**
+         * ProcessOut
+         * @description Стан одного процесу (b3-ui.md Е2). Версія й види — лише для `RUNNING`, інакше `null` (невідомо).
+         */
+        ProcessOut: {
+            /**
+             * Code Commit
+             * @description git-коміт коду, який процес завантажив на старті; `null` — невідомо.
+             */
+            code_commit: string | null;
+            /**
+             * Code Dirty
+             * @description `true` — на старті в теці бекенду були незакомічені зміни; `null` — невідомо.
+             */
+            code_dirty: boolean | null;
+            /**
+             * Job Kinds
+             * @description Лише воркер: види задач, які він бере з черги. Інші види в черзі чекають (`QUEUED`). `null` — невідомо:
+             *     вважати, що будь-який вид може бути невідомим воркеру.
+             */
+            job_kinds: string[] | null;
+            /**
+             * Os Pid
+             * @description pid процесу ОС.
+             */
+            os_pid: number | null;
+            /**
+             * Reason
+             * @description Код причини `UNKNOWN`: `no_record` (процес на коді без запису стану або запис не вдався), `stale_record`
+             *     (запис попереднього запуску), `holder_not_visible`, `several_holders`, `lock_not_held` (торговий процес).
+             */
+            reason: string | null;
+            /**
+             * Role
+             * @description `backend` — торговий процес (він же API), `worker` — воркер задач, `collector` — колектор.
+             * @enum {string}
+             */
+            role: "backend" | "worker" | "collector";
+            /**
+             * Session Pid
+             * @description pid сесії PostgreSQL, що тримає lock (воркер і колектор).
+             */
+            session_pid: number | null;
+            /**
+             * Since Ms
+             * @description Відколи процес тримає lock: старт сесії lock (воркер, колектор) або старт API (торговий процес), мс UTC.
+             */
+            since_ms: number | null;
+            /**
+             * Started At Ms
+             * @description Коли процес записав свій стан, мс UTC.
+             */
+            started_at_ms: number | null;
+            /**
+             * State
+             * @description `RUNNING` — lock тримає процес, чий запис про себе дійсний; `NOT_RUNNING` — lock ніхто не тримає;
+             *     `UNKNOWN` — lock тримають, але версія й види невідомі (причина — `reason`).
+             * @enum {string}
+             */
+            state: "RUNNING" | "NOT_RUNNING" | "UNKNOWN";
         };
         /** ReasonOut */
         ReasonOut: {
@@ -9329,6 +9429,53 @@ export interface operations {
                 };
             };
             /** @description БД не відповіла за KEYS_DB_TIMEOUT_MS */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    processes_system_processes_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProcessesResponse"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД недоступна або не відповіла вчасно */
             503: {
                 headers: {
                     [name: string]: unknown;

@@ -40,7 +40,6 @@ from app.jobs.worker import (
     ERROR_BAD_PARAMS,
     ERROR_HANDLER,
     ERROR_STALE_HEARTBEAT,
-    ERROR_UNKNOWN_KIND,
     PROGRESS_MESSAGE_MAX_LEN,
     STALE_AFTER_MS,
     ClaimedJob,
@@ -140,9 +139,13 @@ async def _load(sessions: SessionFactory, job_id: uuid.UUID) -> dict[str, Any]:
         }
 
 
-async def _claim(sessions: SessionFactory) -> tuple[ClaimedJob | None, bool]:
+# Види тестових задач черги, які «знає» воркер у тестах `claim_next`.
+KNOWN_KINDS = ("alpha", "beta", "later", "sooner")
+
+
+async def _claim(sessions: SessionFactory, kinds: tuple[str, ...] = KNOWN_KINDS) -> tuple[ClaimedJob | None, bool]:
     async with sessions() as session, session.begin():
-        return await claim_next(session)
+        return await claim_next(session, kinds=kinds)
 
 
 async def test_a_previous_attempt_cannot_finish_the_restarted_job(db: tuple[AsyncEngine, SessionFactory]) -> None:
@@ -232,7 +235,23 @@ async def test_startup_fails_a_stale_running_job_and_leaves_a_fresh_one(
     assert (await _load(sessions, new_id))["status"] == "QUEUED"
 
 
-async def test_unknown_kind_and_bad_params_fail_the_job(
+async def test_claim_skips_kinds_the_worker_does_not_know(db: tuple[AsyncEngine, SessionFactory]) -> None:
+    """Рішення власника T6.18 (3): невідомий вид не береться і не падає — чекає воркера на новому коді."""
+    _engine, sessions = db
+    unknown = await _add(sessions, kind="nope", priority=1)
+    known = await _add(sessions, kind="alpha", priority=2)
+    claimed, discarded = await _claim(sessions)
+    assert discarded is False
+    assert claimed is not None
+    assert claimed.id == known
+    assert (await _load(sessions, unknown))["status"] == "QUEUED"
+    assert await _claim(sessions) == (None, False)
+    assert (await _load(sessions, unknown))["status"] == "QUEUED"
+    with pytest.raises(TypeError):
+        await _claim(sessions, kinds=cast(tuple[str, ...], "nope"))
+
+
+async def test_unknown_kind_stays_queued_and_bad_params_fail_the_job(
     db: tuple[AsyncEngine, SessionFactory], fake_clock: FakeClock
 ) -> None:
     _engine, sessions = db
@@ -251,8 +270,14 @@ async def test_unknown_kind_and_bad_params_fail_the_job(
         stop.set()
         await asyncio.sleep(0)
 
-    await run_worker(sessions, make_fake(), handlers={}, stop=stop, sleep=sleep)
-    assert (await _load(sessions, unknown))["error"] == ERROR_UNKNOWN_KIND
+    async def never(_ctx: JobContext) -> dict[str, Any]:
+        raise AssertionError("обробник не викликається: параметри непридатні")
+
+    await run_worker(sessions, make_fake(), handlers={"bad_params": never}, stop=stop, sleep=sleep)
+    left = await _load(sessions, unknown)
+    assert left["status"] == "QUEUED"
+    assert left["error"] is None
+    assert left["started_at_ms"] is None
     async with sessions() as session:
         bad = (await session.execute(text("SELECT error FROM jobs WHERE kind = 'bad_params'"))).scalar_one()
     assert bad == ERROR_BAD_PARAMS

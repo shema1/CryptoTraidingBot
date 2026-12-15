@@ -33,6 +33,7 @@ from app.api.realtime import WS_INCOMING_QUEUE as WS_INCOMING_QUEUE
 from app.api.realtime import WS_MAX_INCOMING_BYTES as WS_MAX_INCOMING_BYTES
 from app.api.realtime import ChannelHub
 from app.core.clock import now_ms
+from app.core.code_version import detect_code_version
 from app.core.config import API_BIND_HOST, Settings
 from app.core.db import create_engine, session_factory
 from app.core.logging import get_logger
@@ -177,6 +178,7 @@ async def serve_api(
             heartbeat=heartbeat,
             sessions=sessions,
             hub=hub if hub is not None else ChannelHub(),
+            code_version=await detect_code_version(),
         )
         server = _Server(uvicorn_config(create_app(ctx), settings))
         _log.info(

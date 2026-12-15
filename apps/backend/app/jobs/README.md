@@ -27,7 +27,7 @@
 | --- | --- | --- |
 | `main`, `serve` | `worker.py` | `python -m app.jobs.worker`. `serve` бере lock воркера (до `LOCK_WAIT_S`), крутить чергу під watchdog-ом lock (`run_exclusive`) до SIGTERM/SIGINT і повертає код виходу |
 | `run_worker` | `worker.py` | цикл: зняти прострочені `RUNNING`, взяти одну `QUEUED`, виконати. Порожня черга або збій БД — пауза `POLL_INTERVAL_MS`; збій БД, коли зупинку вже запитано, — вихід без повтору |
-| `claim_next` | `worker.py` | `FOR UPDATE SKIP LOCKED`. Повертає `(задача, False)`, `(None, False)` якщо черга порожня, `(None, True)` якщо рядок уже записаний `FAILED` (`BAD_PARAMS`) і треба брати наступний без паузи |
+| `claim_next` | `worker.py` | `FOR UPDATE SKIP LOCKED` лише серед видів `kinds=` — ключів набору обробників воркера (T6.18, рішення власника 2026-12-15): задача виду, якого воркер не знає, **не береться** й лишається `QUEUED`, доки не запуститься воркер на новому коді (UI попереджає за `job_kinds` з `GET /system/processes`). Повертає `(задача, False)`, `(None, False)` якщо черга порожня, `(None, True)` якщо рядок уже записаний `FAILED` (`BAD_PARAMS`) і треба брати наступний без паузи |
 | `fail_stale_jobs` | `worker.py` | `RUNNING`, чий `heartbeat_at_ms` старіший за `STALE_AFTER_MS`, → `FAILED` / `STALE_HEARTBEAT`. Вік рівно поріг ще живий |
 | `handle_instruments`, `handle_backfill`, `handle_derivatives`, `handle_order_flow`, `handle_optuna`, `handle_drift`, `default_handlers` | `worker.py` | `refresh_instruments`, `backfill_candles`, `backfill_derivatives`, `backfill_order_flow` (T2.26: архів угод через адаптер воркера, прогрес `N/M діб`, `OrderFlowBackfillIncomplete` → `FAILED` з `BACKFILL_INCOMPLETE`), `optuna_meta`, `drift_check`. Словник `handlers=` у `serve` / `run_worker` замінює цей набір, а не доповнює |
 | `default_schedule`, `Schedule`, `SCHEDULE_INTERVAL_MS` | `worker.py` | хук розкладу: `run_worker(schedule=…)` кличе його перед взяттям задачі не частіше, ніж раз на `SCHEDULE_INTERVAL_MS` (60 с, монотонний годинник); збій хука — лише лог `worker_schedule_failed`, черга працює далі. `main` передає `default_schedule()` (щоденний `drift_check`) |
@@ -50,6 +50,8 @@
 | `JobContext.report` | `worker.py` | прогрес `Decimal` у `[0, 1]` і `progress_message` (обрізається до 500 символів); разом оновлює heartbeat. Запис прогресу, heartbeat і фініш збігаються з `attempt`, знятим у момент взяття задачі: ручний перезапуск збільшує `attempt`, і стара спроба новий рядок не дописує |
 | `lower_os_priority` | `worker.py` | POSIX `nice(+NICE_INCREMENT)`; Windows — `BELOW_NORMAL`. Немає прав — попередження в лог, процес працює далі |
 | `Job`, `JOB_STATUSES` | `models.py` | таблиця `jobs` |
+| `ProcessStatus`, `PROCESS_ROLES` | `models.py` | таблиця `process_status` (міграція 0020, T6.18): рядок на роль `worker` / `collector` — сесія lock (`session_pid`, `backend_start_ms`), `os_pid`, `code_commit` і `code_dirty` (обидва або жоден), `job_kinds` (лише й обов'язково у воркера), `started_at_ms`; CHECK на кожне з цих правил |
+| `record_process_start`, `load_processes`, `queued_unknown_kinds`, `ProcessInfo` | `processes.py` | стан процесів (T6.18, b3-ui.md Е2). Воркер і колектор одразу після взяття lock (`serve`, усередині `run_exclusive`) записують себе: `backend_start` бере сам SQL з `pg_stat_activity`, версію коду — `app/core/code_version.py` (визначається до lock, один раз). Збій запису — `process_status_write_failed` у лог, процес працює далі. `load_processes` звіряє рядок із власником lock (`pg_locks` + `pg_stat_activity`): `NOT_RUNNING` — lock ніхто не тримає; `RUNNING` — рядок записала саме сесія-власник; інакше `UNKNOWN` з причиною `no_record` (старий код без запису або запис не вдався), `stale_record` (запис попереднього запуску), `holder_not_visible`, `several_holders` — версія й види тоді не віддаються. `queued_unknown_kinds` — види в `QUEUED`, яких воркер не знає |
 
 Константи часу й пріоритету — у `worker.py` (тест фіксує значення): heartbeat `HEARTBEAT_INTERVAL_MS` = 5000,
 прострочення `STALE_AFTER_MS` = 30000 (не менше трьох heartbeat), пауза порожньої черги `POLL_INTERVAL_MS` = 1000,
@@ -93,7 +95,7 @@ Backfill ідемпотентний, тож повтор безпечний. Opt
 | Код | Коли |
 | --- | --- |
 | `STALE_HEARTBEAT` | `RUNNING` без свіжого heartbeat |
-| `UNKNOWN_KIND` | для `kind` немає обробника |
+| `UNKNOWN_KIND` | для `kind` немає обробника. З T6.18 `claim_next` таких задач не бере (лишаються `QUEUED`), тож код можливий лише в рядках, записаних старішим воркером |
 | `BAD_PARAMS` | `params` — не JSON-об'єкт, або параметри `optuna_meta` не з контракту (`OptunaParamsError`) |
 | `CANCELED` | `cancel_job` зняв `QUEUED`/`RUNNING`. Heartbeat бачить це за ≤ 5 с і знімає обробник: перервана спроба Optuna в журнал не пишеться (результату ніхто не бачив), потік навчання довчає лише поточний фолд; наступна спроба не починається |
 | `BACKFILL_INCOMPLETE` | біржа відхилила частину символів свічок або деривативів; решту вже докачано (`result.failed_symbols`). Свічки: `candles_inserted`, `funding_inserted`. Деривативи: лічильники п'яти рядів |

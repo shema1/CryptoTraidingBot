@@ -535,7 +535,8 @@ cd apps/backend && caffeinate -i -s uv run python -m app.ml.research derivatives
 прогалиною `candles` (курсор `max(час)` внутрішньої дірки не закриває, T1.5) — перевірте `min(open_time_ms)` свічок
 1h кожного символу до запуску. Закриває таку дірку лише `backfill_candle_range` (`app/data/backfill.py`), окремої
 команди `enqueue` для цього немає. Потім, коли воркер працює на коді з T2.26
-(після `git pull` — перезапустити воркер, інакше задача впаде з `UNKNOWN_KIND`):
+(після `git pull` — перезапустити воркер: старий воркер задачу нового виду не бере, і вона чекає в `QUEUED`; на
+якому коді воркер і які види знає — `GET /system/processes`, T6.18):
 
 ```bash
 cd apps/backend && uv run python -m app.jobs.enqueue order-flow

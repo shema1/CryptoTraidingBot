@@ -1,10 +1,11 @@
-"""Група `/system` (ТЗ §16): `GET /system/health` (T0.7), `GET /system/keys` (T3.6),
+"""Група `/system` (ТЗ §16): `GET /system/health` (T0.7), `GET /system/keys` (T3.6), `GET /system/processes` (T6.18),
 `POST /system/accounts/{id}/reconcile` і `/system/alerts` (T6.1); створення акаунтів — T6.1 (3/4),
 небезпечні дії (Emergency Stop) — T6.2."""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from typing import Annotated, Final, Literal
 
@@ -13,13 +14,14 @@ from fastapi.responses import JSONResponse
 
 from app.api.base import ApiModel
 from app.api.common import AccountIdPath
-from app.api.context import DbPing, context, db_sessions
+from app.api.context import ApiContext, DbPing, context, db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
 from app.api.freshness import DataDelayResponse, load_data_delay
 from app.core.clock import monotonic_ms, now_ms
 from app.core.logging import get_logger
 from app.exchange.accounts import AccountKeyStatus, TradingBlock
 from app.exchange.key_check import KeyCheckResult
+from app.jobs.processes import ProcessInfo, ProcessState, load_processes, queued_unknown_kinds
 
 _log = get_logger("app.api")
 
@@ -320,6 +322,115 @@ async def data_delay(request: Request) -> DataDelayResponse:
     sessions = db_sessions(request)
     async with sessions() as session:
         return await load_data_delay(session, now_ms=now_ms(), trading_symbol=ctx.settings.trading_symbol)
+
+
+# Скільки чекати читання стану процесів з БД, перш ніж відповісти 503.
+PROCESSES_DB_TIMEOUT_MS: Final = 5000
+
+ProcessRoleOut = Literal["backend", "worker", "collector"]
+
+
+class ProcessOut(ApiModel):
+    """Стан одного процесу (b3-ui.md Е2). Версія й види — лише для `RUNNING`, інакше `null` (невідомо)."""
+
+    role: ProcessRoleOut
+    """`backend` — торговий процес (він же API), `worker` — воркер задач, `collector` — колектор."""
+    state: ProcessState
+    """`RUNNING` — lock тримає процес, чий запис про себе дійсний; `NOT_RUNNING` — lock ніхто не тримає;
+    `UNKNOWN` — lock тримають, але версія й види невідомі (причина — `reason`)."""
+    reason: str | None
+    """Код причини `UNKNOWN`: `no_record` (процес на коді без запису стану або запис не вдався), `stale_record`
+    (запис попереднього запуску), `holder_not_visible`, `several_holders`, `lock_not_held` (торговий процес)."""
+    session_pid: int | None
+    """pid сесії PostgreSQL, що тримає lock (воркер і колектор)."""
+    os_pid: int | None
+    """pid процесу ОС."""
+    since_ms: int | None
+    """Відколи процес тримає lock: старт сесії lock (воркер, колектор) або старт API (торговий процес), мс UTC."""
+    started_at_ms: int | None
+    """Коли процес записав свій стан, мс UTC."""
+    code_commit: str | None
+    """git-коміт коду, який процес завантажив на старті; `null` — невідомо."""
+    code_dirty: bool | None
+    """`true` — на старті в теці бекенду були незакомічені зміни; `null` — невідомо."""
+    job_kinds: list[str] | None
+    """Лише воркер: види задач, які він бере з черги. Інші види в черзі чекають (`QUEUED`). `null` — невідомо:
+    вважати, що будь-який вид може бути невідомим воркеру."""
+
+
+class ProcessesResponse(ApiModel):
+    as_of_ms: int
+    """Час відповіді, мс UTC."""
+    processes: list[ProcessOut]
+    """Торговий процес, воркер і колектор — у цьому порядку."""
+    queued_unknown_kinds: list[str] | None
+    """Види задач у `QUEUED`, яких воркер не знає (не візьме, доки не оновиться). `null` — воркер не `RUNNING`,
+    перевірити неможливо."""
+
+
+@router.get(
+    "/processes",
+    response_model=ProcessesResponse,
+    summary="Стан торгового процесу, воркера й колектора",
+    responses={503: {"model": ErrorResponse, "description": "БД недоступна або не відповіла вчасно"}},
+    description=(
+        "Чи тримає процес свій lock, відколи, pid і версію коду (git-коміт і ознака змін), для воркера — види "
+        "задач. Запис воркера чи колектора дійсний, лише якщо його зробила сесія, що зараз тримає lock; інакше "
+        "`UNKNOWN` (b3-ui.md Е2). Лише читання БД."
+    ),
+)
+async def processes(request: Request) -> ProcessesResponse:
+    ctx = context(request)
+    sessions = db_sessions(request)
+    try:
+        async with asyncio.timeout(PROCESSES_DB_TIMEOUT_MS / 1000), sessions() as session:
+            found = await load_processes(session)
+            worker = next(info for info in found if info.role == "worker")
+            unknown = (
+                None
+                if worker.state != "RUNNING" or worker.job_kinds is None
+                else await queued_unknown_kinds(session, worker.job_kinds)
+            )
+    except TimeoutError as exc:
+        _log.warning("api_processes_db_timeout", timeout_ms=PROCESSES_DB_TIMEOUT_MS)
+        raise ApiError(503, ErrorCode.DATABASE_UNAVAILABLE, "БД не відповіла вчасно: стан процесів невідомий") from exc
+    return ProcessesResponse(
+        as_of_ms=now_ms(),
+        processes=[_backend_process(ctx), *(_process_out(info) for info in found)],
+        queued_unknown_kinds=unknown,
+    )
+
+
+def _backend_process(ctx: ApiContext) -> ProcessOut:
+    held = ctx.lock.held
+    version = ctx.code_version
+    return ProcessOut(
+        role="backend",
+        state="RUNNING" if held else "UNKNOWN",
+        reason=None if held else "lock_not_held",
+        session_pid=None,
+        os_pid=os.getpid(),
+        since_ms=ctx.started_ms,
+        started_at_ms=ctx.started_ms,
+        code_commit=version.commit if held else None,
+        code_dirty=version.dirty if held else None,
+        job_kinds=None,
+    )
+
+
+def _process_out(info: ProcessInfo) -> ProcessOut:
+    return ProcessOut(
+        role=info.role,
+        state=info.state,
+        reason=info.reason,
+        session_pid=info.session_pid,
+        os_pid=info.os_pid,
+        since_ms=info.since_ms,
+        started_at_ms=info.started_at_ms,
+        code_commit=info.code_commit,
+        code_dirty=info.code_dirty,
+        job_kinds=None if info.job_kinds is None else list(info.job_kinds),
+    )
 
 
 def _key(request: Request) -> str | None:
