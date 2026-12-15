@@ -63,6 +63,10 @@ RULES: Final[Mapping[str, EventRule]] = {
     "no_own_accounts": EventRule(
         "Жоден акаунт у БД не прив'язаний до цього комп'ютера (HOST_ID)", ("host_id",), warning=True
     ),
+    # T5.17: свій Live-акаунт на комп'ютері без `HEARTBEAT_URL` — warning на кожному старті, ключ — акаунт.
+    "live_account_without_heartbeat": EventRule(
+        "Live-акаунт працює без dead-man's switch (HEARTBEAT_URL не задано)", ("account_id",), warning=True
+    ),
     # --- відправка ордера (ТЗ §7.2, T3.3) ---
     "submission_unknown_escalated": EventRule("Стан ордера невідомий (SUBMISSION_UNKNOWN)", _ORDER),
     "submission_record_failed": EventRule("Результат відправки ордера не записано в БД", _ORDER),

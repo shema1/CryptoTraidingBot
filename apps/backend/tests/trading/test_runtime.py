@@ -1347,6 +1347,67 @@ async def test_foreign_test_accounts_on_the_release_computer_warn(world: World) 
     assert alert_for(entry["log_level"], entry) is not None
 
 
+def _live_without_heartbeat(logs: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [entry for entry in logs if entry["event"] == "live_account_without_heartbeat"]
+
+
+async def test_own_live_account_on_a_development_computer_warns(world: World) -> None:
+    # T5.17, рішення власника 2026-12-15: свій Live-акаунт на комп'ютері без `HEARTBEAT_URL` збирається й торгує, але
+    # без dead-man's switch — WARNING у Telegram при кожному старті. Торгівлю це не блокує.
+    live = ExchangeMode.LIVE.value
+    account, _ = await _own_account(world, live, bot_status="STOPPED")
+    runtime = world.runtime(_settings(live))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await runtime.wait_assembled()
+            assert account in runtime.assembled
+    (entry,) = _live_without_heartbeat(logs)
+    assert entry["log_level"] == "warning"
+    assert (entry["account_id"], entry["mode"]) == (str(account), live)
+    alert = alert_for(entry["log_level"], entry)
+    assert alert is not None
+    assert str(account) in alert.text
+
+
+async def test_own_live_account_without_a_key_still_warns_next_to_demo(world: World) -> None:
+    # Попередження — для кожного свого Live-акаунта, і до збирання: без ключа акаунт не зібраний (CRITICAL
+    # `account_key_not_configured`), але про відсутній dead-man's switch процес однаково нагадує. Свій Demo поруч — ні.
+    # Двох своїх Live-акаунтів не буває: свій акаунт має набір `BYBIT_LIVE`, а `env_key_set` унікальний.
+    live = ExchangeMode.LIVE.value
+    demo, _ = await _own_account(world, "demo", bot_status="STOPPED")
+    keyless, _ = await _own_account(world, live, bot_status="STOPPED")
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await runtime.wait_assembled()
+            assert runtime.assembled == {demo}
+    (entry,) = _live_without_heartbeat(logs)
+    assert (entry["log_level"], entry["account_id"]) == ("warning", str(keyless))
+    assert any(log["event"] == "account_key_not_configured" and log["account_id"] == str(keyless) for log in logs)
+
+
+async def test_own_live_account_on_the_release_computer_is_quiet(world: World) -> None:
+    # З `HEARTBEAT_URL` dead-man's switch працює — попереджати нема про що.
+    live = ExchangeMode.LIVE.value
+    await _own_account(world, live, bot_status="STOPPED")
+    runtime = world.runtime(_release(_settings(live)))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await runtime.wait_assembled()
+    assert _live_without_heartbeat(logs) == []
+
+
+async def test_own_test_accounts_on_a_development_computer_are_quiet(world: World) -> None:
+    # Demo/Testnet на машині розробки без `HEARTBEAT_URL` — звичайна розробка, без попередження.
+    await _own_account(world, "demo", bot_status="STOPPED")
+    await _own_account(world, "testnet", bot_status="STOPPED")
+    runtime = world.runtime(_settings("demo", "testnet"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await runtime.wait_assembled()
+    assert _live_without_heartbeat(logs) == []
+
+
 async def test_own_account_with_a_foreign_key_set_is_its_own_reason(world: World) -> None:
     # T5.16 (в): акаунт цього `HOST_ID`, який процес не збирає, — окремий код, а не «чужі акаунти», навіть коли решта
     # акаунтів чужі; зведеного warning `no_own_accounts` немає — про такий акаунт уже є CRITICAL.

@@ -10,9 +10,10 @@
 `scan_accounts` без звернення до БД (T5.16): свій акаунт, який процес не збирає (`KEY_SET_MISMATCH`, невідомий
 режим), — CRITICAL і причина liveness `account_<причина>:<id>`; акаунти є, але жоден не цього `HOST_ID` — причина
 `no_own_accounts` і зведений запис `no_own_accounts`: warning (сповіщення) на релізному комп'ютері (заданий
-`HEARTBEAT_URL`) або коли серед чужих є не тестовий акаунт (поза `QUIET_FOREIGN_ACCOUNT_MODES`), інакше — info на
+`HEARTBEAT_URL`) або коли серед чужих є не тестовий акаунт (поза `TEST_ACCOUNT_MODES`), інакше — info на
 машині розробки (T5.17, ТЗ §6.4, рішення 0062); тиха `no_accounts` — лише порожня `exchange_accounts`
-(`app/trading/liveness.py`).
+(`app/trading/liveness.py`). Свій акаунт поза `TEST_ACCOUNT_MODES` (Live) на комп'ютері без `HEARTBEAT_URL` —
+warning `live_account_without_heartbeat` на кожному старті; збирається й торгує як завжди (T5.17).
 
 **Порядок** (b2 §4, кроки 1–11):
 
@@ -185,9 +186,10 @@ _INSTRUMENT_RETRY_MS: Final = 5_000
 MARKET_DATA_TICK_MS: Final = 30_000
 # Як часто задача акаунта `bots` шукає активних ботів без задачі (старт людиною, рестарт процесу).
 BOT_SCAN_MS: Final = 15_000
-# ТЗ §6.4, рішення 0062 (T5.17): режими, у яких чужі акаунти на машині розробки (без `HEARTBEAT_URL`) не дають
-# сповіщення `no_own_accounts`. Тихі лише явно тестові режими: Live і невідомий режим сповіщають завжди.
-QUIET_FOREIGN_ACCOUNT_MODES: Final[frozenset[str]] = frozenset({ExchangeMode.DEMO.value, ExchangeMode.TESTNET.value})
+# ТЗ §6.4, рішення 0062 (T5.17): явно тестові режими. На машині розробки (без `HEARTBEAT_URL`) чужі акаунти цих
+# режимів не дають сповіщення `no_own_accounts`, а свої — `live_account_without_heartbeat`. Live і будь-який інший
+# режим сповіщають завжди (fail-closed).
+TEST_ACCOUNT_MODES: Final[frozenset[str]] = frozenset({ExchangeMode.DEMO.value, ExchangeMode.TESTNET.value})
 # Ринок спільних таблиць `candles` / `funding_rates` — публічний mainnet (рішення 0044): той самий хост у Demo і Live.
 _MARKET_MODE: Final = ExchangeMode.DEMO
 _EXCHANGE: Final = "bybit"
@@ -376,7 +378,7 @@ class _OwnAccount:
 @dataclass(frozen=True, slots=True)
 class AccountScan:
     """Акаунти БД очима цього комп'ютера: `own` — процес збирає, `refused` — свій `HOST_ID`, але процес не збирає,
-    решта з `total` — чужі; з них `foreign_non_test` — режиму поза `QUIET_FOREIGN_ACCOUNT_MODES` (Live чи невідомий,
+    решта з `total` — чужі; з них `foreign_non_test` — режиму поза `TEST_ACCOUNT_MODES` (Live чи невідомий,
     T5.17). Знімок на момент збирання: акаунт, доданий пізніше (API), процес бачить лише після перезапуску."""
 
     own: tuple[_OwnAccount, ...]
@@ -394,7 +396,7 @@ def scan_accounts(rows: Sequence[ExchangeAccount], host_id: str) -> AccountScan:
     foreign_non_test = 0
     for row in rows:
         if row.allowed_host_id != host_id:
-            if row.mode not in QUIET_FOREIGN_ACCOUNT_MODES:
+            if row.mode not in TEST_ACCOUNT_MODES:
                 foreign_non_test += 1
             _LOG.info(
                 "account_skipped_foreign_host",
@@ -596,11 +598,12 @@ class TradingRuntime:
         scan = await self._scan_accounts()
         self._scan = scan
         own = list(scan.own)
+        # Релізний комп'ютер — той, де задано `HEARTBEAT_URL` (ТЗ §6.4, рішення 0062).
+        release_host = self._settings.heartbeat_url is not None
         if scan.total and not own and not scan.refused:
             # T5.16 (б): помилка `HOST_ID` або БД з іншого комп'ютера; причина liveness `no_own_accounts` — завжди.
             # T5.17 (рішення 0062): зведене сповіщення — на релізному комп'ютері (`HEARTBEAT_URL`; там і CRITICAL від
             # heartbeat через 5 хв тиші) або коли серед чужих є не тестовий акаунт; на машині розробки — лише лог.
-            release_host = self._settings.heartbeat_url is not None
             log = _LOG.warning if release_host or scan.foreign_non_test else _LOG.info
             log(
                 "no_own_accounts",
@@ -611,6 +614,19 @@ class TradingRuntime:
                 hint="у БД є акаунти, але жоден не прив'язаний до HOST_ID цього комп'ютера: позиції звідси ніхто не "
                 "захищає — перевірте HOST_ID у .env і чи БД не з іншого комп'ютера",
             )
+        if not release_host:
+            # T5.17 (рішення власника 2026-12-15): Live без dead-man's switch — вимкнення ПК чи зависання процесу ніхто
+            # не помітить. Попередження на кожному старті; торгівлю не блокує (pre-live чекліст — T8.1).
+            for account in own:
+                if account.mode.value not in TEST_ACCOUNT_MODES:
+                    _LOG.warning(
+                        "live_account_without_heartbeat",
+                        account_id=str(account.account_id),
+                        mode=account.mode.value,
+                        hint="Live-акаунт цього комп'ютера без HEARTBEAT_URL: якщо ПК вимкнеться чи процес зависне, "
+                        "тривоги не буде — задайте HEARTBEAT_URL у .env (getting-started, «Dead-man's switch») або "
+                        "торгуйте цим акаунтом лише на релізному комп'ютері",
+                    )
         # Крок 1: до потоку, звірок і до кінця перевірки ключів — і для акаунта без ключа.
         for account in own:
             await self._mark_process_start(account.account_id)

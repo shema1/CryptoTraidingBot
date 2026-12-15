@@ -64,6 +64,8 @@ HANDED_OVER_WARNING = (
     "bot_data_gap",
     "private_stream_lost",
     "kline_stream_lost",
+    # T5.17: свій Live-акаунт на комп'ютері без dead-man's switch (`HEARTBEAT_URL`).
+    "live_account_without_heartbeat",
 )
 
 

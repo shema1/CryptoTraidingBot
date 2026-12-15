@@ -64,7 +64,8 @@
   `bot_data_gap`), розриви потоків (`private_stream_lost`, `kline_stream_lost`), `no_own_accounts` (T5.16: акаунти
   в БД є, але жоден не цього `HOST_ID`; ключ `host_id`; T5.17: торговий процес пише його warning лише на релізному
   комп'ютері з `HEARTBEAT_URL` або з чужим Live-акаунтом чи невідомим режимом, на машині розробки — info,
-  сповіщенням не стає). `heartbeat_withheld` свідомо без правила: коротка тиша й `no_accounts` — лише лог, тиша понад 5 хв — CRITICAL `heartbeat_not_sent`. Коридор моделі (T5.8 1/3): CRITICAL
+  сповіщенням не стає), `live_account_without_heartbeat` (T5.17: свій Live-акаунт на комп'ютері без
+  `HEARTBEAT_URL`, на кожному старті; ключ `account_id`). `heartbeat_withheld` свідомо без правила: коротка тиша й `no_accounts` — лише лог, тиша понад 5 хв — CRITICAL `heartbeat_not_sent`. Коридор моделі (T5.8 1/3): CRITICAL
   `model_underperforms` (ключ `bot_id`), `corridor_trade_unmeasurable` (ключ `position_id`) і
   `corridor_evaluation_failed` (ключ `bot_id`, знімає `corridor_evaluation_restored`); drift — не через каталог, а `drift.py` (розділ «Drift моделі» нижче).
 - `key` — назва події й ідентифікатори стану, без часу й лічильників. `SUBMISSION_UNKNOWN` — за `order_id`,

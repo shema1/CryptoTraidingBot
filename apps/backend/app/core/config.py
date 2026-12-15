@@ -362,7 +362,8 @@ class Settings(BaseSettings):
     # --- Dead-man's switch (ТЗ §12, T5.7) ---
     # https-URL перевірки на зовнішньому сервісі (напр. ping URL Healthchecks.io) — секрет. Порожньо — heartbeat не
     # надсилається (торгівля, захист і сповіщення працюють як є). Заданий — ознака релізного комп'ютера: лише там
-    # акаунти іншого `HOST_ID` (Demo/Testnet) дають сповіщення `no_own_accounts` (T5.17, рішення 0062).
+    # акаунти іншого `HOST_ID` (Demo/Testnet) дають сповіщення `no_own_accounts`; без нього свій Live-акаунт дає
+    # `live_account_without_heartbeat` на кожному старті (T5.17, рішення 0062).
     heartbeat_url: SecretStr | None = None
 
     # --- Резервні копії БД (app/jobs/backup.py, ТЗ §12.2, T5.9) ---
