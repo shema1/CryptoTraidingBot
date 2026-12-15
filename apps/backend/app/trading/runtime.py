@@ -8,8 +8,10 @@
 **Які акаунти.** Лише `allowed_host_id = HOST_ID` і набір ключів свого режиму (`expected_key_set`). Чужий `HOST_ID`,
 `KEY_SET_MISMATCH`, невідомий режим — процес акаунт не чіпає: ні статусів, ні адаптера, ні паузи інструмента. Вибір —
 `scan_accounts` без звернення до БД (T5.16): свій акаунт, який процес не збирає (`KEY_SET_MISMATCH`, невідомий
-режим), — CRITICAL і причина liveness `account_<причина>:<id>`; акаунти є, але жоден не цього `HOST_ID` — warning
-`no_own_accounts` і причина `no_own_accounts`; тиха `no_accounts` — лише порожня `exchange_accounts`
+режим), — CRITICAL і причина liveness `account_<причина>:<id>`; акаунти є, але жоден не цього `HOST_ID` — причина
+`no_own_accounts` і зведений запис `no_own_accounts`: warning (сповіщення) на релізному комп'ютері (заданий
+`HEARTBEAT_URL`) або коли серед чужих є не тестовий акаунт (поза `QUIET_FOREIGN_ACCOUNT_MODES`), інакше — info на
+машині розробки (T5.17, ТЗ §6.4, рішення 0062); тиха `no_accounts` — лише порожня `exchange_accounts`
 (`app/trading/liveness.py`).
 
 **Порядок** (b2 §4, кроки 1–11):
@@ -183,6 +185,9 @@ _INSTRUMENT_RETRY_MS: Final = 5_000
 MARKET_DATA_TICK_MS: Final = 30_000
 # Як часто задача акаунта `bots` шукає активних ботів без задачі (старт людиною, рестарт процесу).
 BOT_SCAN_MS: Final = 15_000
+# ТЗ §6.4, рішення 0062 (T5.17): режими, у яких чужі акаунти на машині розробки (без `HEARTBEAT_URL`) не дають
+# сповіщення `no_own_accounts`. Тихі лише явно тестові режими: Live і невідомий режим сповіщають завжди.
+QUIET_FOREIGN_ACCOUNT_MODES: Final[frozenset[str]] = frozenset({ExchangeMode.DEMO.value, ExchangeMode.TESTNET.value})
 # Ринок спільних таблиць `candles` / `funding_rates` — публічний mainnet (рішення 0044): той самий хост у Demo і Live.
 _MARKET_MODE: Final = ExchangeMode.DEMO
 _EXCHANGE: Final = "bybit"
@@ -371,21 +376,26 @@ class _OwnAccount:
 @dataclass(frozen=True, slots=True)
 class AccountScan:
     """Акаунти БД очима цього комп'ютера: `own` — процес збирає, `refused` — свій `HOST_ID`, але процес не збирає,
-    решта з `total` — чужі. Знімок на момент збирання: акаунт, доданий пізніше (API), процес бачить лише після
-    перезапуску."""
+    решта з `total` — чужі; з них `foreign_non_test` — режиму поза `QUIET_FOREIGN_ACCOUNT_MODES` (Live чи невідомий,
+    T5.17). Знімок на момент збирання: акаунт, доданий пізніше (API), процес бачить лише після перезапуску."""
 
     own: tuple[_OwnAccount, ...]
     refused: tuple[RefusedAccount, ...]
     total: int
+    foreign_non_test: int
 
 
 def scan_accounts(rows: Sequence[ExchangeAccount], host_id: str) -> AccountScan:
     """Розібрати рядки `exchange_accounts` (b2 §4, T5.16). Чужий `HOST_ID` — info: акаунт, свідомо перенесений на інший
-    комп'ютер, не шумить на кожному старті. Свій, але не зібраний — CRITICAL: захисту з цього процесу в нього немає."""
+    комп'ютер, не шумить на кожному старті; лічильник не тестових чужих (T5.17) рахується тут, рішення про сповіщення —
+    у `TradingRuntime`. Свій, але не зібраний — CRITICAL: захисту з цього процесу в нього немає."""
     own: list[_OwnAccount] = []
     refused: list[RefusedAccount] = []
+    foreign_non_test = 0
     for row in rows:
         if row.allowed_host_id != host_id:
+            if row.mode not in QUIET_FOREIGN_ACCOUNT_MODES:
+                foreign_non_test += 1
             _LOG.info(
                 "account_skipped_foreign_host",
                 account_id=str(row.id),
@@ -416,7 +426,7 @@ def scan_accounts(rows: Sequence[ExchangeAccount], host_id: str) -> AccountScan:
             refused.append(RefusedAccount(row.id, "key_set_mismatch"))
             continue
         own.append(_OwnAccount(account_id=row.id, mode=mode))
-    return AccountScan(own=tuple(own), refused=tuple(refused), total=len(rows))
+    return AccountScan(own=tuple(own), refused=tuple(refused), total=len(rows), foreign_non_test=foreign_non_test)
 
 
 class TradingRuntime:
@@ -458,7 +468,7 @@ class TradingRuntime:
         self._on_mark = on_mark
         self._accounts: dict[uuid.UUID, AccountRuntime] = {}
         self._own: dict[uuid.UUID, _OwnAccount] = {}
-        self._scan = AccountScan(own=(), refused=(), total=0)
+        self._scan = AccountScan(own=(), refused=(), total=0, foreign_non_test=0)
         self._keys: dict[uuid.UUID, _KeyWatch] = {}
         self._public: dict[ExchangeMode, PublicAdapter] = {}
         self._process_tasks: dict[str, asyncio.Task[None]] = {}
@@ -587,12 +597,17 @@ class TradingRuntime:
         self._scan = scan
         own = list(scan.own)
         if scan.total and not own and not scan.refused:
-            # T5.16 (б): помилка `HOST_ID` або БД з іншого комп'ютера. Одне зведене warning (рішення власника
-            # 2026-12-15); CRITICAL дає heartbeat (`no_own_accounts`) через 5 хв тиші.
-            _LOG.warning(
+            # T5.16 (б): помилка `HOST_ID` або БД з іншого комп'ютера; причина liveness `no_own_accounts` — завжди.
+            # T5.17 (рішення 0062): зведене сповіщення — на релізному комп'ютері (`HEARTBEAT_URL`; там і CRITICAL від
+            # heartbeat через 5 хв тиші) або коли серед чужих є не тестовий акаунт; на машині розробки — лише лог.
+            release_host = self._settings.heartbeat_url is not None
+            log = _LOG.warning if release_host or scan.foreign_non_test else _LOG.info
+            log(
                 "no_own_accounts",
                 host_id=self._host_id,
                 accounts=scan.total,
+                non_test_accounts=scan.foreign_non_test,
+                release_host=release_host,
                 hint="у БД є акаунти, але жоден не прив'язаний до HOST_ID цього комп'ютера: позиції звідси ніхто не "
                 "захищає — перевірте HOST_ID у .env і чи БД не з іншого комп'ютера",
             )

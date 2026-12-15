@@ -146,9 +146,11 @@ Dead-man's switch (T5.7, `app/core/heartbeat.py`) — теж не частина
   власника 2026-11-27). Мовчати про це процес не може (T5.16, `scan_accounts` у `app/trading/runtime.py`): свій
   `HOST_ID` з `KEY_SET_MISMATCH` чи невідомим режимом — CRITICAL і причина dead-man's switch
   `account_<причина>:<id>`, навіть поруч із робочими акаунтами; акаунти в БД є, але жоден не цього `HOST_ID` (помилка
-  `HOST_ID`, БД з іншого комп'ютера) — warning `no_own_accounts` у Telegram і причина `no_own_accounts`, що ескалює
-  в CRITICAL `heartbeat_not_sent` через 5 хв. Тиха лише порожня `exchange_accounts` (`no_accounts`). Чужий акаунт
-  поруч зі своїми — лише info `account_skipped_foreign_host` (свідоме перенесення, ТЗ §6.4).
+  `HOST_ID`, БД з іншого комп'ютера) — причина `no_own_accounts`, що ескалює в CRITICAL `heartbeat_not_sent` через
+  5 хв, і зведений запис `no_own_accounts`: warning у Telegram на релізному комп'ютері (заданий `HEARTBEAT_URL`) або
+  коли серед чужих є Live чи невідомий режим, інакше info — машина розробки мовчить (T5.17, рішення 0062). Тиха
+  лише порожня `exchange_accounts` (`no_accounts`). Чужий акаунт поруч зі своїми — лише info
+  `account_skipped_foreign_host` (свідоме перенесення, ТЗ §6.4).
 - Ключ у `.env` не зібраний (`key_not_configured` / неповний / зіпсований) — підписати запит нічим. `mark_process_start`
   усе одно виконується, адаптер не будується, CRITICAL. Входи заборонені. Позицію закрити звідси не можна.
 - Ключ зібраний — акаунт **збирається повністю**, навіть якщо перевірка дозволів ще не `OK`. Потік, PPM, виконавець

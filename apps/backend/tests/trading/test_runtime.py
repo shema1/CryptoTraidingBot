@@ -36,6 +36,7 @@ from app.exchange.key_check import ApiKeyInfo
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import AccountRateLimiter, ProcessRole, PublicRateLimiter, RateLimiter, RequestPriority
 from app.exchange.types import Order
+from app.notify.catalog import alert_for
 from app.reconcile.startup import StartupBlock
 from app.risk.config import save_risk_limits
 from app.trading.bot_control import BotControlRefused, start_bot
@@ -69,7 +70,8 @@ WAIT_S = 15.0
 
 
 def _settings(*modes: str) -> Settings:
-    values: dict[str, Any] = {"host_id": HOST}
+    # `heartbeat_url` явно: `_env_file=None` прибирає лише файл, а змінна оболонки зробила б машину релізною (T5.17).
+    values: dict[str, Any] = {"host_id": HOST, "heartbeat_url": None}
     for mode in modes:
         values[f"bybit_{mode}_api_key"] = SecretStr(KEY)
         values[f"bybit_{mode}_api_secret"] = SecretStr(SECRET)
@@ -1225,6 +1227,43 @@ async def _accounts_in_db(world: World) -> int:
         return int((await session.execute(text("SELECT count(*) FROM exchange_accounts"))).scalar_one())
 
 
+HEARTBEAT_URL = SecretStr("https://hc-ping.com/runtime-test")
+
+
+def _release(settings: Settings) -> Settings:
+    """Налаштування релізного комп'ютера: заданий `HEARTBEAT_URL` (T5.17, ТЗ §6.4)."""
+    return settings.model_copy(update={"heartbeat_url": HEARTBEAT_URL})
+
+
+@asynccontextmanager
+async def _isolated_accounts(world: World) -> AsyncIterator[tuple[World, AsyncEngine]]:
+    """Власна порожня копія `exchange_accounts` в окремій схемі (`search_path` «схема, public»).
+
+    Спільну БД воркера не спорожнити (FK, append-only тригери), а акаунти попередніх тестів у ній — будь-яких режимів
+    (фікстура `world` робить їх лише чужими). Повертає світ, чий процес читає копію, і рушій для вставки рядків у неї.
+    """
+    schema = f"accounts_{uuid.uuid4().hex[:12]}"
+    async with world.engine.begin() as conn:
+        await conn.execute(text(f"CREATE SCHEMA {schema}"))
+        await conn.execute(
+            text(f"CREATE TABLE {schema}.exchange_accounts (LIKE public.exchange_accounts INCLUDING ALL)")
+        )
+    isolated = create_async_engine(
+        world.engine.url, poolclass=pool.NullPool, connect_args={"server_settings": {"search_path": f"{schema},public"}}
+    )
+    try:
+        yield replace(world, sessions=async_sessionmaker(isolated, expire_on_commit=False)), isolated
+    finally:
+        await isolated.dispose()
+        async with world.engine.begin() as conn:
+            await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+
+
+def _no_own_accounts(logs: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    (entry,) = [entry for entry in logs if entry["event"] == "no_own_accounts"]
+    return entry
+
+
 async def test_only_foreign_accounts_are_an_escalating_reason_with_a_warning(world: World) -> None:
     # T5.16 (б): помилка `HOST_ID` або БД з іншого комп'ютера — не «немає акаунтів» (`no_accounts` — лише порожня
     # таблиця), а ескалююча причина; і одне зведене warning при старті (рішення власника 2026-12-15).
@@ -1232,12 +1271,14 @@ async def test_only_foreign_accounts_are_an_escalating_reason_with_a_warning(wor
         foreign = await make_account(conn, "demo", host_id=FOREIGN_HOST)
         await make_bot(conn, foreign, "demo", status="RUNNING")
     total = await _accounts_in_db(world)
-    runtime = world.runtime(_settings("demo"))
+    # Релізний комп'ютер (`HEARTBEAT_URL`): warning за будь-яких режимів чужих акаунтів (T5.17). Без нього рівень
+    # залежав би від режимів акаунтів попередніх тестів у спільній БД — це перевіряють тести на ізольованій таблиці.
+    runtime = world.runtime(_release(_settings("demo")))
     with capture_logs() as logs:
         async with _running(runtime):
             await runtime.wait_assembled()
             assert runtime.liveness_problems() == ("no_own_accounts",)
-    (warning,) = [entry for entry in logs if entry["event"] == "no_own_accounts"]
+    warning = _no_own_accounts(logs)
     assert warning["log_level"] == "warning"
     assert warning["host_id"] == HOST
     assert warning["accounts"] == total
@@ -1246,26 +1287,64 @@ async def test_only_foreign_accounts_are_an_escalating_reason_with_a_warning(wor
 async def test_empty_accounts_table_is_the_only_quiet_reason(world: World) -> None:
     # T5.16 (а): `no_accounts` — лише коли в `exchange_accounts` немає жодного рядка, і без warning. Спільну БД воркера
     # не спорожнити (FK, append-only тригери), тож процес читає порожню копію таблиці в окремій схемі (`search_path`).
-    schema = f"t516_{uuid.uuid4().hex[:12]}"
-    async with world.engine.begin() as conn:
-        await conn.execute(text(f"CREATE SCHEMA {schema}"))
-        await conn.execute(
-            text(f"CREATE TABLE {schema}.exchange_accounts (LIKE public.exchange_accounts INCLUDING ALL)")
-        )
-    empty = create_async_engine(
-        world.engine.url, poolclass=pool.NullPool, connect_args={"server_settings": {"search_path": schema}}
-    )
-    try:
-        runtime = replace(world, sessions=async_sessionmaker(empty, expire_on_commit=False)).runtime(_settings("demo"))
+    async with _isolated_accounts(world) as (isolated, _):
+        runtime = isolated.runtime(_release(_settings("demo")))
         with capture_logs() as logs:
             async with _running(runtime):
                 await runtime.wait_assembled()
                 assert runtime.liveness_problems() == ("no_accounts",)
         assert _events(logs, "no_own_accounts") == 0
-    finally:
-        await empty.dispose()
-        async with world.engine.begin() as conn:
-            await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+
+
+async def test_foreign_test_accounts_on_a_development_computer_stay_in_the_log(world: World) -> None:
+    # T5.17 (рішення власника 2026-12-15): без `HEARTBEAT_URL` — машина розробки; копія БД іншого комп'ютера лише з
+    # Demo/Testnet — запис info, у Telegram нічого. Причина liveness та сама: без `HEARTBEAT_URL` heartbeat не працює.
+    async with _isolated_accounts(world) as (isolated, engine):
+        async with engine.begin() as conn:
+            await make_account(conn, "demo", host_id=FOREIGN_HOST)
+            await make_account(conn, "testnet", host_id=FOREIGN_HOST)
+        runtime = isolated.runtime(_settings("demo"))
+        with capture_logs() as logs:
+            async with _running(runtime):
+                await runtime.wait_assembled()
+                assert runtime.liveness_problems() == ("no_own_accounts",)
+    entry = _no_own_accounts(logs)
+    assert entry["log_level"] == "info"
+    assert (entry["accounts"], entry["non_test_accounts"], entry["release_host"]) == (2, 0, False)
+    assert alert_for(entry["log_level"], entry) is None
+
+
+async def test_foreign_live_account_warns_even_on_a_development_computer(world: World) -> None:
+    # T5.17, запобіжник: акаунт з реальними грошима без нагляду мовчки не лишається.
+    async with _isolated_accounts(world) as (isolated, engine):
+        async with engine.begin() as conn:
+            await make_account(conn, "demo", host_id=FOREIGN_HOST)
+            await make_account(conn, ExchangeMode.LIVE.value, host_id=FOREIGN_HOST)
+        runtime = isolated.runtime(_settings("demo"))
+        with capture_logs() as logs:
+            async with _running(runtime):
+                await runtime.wait_assembled()
+                assert runtime.liveness_problems() == ("no_own_accounts",)
+    entry = _no_own_accounts(logs)
+    assert entry["log_level"] == "warning"
+    assert (entry["accounts"], entry["non_test_accounts"], entry["release_host"]) == (2, 1, False)
+    assert alert_for(entry["log_level"], entry) is not None
+
+
+async def test_foreign_test_accounts_on_the_release_computer_warn(world: World) -> None:
+    # T5.17: релізний комп'ютер — той, де задано `HEARTBEAT_URL`; там помилка `HOST_ID` чи чужа БД — завжди warning.
+    async with _isolated_accounts(world) as (isolated, engine):
+        async with engine.begin() as conn:
+            await make_account(conn, "demo", host_id=FOREIGN_HOST)
+        runtime = isolated.runtime(_release(_settings("demo")))
+        with capture_logs() as logs:
+            async with _running(runtime):
+                await runtime.wait_assembled()
+                assert runtime.liveness_problems() == ("no_own_accounts",)
+    entry = _no_own_accounts(logs)
+    assert entry["log_level"] == "warning"
+    assert (entry["accounts"], entry["non_test_accounts"], entry["release_host"]) == (1, 0, True)
+    assert alert_for(entry["log_level"], entry) is not None
 
 
 async def test_own_account_with_a_foreign_key_set_is_its_own_reason(world: World) -> None:
