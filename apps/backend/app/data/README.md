@@ -44,8 +44,10 @@
 | `DerivativesSync`, `DerivativesSync.from_settings` | `derivatives.py` | той самий розклад, що в `MarketDataSync`, але лише `research_symbols` і п'ять рядів деривативів |
 | `JOB_KIND_DERIVATIVES`, `DERIVATIVES_DEDUP_KEY`, `DERIVATIVES_JOB_PRIORITY`, `DERIVATIVES_TIMEFRAME` | `derivatives.py` | `backfill_derivatives`, ключ дедуплікації, пріоритет 210 (після свічок з пріоритетом 200), інтервал `1h` |
 | `DerivativesStats`, `DerivativesSyncResult`, `DerivativesBackfillIncomplete` | `derivatives.py` | скільки рядків додано по рядах; id задачі, символи воркера і `failed_symbols`; виняток задачі |
+| `validate_order_flow_request`, `OrderFlowRequest`, `OrderFlowRequestError`, `allowed_order_flow_symbols` | `order_flow.py` | одна перевірка постановки для CLI і `POST /data/order-flow` (T6.18): символи лише з налаштувань (`TRADING_SYMBOL`, `RESEARCH_SYMBOLS`), межі — початки діб UTC, не раніше `ORDER_FLOW_START_MS`, кінець не пізніше початку сьогоднішньої доби; відмова — `reason` для `details.reason` |
+| `enqueue_order_flow`, `OrderFlowEnqueued`, `estimate_order_flow`, `OrderFlowEstimate`, `pending_from_ms` | `order_flow.py` | постановка з ознакою `existing`; ціна до запуску (доби з неповним набором годин, час за швидкістю останньої `DONE`-задачі, лише читання); перша доба «ще рано» (T6.18) |
 | `run_order_flow_job`, `enqueue_order_flow_job`, `order_flow_job_params`, `parse_order_flow_job_params` | `order_flow.py` | задача воркера `backfill_order_flow`: доби архіву угод → `order_flow_hourly` і прогалини `order_flow`; поставити її (активна з цим ключем лише одна); параметри `symbols`, `start_ms`, `end_ms` (`None` — до початку сьогоднішньої доби), `parallel_days` |
-| `JOB_KIND_ORDER_FLOW`, `ORDER_FLOW_DEDUP_KEY`, `ORDER_FLOW_JOB_PRIORITY`, `ORDER_FLOW_GAP_SOURCE` | `order_flow.py` | `backfill_order_flow`, ключ дедуплікації, пріоритет 220 (після свічок 200 і деривативів 210), `source` прогалин `order_flow` |
+| `JOB_KIND_ORDER_FLOW`, `ORDER_FLOW_DEDUP_KEY`, `ORDER_FLOW_JOB_PRIORITY`, `ORDER_FLOW_GAP_SOURCE` | `order_flow.py` | `backfill_order_flow`, ключ дедуплікації, пріоритет 270 (після свічок 200, деривативів 210 і `drift_check` 260, T6.18), `source` прогалин `order_flow` |
 | `DayParser`, `HourFlow`, `parse_archive_timestamp_ms`, `ArchiveFormatError`, `fetch_archive_day` | `order_flow.py` | потоковий розбір gzip-файлу доби в 24 години (колонки за назвою, Decimal, час без float); пошкоджена доба — `ArchiveFormatError` |
 | `OrderFlowStats`, `OrderFlowBackfillIncomplete`, `TradeArchiveSource` | `order_flow.py` | лічильники (`hours_inserted`, `days_loaded`, `failed_days`, `gap_hours` за причинами); виняток задачі; протокол джерела (`BybitAdapter.open_trade_archive_day`) |
 | `detect_candle_gaps`, `sync_open_gaps`, `GapSync` | `gaps.py` | записати дірки свічок; звести відкриті рядки будь-якого `source` (деривативи і ліквідації викликають його); що змінилось за прохід |
@@ -164,8 +166,10 @@
 
 ## Потік ордерів (T2.26, ТЗ §4.4, рішення 0060)
 
-Лише дослідження (фічі — T2.27, прогін — T2.28); live-колектора `publicTrade` немає, розкладу теж: задачу ставить
-`python -m app.jobs.enqueue order-flow` (`docs/runbooks/getting-started.md`, розділ 5А, крок 7).
+Лише дослідження (фічі — T2.27, прогін — T2.28); live-колектора `publicTrade` немає, розкладу теж (T6.20): задачу ставить
+`python -m app.jobs.enqueue order-flow` (`docs/runbooks/getting-started.md`, розділ 5А, крок 7) або `POST /data/order-flow`
+(T6.18) — та сама перевірка параметрів (`validate_order_flow_request`). Пріоритет 270: задача в черзі не випереджає
+`drift_check` (260), але задача, що вже виконується, його затримує — воркер не витісняє (ціна — `GET /data/order-flow/estimate`).
 
 **Джерело.** Публічний архів `https://public.bybit.com/trading/<SYMBOL>/<SYMBOL><YYYY-MM-DD>.csv.gz` — один gzip на добу
 UTC з усіма угодами (рядок — одна угода). Ключів немає; запит — `BybitAdapter.open_trade_archive_day` →
@@ -189,6 +193,12 @@ UTC з усіма угодами (рядок — одна угода). Ключ�
 `parallel_days` (`ORDER_FLOW_PARALLEL_DAYS`, 1…8) одночасно. Збій однієї доби не зупиняє інші доби й символи: наприкінці
 `OrderFlowBackfillIncomplete` (`BACKFILL_INCOMPLETE`, у `result` — `failed_days` з причиною `missing`/`corrupt`/
 `unavailable`).
+
+**«Ще рано»** (T6.18, b3-ui.md розділ 7). Архів доби D з'являється близько 01:10 UTC доби D+1; термін — початок доби
+D+2 UTC (`pending_from_ms`). До терміну 404 — не збій: доба йде в `pending_days` (`not_published`), задача `DONE`,
+якщо інших збоїв немає; години такої доби без рядка чи без свічки 1h — `pending_hours`, не прогалина. Після терміну —
+звичайна прогалина (`missing_row`, `candle_missing`) і `failed_days`. `volume_mismatch`, `rpi_trades` і пошкоджений
+файл — прогалина одразу. `TODO(verify-bybit)`: чи 404 — єдина ознака ще не опублікованої доби.
 
 **Прогалини `order_flow`** (timeframe `1h`) зводяться авторитетно через `sync_open_gaps` на діапазоні задачі
 `[start_ms, end)` після кожного проходу (до лістингу — не дірка). Година — прогалина, якщо: немає рядка (`missing_row`), немає свічки 1h (`candle_missing`),

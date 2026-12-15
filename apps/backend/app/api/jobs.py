@@ -5,7 +5,9 @@
 ні постановка пошуку не торкаються торгівлі, тож підтвердження людини й lock не потрібні. Дії пишуть `audit_log`
 у тій самій транзакції, що й зміна.
 
-Перезапуск — лише `FAILED` і лише не-backfill: той самий рядок, `attempt` + 1. ML Studio продовжує Optuna
+Перезапуск — лише `FAILED`, не backfill і не вид, що пише в журнал спроб (`optuna_meta` і будь-який невідомий вид,
+T6.18): той самий рядок, `attempt` + 1. Кожна задача у відповіді несе `writes_journal` і `actions` — дії, які API
+зараз дозволить (UI їх лише показує, команда перевіряє сама). ML Studio продовжує Optuna
 іншим шляхом (`POST /jobs/{id}/resume`): новий рядок із тими самими параметрами, зі `CANCELED` або `FAILED`,
 щоб зірваний рядок лишився історією. Відмову видно в `details.reason`.
 """
@@ -38,7 +40,7 @@ from app.core.logging import get_logger
 from app.data.backfill import backfill_symbols
 from app.jobs.drift import JOB_KIND_DRIFT
 from app.jobs.models import JOB_STATUSES, Job
-from app.jobs.worker import JobRestartRefused, cancel_job, restart_failed_job
+from app.jobs.worker import JobRestartRefused, cancel_job, job_actions, restart_failed_job, writes_journal
 
 if TYPE_CHECKING:
     from app.ml.optuna_search import OptunaJobRequest
@@ -95,6 +97,12 @@ class JobOut(ApiModel):
     """Останній сигнал життя воркера, мс UTC; `null` — задача не виконувалась."""
     finished_at_ms: int | None
     """Завершення (`DONE` / `FAILED` / `CANCELED`), мс UTC; `null` — ще триває."""
+    writes_journal: bool
+    """Задача пише спроби в журнал (N для DSR): `optuna_meta` і будь-який вид, невідомий бекенду. Таку задачу
+    вручну не перезапускають; Optuna продовжує ML Studio."""
+    actions: list[Literal["cancel", "restart"]]
+    """Дії, які API зараз дозволить: `cancel` (`QUEUED`/`RUNNING`, крім `drift_check`), `restart` (`FAILED`, не
+    backfill і не `writes_journal`). Порожньо — лише перегляд."""
 
 
 class JobPage(ApiModel):
@@ -111,7 +119,7 @@ def _object(value: object) -> dict[str, Any] | None:
     return None
 
 
-def _out(job: Job) -> JobOut:
+def job_out(job: Job) -> JobOut:
     return JobOut(
         id=job.id,
         kind=job.kind,
@@ -127,6 +135,8 @@ def _out(job: Job) -> JobOut:
         started_at_ms=job.started_at_ms,
         heartbeat_at_ms=job.heartbeat_at_ms,
         finished_at_ms=job.finished_at_ms,
+        writes_journal=writes_journal(job.kind),
+        actions=list(job_actions(job.kind, job.status)),
     )
 
 
@@ -176,7 +186,7 @@ async def list_jobs(
         rows, next_cursor = await fetch_page(
             session, stmt, time_col=Job.created_at_ms, id_col=Job.id, limit=limit, cursor=cursor
         )
-    return JobPage(items=[_out(row) for row in rows], next_cursor=next_cursor)
+    return JobPage(items=[job_out(row) for row in rows], next_cursor=next_cursor)
 
 
 @router.get(
@@ -191,7 +201,7 @@ async def get_job(job_id: JobIdPath, request: Request) -> JobOut:
         job = await session.get(Job, job_id)
     if job is None:
         raise _not_found()
-    return _out(job)
+    return job_out(job)
 
 
 @router.post(
@@ -225,7 +235,7 @@ async def cancel(job_id: JobIdPath, request: Request) -> JobOut:
             idempotency_key=idempotency_key(request),
             result={"kind": job.kind, "previous_status": previous},
         )
-        out = _out(job)
+        out = job_out(job)
     _log.info("api_job_canceled", job_id=str(job_id), kind=out.kind, previous_status=previous)
     return out
 
@@ -237,7 +247,9 @@ async def cancel(job_id: JobIdPath, request: Request) -> JobOut:
     responses=_JOB_ERRORS,
     description=(
         "`FAILED` → `QUEUED` того самого рядка (`attempt` + 1, параметри зберігаються). "
-        "Backfill не перезапускається (`job_kind_not_restartable`): його ставить новий запит `POST /data/backfill`. "
+        "Backfill не перезапускається (`job_kind_not_restartable`): його ставить новий запит `POST /data/backfill` "
+        "чи `POST /data/order-flow`. Вид, що пише в журнал спроб (`optuna_meta`, невідомий вид), — "
+        "`job_writes_journal`. "
         "Якщо тим часом є активна задача з тим самим `dedup_key` — `job_dedup_active`. "
         "Optuna зі `CANCELED` або `FAILED` ML Studio продовжує через `POST /jobs/{id}/resume` (новий рядок)."
     ),
@@ -262,7 +274,7 @@ async def restart(job_id: JobIdPath, request: Request) -> JobOut:
             idempotency_key=idempotency_key(request),
             result={"kind": job.kind, "attempt": job.attempt},
         )
-        out = _out(job)
+        out = job_out(job)
     _log.info("api_job_restarted", job_id=str(job_id), kind=out.kind, attempt=out.attempt)
     return out
 
@@ -442,7 +454,7 @@ async def enqueue_optuna(request: Request, body: OptunaEnqueueIn) -> JobOut:
         job = await session.get(Job, job_id)
         if job is None:
             raise RuntimeError("задача Optuna зникла усередині транзакції")
-        out = _out(job)
+        out = job_out(job)
         await context(request).audit.write(
             session,
             action=AUDIT_ACTION_OPTUNA_ENQUEUE,
@@ -490,6 +502,6 @@ async def resume_optuna(job_id: JobIdPath, request: Request) -> JobOut:
             idempotency_key=idempotency_key(request),
             result={"resumed_job_id": str(resumed_id), "status": job.status},
         )
-        out = _out(job)
+        out = job_out(job)
     _log.info("api_optuna_resumed", job_id=str(job_id), resumed_job_id=str(out.id), status=out.status)
     return out

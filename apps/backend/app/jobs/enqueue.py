@@ -11,6 +11,9 @@
 `backfill_order_flow` — годинні агрегати потоку ордерів з публічного архіву угод Bybit (T2.26, рішення 0060) для
 `RESEARCH_SYMBOLS` (або лише `--symbol`) від `ORDER_FLOW_START_MS` (або `--from`) до вчора включно (або `--to`
 включно); одночасно `ORDER_FLOW_PARALLEL_DAYS` діб. Звірка з `volume` потребує свічок 1h — спершу `market-data`.
+Аргументи перевіряє та сама функція, що й `POST /data/order-flow` (`validate_order_flow_request`, T6.18): символи —
+лише з налаштувань (`TRADING_SYMBOL`, `RESEARCH_SYMBOLS`), `--from` не раніше `ORDER_FLOW_START_MS`, `--to` не
+пізніше вчора.
 
 Backfill — від `BACKFILL_START_MS`. Задачі інкрементальні (курсор — `max(час)` у БД, вставка `ON CONFLICT DO NOTHING`),
 тож повторний запуск докачує лише нове й не створює дублів. Поки задача з тим самим `dedup_key` у `QUEUED`/`RUNNING`,
@@ -38,12 +41,19 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.clock import now_ms
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.data.backfill import backfill_symbols, enqueue_backfill_job
 from app.data.derivatives import derivative_symbols, enqueue_derivatives_job
-from app.data.order_flow import enqueue_order_flow_job, order_flow_job_params, parse_order_flow_job_params
+from app.data.order_flow import OrderFlowRequest as OrderFlowRequest  # CLI і тести беруть звідси
+from app.data.order_flow import (
+    enqueue_order_flow_job,
+    order_flow_job_params,
+    parse_order_flow_job_params,
+    validate_order_flow_request,
+)
 from app.jobs.worker import enqueue_instruments_job
 
 EXIT_OK: Final = 0
@@ -89,24 +99,24 @@ async def enqueue_market_data(session: AsyncSession, settings: Settings) -> Mark
     )
 
 
-@dataclass(frozen=True, slots=True)
-class OrderFlowRequest:
-    """Що просили в `order-flow`: символи, перша доба і кінець (виключно; `None` — до початку доби виконання)."""
-
-    symbols: tuple[str, ...]
-    start_ms: int
-    end_ms: int | None
-
-
 def order_flow_request(settings: Settings, args: argparse.Namespace) -> OrderFlowRequest:
-    """Аргументи `order-flow` поверх конфігу. Помилка (символ, межі) — `ValueError` до БД."""
-    symbols = derivative_symbols(args.symbol if args.symbol else settings.research_symbols)
-    start_ms = settings.order_flow_start_ms if args.date_from is None else _day_ms(args.date_from)
-    end_ms = None if args.date_to is None else _day_ms(args.date_to) + _DAY_MS
-    parse_order_flow_job_params(
-        order_flow_job_params(symbols, start_ms, end_ms, parallel_days=settings.order_flow_parallel_days)
+    """Аргументи `order-flow` поверх конфігу. Помилка (символ, межі) — `ValueError` до БД.
+
+    Перевірка та сама, що в API (`validate_order_flow_request`): `OrderFlowRequestError` — підклас `ValueError`.
+    """
+    request = validate_order_flow_request(
+        settings,
+        symbols=args.symbol or None,
+        start_ms=None if args.date_from is None else _day_ms(args.date_from),
+        end_ms=None if args.date_to is None else _day_ms(args.date_to) + _DAY_MS,
+        now=now_ms(),
     )
-    return OrderFlowRequest(symbols=symbols, start_ms=start_ms, end_ms=end_ms)
+    parse_order_flow_job_params(
+        order_flow_job_params(
+            request.symbols, request.start_ms, request.end_ms, parallel_days=settings.order_flow_parallel_days
+        )
+    )
+    return request
 
 
 def _day_ms(value: str) -> int:

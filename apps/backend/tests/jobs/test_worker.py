@@ -252,3 +252,16 @@ async def test_db_down_without_stop_waits_and_retries_then_stop_exits() -> None:
     # Кожен збій без зупинки — пауза `POLL_INTERVAL_MS`. Збій після SIGTERM у третій паузі — вихід без паузи.
     assert pauses == [worker.POLL_INTERVAL_MS / 1000] * 3
     assert sessions.calls == 1 + 3 + 1
+
+
+def test_journal_policy_covers_every_handler_kind_and_unknown_kinds_write_the_journal() -> None:
+    """T6.18: новий вид задачі має явно потрапити в `JOURNAL_FREE_KINDS`, інакше він «пише в журнал» (fail-closed)."""
+    from app.jobs.drift import JOB_KIND_DRIFT
+    from app.jobs.worker import DRIFT_CHECK_KIND, JOURNAL_FREE_KINDS, default_handlers, writes_journal
+    from app.ml.optuna_search import JOB_KIND_OPTUNA
+
+    assert DRIFT_CHECK_KIND == JOB_KIND_DRIFT
+    assert set(default_handlers()) - JOURNAL_FREE_KINDS == {JOB_KIND_OPTUNA}
+    assert writes_journal(JOB_KIND_OPTUNA)
+    assert writes_journal("some_future_kind")
+    assert not writes_journal(JOB_KIND_DRIFT)

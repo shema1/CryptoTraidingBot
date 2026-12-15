@@ -543,6 +543,10 @@ cd apps/backend && uv run python -m app.jobs.enqueue order-flow
 
 Без аргументів — усі `RESEARCH_SYMBOLS` від `ORDER_FLOW_START_MS` до вчора включно. Пробний прохід на одному символі:
 `--from 2026-12-09 --to 2026-12-10 --symbol LTC/USDT:USDT` (дати — доби UTC, `--to` включно; `--symbol` — кілька разів).
+Символ — лише з `TRADING_SYMBOL` чи `RESEARCH_SYMBOLS`, `--from` — не раніше `ORDER_FLOW_START_MS`, `--to` — не пізніше
+вчора; інакше код 2. Те саме з API: `POST /data/order-flow` (тіло `symbols`, `start_ms`, `end_ms` — мс UTC, початки діб;
+ціна до запуску — `GET /data/order-flow/estimate`), екран «Дані → Задачі» — з T6.18 (частина 3/3). Задача потоку
+ордерів у черзі стоїть після `drift_check` (пріоритет 270), але та, що вже виконується, затримує його до кінця.
 Воркер качає добові файли `public.bybit.com/trading/<SYMBOL>/<SYMBOL><YYYY-MM-DD>.csv.gz` (по `ORDER_FLOW_PARALLEL_DAYS`
 одночасно), потоково згортає угоди в години і пише `order_flow_hourly`; сирі файли на диск не пишуться. Повний прохід
 8 символів від 2021-08-21 — ≈ 350–400 ГБ трафіку і **≈ 12–17 годин**: стеля — розбір (≈ 280 тис. угод/с на одному
@@ -551,7 +555,9 @@ cd apps/backend && uv run python -m app.jobs.enqueue order-flow
 задачі (`N/M діб`); підсумок — `jobs.result` (`hours_inserted`, `failed_days`, `gap_hours` за причинами).
 
 Доба без файлу (404), пошкоджена чи недокачана після трьох спроб — задача `FAILED` (`BACKFILL_INCOMPLETE`), решта діб і
-символів записана; повторна постановка дочитає лише їх. Година, де сума угод не дорівнює `volume` свічки 1h, де свічки
+символів записана; повторна постановка дочитає лише їх. Виняток — «ще рано»: доба D до початку доби D+2 UTC (архів
+з'являється близько 01:10 UTC доби D+1) без файлу чи без свічки 1h не збій і не прогалина — `jobs.result.pending_days`
+і `pending_hours`; її перевірить наступна постановка. Година, де сума угод не дорівнює `volume` свічки 1h, де свічки
 немає або є угоди RPI, — відкрита прогалина `data_gaps` з `source = 'order_flow'`; причина — у `jobs.result` і лозі
 `order_flow_gap_reasons`. Огляд прогалин:
 

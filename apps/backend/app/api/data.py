@@ -7,14 +7,21 @@
 `dedup_key`): поки така задача `QUEUED`/`RUNNING`, повторний запит повертає її id, а не створює другу. Кеш
 інструментів (`refresh_instruments`) тут не ставиться — він змінює правила розміру позиції, а не дані. До біржі API не
 ходить: це робить воркер зі своєю часткою rate limit (ТЗ §6.5). Дія пишеться в `audit_log` (`data.backfill`).
+
+`POST /data/order-flow` ставить `backfill_order_flow` (потік ордерів з архіву угод Bybit, T6.18, b3-ui.md Е1) з
+параметрами, як у CLI `enqueue order-flow`, і тією самою перевіркою (`validate_order_flow_request`): символи лише з
+налаштувань, від `ORDER_FLOW_START_MS`, не далі вчорашньої доби. Активна задача одна: поки вона є, відповідь —
+вона з `existing: true` і її власними параметрами. `audit_log` `data.order_flow` — у тій самій транзакції.
+`GET /data/order-flow/estimate` — ціна до запуску з тих самих параметрів: лише читання БД.
 """
 
 from __future__ import annotations
 
 import uuid
-from typing import Annotated, Final
+from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Query, Request
+from pydantic import ConfigDict, Field
 from sqlalchemy import select
 
 from app.api.base import ApiModel
@@ -28,17 +35,35 @@ from app.api.common import (
     one_of,
 )
 from app.api.context import context, db_sessions
-from app.api.errors import ErrorResponse
+from app.api.errors import ApiError, ErrorCode, ErrorResponse
+from app.api.jobs import JobOut, job_out
+from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.data.backfill import backfill_symbols, enqueue_backfill_job
 from app.data.derivatives import derivative_symbols, enqueue_derivatives_job
 from app.data.models import GAP_SOURCES, INTERVAL_RE, DataGap
+from app.data.order_flow import (
+    JOB_KIND_ORDER_FLOW,
+    OrderFlowRequest,
+    OrderFlowRequestError,
+    enqueue_order_flow,
+    estimate_order_flow,
+    validate_order_flow_request,
+)
+from app.jobs.models import Job
 
 _log = get_logger("app.api")
 
 router = APIRouter(prefix="/data", tags=["data"])
 
 AUDIT_ACTION_DATA_BACKFILL: Final = "data.backfill"
+AUDIT_ACTION_DATA_ORDER_FLOW: Final = "data.order_flow"
+_SYMBOL_PATTERN: Final = r"^[A-Z0-9]+/[A-Z0-9]+:[A-Z0-9]+$"
+_MAX_SYMBOLS: Final = 32
+# Список символів у query — через кому (масив у query OpenAPI не обмежує патерном елемента).
+_SYMBOL_LIST_PATTERN: Final = r"^[A-Z0-9]+/[A-Z0-9]+:[A-Z0-9]+(?:,[A-Z0-9]+/[A-Z0-9]+:[A-Z0-9]+){0,31}$"
+# Межі доби в тілі й query: мс UTC, до 2100-01-01 (точніше — початок доби, перевіряє `validate_order_flow_request`).
+_MAX_MS: Final = 4_102_444_800_000
 GAP_STATES: Final = ("open", "resolved")
 
 
@@ -182,3 +207,182 @@ async def request_backfill(request: Request) -> BackfillQueued:
         start_ms=start_ms,
     )
     return queued
+
+
+class OrderFlowIn(ApiModel):
+    model_config = ConfigDict(extra="forbid", use_attribute_docstrings=True)
+
+    symbols: list[Annotated[str, Field(pattern=_SYMBOL_PATTERN, max_length=40)]] | None = Field(
+        default=None, max_length=_MAX_SYMBOLS
+    )
+    """Символи CCXT (`ETH/USDT:USDT`) лише з налаштувань (`TRADING_SYMBOL`, `RESEARCH_SYMBOLS`); `null` — усі
+    `RESEARCH_SYMBOLS`."""
+    start_ms: int | None = Field(default=None, ge=0, le=_MAX_MS)
+    """Перша доба, мс UTC — початок доби, не раніше `ORDER_FLOW_START_MS`; `null` — `ORDER_FLOW_START_MS`."""
+    end_ms: int | None = Field(default=None, ge=0, le=_MAX_MS)
+    """Кінець виключно, мс UTC — початок доби, не пізніше початку сьогоднішньої (остання доба — вчора); `null` — до
+    початку доби виконання задачі."""
+
+
+class OrderFlowQueued(ApiModel):
+    job: JobOut
+    """Задача, що виконуватиметься: нова або вже активна. Прогрес — `GET /jobs/{id}` і WS `jobs`."""
+    existing: bool
+    """`true` — задача вже була активна; її параметри (`job.params`) можуть відрізнятися від запиту."""
+
+
+class OrderFlowSymbolOut(ApiModel):
+    symbol: str
+    """Символ CCXT."""
+    days_to_load: int
+    """Доби з неповним набором годин у `order_flow_hourly`: їх задача качатиме."""
+    days_complete: int
+    """Доби, що вже повні: задача їх пропустить без мережі."""
+
+
+class OrderFlowEstimateOut(ApiModel):
+    symbols: list[OrderFlowSymbolOut]
+    """По символу: скільки діб качати і скільки вже є."""
+    start_ms: int
+    """Перша доба, мс UTC."""
+    end_ms: int
+    """Кінець виключно, мс UTC (для `end_ms = null` — початок сьогоднішньої доби)."""
+    days_to_load: int
+    """Усього діб до завантаження."""
+    estimated_ms: int | None
+    """Орієнтовна тривалість, мс — за швидкістю останньої завершеної задачі потоку ордерів; `null` — такої ще не
+    було, час невідомий. Обсяг у байтах не оцінюється."""
+    rate_job_id: uuid.UUID | None
+    """Задача, з якої взято швидкість; `null` — немає."""
+    active_job: JobOut | None
+    """Активна задача потоку ордерів: постановка поверне її (`existing`), а не нову."""
+    running_job: JobOut | None
+    """Що воркер виконує зараз. Він бере задачі по одній без витіснення: нова задача, зокрема `drift_check`, чекає,
+    поки ця не скінчиться."""
+
+
+_ORDER_FLOW_ERRORS: Final[dict[int | str, dict[str, Any]]] = {
+    422: {"model": ErrorResponse, "description": "Параметри не з контракту (VALIDATION_ERROR, `details.reason`)"},
+    503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
+}
+
+
+def _order_flow_request(
+    request: Request, *, symbols: list[str] | None, start_ms: int | None, end_ms: int | None
+) -> OrderFlowRequest:
+    try:
+        return validate_order_flow_request(
+            context(request).settings, symbols=symbols, start_ms=start_ms, end_ms=end_ms, now=now_ms()
+        )
+    except OrderFlowRequestError as exc:
+        raise ApiError(
+            422,
+            ErrorCode.VALIDATION_ERROR,
+            f"Параметри потоку ордерів відхилено: {exc}",
+            details={"reason": exc.reason},
+        ) from exc
+
+
+@router.post(
+    "/order-flow",
+    status_code=202,
+    response_model=OrderFlowQueued,
+    summary="Поставити потік ордерів",
+    responses=_ORDER_FLOW_ERRORS,
+    description=(
+        "Задача `backfill_order_flow`: годинні агрегати з архіву угод Bybit для символів налаштувань (T2.26, "
+        "рішення 0060). Ті самі параметри й перевірка, що в CLI `python -m app.jobs.enqueue order-flow`. Поки "
+        "активна задача є, повертається вона (`existing: true`). Пріоритет у черзі — після `drift_check`. Ціна до "
+        "запуску — `GET /data/order-flow/estimate`. Виконує воркер; API до біржі не ходить."
+    ),
+)
+async def request_order_flow(request: Request, body: OrderFlowIn) -> OrderFlowQueued:
+    ctx = context(request)
+    wanted = _order_flow_request(request, symbols=body.symbols, start_ms=body.start_ms, end_ms=body.end_ms)
+    sessions = db_sessions(request)
+    async with sessions() as session, session.begin():
+        enqueued = await enqueue_order_flow(
+            session,
+            symbols=wanted.symbols,
+            start_ms=wanted.start_ms,
+            end_ms=wanted.end_ms,
+            parallel_days=ctx.settings.order_flow_parallel_days,
+        )
+        job = await session.get(Job, enqueued.job_id)
+        if job is None:
+            raise RuntimeError("задача потоку ордерів зникла усередині транзакції")
+        queued = OrderFlowQueued(job=job_out(job), existing=enqueued.existing)
+        await ctx.audit.write(
+            session,
+            action=AUDIT_ACTION_DATA_ORDER_FLOW,
+            target=str(enqueued.job_id),
+            idempotency_key=idempotency_key(request),
+            request=body.model_dump(mode="json"),
+            result={"job_id": str(enqueued.job_id), "existing": enqueued.existing, "params": queued.job.params},
+        )
+    _log.info(
+        "api_order_flow_queued",
+        job_id=str(enqueued.job_id),
+        existing=enqueued.existing,
+        symbols=list(wanted.symbols),
+        start_ms=wanted.start_ms,
+        end_ms=wanted.end_ms,
+    )
+    return queued
+
+
+@router.get(
+    "/order-flow/estimate",
+    response_model=OrderFlowEstimateOut,
+    summary="Ціна постановки потоку ордерів",
+    responses=_ORDER_FLOW_ERRORS,
+    description=(
+        "Скільки діб докачає задача з цими параметрами (з `order_flow_hourly`), орієнтовний час за швидкістю "
+        "останньої завершеної задачі, активна задача потоку ордерів і те, що воркер виконує зараз. Лише читання БД."
+    ),
+)
+async def order_flow_estimate(
+    request: Request,
+    symbols: Annotated[
+        str | None,
+        Query(
+            pattern=_SYMBOL_LIST_PATTERN,
+            max_length=_MAX_SYMBOLS * 41,
+            description="Символи CCXT з налаштувань через кому; без — `RESEARCH_SYMBOLS`",
+        ),
+    ] = None,
+    start_ms: Annotated[
+        int | None, Query(ge=0, le=_MAX_MS, description="Перша доба, мс UTC; без — `ORDER_FLOW_START_MS`")
+    ] = None,
+    end_ms: Annotated[
+        int | None, Query(ge=0, le=_MAX_MS, description="Кінець виключно, мс UTC; без — початок сьогодні")
+    ] = None,
+) -> OrderFlowEstimateOut:
+    wanted = _order_flow_request(
+        request, symbols=None if symbols is None else symbols.split(","), start_ms=start_ms, end_ms=end_ms
+    )
+    sessions = db_sessions(request)
+    async with sessions() as session:
+        estimate = await estimate_order_flow(session, wanted, now=now_ms())
+        active = await session.scalar(
+            select(Job)
+            .where(Job.kind == JOB_KIND_ORDER_FLOW, Job.status.in_(("QUEUED", "RUNNING")))
+            .order_by(Job.created_at_ms, Job.id)
+            .limit(1)
+        )
+        running = await session.scalar(
+            select(Job).where(Job.status == "RUNNING").order_by(Job.started_at_ms.desc(), Job.id).limit(1)
+        )
+    return OrderFlowEstimateOut(
+        symbols=[
+            OrderFlowSymbolOut(symbol=item.symbol, days_to_load=item.days_to_load, days_complete=item.days_complete)
+            for item in estimate.symbols
+        ],
+        start_ms=estimate.start_ms,
+        end_ms=estimate.end_ms,
+        days_to_load=estimate.days_to_load,
+        estimated_ms=estimate.estimated_ms,
+        rate_job_id=estimate.rate_job_id,
+        active_job=None if active is None else job_out(active),
+        running_job=None if running is None else job_out(running),
+    )

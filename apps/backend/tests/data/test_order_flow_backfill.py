@@ -206,6 +206,8 @@ async def test_day_is_stored_hour_by_hour_with_zero_hours_and_no_gap(conn: Async
         "days_complete": 0,
         "failed_days": [],
         "gap_hours": {SYMBOL: {"missing_row": 0, "candle_missing": 0, "volume_mismatch": 0, "rpi_trades": 0}},
+        "pending_days": [],
+        "pending_hours": {SYMBOL: 0},
     }
 
 
@@ -485,3 +487,79 @@ async def test_data_gaps_accepts_order_flow_source(conn: AsyncConnection) -> Non
                     detected_at_ms=FAKE_NOW_MS,
                 )
             )
+
+
+# --- «Ще рано» (T6.18, b3-ui.md розділ 7): доба D до початку D+2 UTC ще може бути не опублікована. ---
+# FAKE_NOW_MS — північ UTC, тож D3 (учора) ще «рано», а D2 — уже термін (D2 + 2 доби == зараз).
+
+
+async def test_unpublished_yesterday_is_neither_a_gap_nor_a_failure(conn: AsyncConnection) -> None:
+    stats = await run_order_flow_job(_sessions(conn), Archive(), _params(start=D3, end=None), sleep=_no_sleep)
+
+    assert stats.failed_days == []
+    assert stats.pending_days == [{"symbol": SYMBOL, "day_ms": D3, "reason": "not_published"}]
+    assert stats.pending_hours[SYMBOL] == 24
+    assert stats.gap_hours[SYMBOL]["missing_row"] == 0
+    assert await _open_gaps(conn) == []
+    assert stats.as_dict()["pending_days"] == stats.pending_days
+
+
+async def test_missing_day_at_the_deadline_is_terminal(conn: AsyncConnection) -> None:
+    with pytest.raises(OrderFlowBackfillIncomplete) as failed:
+        await run_order_flow_job(_sessions(conn), Archive(), _params(start=D2, end=D3), sleep=_no_sleep)
+
+    assert failed.value.stats.failed_days == [{"symbol": SYMBOL, "day_ms": D2, "reason": "missing"}]
+    assert failed.value.stats.pending_days == []
+    assert await _open_gaps(conn) == [(D2, D3)]
+
+
+async def test_missing_candles_of_yesterday_wait_and_become_a_gap_after_the_deadline(
+    conn: AsyncConnection, fake_clock: Any
+) -> None:
+    archive = Archive()
+    archive.put(SYMBOL, D3, TRADES)  # свічок 1h за вчора ще немає
+    sessions = _sessions(conn)
+
+    stats = await run_order_flow_job(sessions, archive, _params(start=D3, end=FAKE_NOW_MS))
+    assert stats.gap_hours[SYMBOL]["candle_missing"] == 0
+    assert stats.pending_hours[SYMBOL] == 24
+    assert await _open_gaps(conn) == []
+
+    fake_clock.advance(DAY)  # тепер D3 + 2 доби == зараз: термін настав, свічок так і немає
+    again = await run_order_flow_job(sessions, archive, _params(start=D3, end=FAKE_NOW_MS))
+    assert again.gap_hours[SYMBOL]["candle_missing"] == 24
+    assert again.pending_hours[SYMBOL] == 0
+    assert await _open_gaps(conn) == [(D3, FAKE_NOW_MS)]
+
+
+async def test_volume_mismatch_and_rpi_of_yesterday_are_gaps_at_once(conn: AsyncConnection) -> None:
+    archive = Archive()
+    archive.put(SYMBOL, D3, TRADES, rpi_hours=(23,))
+    volumes = _volumes(TRADES)
+    volumes[0] = Decimal("2.0001")
+    await _candles(conn, SYMBOL, D3, volumes)
+
+    stats = await run_order_flow_job(_sessions(conn), archive, _params(start=D3, end=FAKE_NOW_MS))
+
+    assert stats.gap_hours[SYMBOL]["volume_mismatch"] == 1
+    assert stats.gap_hours[SYMBOL]["rpi_trades"] == 1
+    assert stats.pending_hours[SYMBOL] == 0
+    assert await _open_gaps(conn) == [(D3, D3 + HOUR), (D3 + 23 * HOUR, FAKE_NOW_MS)]
+
+
+async def test_corrupt_file_of_yesterday_is_terminal(conn: AsyncConnection) -> None:
+    archive = Archive()
+    archive.files[(SYMBOL, D3)] = gzip.compress(b"timestamp,symbol,side,size,price\n1,BTCUSDT,Buy,1,1\n")
+
+    with pytest.raises(OrderFlowBackfillIncomplete) as failed:
+        await run_order_flow_job(_sessions(conn), archive, _params(start=D3, end=None), sleep=_no_sleep)
+
+    assert failed.value.stats.failed_days == [{"symbol": SYMBOL, "day_ms": D3, "reason": "corrupt"}]
+    assert await _open_gaps(conn) == [(D3, FAKE_NOW_MS)]
+
+
+async def test_order_flow_job_waits_behind_drift_check_in_the_queue() -> None:
+    from app.jobs.drift import DRIFT_JOB_PRIORITY
+
+    # Менше число воркер бере першим: задача потоку ордерів у черзі не випереджає `drift_check`.
+    assert ORDER_FLOW_JOB_PRIORITY > DRIFT_JOB_PRIORITY

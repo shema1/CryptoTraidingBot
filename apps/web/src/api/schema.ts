@@ -269,6 +269,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/data/order-flow": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Поставити потік ордерів
+         * @description Задача `backfill_order_flow`: годинні агрегати з архіву угод Bybit для символів налаштувань (T2.26, рішення 0060). Ті самі параметри й перевірка, що в CLI `python -m app.jobs.enqueue order-flow`. Поки активна задача є, повертається вона (`existing: true`). Пріоритет у черзі — після `drift_check`. Ціна до запуску — `GET /data/order-flow/estimate`. Виконує воркер; API до біржі не ходить.
+         */
+        post: operations["request_order_flow_data_order_flow_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/data/order-flow/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ціна постановки потоку ордерів
+         * @description Скільки діб докачає задача з цими параметрами (з `order_flow_hourly`), орієнтовний час за швидкістю останньої завершеної задачі, активна задача потоку ордерів і те, що воркер виконує зараз. Лише читання БД.
+         */
+        get: operations["order_flow_estimate_data_order_flow_estimate_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/decisions": {
         parameters: {
             query?: never;
@@ -357,7 +397,7 @@ export interface paths {
         put?: never;
         /**
          * Перезапустити задачу `FAILED`
-         * @description `FAILED` → `QUEUED` того самого рядка (`attempt` + 1, параметри зберігаються). Backfill не перезапускається (`job_kind_not_restartable`): його ставить новий запит `POST /data/backfill`. Якщо тим часом є активна задача з тим самим `dedup_key` — `job_dedup_active`. Optuna зі `CANCELED` або `FAILED` ML Studio продовжує через `POST /jobs/{id}/resume` (новий рядок).
+         * @description `FAILED` → `QUEUED` того самого рядка (`attempt` + 1, параметри зберігаються). Backfill не перезапускається (`job_kind_not_restartable`): його ставить новий запит `POST /data/backfill` чи `POST /data/order-flow`. Вид, що пише в журнал спроб (`optuna_meta`, невідомий вид), — `job_writes_journal`. Якщо тим часом є активна задача з тим самим `dedup_key` — `job_dedup_active`. Optuna зі `CANCELED` або `FAILED` ML Studio продовжує через `POST /jobs/{id}/resume` (новий рядок).
          */
         post: operations["restart_jobs__job_id__restart_post"];
         delete?: never;
@@ -2589,6 +2629,12 @@ export interface components {
         /** JobOut */
         JobOut: {
             /**
+             * Actions
+             * @description Дії, які API зараз дозволить: `cancel` (`QUEUED`/`RUNNING`, крім `drift_check`), `restart` (`FAILED`, не
+             *     backfill і не `writes_journal`). Порожньо — лише перегляд.
+             */
+            actions: ("cancel" | "restart")[];
+            /**
              * Attempt
              * @description Номер спроби: росте при ручному перезапуску.
              */
@@ -2663,6 +2709,12 @@ export interface components {
              * @description `QUEUED` / `RUNNING` / `DONE` / `FAILED` / `CANCELED` (ТЗ §5.6).
              */
             status: string;
+            /**
+             * Writes Journal
+             * @description Задача пише спроби в журнал (N для DSR): `optuna_meta` і будь-який вид, невідомий бекенду. Таку задачу
+             *     вручну не перезапускають; Optuna продовжує ML Studio.
+             */
+            writes_journal: boolean;
         };
         /** JobPage */
         JobPage: {
@@ -3178,6 +3230,95 @@ export interface components {
             params: {
                 [key: string]: unknown;
             };
+        };
+        /** OrderFlowEstimateOut */
+        OrderFlowEstimateOut: {
+            /** @description Активна задача потоку ордерів: постановка поверне її (`existing`), а не нову. */
+            active_job: components["schemas"]["JobOut"] | null;
+            /**
+             * Days To Load
+             * @description Усього діб до завантаження.
+             */
+            days_to_load: number;
+            /**
+             * End Ms
+             * @description Кінець виключно, мс UTC (для `end_ms = null` — початок сьогоднішньої доби).
+             */
+            end_ms: number;
+            /**
+             * Estimated Ms
+             * @description Орієнтовна тривалість, мс — за швидкістю останньої завершеної задачі потоку ордерів; `null` — такої ще не
+             *     було, час невідомий. Обсяг у байтах не оцінюється.
+             */
+            estimated_ms: number | null;
+            /**
+             * Rate Job Id
+             * @description Задача, з якої взято швидкість; `null` — немає.
+             */
+            rate_job_id: string | null;
+            /**
+             * @description Що воркер виконує зараз. Він бере задачі по одній без витіснення: нова задача, зокрема `drift_check`, чекає,
+             *     поки ця не скінчиться.
+             */
+            running_job: components["schemas"]["JobOut"] | null;
+            /**
+             * Start Ms
+             * @description Перша доба, мс UTC.
+             */
+            start_ms: number;
+            /**
+             * Symbols
+             * @description По символу: скільки діб качати і скільки вже є.
+             */
+            symbols: components["schemas"]["OrderFlowSymbolOut"][];
+        };
+        /** OrderFlowIn */
+        OrderFlowIn: {
+            /**
+             * End Ms
+             * @description Кінець виключно, мс UTC — початок доби, не пізніше початку сьогоднішньої (остання доба — вчора); `null` — до
+             *     початку доби виконання задачі.
+             */
+            end_ms?: number | null;
+            /**
+             * Start Ms
+             * @description Перша доба, мс UTC — початок доби, не раніше `ORDER_FLOW_START_MS`; `null` — `ORDER_FLOW_START_MS`.
+             */
+            start_ms?: number | null;
+            /**
+             * Symbols
+             * @description Символи CCXT (`ETH/USDT:USDT`) лише з налаштувань (`TRADING_SYMBOL`, `RESEARCH_SYMBOLS`); `null` — усі
+             *     `RESEARCH_SYMBOLS`.
+             */
+            symbols?: string[] | null;
+        };
+        /** OrderFlowQueued */
+        OrderFlowQueued: {
+            /**
+             * Existing
+             * @description `true` — задача вже була активна; її параметри (`job.params`) можуть відрізнятися від запиту.
+             */
+            existing: boolean;
+            /** @description Задача, що виконуватиметься: нова або вже активна. Прогрес — `GET /jobs/{id}` і WS `jobs`. */
+            job: components["schemas"]["JobOut"];
+        };
+        /** OrderFlowSymbolOut */
+        OrderFlowSymbolOut: {
+            /**
+             * Days Complete
+             * @description Доби, що вже повні: задача їх пропустить без мережі.
+             */
+            days_complete: number;
+            /**
+             * Days To Load
+             * @description Доби з неповним набором годин у `order_flow_hourly`: їх задача качатиме.
+             */
+            days_to_load: number;
+            /**
+             * Symbol
+             * @description Символ CCXT.
+             */
+            symbol: string;
         };
         /** OrderOut */
         OrderOut: {
@@ -5642,6 +5783,159 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["GapPage"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    request_order_flow_data_order_flow_post: {
+        parameters: {
+            query?: never;
+            header: {
+                /** @description Унікальний ключ дії (UUID); повтор з тим самим ключем не виконує дію вдруге */
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrderFlowIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderFlowQueued"];
+                };
+            };
+            /** @description Немає або некоректний Idempotency-Key */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Запит з цим ключем ще виконується або його результат невідомий */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Тіло запиту завелике */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Некоректні параметри (VALIDATION_ERROR) або ключ використано для іншого запиту */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description БД не підключено до API (DATABASE_UNAVAILABLE) */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    order_flow_estimate_data_order_flow_estimate_get: {
+        parameters: {
+            query?: {
+                /** @description Кінець виключно, мс UTC; без — початок сьогодні */
+                end_ms?: number | null;
+                /** @description Перша доба, мс UTC; без — `ORDER_FLOW_START_MS` */
+                start_ms?: number | null;
+                /** @description Символи CCXT з налаштувань через кому; без — `RESEARCH_SYMBOLS` */
+                symbols?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OrderFlowEstimateOut"];
                 };
             };
             /** @description Немає або неправильний токен (AUTH_REQUIRED / AUTH_INVALID) */

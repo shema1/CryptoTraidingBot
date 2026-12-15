@@ -32,7 +32,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 
 import asyncpg
 from sqlalchemy import func, select, text, update
@@ -436,6 +436,33 @@ async def cancel_job(session: AsyncSession, job_id: uuid.UUID) -> bool:
 # Види, які вручну не перезапускаються: backfill ставить новий рядок наступний прохід (`enqueue_*_job`, розклад чи
 # `POST /data/backfill`), а старий `FAILED` лишається історією (T1.8).
 RESTART_REFUSED_KINDS: Final = (JOB_KIND_BACKFILL, JOB_KIND_DERIVATIVES, JOB_KIND_ORDER_FLOW)
+# Той самий рядок, що `app.jobs.drift.JOB_KIND_DRIFT` (тест): модуль drift тягне ML, тут він не імпортується.
+DRIFT_CHECK_KIND: Final = "drift_check"
+# Види, що НЕ пишуть у журнал спроб (N для DSR, ТЗ §5А.10). Будь-який інший вид, зокрема невідомий цьому коду,
+# вважається таким, що пише (fail-closed, b3-ui.md розділ 5): ручний перезапуск додав би спроби в журнал.
+JOURNAL_FREE_KINDS: Final = frozenset(
+    {JOB_KIND_INSTRUMENTS, JOB_KIND_BACKFILL, JOB_KIND_DERIVATIVES, JOB_KIND_ORDER_FLOW, DRIFT_CHECK_KIND}
+)
+JobAction = Literal["cancel", "restart"]
+
+
+def writes_journal(kind: str) -> bool:
+    """Чи пише задача цього виду в журнал спроб. Невідомий вид — так (fail-closed)."""
+    return kind not in JOURNAL_FREE_KINDS
+
+
+def job_actions(kind: str, status: str) -> tuple[JobAction, ...]:
+    """Дії, які API дозволить над задачею зараз (для UI; перевіряє однаково сама команда).
+
+    `cancel` — `QUEUED`/`RUNNING`, крім `drift_check`. `restart` — лише `FAILED`, не backfill і не вид, що пише
+    в журнал (Optuna продовжує ML Studio через `resume`).
+    """
+    actions: list[JobAction] = []
+    if status in ("QUEUED", "RUNNING") and kind != DRIFT_CHECK_KIND:
+        actions.append("cancel")
+    if status == "FAILED" and kind not in RESTART_REFUSED_KINDS and not writes_journal(kind):
+        actions.append("restart")
+    return tuple(actions)
 
 
 class JobRestartRefused(Exception):
@@ -453,7 +480,8 @@ async def restart_failed_job(session: AsyncSession, job_id: uuid.UUID) -> None:
     Рядок зберігає `params` (зокрема `experiment_id` Optuna: задача продовжує дослідження), `dedup_key` і
     `created_at_ms`; `attempt` росте, результат, помилка, прогрес і часи виконання скидаються. Відмова
     (`JobRestartRefused`): `job_not_found`, `job_not_failed` (`status`), `job_kind_not_restartable` (`kind`),
-    `job_dedup_active` (`active_job_id`: тим часом поставлено таку саму активну задачу — частковий UNIQUE).
+    `job_writes_journal` (`kind`: Optuna і будь-який невідомий вид, T6.18), `job_dedup_active` (`active_job_id`:
+    тим часом поставлено таку саму активну задачу — частковий UNIQUE).
     Рядок блокується (`FOR UPDATE`), тож паралельні скасування й перезапуск не перетинаються.
     """
     job = await session.scalar(select(Job).where(Job.id == job_id).with_for_update())
@@ -463,6 +491,8 @@ async def restart_failed_job(session: AsyncSession, job_id: uuid.UUID) -> None:
         raise JobRestartRefused("job_not_failed", {"status": job.status})
     if job.kind in RESTART_REFUSED_KINDS:
         raise JobRestartRefused("job_kind_not_restartable", {"kind": job.kind})
+    if writes_journal(job.kind):
+        raise JobRestartRefused("job_writes_journal", {"kind": job.kind})
     try:
         async with session.begin_nested():
             await session.execute(

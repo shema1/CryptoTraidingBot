@@ -300,20 +300,23 @@ def test_order_flow_defaults_to_research_symbols_from_the_configured_start_until
 
 
 def test_order_flow_dates_are_utc_days_and_to_is_inclusive() -> None:
-    request = _flow(_settings(), "--from", "2026-12-09", "--to", "2026-12-10", "--symbol", "LTC/USDT:USDT")
-    # 2026-12-09T00:00Z … 2026-12-11T00:00Z (кінець виключно): обидві доби.
-    assert request == OrderFlowRequest(symbols=("LTC/USDT:USDT",), start_ms=1_796_774_400_000, end_ms=1_796_947_200_000)
+    request = _flow(_settings(), "--from", "2025-12-09", "--to", "2025-12-10", "--symbol", "SOL/USDT:USDT")
+    # 2025-12-09T00:00Z … 2025-12-11T00:00Z (кінець виключно): обидві доби.
+    assert request == OrderFlowRequest(symbols=("SOL/USDT:USDT",), start_ms=1_765_238_400_000, end_ms=1_765_411_200_000)
 
 
 @pytest.mark.parametrize(
     ("argv", "match"),
     [
-        (("--from", "2026-12-10", "--to", "2026-12-09"), "пізніше"),
+        (("--from", "2025-12-10", "--to", "2025-12-09"), "пізніше"),
+        (("--symbol", "LTC/USDT:USDT"), "налаштуван"),
+        (("--from", "2021-01-01"), "ORDER_FLOW_START_MS"),
+        (("--to", "2026-01-01"), "вчора"),
         (("--from", "2026-13-01"), "YYYY-MM-DD"),
         (("--from", "09.12.2026"), "YYYY-MM-DD"),
         (("--symbol", "LTCUSDT"), "канонічному"),
     ],
-    ids=["to-before-from", "bad-month", "bad-format", "exchange-symbol"],
+    ids=["to-before-from", "foreign-symbol", "before-start", "today", "bad-month", "bad-format", "exchange-symbol"],
 )
 def test_order_flow_bad_arguments_are_refused_before_the_db(argv: tuple[str, ...], match: str) -> None:
     with pytest.raises(ValueError, match=match):
@@ -321,8 +324,8 @@ def test_order_flow_bad_arguments_are_refused_before_the_db(argv: tuple[str, ...
 
 
 def test_order_flow_repeated_symbol_is_taken_once() -> None:
-    request = _flow(_settings(), "--symbol", "LTC/USDT:USDT", "--symbol", "LTC/USDT:USDT")
-    assert request.symbols == ("LTC/USDT:USDT",)
+    request = _flow(_settings(), "--symbol", "SOL/USDT:USDT", "--symbol", "SOL/USDT:USDT")
+    assert request.symbols == ("SOL/USDT:USDT",)
 
 
 @pytest.mark.asyncio
@@ -350,11 +353,11 @@ async def test_order_flow_command_queues_one_job_and_repeats_idempotently(
         postgres_password=migrated_db.password,
         order_flow_parallel_days=2,
     )
-    args = _parse_args([COMMAND_ORDER_FLOW, "--from", "2026-12-09", "--to", "2026-12-10", "--symbol", SYMBOL])
+    args = _parse_args([COMMAND_ORDER_FLOW, "--from", "2025-12-09", "--to", "2025-12-10", "--symbol", SYMBOL])
     assert await run(settings, args) == EXIT_OK
     assert await run(settings, args) == EXIT_OK
     stored = await _jobs(sessions)
     assert [(job.kind, job.dedup_key, job.status) for job in stored] == [
         (JOB_KIND_ORDER_FLOW, ORDER_FLOW_DEDUP_KEY, "QUEUED")
     ]
-    assert stored[0].params == order_flow_job_params((SYMBOL,), 1_796_774_400_000, 1_796_947_200_000, parallel_days=2)
+    assert stored[0].params == order_flow_job_params((SYMBOL,), 1_765_238_400_000, 1_765_411_200_000, parallel_days=2)

@@ -15,11 +15,14 @@ from app.data.derivatives import JOB_KIND_DERIVATIVES
 from app.data.order_flow import JOB_KIND_ORDER_FLOW
 from app.jobs.drift import JOB_KIND_DRIFT
 from app.jobs.models import Job
+from app.jobs.worker import JOB_KIND_INSTRUMENTS
 from tests.api.dbapi import Api, error_of
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio, pytest.mark.usefixtures("real_clock")]
 
 OPTUNA = "optuna_meta"
+# Вид, який вручну перезапускається: не backfill і не пише в журнал спроб (T6.18).
+RESTARTABLE = JOB_KIND_INSTRUMENTS
 
 
 def _kind() -> str:
@@ -150,7 +153,7 @@ async def test_drift_check_cannot_be_canceled(api_factory: Any, status: str) -> 
 
 async def test_restart_failed_job_requeues_same_row(api_factory: Any) -> None:
     api: Api = await api_factory()
-    job = await _job(api, "FAILED", kind=OPTUNA, dedup_key=f"optuna:{uuid.uuid4().hex}")
+    job = await _job(api, "FAILED", kind=RESTARTABLE, dedup_key=f"instruments:{uuid.uuid4().hex}")
     before = await _row(api, job)
     key = f"restart-{uuid.uuid4()}"
     response = await api.call("POST", f"/jobs/{job}/restart", key=key)
@@ -168,11 +171,11 @@ async def test_restart_failed_job_requeues_same_row(api_factory: Any) -> None:
     )
     assert row.progress == 0
     assert row.progress_message is None
-    # Параметри (зокрема `experiment_id` Optuna) і ключ дедуплікації лишаються: задача продовжує той самий рядок.
+    # Параметри і ключ дедуплікації лишаються: задача продовжує той самий рядок.
     assert (row.params, row.dedup_key, row.kind, row.created_at_ms) == (
         before.params,
         before.dedup_key,
-        OPTUNA,
+        RESTARTABLE,
         before.created_at_ms,
     )
     audit = await api.audit("job.restart", target=str(job))
@@ -182,7 +185,7 @@ async def test_restart_failed_job_requeues_same_row(api_factory: Any) -> None:
 
 async def test_restart_retry_with_same_key_restarts_once(api_factory: Any) -> None:
     api: Api = await api_factory()
-    job = await _job(api, "FAILED", kind=OPTUNA)
+    job = await _job(api, "FAILED", kind=RESTARTABLE)
     key = f"restart-{uuid.uuid4()}"
     first = await api.call("POST", f"/jobs/{job}/restart", key=key)
     second = await api.call("POST", f"/jobs/{job}/restart", key=key)
@@ -194,7 +197,7 @@ async def test_restart_retry_with_same_key_restarts_once(api_factory: Any) -> No
 @pytest.mark.parametrize("status", ["QUEUED", "RUNNING", "DONE", "CANCELED"])
 async def test_restart_requires_failed_status(api_factory: Any, status: str) -> None:
     api: Api = await api_factory()
-    job = await _job(api, status, kind=OPTUNA)
+    job = await _job(api, status, kind=RESTARTABLE)
     before = await _row(api, job)
     response = await api.call("POST", f"/jobs/{job}/restart")
     assert response.status_code == 409
@@ -221,9 +224,9 @@ async def test_backfill_jobs_are_not_restartable(api_factory: Any, kind: str) ->
 
 async def test_restart_is_refused_when_same_dedup_key_is_active(api_factory: Any) -> None:
     api: Api = await api_factory()
-    dedup = f"optuna:{uuid.uuid4().hex}"
-    failed = await _job(api, "FAILED", kind=OPTUNA, dedup_key=dedup)
-    active = await _job(api, "QUEUED", kind=OPTUNA, dedup_key=dedup)
+    dedup = f"instruments:{uuid.uuid4().hex}"
+    failed = await _job(api, "FAILED", kind=RESTARTABLE, dedup_key=dedup)
+    active = await _job(api, "QUEUED", kind=RESTARTABLE, dedup_key=dedup)
     before = await _row(api, failed)
     response = await api.call("POST", f"/jobs/{failed}/restart")
     assert response.status_code == 409
@@ -232,3 +235,56 @@ async def test_restart_is_refused_when_same_dedup_key_is_active(api_factory: Any
     assert error["details"]["active_job_id"] == str(active)
     assert tuple(await _row(api, failed)) == tuple(before)
     assert (await _row(api, active)).status == "QUEUED"
+
+
+@pytest.mark.parametrize("kind", [OPTUNA, "api_test_unknown_kind"], ids=["optuna", "unknown-kind"])
+async def test_restart_refuses_kinds_that_write_the_trial_journal(api_factory: Any, kind: str) -> None:
+    """Перезапуск Optuna додає спроби в журнал (N для DSR); невідомий вид — так само, fail-closed (b3-ui.md, р. 5)."""
+    api: Api = await api_factory()
+    job = await _job(api, "FAILED", kind=kind)
+    before = await _row(api, job)
+    response = await api.call("POST", f"/jobs/{job}/restart")
+    assert response.status_code == 409
+    error = error_of(response)
+    assert (error["code"], error["details"]["reason"], error["details"]["kind"]) == (
+        "COMMAND_REFUSED",
+        "job_writes_journal",
+        kind,
+    )
+    assert tuple(await _row(api, job)) == tuple(before)
+    assert await api.audit("job.restart", target=str(job)) == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "writes_journal", "actions"),
+    [
+        (RESTARTABLE, "FAILED", False, ["restart"]),
+        (RESTARTABLE, "QUEUED", False, ["cancel"]),
+        (RESTARTABLE, "DONE", False, []),
+        (JOB_KIND_BACKFILL, "FAILED", False, []),
+        (JOB_KIND_ORDER_FLOW, "RUNNING", False, ["cancel"]),
+        (JOB_KIND_DRIFT, "RUNNING", False, []),
+        (OPTUNA, "RUNNING", True, ["cancel"]),
+        (OPTUNA, "FAILED", True, []),
+        ("api_test_unknown_kind", "FAILED", True, []),
+    ],
+    ids=[
+        "restartable-failed",
+        "restartable-queued",
+        "restartable-done",
+        "backfill-failed",
+        "order-flow-running",
+        "drift-running",
+        "optuna-running",
+        "optuna-failed",
+        "unknown-failed",
+    ],
+)
+async def test_job_lists_the_actions_the_backend_allows(
+    api_factory: Any, kind: str, status: str, writes_journal: bool, actions: list[str]
+) -> None:
+    api: Api = await api_factory()
+    dedup = f"{kind}:{uuid.uuid4().hex}" if kind == JOB_KIND_DRIFT else None
+    job = await _job(api, status, kind=kind, dedup_key=dedup)
+    card = (await api.get(f"/jobs/{job}")).json()
+    assert (card["writes_journal"], card["actions"]) == (writes_journal, actions)

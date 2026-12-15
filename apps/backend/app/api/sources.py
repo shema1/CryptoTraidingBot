@@ -26,7 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.bots import _bot_out
 from app.api.control import AlertsControl
-from app.api.jobs import _out as _job_out
+from app.api.jobs import job_out as _job_out
 from app.api.orders import OrderOut
 from app.api.positions import PositionOut
 from app.api.realtime import ChannelHub

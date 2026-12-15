@@ -177,7 +177,9 @@ uv run python -m app.data.collector               # публічний WS лік
 - `python -m app.jobs.enqueue order-flow [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--symbol S ...]` (T2.26, рішення
   0060) — лише БД: ставить одну задачу `backfill_order_flow` (архів угод Bybit → `order_flow_hourly`, лише
   дослідження); без аргументів — `RESEARCH_SYMBOLS` від `ORDER_FLOW_START_MS` до вчора. Повний прохід — ≈ 12–17 годин
-  (`docs/runbooks/getting-started.md`, розділ 5А, крок 7). Коди ті самі; невірні дати чи символ — 2 до БД.
+  (`docs/runbooks/getting-started.md`, розділ 5А, крок 7). Коди ті самі; невірні дати, символ поза налаштуваннями,
+  `--from` раніше `ORDER_FLOW_START_MS` чи `--to` пізніше вчора — 2 до БД (та сама перевірка, що в
+  `POST /data/order-flow`, T6.18).
 - `python -m app.ml.research iteration-one [--variant baseline|A|B|C]` (T2.14, T2.19, рішення 0025) — завантаження
   з БД, нова розбивка (запечатаний hold-out лінії), `run_iteration_one`, звіт
   у `docs/research/`. Advisory lock `RESEARCH_LOCK_ID` = 4 (один прогін на БД). Коди: 0 — прогін завершено

@@ -16,6 +16,15 @@
 йдуть, рішення 0060 розділ 1 п. 2). Причина — у лог (`order_flow_gap_reasons`) і в `jobs.result`. Свічки докачано
 пізніше — наступний прохід закриє прогалини без нового завантаження. Інтерполяції немає.
 
+«Ще рано» (T6.18, b3-ui.md розділ 7): архів доби D з'являється близько 01:10 UTC доби D+1, тож до початку доби D+2 UTC
+(`pending_from_ms`) 404 і відсутня свічка 1h — не прогалина й не збій задачі, а доба «чекає» (`pending_days`,
+`pending_hours`); наступний прохід перевірить її знову. Після терміну — звичайна прогалина. `volume_mismatch`,
+`rpi_trades` і пошкоджений файл — прогалина одразу, без очікування. `TODO(verify-bybit)`: чи 404 — єдина ознака
+ще не опублікованої доби.
+
+Постановка (`validate_order_flow_request`) — одна перевірка для CLI (`python -m app.jobs.enqueue order-flow`) і API
+(`POST /data/order-flow`): символи лише з налаштувань, від `ORDER_FLOW_START_MS`, не далі вчорашньої доби.
+
 Мережа — поза транзакцією: GET через публічну чергу mainnet частки воркера (`DATA`). Розбір шматка — у потоці
 (`asyncio.to_thread`), щоб heartbeat воркера не стояв на великій добі.
 """
@@ -30,6 +39,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mappin
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal, Inexact, InvalidOperation, localcontext
+from fractions import Fraction
 from typing import Any, Final, Protocol
 
 from sqlalchemy import and_, func, select
@@ -38,9 +48,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import now_ms
-from app.core.config import DAY_MS, DEFAULT_ORDER_FLOW_PARALLEL_DAYS, H1_MS, ORDER_FLOW_PARALLEL_DAYS_MAX
+from app.core.config import DAY_MS, DEFAULT_ORDER_FLOW_PARALLEL_DAYS, H1_MS, ORDER_FLOW_PARALLEL_DAYS_MAX, Settings
 from app.core.logging import get_logger
-from app.data.backfill import EXCHANGE, GAP_SYNC_ATTEMPTS, SessionFactory
+from app.data.backfill import EXCHANGE, GAP_SYNC_ATTEMPTS, SessionFactory, backfill_symbols
 from app.data.derivatives import _series_floor, derivative_symbols
 from app.data.gaps import find_gaps, is_open_gap_conflict, sync_open_gaps
 from app.data.models import Candle, OrderFlowHourly
@@ -53,8 +63,9 @@ _LOG = get_logger("app.data")
 
 JOB_KIND_ORDER_FLOW: Final = "backfill_order_flow"
 ORDER_FLOW_DEDUP_KEY: Final = "backfill_order_flow"
-# Після інструментів (190), свічок (200) і деривативів (210): звірка з `volume` потребує свічок 1h.
-ORDER_FLOW_JOB_PRIORITY: Final = 220
+# Після інструментів (190), свічок (200), деривативів (210) і `drift_check` (260): звірка з `volume` потребує
+# свічок 1h, а задача в черзі не має випереджати добову перевірку drift (b3-ui.md розділ 7, T6.18; тест).
+ORDER_FLOW_JOB_PRIORITY: Final = 270
 ORDER_FLOW_GAP_SOURCE: Final = "order_flow"
 ORDER_FLOW_TIMEFRAME: Final = "1h"
 ARCHIVE_SOURCE: Final = "archive"
@@ -62,6 +73,11 @@ ARCHIVE_SOURCE: Final = "archive"
 ARCHIVE_DAY_ATTEMPTS: Final = 3
 ARCHIVE_RETRY_BASE_MS: Final = 5_000
 HOURS_PER_DAY: Final = DAY_MS // H1_MS
+# Архів доби D — не пізніше початку доби D+2 UTC; до того 404 і відсутня свічка — «ще рано», а не прогалина.
+PUBLISH_DEADLINE_DAYS: Final = 2
+PENDING_REASON_NOT_PUBLISHED: Final = "not_published"
+# Скільки останніх DONE-задач переглядає оцінка часу, шукаючи ту, що щось докачала.
+RATE_LOOKBACK_JOBS: Final = 20
 REQUIRED_COLUMNS: Final = ("timestamp", "symbol", "side", "size", "price")
 RPI_COLUMN: Final = "RPI"
 # Розбіжних годин у лог — не більше стількох прикладів на символ (решта — лише лічильник).
@@ -346,6 +362,9 @@ class OrderFlowStats:
     days_complete: int = 0
     failed_days: list[dict[str, Any]] = field(default_factory=list)
     gap_hours: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Доби й години «ще рано» (до терміну публікації): не прогалини й не збій, перевіряються наступним проходом.
+    pending_days: list[dict[str, Any]] = field(default_factory=list)
+    pending_hours: dict[str, int] = field(default_factory=dict)
 
     @property
     def failed_symbols(self) -> tuple[str, ...]:
@@ -358,6 +377,8 @@ class OrderFlowStats:
             "days_complete": self.days_complete,
             "failed_days": list(self.failed_days),
             "gap_hours": {symbol: dict(reasons) for symbol, reasons in self.gap_hours.items()},
+            "pending_days": list(self.pending_days),
+            "pending_hours": dict(self.pending_hours),
         }
 
 
@@ -376,6 +397,77 @@ class OrderFlowBackfillIncomplete(Exception):
 def today_start_ms(now: int) -> int:
     """Початок поточної доби UTC: кінець діапазону задачі за замовчуванням (остання доба — вчора)."""
     return now - now % DAY_MS
+
+
+def pending_from_ms(now: int) -> int:
+    """Перша доба, для якої ще не настав термін публікації архіву (початок доби D+2 UTC пізніше за `now`).
+
+    Доби від цієї й пізніші — «ще рано»: 404 і відсутня свічка 1h не дають прогалини.
+    """
+    return today_start_ms(now) - (PUBLISH_DEADLINE_DAYS - 1) * DAY_MS
+
+
+class OrderFlowRequestError(ValueError):
+    """Параметри постановки потоку ордерів відхилено. `reason` — машинний код для API (`details.reason`)."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFlowRequest:
+    """Що просили поставити: символи, перша доба і кінець (виключно; `None` — до початку доби виконання)."""
+
+    symbols: tuple[str, ...]
+    start_ms: int
+    end_ms: int | None
+
+
+def allowed_order_flow_symbols(settings: Settings) -> tuple[str, ...]:
+    """Символи, для яких можна ставити потік ордерів: торговий і `RESEARCH_SYMBOLS` (набір налаштувань)."""
+    return backfill_symbols(trading_symbol=settings.trading_symbol, research_symbols=settings.research_symbols)
+
+
+def validate_order_flow_request(
+    settings: Settings,
+    *,
+    symbols: Sequence[str] | None,
+    start_ms: int | None,
+    end_ms: int | None,
+    now: int,
+) -> OrderFlowRequest:
+    """Одна перевірка для CLI і API (b3-ui.md Е1). Мережі й БД немає; відмова — `OrderFlowRequestError`.
+
+    `symbols=None` — `RESEARCH_SYMBOLS`; інакше лише символи налаштувань (торговий або дослідницькі), без дублів.
+    `start_ms=None` — `ORDER_FLOW_START_MS`; раніше не можна. `end_ms` — кінець виключно, не пізніше початку
+    сьогоднішньої доби UTC (остання доба — вчора); `None` — до початку доби виконання. Межі — початки діб UTC.
+    """
+    try:
+        wanted = derivative_symbols(settings.research_symbols if symbols is None else tuple(symbols))
+    except ValueError as exc:
+        raise OrderFlowRequestError("symbol_invalid", str(exc)) from exc
+    allowed = allowed_order_flow_symbols(settings)
+    foreign = [symbol for symbol in wanted if symbol not in allowed]
+    if foreign:
+        raise OrderFlowRequestError(
+            "symbol_not_configured", f"символів {foreign} немає в налаштуваннях (TRADING_SYMBOL, RESEARCH_SYMBOLS)"
+        )
+    start = settings.order_flow_start_ms if start_ms is None else start_ms
+    for name, value in (("start_ms", start), ("end_ms", end_ms)):
+        if value is not None and (type(value) is not int or value < 0 or value % DAY_MS != 0):
+            raise OrderFlowRequestError("not_day_aligned", f"{name} має бути початком доби UTC (мс, кратний {DAY_MS})")
+    if start < settings.order_flow_start_ms:
+        raise OrderFlowRequestError(
+            "start_before_configured", f"початок раніше за ORDER_FLOW_START_MS ({settings.order_flow_start_ms})"
+        )
+    today = today_start_ms(now)
+    if end_ms is not None and end_ms > today:
+        raise OrderFlowRequestError("end_after_yesterday", "остання доба — не пізніше за вчора (UTC)")
+    end = today if end_ms is None else end_ms
+    if end <= start:
+        raise OrderFlowRequestError("range_empty", "кінець має бути пізніше за початок: діб для завантаження немає")
+    return OrderFlowRequest(symbols=wanted, start_ms=start, end_ms=end_ms)
 
 
 def order_flow_job_params(
@@ -413,6 +505,14 @@ def parse_order_flow_job_params(params: Mapping[str, Any]) -> OrderFlowJob:
     return OrderFlowJob(symbols=symbols, start_ms=start_ms, end_ms=end_ms, parallel_days=parallel)
 
 
+@dataclass(frozen=True, slots=True)
+class OrderFlowEnqueued:
+    """Задача, що виконуватиметься. `existing` — вона вже була активна (її параметри можуть відрізнятися від запиту)."""
+
+    job_id: uuid.UUID
+    existing: bool
+
+
 async def enqueue_order_flow_job(
     session: AsyncSession,
     *,
@@ -425,11 +525,26 @@ async def enqueue_order_flow_job(
 
     Активна задача з іншими параметрами не переписується (як у свічок і деривативів).
     """
+    enqueued = await enqueue_order_flow(
+        session, symbols=symbols, start_ms=start_ms, end_ms=end_ms, parallel_days=parallel_days
+    )
+    return enqueued.job_id
+
+
+async def enqueue_order_flow(
+    session: AsyncSession,
+    *,
+    symbols: Sequence[str],
+    start_ms: int,
+    end_ms: int | None = None,
+    parallel_days: int = DEFAULT_ORDER_FLOW_PARALLEL_DAYS,
+) -> OrderFlowEnqueued:
+    """Те саме, що `enqueue_order_flow_job`, але каже, чи задача вже була активна (API: `existing`)."""
     params = order_flow_job_params(derivative_symbols(symbols), start_ms, end_ms, parallel_days=parallel_days)
     parse_order_flow_job_params(params)
     existing = await _active_job_id(session)
     if existing is not None:
-        return existing
+        return OrderFlowEnqueued(job_id=existing, existing=True)
     job = Job(
         kind=JOB_KIND_ORDER_FLOW,
         priority=ORDER_FLOW_JOB_PRIORITY,
@@ -447,8 +562,78 @@ async def enqueue_order_flow_job(
         found = await _active_job_id(session)
         if found is None:
             raise
-        return found
-    return uuid.UUID(int=job.id.int)
+        return OrderFlowEnqueued(job_id=found, existing=True)
+    return OrderFlowEnqueued(job_id=uuid.UUID(int=job.id.int), existing=False)
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFlowSymbolEstimate:
+    symbol: str
+    days_to_load: int
+    days_complete: int
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFlowEstimate:
+    """Ціна постановки до запуску (b3-ui.md Е1, рішення власника T6.18): лише читання БД, мережі немає.
+
+    `days_to_load` — доби з неповним набором годин (точно, з `order_flow_hourly`, так само як `run_order_flow_job`).
+    `estimated_ms` — за швидкістю останньої `DONE`-задачі потоку ордерів (тривалість / `result.days_loaded`);
+    `None` — такої задачі ще не було. Обсяг у байтах не оцінюється: його ніде не зберігаємо.
+    """
+
+    symbols: tuple[OrderFlowSymbolEstimate, ...]
+    start_ms: int
+    end_ms: int
+    days_to_load: int
+    estimated_ms: int | None
+    rate_job_id: uuid.UUID | None
+
+
+async def estimate_order_flow(session: AsyncSession, request: OrderFlowRequest, *, now: int) -> OrderFlowEstimate:
+    """Скільки діб докачає задача з цими параметрами і скільки це займе. Лише читання."""
+    end = today_start_ms(now) if request.end_ms is None else request.end_ms
+    per_symbol: list[OrderFlowSymbolEstimate] = []
+    for symbol in request.symbols:
+        floor = await _series_floor(session, symbol=symbol, floor_ms=request.start_ms)
+        todo, complete = await _days_to_load(session, symbol=symbol, floor_ms=floor, end_ms=end)
+        per_symbol.append(OrderFlowSymbolEstimate(symbol=symbol, days_to_load=len(todo), days_complete=complete))
+    total = sum(item.days_to_load for item in per_symbol)
+    rate = await _last_rate(session)
+    estimated: int | None = None
+    rate_job: uuid.UUID | None = None
+    if rate is not None:
+        rate_job, ms_per_day = rate
+        estimated = -(-total * ms_per_day.numerator // ms_per_day.denominator)  # округлення вгору, без float
+    return OrderFlowEstimate(
+        symbols=tuple(per_symbol),
+        start_ms=request.start_ms,
+        end_ms=end,
+        days_to_load=total,
+        estimated_ms=estimated,
+        rate_job_id=rate_job,
+    )
+
+
+async def _last_rate(session: AsyncSession) -> tuple[uuid.UUID, Fraction] | None:
+    """Мс на добу останньої `DONE`-задачі потоку ордерів, що щось докачала. Зіпсований `result` пропускається."""
+    rows = await session.execute(
+        select(Job.id, Job.started_at_ms, Job.finished_at_ms, Job.result)
+        .where(
+            Job.kind == JOB_KIND_ORDER_FLOW,
+            Job.status == "DONE",
+            Job.started_at_ms.is_not(None),
+            Job.finished_at_ms.is_not(None),
+        )
+        .order_by(Job.finished_at_ms.desc(), Job.id.desc())
+        .limit(RATE_LOOKBACK_JOBS)
+    )
+    for job_id, started, finished, result in rows.all():
+        days = result.get("days_loaded") if isinstance(result, dict) else None
+        if type(days) is not int or days <= 0 or finished <= started:
+            continue
+        return uuid.UUID(str(job_id)), Fraction(int(finished) - int(started), days)
+    return None
 
 
 async def _sleep_ms(ms: int) -> None:
@@ -473,7 +658,9 @@ async def run_order_flow_job(
     """
     job = parse_order_flow_job_params(params)
     parallel_days = job.parallel_days
-    end = today_start_ms(now_ms()) if job.end_ms is None else job.end_ms
+    current = now_ms()
+    end = today_start_ms(current) if job.end_ms is None else job.end_ms
+    pending_from = pending_from_ms(current)
     plans: list[tuple[str, int, list[int]]] = []
     stats = OrderFlowStats()
     async with _transaction(sessions) as session:
@@ -499,7 +686,16 @@ async def run_order_flow_job(
     async def lane() -> None:
         nonlocal done
         for symbol, floor, day in pending:
-            await _load_day(sessions, source, stats, symbol=symbol, day_ms=day, floor_ms=floor, sleep=sleep)
+            await _load_day(
+                sessions,
+                source,
+                stats,
+                symbol=symbol,
+                day_ms=day,
+                floor_ms=floor,
+                pending_from_ms=pending_from,
+                sleep=sleep,
+            )
             done += 1
             if on_progress is not None:
                 await on_progress(done, total)
@@ -511,10 +707,21 @@ async def run_order_flow_job(
     except BaseExceptionGroup as failure:
         raise failure.exceptions[0] from None
     for symbol, floor, _days in plans:
-        stats.gap_hours[symbol] = await _record_gaps(
-            sessions, symbol=symbol, configured_ms=job.start_ms, floor_ms=floor, end_ms=end
+        stats.gap_hours[symbol], stats.pending_hours[symbol] = await _record_gaps(
+            sessions,
+            symbol=symbol,
+            configured_ms=job.start_ms,
+            floor_ms=floor,
+            end_ms=end,
+            pending_from_ms=pending_from,
+            corrupt_days=frozenset(
+                int(item["day_ms"])
+                for item in stats.failed_days
+                if item["symbol"] == symbol and item["reason"] == "corrupt"
+            ),
         )
     stats.failed_days.sort(key=lambda item: (str(item["symbol"]), int(item["day_ms"])))
+    stats.pending_days.sort(key=lambda item: (str(item["symbol"]), int(item["day_ms"])))
     _LOG.info("order_flow_backfill_finished", **stats.as_dict())
     if stats.failed_days:
         raise OrderFlowBackfillIncomplete(stats)
@@ -556,12 +763,17 @@ async def _load_day(
     symbol: str,
     day_ms: int,
     floor_ms: int,
+    pending_from_ms: int,
     sleep: Sleep,
 ) -> None:
     for attempt in range(1, ARCHIVE_DAY_ATTEMPTS + 1):
         try:
             hours = await fetch_archive_day(source, symbol=symbol, day_ms=day_ms, floor_ms=floor_ms)
         except ArchiveDayMissing:
+            if day_ms >= pending_from_ms:
+                _LOG.info("order_flow_day_not_published", symbol=symbol, day_ms=day_ms)
+                stats.pending_days.append({"symbol": symbol, "day_ms": day_ms, "reason": PENDING_REASON_NOT_PUBLISHED})
+                return
             _LOG.warning("order_flow_day_missing", symbol=symbol, day_ms=day_ms)
             stats.failed_days.append({"symbol": symbol, "day_ms": day_ms, "reason": "missing"})
             return
@@ -633,14 +845,28 @@ async def _store_day(sessions: SessionFactory, *, symbol: str, hours: Sequence[H
 
 
 async def _record_gaps(
-    sessions: SessionFactory, *, symbol: str, configured_ms: int, floor_ms: int, end_ms: int
-) -> dict[str, int]:
+    sessions: SessionFactory,
+    *,
+    symbol: str,
+    configured_ms: int,
+    floor_ms: int,
+    end_ms: int,
+    pending_from_ms: int,
+    corrupt_days: frozenset[int] = frozenset(),
+) -> tuple[dict[str, int], int]:
     reasons: dict[str, int] = {}
+    pending = 0
     for attempt in range(1, GAP_SYNC_ATTEMPTS + 1):
         try:
             async with _transaction(sessions) as session:
-                reasons = await _sync_gaps(
-                    session, symbol=symbol, configured_ms=configured_ms, floor_ms=floor_ms, end_ms=end_ms
+                reasons, pending = await _sync_gaps(
+                    session,
+                    symbol=symbol,
+                    configured_ms=configured_ms,
+                    floor_ms=floor_ms,
+                    end_ms=end_ms,
+                    pending_from_ms=pending_from_ms,
+                    corrupt_days=corrupt_days,
                 )
         except IntegrityError as exc:
             if not is_open_gap_conflict(exc):
@@ -653,17 +879,28 @@ async def _record_gaps(
                 attempts=GAP_SYNC_ATTEMPTS,
             )
             continue
-        return reasons
-    return reasons
+        return reasons, pending
+    return reasons, pending
 
 
 async def _sync_gaps(
-    session: AsyncSession, *, symbol: str, configured_ms: int, floor_ms: int, end_ms: int
-) -> dict[str, int]:
-    """Звести прогалини `order_flow` символу на `[floor, end)` і повернути кількість годин за причиною."""
+    session: AsyncSession,
+    *,
+    symbol: str,
+    configured_ms: int,
+    floor_ms: int,
+    end_ms: int,
+    pending_from_ms: int,
+    corrupt_days: frozenset[int] = frozenset(),
+) -> tuple[dict[str, int], int]:
+    """Звести прогалини `order_flow` символу на `[floor, end)`: кількість годин за причиною і годин «ще рано».
+
+    Година від `pending_from_ms` без рядка чи без свічки 1h — «ще рано»: не прогалина (b3-ui.md розділ 7). Доба з
+    пошкодженим файлом (`corrupt_days`) — прогалина одразу: файл уже опубліковано, чекати нічого.
+    """
     reasons = {"missing_row": 0, "candle_missing": 0, "volume_mismatch": 0, "rpi_trades": 0}
     if end_ms <= configured_ms:
-        return reasons
+        return reasons, 0
     flow = OrderFlowHourly
     rows = await session.execute(
         select(flow.open_time_ms, flow.buy_qty, flow.sell_qty, flow.rpi_n_trades, Candle.volume)
@@ -685,11 +922,16 @@ async def _sync_gaps(
         .order_by(flow.open_time_ms)
     )
     valid: list[int] = []
+    seen: set[int] = set()
+    pending = 0
     samples: list[dict[str, Any]] = []
-    found = 0
     for open_ms, buy_qty, sell_qty, rpi_trades, volume in rows.all():
-        found += 1
+        seen.add(int(open_ms))
         archived = Decimal(buy_qty) + Decimal(sell_qty)
+        if volume is None and open_ms >= pending_from_ms:
+            pending += 1
+            valid.append(int(open_ms))  # не прогалина: свічку ще може докачати торговий процес
+            continue
         if volume is None:
             reason = "candle_missing"
         elif archived != Decimal(volume):
@@ -710,7 +952,15 @@ async def _sync_gaps(
                 }
             )
     if floor_ms < end_ms:
-        reasons["missing_row"] = (end_ms - floor_ms) // H1_MS - found
+        for hour in range(floor_ms, end_ms, H1_MS):
+            if hour in seen:
+                continue
+            if hour >= pending_from_ms and hour - hour % DAY_MS not in corrupt_days:
+                pending += 1
+                valid.append(hour)  # доба ще не опублікована: не прогалина
+            else:
+                reasons["missing_row"] += 1
+        valid.sort()
     gaps = () if floor_ms >= end_ms else find_gaps(valid, start_ms=floor_ms, end_ms=end_ms, step_ms=H1_MS)
     await sync_open_gaps(
         session,
@@ -723,10 +973,10 @@ async def _sync_gaps(
         gaps=gaps,
     )
     if any(reasons.values()):
-        _LOG.warning("order_flow_gap_reasons", symbol=symbol, **reasons, samples=samples)
+        _LOG.warning("order_flow_gap_reasons", symbol=symbol, **reasons, pending_hours=pending, samples=samples)
     else:
-        _LOG.info("order_flow_hours_verified", symbol=symbol, hours=len(valid))
-    return reasons
+        _LOG.info("order_flow_hours_verified", symbol=symbol, hours=len(valid) - pending, pending_hours=pending)
+    return reasons, pending
 
 
 async def _active_job_id(session: AsyncSession) -> uuid.UUID | None:
