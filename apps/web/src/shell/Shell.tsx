@@ -10,6 +10,7 @@ import { ChartScreen } from "../screens/Chart";
 import { Dashboard } from "../screens/Dashboard";
 import { Decisions } from "../screens/Decisions";
 import { EmergencyStopScreen } from "../screens/EmergencyStop";
+import { Orders } from "../screens/Orders";
 import { Positions } from "../screens/Positions";
 import { RiskScreen } from "../screens/Risk";
 import { Studio } from "../screens/Studio";
@@ -89,6 +90,7 @@ export function Shell({ session, onLeave }: { session: Session; onLeave: () => v
           {screen === "bots" ? <Bots session={session} onUnauthorized={onLeave} /> : null}
           {screen === "chart" ? <ChartScreen session={session} onUnauthorized={onLeave} /> : null}
           {screen === "positions" ? <Positions session={session} onUnauthorized={onLeave} /> : null}
+          {screen === "orders" ? <Orders session={session} onUnauthorized={onLeave} /> : null}
           {screen === "decisions" ? <Decisions session={session} onUnauthorized={onLeave} /> : null}
           {screen === "studio" ? <Studio session={session} onUnauthorized={onLeave} /> : null}
           {screen === "risk" ? <RiskScreen session={session} onUnauthorized={onLeave} /> : null}

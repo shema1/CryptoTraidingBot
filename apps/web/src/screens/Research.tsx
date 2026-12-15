@@ -5,13 +5,16 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { ApiCallError, apiGet, type Schemas, type Session } from "../api/client";
+import { usePolled } from "../api/usePolled";
 import { ApproveModelDialog } from "../confirm/ApproveModelDialog";
 import { asError, type UiError } from "../errors";
-import { formatDecimal, formatUtc } from "../format";
+import { formatDecimal, formatPercent, formatUtc } from "../format";
 import { ErrorBanner } from "../ui/ErrorBanner";
+import { Empty, SourceState } from "../ui/States";
 import { Time } from "../ui/Time";
+import { Word, wordFor } from "../ui/Word";
 import { FieldHelp } from "../help/FieldHelp";
-import { modelStatusHelp, researchHelp, researchMetricHelp, researchText, trialStateHelp } from "../labels";
+import { codeHelp, modelStatusHelp, researchHelp, researchMetricHelp, researchText, trialStateHelp } from "../labels";
 
 type ResearchList = Schemas["ResearchList"];
 type Item = Schemas["ResearchItem"];
@@ -32,8 +35,8 @@ const VERDICT_LABEL: Record<string, string> = {
   REJECTED: "Відхилено",
   WAITING: "Чекає людини",
   BLOCKED: "Заблоковано",
-  CANDIDATE: "CANDIDATE",
-  APPROVED: "APPROVED",
+  CANDIDATE: "Кандидат",
+  APPROVED: "Затверджено",
   RETIRED: "Знято",
   RULE_BEATS_FLAT: "Правило краще за FLAT",
   NO_RULE_BEATS_FLAT: "Жодне правило не краще за FLAT",
@@ -58,8 +61,8 @@ const STAGE_LABEL: Record<string, string> = {
   G1: "Gate G1",
   HOLDOUT: "Hold-out",
   ADMISSION: "Допуск",
-  CANDIDATE: "CANDIDATE",
-  APPROVED: "APPROVED",
+  CANDIDATE: "Кандидат",
+  APPROVED: "Затверджена",
 };
 
 const STATUS_MARK: Record<string, string> = {
@@ -99,52 +102,32 @@ const METRIC_LABEL: Record<string, string> = {
 
 const COMPARE_MARK: Record<string, string> = { ge: "≥", gt: ">", lt: "<", le: "≤" };
 
-const LABEL_TYPE: Record<string, string> = {
-  meta: "meta (ML-фільтр правила)",
-  direct: "direct (пряме прогнозування)",
-  rule_only: "rule_only (правило без ML)",
-};
+// Metrics the API gives as a share of 1: shown in percent.
+const FRACTION_METRICS = new Set(["profitable_fold_share", "max_drawdown_pct"]);
 
 // ---- List ----------------------------------------------------------------------------------------------------
 
 export function ResearchOverview({ session, onUnauthorized, onOpen }: Common & { onOpen: (id: string) => void }) {
-  const [list, setList] = useState<ResearchList | null>(null);
-  const [error, setError] = useState<UiError | null>(null);
-
-  useEffect(() => {
-    let stop = false;
-    const load = () => {
-      void apiGet<ResearchList>(session, "/models/research")
-        .then((body) => {
-          if (stop) return;
-          setList(body);
-          setError(null);
-        })
-        .catch((caught: unknown) => {
-          if (stop) return;
-          if (caught instanceof ApiCallError && caught.status === 401) {
-            onUnauthorized();
-            return;
-          }
-          setError(asError(caught, "Не вдалося прочитати дослідження"));
-        });
-    };
-    load();
-    // The backend caches the list until the journal changes; a slow poll only notices new trials.
-    const timer = window.setInterval(load, 15000);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
-  }, [session, onUnauthorized]);
+  // The backend caches the list until the journal changes; a slow poll only notices new trials.
+  const research = usePolled(
+    useCallback(() => apiGet<ResearchList>(session, "/models/research"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати дослідження",
+    { intervalMs: 15000 },
+  );
+  const list = research.data;
 
   return (
     <section className="stack">
-      <ErrorBanner error={error} />
       <JournalHeader list={list} />
       <h2>Дослідження</h2>
-      {list === null && error === null ? <div className="p muted">Завантаження…</div> : null}
-      {list !== null && list.items.length === 0 ? <div className="p muted">У журналі ще немає досліджень.</div> : null}
+      <SourceState data={research.data} error={research.error} />
+      {list !== null && list.items.length === 0 ? (
+        <Empty title="У журналі ще немає досліджень">
+          Дослідження з'являється після прогону з терміналу (<code>python -m app.ml.research</code>) або пошуку Optuna
+          в «Інструментах» нижче.
+        </Empty>
+      ) : null}
       {list !== null && list.items.length > 0 ? (
         <div className="table-wrap">
           <table>
@@ -208,7 +191,7 @@ function JournalHeader({ list }: { list: ResearchList | null }) {
         <h2>
           Спроб у журналі <FieldHelp id="ml.trial_count" />
         </h2>
-        <div className="p big-number">{journal === null ? "…" : journal.trial_count}</div>
+        <div className="p big-number">{journal === null ? "—" : journal.trial_count}</div>
         <div className="p muted">
           Це N для DSR: кожна нова спроба, будь-якої лінії, підвищує планку для наступних. Число не зменшується.
         </div>
@@ -217,9 +200,9 @@ function JournalHeader({ list }: { list: ResearchList | null }) {
         <h2>
           Моделей для торгівлі <FieldHelp id="metric.research.tradable_models" />
         </h2>
-        <div className="p big-number">{journal === null ? "…" : journal.tradable_models}</div>
+        <div className="p big-number">{journal === null ? "—" : journal.tradable_models}</div>
         <div className="p muted">
-          З них для Live: {journal === null ? "…" : journal.approved_models}{" "}
+          З них для Live: {journal === null ? "—" : journal.approved_models}{" "}
           <FieldHelp id="metric.research.approved_models" />
         </div>
       </article>
@@ -227,9 +210,9 @@ function JournalHeader({ list }: { list: ResearchList | null }) {
         <h2>
           Досліджень <FieldHelp id="metric.research.experiment_count" />
         </h2>
-        <div className="p big-number">{journal === null ? "…" : journal.experiment_count}</div>
+        <div className="p big-number">{journal === null ? "—" : journal.experiment_count}</div>
         <div className="p muted">
-          Відкриттів hold-out: {journal === null ? "…" : journal.holdout_openings}{" "}
+          Відкриттів hold-out: {journal === null ? "—" : journal.holdout_openings}{" "}
           <FieldHelp id="ml.holdout_openings" />
         </div>
       </article>
@@ -247,6 +230,7 @@ export function ResearchPage({
 }: Common & { experimentId: string; onBack: () => void }) {
   const [detail, setDetail] = useState<Detail | null>(null);
   const [error, setError] = useState<UiError | null>(null);
+  const [loadError, setLoadError] = useState<UiError | null>(null);
   const [loading, setLoading] = useState(false);
   const [checked, setChecked] = useState<Gate | null>(null);
   const [checking, setChecking] = useState<number | null>(null);
@@ -268,14 +252,21 @@ export function ResearchPage({
     return apiGet<Detail>(session, `/models/research/${encodeURIComponent(experimentId)}`)
       .then((body) => {
         setDetail(body);
-        setError(null);
+        setLoadError(null);
       })
-      .catch((caught: unknown) => fail(caught, "Не вдалося прочитати дослідження"))
+      .catch((caught: unknown) => {
+        if (caught instanceof ApiCallError && caught.status === 401) {
+          onUnauthorized();
+          return;
+        }
+        setLoadError(asError(caught, "Не вдалося прочитати дослідження"));
+      })
       .finally(() => setLoading(false));
-  }, [session, experimentId, fail]);
+  }, [session, experimentId, onUnauthorized]);
 
   useEffect(() => {
     setDetail(null);
+    setLoadError(null);
     setChecked(null);
     void load();
   }, [load]);
@@ -303,9 +294,12 @@ export function ResearchPage({
           {loading ? "Оновлення…" : "Оновити"}
         </button>
       </div>
-      <ErrorBanner error={error} />
+      <ErrorBanner error={error} onDismiss={() => setError(null)} />
+      <SourceState data={detail} error={loadError} />
       {detail === null || item === null ? (
-        <div className="p muted">{loading ? "Рахую вердикт…" : "Дослідження не завантажено."}</div>
+        loadError === null ? (
+          <div className="p muted">Рахую вердикт…</div>
+        ) : null
       ) : (
         <>
           <header>
@@ -388,7 +382,7 @@ export function ResearchPage({
                           {trial.id === item.trial_id ? <span className="muted"> · за нею судять</span> : null}
                         </td>
                         <td>
-                          {trial.state} <StatusHelp id={trialStateHelp(trial.state)} />
+                          <Word id={trialStateHelp(trial.state)} code={trial.state} />
                           {trial.invalidated ? <span className="muted"> · недійсна</span> : null}
                           {trial.baseline ? <span className="muted"> · бейзлайн</span> : null}
                         </td>
@@ -444,7 +438,7 @@ export function ResearchPage({
                       <tr key={model.model_version}>
                         <td>{model.model_version}</td>
                         <td>
-                          {model.status} <StatusHelp id={modelStatusHelp(model.status)} />
+                          <Word id={modelStatusHelp(model.status)} code={model.status} />
                         </td>
                         <td>{model.validated_by ?? "—"}</td>
                         <td><Time ms={model.created_at_ms} /></td>
@@ -519,8 +513,8 @@ function ReasonList({ reasons, empty }: { reasons: Reason[]; empty: string }) {
     <ul className="reasons">
       {reasons.map((reason, index) => (
         <li key={`${reason.code}-${index}`}>
-          {researchText("reason", reason.code)} <StatusHelp id={researchHelp("reason", reason.code)} />
-          <span className="muted code"> {reason.code}</span>
+          <span title={`Код: ${reason.code}`}>{researchText("reason", reason.code)}</span>{" "}
+          <StatusHelp id={researchHelp("reason", reason.code)} />
           {reason.detail !== null ? <div className="muted">{reason.detail}</div> : null}
         </li>
       ))}
@@ -596,7 +590,9 @@ function MetricTable({ metrics }: { metrics: Metric[] }) {
               <td>
                 {metric.threshold === null
                   ? "—"
-                  : `${COMPARE_MARK[metric.compare ?? ""] ?? ""} ${formatDecimal(metric.threshold, 4)}`}
+                  : `${COMPARE_MARK[metric.compare ?? ""] ?? ""} ${
+                      FRACTION_METRICS.has(metric.key) ? formatPercent(metric.threshold) : formatDecimal(metric.threshold, 4)
+                    }`}
               </td>
               <td className="passed-cell">{passedText(metric.passed)}</td>
             </tr>
@@ -671,7 +667,7 @@ function CatalogRules({ detail }: { detail: Detail }) {
             {detail.rules.map((rule) => (
               <tr key={rule.trial_id}>
                 <td>
-                  {rule.name}
+                  {wordFor(codeHelp("strategy", rule.name), rule.name)}
                   {rule.baseline ? <span className="muted"> · бейзлайн</span> : null}
                   <div className="muted">{paramsText(rule.params)}</div>
                 </td>
@@ -715,7 +711,7 @@ function FoldsSection({ folds }: { folds: FoldPoint[] }) {
                 Фолд <FieldHelp id="column.ml.fold" />
               </th>
               <th>
-                Відрізок <FieldHelp id="column.research.fold_period" />
+                Відрізок (UTC) <FieldHelp id="column.research.fold_period" />
               </th>
               <th>Угод</th>
               <th>Результат, USDT</th>
@@ -921,14 +917,23 @@ function researchName(item: Item): string {
     const chosen = selectedNames(item.rule);
     return `${symbol} · вибір правила${chosen === "" ? "" : ` (обрано ${chosen})`} · ${item.timeframe}`;
   }
-  const rule = typeof item.rule.name === "string" ? item.rule.name : item.label_type === "direct" ? "без правила" : "—";
-  return `${symbol} · ${rule} · ${item.timeframe} · ${item.label_type}`;
+  const rule =
+    typeof item.rule.name === "string"
+      ? wordFor(codeHelp("strategy", item.rule.name), item.rule.name)
+      : item.label_type === "direct"
+        ? "без правила"
+        : "—";
+  return `${symbol} · ${rule} · ${item.timeframe} · ${labelTypeWord(item.label_type)}`;
 }
 
 function typeLabel(item: Item): string {
-  const base = item.kind === "catalog" ? "каталог правил" : (LABEL_TYPE[item.label_type] ?? item.label_type);
+  const base = item.kind === "catalog" ? "каталог правил" : labelTypeWord(item.label_type);
   const stage = item.stage !== null ? ` · ${item.stage}` : "";
   return `${base}${item.optuna ? " · Optuna" : ""}${stage}`;
+}
+
+function labelTypeWord(labelType: string): string {
+  return wordFor(codeHelp("label_type", labelType), labelType);
 }
 
 function selectedNames(rule: Record<string, unknown>): string {
@@ -937,7 +942,7 @@ function selectedNames(rule: Record<string, unknown>): string {
   return selected
     .map((entry: unknown) =>
       typeof entry === "object" && entry !== null && typeof (entry as { name?: unknown }).name === "string"
-        ? (entry as { name: string }).name
+        ? wordFor(codeHelp("strategy", (entry as { name: string }).name), (entry as { name: string }).name)
         : "",
     )
     .filter((name) => name !== "")
@@ -962,7 +967,7 @@ function metricValue(metric: Metric): string {
   if (metric.unbounded) return "∞";
   if (metric.flag !== null) return metric.flag ? "так" : "ні";
   if (metric.value === null) return "—";
-  return formatDecimal(metric.value, 4);
+  return FRACTION_METRICS.has(metric.key) ? formatPercent(metric.value) : formatDecimal(metric.value, 4);
 }
 
 function passedText(passed: boolean | null): string {

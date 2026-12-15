@@ -703,7 +703,7 @@
     "level": "tooltip"
   },
   "column.job.progress": {
-    "short": "Частка вже зробленого, від 0 до 1, і короткий опис поточного кроку.",
+    "short": "Частка вже зробленого у відсотках і короткий опис поточного кроку.",
     "level": "tooltip"
   },
   "column.ml.experiment": {
@@ -746,34 +746,42 @@
     "level": "popover"
   },
   "status.job.QUEUED": {
+    "label": "У черзі",
     "short": "Задача чекає воркер. Закриття сторінки її не зупиняє.",
     "level": "tooltip"
   },
   "status.job.RUNNING": {
+    "label": "Виконується",
     "short": "Воркер виконує задачу зараз. Прогрес — частка від 0 до 1.",
     "level": "tooltip"
   },
   "status.job.DONE": {
+    "label": "Завершена",
     "short": "Задача завершилась. Спроби Optuna вже в журналі.",
     "level": "tooltip"
   },
   "status.job.FAILED": {
+    "label": "Зірвалась",
     "short": "Задача зірвалась. Продовження Optuna створює новий рядок, цей лишається в історії.",
     "level": "tooltip"
   },
   "status.job.CANCELED": {
+    "label": "Скасована",
     "short": "Людина скасувала задачу. Незавершена спроба Optuna в журнал не пишеться.",
     "level": "tooltip"
   },
   "status.trial.COMPLETE": {
+    "label": "Повна",
     "short": "Спроба записала кожен фолд walk-forward.",
     "level": "tooltip"
   },
   "status.trial.PRUNED": {
+    "label": "Зупинена пошуком",
     "short": "Пошук зупинив спробу раніше. Вона все одно рахується в лічильнику.",
     "level": "tooltip"
   },
   "status.trial.FAILED": {
+    "label": "Зірвалась",
     "short": "Спроба зірвалась після старту. Вона все одно рахується в лічильнику.",
     "level": "tooltip"
   },
@@ -2026,6 +2034,163 @@
     "level": "tooltip"
   },
   "status.decision.reason.TAKE_PROFIT": {
+    "label": "Тейк-профіт",
+    "short": "Прослизання виходу по тейк-профіту.",
+    "level": "tooltip"
+  },
+  "column.order.created": {
+    "short": "Коли ордер записано локально, ще до відправки на біржу. Час у вашій зоні; UTC — у підказці.",
+    "level": "tooltip"
+  },
+  "column.order.side": {
+    "short": "Купівля чи продаж. Для закриття позиції сторона протилежна стороні позиції.",
+    "level": "tooltip"
+  },
+  "column.order.purpose": {
+    "short": "Вхід збільшує позицію і проходить Risk Engine. Вихід лише зменшує її, і Risk Engine його не блокує.",
+    "level": "tooltip"
+  },
+  "column.order.type": {
+    "short": "Ринковий ордер виконується за наявною ціною, лімітний — за своєю або кращою.",
+    "level": "tooltip"
+  },
+  "column.order.origin": {
+    "short": "Звідки взявся ордер: бот, тестовий вхід людини, біржа чи звірка невідомого.",
+    "level": "tooltip"
+  },
+  "column.order.state": {
+    "short": "Стан ордера за графом виконання. Що означає конкретний стан — підказка біля значення.",
+    "level": "tooltip"
+  },
+  "column.order.qty": {
+    "short": "Замовлена кількість у базовій монеті.",
+    "level": "tooltip"
+  },
+  "column.order.filled": {
+    "short": "Виконана кількість у базовій монеті. Рахується лише з угод біржі, не з наміру.",
+    "level": "tooltip"
+  },
+  "column.order.price": {
+    "short": "Ціна лімітного ордера, USDT. У ринкового ордера її немає.",
+    "level": "tooltip"
+  },
+  "column.order.sl": {
+    "short": "Стоп-лос, відправлений разом з ордером, USDT. Чи стоїть захист на позиції, видно в «Позиціях».",
+    "level": "tooltip"
+  },
+  "column.order.tp": {
+    "short": "Тейк-профіт, відправлений разом з ордером, USDT.",
+    "level": "tooltip"
+  },
+  "column.order.reject": {
+    "short": "Чому біржа або бот відхилили ордер. Порожньо — відмови не було.",
+    "level": "tooltip"
+  },
+  "column.order.client_id": {
+    "short": "Ідентифікатор, записаний до відправки. За ним ордер шукають у журналі бота і на біржі.",
+    "level": "tooltip"
+  },
+  "status.order.side.BUY": {
+    "label": "Купівля",
+    "short": "Ордер на купівлю.",
+    "level": "tooltip"
+  },
+  "status.order.side.SELL": {
+    "label": "Продаж",
+    "short": "Ордер на продаж.",
+    "level": "tooltip"
+  },
+  "status.order.type.MARKET": {
+    "label": "Ринковий",
+    "short": "Виконується одразу за наявною ціною.",
+    "level": "tooltip"
+  },
+  "status.order.type.LIMIT": {
+    "label": "Лімітний",
+    "short": "Виконується за вказаною ціною або кращою.",
+    "level": "tooltip"
+  },
+  "status.order.origin.BOT": {
+    "label": "Бот",
+    "short": "Ордер поставив торговий бот.",
+    "level": "tooltip"
+  },
+  "status.order.origin.MANUAL_TEST": {
+    "label": "Тестовий вхід",
+    "short": "Тестовий вхід, запущений людиною на Demo чи Testnet.",
+    "level": "tooltip"
+  },
+  "status.order.origin.ORPHAN": {
+    "label": "Без власника",
+    "short": "Ордер без власника в записах бота, знайдений звіркою.",
+    "level": "tooltip"
+  },
+  "status.order.origin.EXCHANGE": {
+    "label": "Біржа",
+    "short": "Ордер створила біржа, наприклад спрацював її стоп.",
+    "level": "tooltip"
+  },
+  "status.order.exit.TIME_STOP": {
+    "label": "За часом",
+    "short": "Бот виходить, бо позиція прожила свою кількість свічок.",
+    "level": "tooltip"
+  },
+  "status.order.exit.MANUAL_CLOSE": {
+    "label": "Вручну",
+    "short": "Людина натиснула «Закрити» в «Позиціях».",
+    "level": "tooltip"
+  },
+  "status.strategy.ema_cross": {
+    "label": "Перетин EMA",
+    "short": "Вхід за перетином двох ковзних середніх ціни.",
+    "level": "tooltip"
+  },
+  "status.strategy.breakout": {
+    "label": "Пробій діапазону",
+    "short": "Вхід, коли ціна виходить за межі свого недавнього діапазону.",
+    "level": "tooltip"
+  },
+  "status.label_type.meta": {
+    "label": "Фільтр правила моделлю",
+    "short": "Правило пропонує вхід, а модель вирішує, чи його брати.",
+    "level": "tooltip"
+  },
+  "status.label_type.direct": {
+    "label": "Пряме прогнозування",
+    "short": "Модель сама обирає напрямок, без первинного правила.",
+    "level": "tooltip"
+  },
+  "status.label_type.rule_only": {
+    "label": "Правило без моделі",
+    "short": "Торгує саме правило, моделі немає.",
+    "level": "tooltip"
+  },
+  "status.slippage.INSUFFICIENT_DATA": {
+    "label": "Замало даних",
+    "short": "Вчасних угод замало, рекомендація ноги не змінюється.",
+    "level": "tooltip"
+  },
+  "status.slippage.RAISE": {
+    "label": "Підняти",
+    "short": "Фактичне прослизання більше за модельне: для наступного навчання варто взяти вище.",
+    "level": "tooltip"
+  },
+  "status.slippage.KEEP": {
+    "label": "Залишити",
+    "short": "Фактичне прослизання в межах моделі, значення лишається.",
+    "level": "tooltip"
+  },
+  "status.slippage.leg.ENTRY": {
+    "label": "Вхід",
+    "short": "Прослизання вхідного ордера; виходи за часом рахуються тут же.",
+    "level": "tooltip"
+  },
+  "status.slippage.leg.STOP": {
+    "label": "Стоп-лос",
+    "short": "Прослизання виходу по стоп-лосу.",
+    "level": "tooltip"
+  },
+  "status.slippage.leg.TARGET": {
     "label": "Тейк-профіт",
     "short": "Прослизання виходу по тейк-профіту.",
     "level": "tooltip"

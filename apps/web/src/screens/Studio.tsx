@@ -1,18 +1,20 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { ApiCallError, apiGet, apiList, apiSend, type Schemas, type Session } from "../api/client";
 import { openUiSocket } from "../api/socket";
+import { usePolled } from "../api/usePolled";
 import { ApproveModelDialog } from "../confirm/ApproveModelDialog";
 import { ConfirmDialog } from "../confirm/ConfirmDialog";
 import { useConfirmedCommands } from "../confirm/command";
 import { asError, type UiError } from "../errors";
-import { formatText } from "../format";
+import { formatDecimal, formatPercent, formatUsdt } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
-import { jobStatusHelp, modelStatusHelp, trialStateHelp } from "../labels";
+import { codeHelp, jobStatusHelp, modelStatusHelp, trialStateHelp } from "../labels";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
-import { Truncated } from "../ui/States";
+import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
+import { Word, wordFor } from "../ui/Word";
 import { ResearchOverview, ResearchPage } from "./Research";
 
 type Spec = Schemas["OptunaSpec"];
@@ -43,22 +45,70 @@ type FormState = {
 };
 
 export function Studio({ session, onUnauthorized }: Props) {
-  const [spec, setSpec] = useState<Spec | null>(null);
-  const [form, setForm] = useState<FormState | null>(null);
-  const [jobs, setJobs] = useState<Job[]>([]);
-  const [journal, setJournal] = useState<Journal | null>(null);
-  const [experiments, setExperiments] = useState<Experiment[]>([]);
+  const spec = usePolled(
+    useCallback(() => apiGet<Spec>(session, "/jobs/optuna/spec"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати параметри пошуку",
+  );
+  const jobs = usePolled(
+    useCallback(() => apiList<Job>(session, "/jobs?kind=optuna_meta"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати задачі",
+  );
+  const journal = usePolled(
+    useCallback(() => apiGet<Journal>(session, "/models/journal"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати журнал",
+  );
+  const experiments = usePolled(
+    useCallback(() => apiList<Experiment>(session, "/models/experiments"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати експерименти",
+  );
+  const models = usePolled(
+    useCallback(() => apiList<Model>(session, "/models"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати моделі",
+  );
   const [experimentId, setExperimentId] = useState<string | null>(null);
-  const [trials, setTrials] = useState<Trial[]>([]);
-  const [trialId, setTrialId] = useState<number | null>(null);
-  const [models, setModels] = useState<Model[]>([]);
+  const trials = usePolled(
+    useCallback(
+      () =>
+        experimentId === null
+          ? Promise.resolve(null)
+          : apiList<Trial>(session, `/models/experiments/${encodeURIComponent(experimentId)}/trials`),
+      [session, experimentId],
+    ),
+    onUnauthorized,
+    "Не вдалося прочитати спроби",
+    { intervalMs: null },
+  );
   const [modelVersion, setModelVersion] = useState<string | null>(null);
-  const [card, setCard] = useState<Card | null>(null);
-  const [slippage, setSlippage] = useState<Slippage | null>(null);
+  const card = usePolled(
+    useCallback(
+      () =>
+        modelVersion === null
+          ? Promise.resolve(null)
+          : apiGet<Card>(session, `/models/${encodeURIComponent(modelVersion)}`),
+      [session, modelVersion],
+    ),
+    onUnauthorized,
+    "Не вдалося прочитати модель",
+    { intervalMs: null },
+  );
+  const slippage = usePolled(
+    useCallback(() => readSlippage(session, modelVersion), [session, modelVersion]),
+    onUnauthorized,
+    "Не вдалося прочитати звіт прослизання",
+    { intervalMs: null },
+  );
+  const [form, setForm] = useState<FormState | null>(null);
+  const [trialId, setTrialId] = useState<number | null>(null);
+  // What a command answered; every list keeps its own failure.
   const [error, setError] = useState<UiError | null>(null);
-  const [partial, setPartial] = useState({ jobs: false, experiments: false, models: false, trials: false });
   const { allowed } = useShell();
-  const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState<string | null>(null);
+  const busy = running !== null;
   const [approveOpen, setApproveOpen] = useState(false);
   const [reason, setReason] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
@@ -68,61 +118,20 @@ export function Studio({ session, onUnauthorized }: Props) {
     setError(text);
   });
 
+  const specData = spec.data;
+  useEffect(() => {
+    if (specData !== null) setForm((current) => current ?? formFrom(specData));
+  }, [specData]);
+
+  const updateJobs = jobs.update;
   useEffect(() => {
     let stop = false;
-    const fail = (caught: unknown) => {
-      if (stop) return;
-      if (caught instanceof ApiCallError && caught.status === 401) {
-        onUnauthorized();
-        return;
-      }
-      setError(asError(caught, "Не вдалося оновити ML Studio"));
-    };
-    const load = () => {
-      void apiGet<Spec>(session, "/jobs/optuna/spec")
-        .then((body) => {
-          if (stop) return;
-          setSpec(body);
-          setForm((current) => current ?? formFrom(body));
-        })
-        .catch(fail);
-      void apiList<Job>(session, "/jobs?kind=optuna_meta")
-        .then((listing) => {
-          if (stop) return;
-          setJobs(listing.items);
-          setPartial((current) => ({ ...current, jobs: listing.truncated }));
-        })
-        .catch(fail);
-      void apiGet<Journal>(session, "/models/journal")
-        .then((body) => {
-          if (!stop) setJournal(body);
-        })
-        .catch(fail);
-      void apiList<Experiment>(session, "/models/experiments")
-        .then((listing) => {
-          if (stop) return;
-          setExperiments(listing.items);
-          setPartial((current) => ({ ...current, experiments: listing.truncated }));
-        })
-        .catch(fail);
-      void apiList<Model>(session, "/models")
-        .then((listing) => {
-          if (!stop) {
-            setModels(listing.items);
-            setPartial((current) => ({ ...current, models: listing.truncated }));
-            setError(null);
-          }
-        })
-        .catch(fail);
-    };
-    load();
-    const timer = window.setInterval(load, 5000);
     const close = openUiSocket(
       session,
       ["jobs"],
       (channel, data) => {
         if (channel !== "jobs" || !isJob(data) || data.kind !== "optuna_meta") return;
-        setJobs((rows) => mergeJob(rows, data));
+        updateJobs((listing) => ({ ...listing, items: mergeJob(listing.items, data) }));
       },
       () => {
         if (!stop) onUnauthorized();
@@ -130,65 +139,9 @@ export function Studio({ session, onUnauthorized }: Props) {
     );
     return () => {
       stop = true;
-      window.clearInterval(timer);
       close();
     };
-  }, [session, onUnauthorized]);
-
-  useEffect(() => {
-    if (experimentId === null) {
-      setTrials([]);
-      setTrialId(null);
-      return;
-    }
-    let stop = false;
-    void apiList<Trial>(session, `/models/experiments/${encodeURIComponent(experimentId)}/trials`)
-      .then((listing) => {
-        if (stop) return;
-        setTrials(listing.items);
-        setPartial((current) => ({ ...current, trials: listing.truncated }));
-        setTrialId(listing.items[0]?.id ?? null);
-      })
-      .catch((caught: unknown) => {
-        if (stop) return;
-        if (caught instanceof ApiCallError && caught.status === 401) onUnauthorized();
-        else setError(asError(caught, "Не вдалося прочитати спроби"));
-      });
-    return () => {
-      stop = true;
-    };
-  }, [session, experimentId, onUnauthorized]);
-
-  useEffect(() => {
-    if (modelVersion === null) {
-      setCard(null);
-      setSlippage(null);
-      return;
-    }
-    let stop = false;
-    const version = encodeURIComponent(modelVersion);
-    void apiGet<Card>(session, `/models/${version}`)
-      .then((body) => {
-        if (!stop) setCard(body);
-      })
-      .catch((caught: unknown) => {
-        if (!stop) setError(asError(caught, "Не вдалося прочитати модель"));
-      });
-    void apiGet<Slippage>(session, `/models/${version}/slippage`)
-      .then((body) => {
-        if (!stop) setSlippage(body);
-      })
-      .catch((caught: unknown) => {
-        if (stop) return;
-        setSlippage(null);
-        if (caught instanceof ApiCallError && caught.status !== 404 && caught.status !== 409) {
-          setError(caught);
-        }
-      });
-    return () => {
-      stop = true;
-    };
-  }, [session, modelVersion]);
+  }, [session, onUnauthorized, updateJobs]);
 
   const fail = (caught: unknown) => {
     if (caught instanceof ApiCallError && caught.status === 401) {
@@ -206,7 +159,7 @@ export function Studio({ session, onUnauthorized }: Props) {
       setError("Кількість спроб і seed мають бути цілими числами");
       return;
     }
-    setBusy(true);
+    setRunning("постановка пошуку");
     void apiSend<Job>(session, "POST", "/jobs/optuna", {
       strategy: form.strategy,
       n_trials: nTrials,
@@ -217,25 +170,26 @@ export function Studio({ session, onUnauthorized }: Props) {
       max_notional_per_symbol_usd: form.max_notional_per_symbol_usd,
     })
       .then((job) => {
-        setJobs((rows) => mergeJob(rows, job));
+        updateJobs((listing) => ({ ...listing, items: mergeJob(listing.items, job) }));
         setError(null);
       })
       .catch(fail)
-      .finally(() => setBusy(false));
+      .finally(() => setRunning(null));
   };
 
   const command = (jobId: string, action: "cancel" | "resume") => {
-    setBusy(true);
+    setRunning(action === "cancel" ? "скасування задачі" : "продовження задачі");
     void apiSend<Job>(session, "POST", `/jobs/${jobId}/${action}`)
       .then((job) => {
-        setJobs((rows) => mergeJob(rows, job));
+        updateJobs((listing) => ({ ...listing, items: mergeJob(listing.items, job) }));
         setError(null);
       })
       .catch(fail)
-      .finally(() => setBusy(false));
+      .finally(() => setRunning(null));
   };
 
-  const selectedTrial = trials.find((trial) => trial.id === trialId) ?? null;
+  const trialRows = trials.data?.items ?? [];
+  const selectedTrial = trialRows.find((trial) => trial.id === trialId) ?? trialRows[0] ?? null;
 
   // POST /models/trials/{id}/invalidate: the first request carries only the reason. The backend answers
   // CONFIRMATION_REQUIRED with INVALIDATE TRIAL <id> <reason> (reason normalized by the backend).
@@ -255,11 +209,18 @@ export function Studio({ session, onUnauthorized }: Props) {
       helpId: "action.invalidate_trial",
       facts: [
         `Експеримент: ${experimentId ?? "—"}`,
-        `Спроба №${trial.trial_no} (id ${trial.id}) · ${trial.state}`,
+        `Спроба №${trial.trial_no} (id ${trial.id}) · ${wordFor(trialStateHelp(trial.state), trial.state)}`,
         `Причина: ${reason}`,
       ],
       done: (result) => {
-        setTrials((rows) => rows.map((row) => (row.id === result.trial_id ? { ...row, invalidated: true } : row)));
+        trials.update((listing) =>
+          listing === null
+            ? listing
+            : {
+                ...listing,
+                items: listing.items.map((row) => (row.id === result.trial_id ? { ...row, invalidated: true } : row)),
+              },
+        );
         setReason("");
         setNotice(`Спробу id ${result.trial_id} позначено недійсною: ${result.reason}`);
         setError(null);
@@ -278,15 +239,21 @@ export function Studio({ session, onUnauthorized }: Props) {
     );
   }
 
+  const jobRows = jobs.data?.items ?? [];
+  const experimentRows = experiments.data?.items ?? [];
+  const modelRows = models.data?.items ?? [];
+  const shownCard = modelVersion === null ? null : card.data;
+
   return (
     <div className="stack">
-      <ErrorBanner error={error} />
+      <ErrorBanner error={error} onDismiss={() => setError(null)} />
+      <Running title={running ?? commands.running} />
       {notice !== null ? (
         <p className="banner banner--ok" role="status">
           {notice}
         </p>
       ) : null}
-      {partial.jobs || partial.experiments || partial.models || partial.trials ? (
+      {jobs.data?.truncated || experiments.data?.truncated || models.data?.truncated || trials.data?.truncated ? (
         <Truncated what="задачі, експерименти, спроби чи моделі в «Інструментах»" />
       ) : null}
       <ResearchOverview session={session} onUnauthorized={onUnauthorized} onOpen={setResearchId} />
@@ -302,15 +269,18 @@ export function Studio({ session, onUnauthorized }: Props) {
               <h2>
                 Спроби журналу <FieldHelp id="ml.trial_count" />
               </h2>
-              <p>{journal === null ? "…" : journal.trial_count}</p>
+              <SourceState data={journal.data} error={journal.error} />
+              {journal.data !== null ? <p>{journal.data.trial_count}</p> : null}
             </article>
             <article className="card">
               <h2>
                 Відкриття hold-out <FieldHelp id="ml.holdout_openings" />
               </h2>
-              {journal === null || journal.openings.length === 0 ? <p className="muted">Ще не відкривали.</p> : null}
+              {journal.data !== null && journal.data.openings.length === 0 ? (
+                <p className="muted">Ще не відкривали.</p>
+              ) : null}
               <ul>
-                {journal?.openings.map((item) => (
+                {journal.data?.openings.map((item) => (
                   <li key={`${item.holdout_from_ms}:${item.holdout_to_ms}`}>
                     {item.openings} із {item.limit} · <Time ms={item.holdout_from_ms} /> — <Time ms={item.holdout_to_ms} />
                   </li>
@@ -321,24 +291,24 @@ export function Studio({ session, onUnauthorized }: Props) {
 
           <section>
             <h2>Пошук Optuna</h2>
-            {spec === null || form === null ? <p className="muted">Параметри ще не завантажені.</p> : null}
-            {spec !== null && form !== null ? (
+            <SourceState data={spec.data} error={spec.error} />
+            {spec.data !== null && form !== null ? (
               <>
                 <p>
-                  Символи: {spec.symbols.join(", ")}. Торговий: {spec.trading_symbol}.
+                  Символи: {spec.data.symbols.join(", ")}. Торговий: {spec.data.trading_symbol}.
                 </p>
                 <p>
-                  Таргет <FieldHelp id="ml.tp_atr_mult" /> {show(spec.target.tp_atr_mult)} ·{" "}
-                  <FieldHelp id="ml.sl_atr_mult" /> {show(spec.target.sl_atr_mult)} · <FieldHelp id="ml.horizon_bars" />{" "}
-                  {show(spec.target.horizon_bars)}
+                  Таргет <FieldHelp id="ml.tp_atr_mult" /> {show(spec.data.target.tp_atr_mult)} ·{" "}
+                  <FieldHelp id="ml.sl_atr_mult" /> {show(spec.data.target.sl_atr_mult)} · <FieldHelp id="ml.horizon_bars" />{" "}
+                  {show(spec.data.target.horizon_bars)}
                 </p>
                 <p>
-                  Діапазони <FieldHelp id="ml.optuna_ranges" /> {show(spec.ranges.num_leaves)} листя, глибина{" "}
-                  {show(spec.ranges.max_depth)}, спроб {spec.n_trials_min}–{spec.n_trials_max}.
+                  Діапазони <FieldHelp id="ml.optuna_ranges" /> {show(spec.data.ranges.num_leaves)} листя, глибина{" "}
+                  {show(spec.data.ranges.max_depth)}, спроб {spec.data.n_trials_min}–{spec.data.n_trials_max}.
                 </p>
                 <p>
-                  Поріг вигоди <FieldHelp id="ml.min_edge" /> {spec.min_edge_atr}. Поріг імовірності{" "}
-                  <FieldHelp id="ml.min_confidence" /> {spec.min_confidence}. Пошук їх не змінює.
+                  Поріг вигоди <FieldHelp id="ml.min_edge" /> {spec.data.min_edge_atr} ATR. Поріг імовірності{" "}
+                  <FieldHelp id="ml.min_confidence" /> {spec.data.min_confidence}. Пошук їх не змінює.
                 </p>
                 <div className="row-controls">
                   <label>
@@ -349,9 +319,9 @@ export function Studio({ session, onUnauthorized }: Props) {
                       value={form.strategy}
                       onChange={(event) => setForm({ ...form, strategy: event.target.value === "breakout" ? "breakout" : "ema_cross" })}
                     >
-                      {spec.strategies.map((item) => (
+                      {spec.data.strategies.map((item) => (
                         <option key={item.name} value={item.name}>
-                          {item.name}
+                          {wordFor(codeHelp("strategy", item.name), item.name)}
                         </option>
                       ))}
                     </select>
@@ -361,32 +331,32 @@ export function Studio({ session, onUnauthorized }: Props) {
                     <input value={form.n_trials} onChange={(event) => setForm({ ...form, n_trials: event.target.value })} />
                   </label>
                   <label>
-                    Seed
+                    Зерно випадковості (seed)
                     <input value={form.seed} onChange={(event) => setForm({ ...form, seed: event.target.value })} />
                   </label>
                   <label>
-                    Капітал бектесту
+                    Капітал бектесту, USDT
                     <input
                       value={form.initial_equity}
                       onChange={(event) => setForm({ ...form, initial_equity: event.target.value })}
                     />
                   </label>
                   <label>
-                    Маржа
+                    Ставка підтримувальної маржі, частка (= {formatPercent(form.maintenance_margin_rate)})
                     <input
                       value={form.maintenance_margin_rate}
                       onChange={(event) => setForm({ ...form, maintenance_margin_rate: event.target.value })}
                     />
                   </label>
                   <label>
-                    Мінімальний капітал
+                    Мінімальний капітал, USDT
                     <input
                       value={form.min_equity_usd}
                       onChange={(event) => setForm({ ...form, min_equity_usd: event.target.value })}
                     />
                   </label>
                   <label>
-                    Стеля номіналу
+                    Стеля номіналу на символ, USDT
                     <input
                       value={form.max_notional_per_symbol_usd}
                       onChange={(event) => setForm({ ...form, max_notional_per_symbol_usd: event.target.value })}
@@ -402,8 +372,13 @@ export function Studio({ session, onUnauthorized }: Props) {
 
           <section>
             <h2>Задачі пошуку</h2>
-            {jobs.length === 0 ? <p className="muted">Задач Optuna немає.</p> : null}
-            <div className="table-wrap">
+            <SourceState data={jobs.data} error={jobs.error} />
+            {jobs.data !== null && jobRows.length === 0 ? (
+              <Empty title="Задач пошуку ще не було">
+                Задача з'являється після «Поставити пошук». Виконує її воркер — окремий процес.
+              </Empty>
+            ) : null}
+            <div className="table-wrap" hidden={jobRows.length === 0}>
               <table>
                 <thead>
                   <tr>
@@ -419,14 +394,14 @@ export function Studio({ session, onUnauthorized }: Props) {
                   </tr>
                 </thead>
                 <tbody>
-                  {jobs.map((job) => (
+                  {jobRows.map((job) => (
                     <tr key={job.id}>
                       <td>
-                        {job.status} <StatusHelp id={jobStatusHelp(job.status)} />
+                        <Word id={jobStatusHelp(job.status)} code={job.status} />
                         {job.error !== null ? <span className="muted"> {job.error}</span> : null}
                       </td>
                       <td>
-                        {job.progress}
+                        {formatPercent(job.progress)}
                         {job.progress_message !== null ? <span className="muted"> {job.progress_message}</span> : null}
                       </td>
                       <td>{job.attempt}</td>
@@ -452,7 +427,13 @@ export function Studio({ session, onUnauthorized }: Props) {
 
           <section>
             <h2>Журнал</h2>
-            <div className="table-wrap">
+            <SourceState data={experiments.data} error={experiments.error} />
+            {experiments.data !== null && experimentRows.length === 0 ? (
+              <Empty title="У журналі ще немає експериментів">
+                Експеримент з'являється після пошуку Optuna або прогону досліджень з терміналу.
+              </Empty>
+            ) : null}
+            <div className="table-wrap" hidden={experimentRows.length === 0}>
               <table>
                 <thead>
                   <tr>
@@ -470,7 +451,7 @@ export function Studio({ session, onUnauthorized }: Props) {
                   </tr>
                 </thead>
                 <tbody>
-                  {experiments.map((row) => (
+                  {experimentRows.map((row) => (
                     <tr key={row.id}>
                       <td>
                         <button type="button" onClick={() => setExperimentId(row.id)}>
@@ -478,29 +459,36 @@ export function Studio({ session, onUnauthorized }: Props) {
                         </button>
                       </td>
                       <td>
-                        {row.research_line} <span className="muted">{row.label_type}</span>
+                        {row.research_line}{" "}
+                        <span className="muted">{wordFor(codeHelp("label_type", row.label_type), row.label_type)}</span>
                       </td>
                       <td>{row.trial_count}</td>
-                      <td>{formatText(row.dsr)}</td>
-                      <td>{formatText(row.pbo)}</td>
+                      <td>{formatDecimal(row.dsr, 4)}</td>
+                      <td>{formatDecimal(row.pbo, 4)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            {selectedTrial === null ? <p className="muted">Оберіть експеримент, щоб побачити фолди.</p> : null}
-            {trials.length > 0 ? (
+            {experimentId === null && experimentRows.length > 0 ? (
+              <p className="muted">Оберіть експеримент, щоб побачити фолди.</p>
+            ) : null}
+            {experimentId !== null ? <SourceState data={trials.data} error={trials.error} /> : null}
+            {experimentId !== null && trials.data !== null && trialRows.length === 0 ? (
+              <p className="muted">В цьому експерименті спроб немає.</p>
+            ) : null}
+            {trialRows.length > 0 ? (
               <label>
                 <span className="label-line">
                   Спроба <FieldHelp id="column.ml.trial" />
                 </span>
                 <select
-                  value={trialId ?? ""}
+                  value={selectedTrial?.id ?? ""}
                   onChange={(event) => setTrialId(Number(event.target.value))}
                 >
-                  {trials.map((trial) => (
+                  {trialRows.map((trial) => (
                     <option key={trial.id} value={trial.id}>
-                      {trial.trial_no} · {trial.state}
+                      {trial.trial_no} · {wordFor(trialStateHelp(trial.state), trial.state)}
                       {trial.invalidated ? " · недійсна" : ""}
                     </option>
                   ))}
@@ -579,12 +567,22 @@ export function Studio({ session, onUnauthorized }: Props) {
                 </table>
               </div>
             ) : null}
-            {selectedTrial !== null ? <StatusHelp id={trialStateHelp(selectedTrial.state)} /> : null}
+            {selectedTrial !== null ? (
+              <p>
+                Стан спроби: <Word id={trialStateHelp(selectedTrial.state)} code={selectedTrial.state} />
+              </p>
+            ) : null}
           </section>
 
           <section>
             <h2>Моделі</h2>
-            <div className="table-wrap">
+            <SourceState data={models.data} error={models.error} />
+            {models.data !== null && modelRows.length === 0 ? (
+              <Empty title="Моделей ще немає">
+                Модель з'являється після допуску спроби на hold-out і перенавчання. Пошук Optuna сам моделі не створює.
+              </Empty>
+            ) : null}
+            <div className="table-wrap" hidden={modelRows.length === 0}>
               <table>
                 <thead>
                   <tr>
@@ -600,7 +598,7 @@ export function Studio({ session, onUnauthorized }: Props) {
                   </tr>
                 </thead>
                 <tbody>
-                  {models.map((row) => (
+                  {modelRows.map((row) => (
                     <tr key={row.model_version}>
                       <td>
                         <button type="button" onClick={() => setModelVersion(row.model_version)}>
@@ -608,42 +606,50 @@ export function Studio({ session, onUnauthorized }: Props) {
                         </button>
                       </td>
                       <td>
-                        {row.status} <StatusHelp id={modelStatusHelp(row.status)} />
+                        <Word id={modelStatusHelp(row.status)} code={row.status} />
                       </td>
                       <td>{row.trade_symbol}</td>
-                      <td>{show(row.metrics?.dsr)}</td>
-                      <td>{show(row.metrics?.pbo)}</td>
+                      <td>{formatDecimal(num(row.metrics?.dsr), 4)}</td>
+                      <td>{formatDecimal(num(row.metrics?.pbo), 4)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            {card !== null ? (
+            {modelVersion !== null ? <SourceState data={card.data} error={card.error} /> : null}
+            {shownCard !== null ? (
               <article className="card">
-                <h3>
-                  {card.model_version} <StatusHelp id={modelStatusHelp(card.status)} />
-                </h3>
+                <h3>{shownCard.model_version}</h3>
                 <p>
-                  {card.status} · {card.label_type}
-                  {card.git_dirty ? " · код був незакомічений" : ""}
+                  <Word id={modelStatusHelp(shownCard.status)} code={shownCard.status} /> ·{" "}
+                  {wordFor(codeHelp("label_type", shownCard.label_type), shownCard.label_type)}
+                  {shownCard.git_dirty ? " · код був незакомічений" : ""}
                 </p>
                 <p>
-                  Вигода {show(card.decision_rule?.min_edge_atr)} <FieldHelp id="ml.min_edge" /> · імовірність{" "}
-                  {show(card.decision_rule?.min_confidence)} <FieldHelp id="ml.min_confidence" />
+                  Вигода {show(shownCard.decision_rule?.min_edge_atr)} ATR <FieldHelp id="ml.min_edge" /> · імовірність{" "}
+                  {show(shownCard.decision_rule?.min_confidence)} <FieldHelp id="ml.min_confidence" />
                 </p>
                 <p>
-                  N до відкриття: {card.n_trials_total ?? "—"} · hold-out PF {show(card.metrics?.holdout_net_pf)}{" "}
-                  <FieldHelp id="metric.profit_factor" />
+                  N до відкриття: {shownCard.n_trials_total ?? "—"} · hold-out PF{" "}
+                  {formatDecimal(num(shownCard.metrics?.holdout_net_pf), 3)} <FieldHelp id="metric.profit_factor" />
                 </p>
                 <h3>
                   Коридор <FieldHelp id="ml.corridor" />
                 </h3>
-                {card.live_corridor === null ? <p className="muted">Коридору ще немає.</p> : <RecordView value={card.live_corridor} />}
+                {shownCard.live_corridor === null ? (
+                  <p className="muted">Коридору ще немає: він з'являється, коли модель стає кандидатом.</p>
+                ) : (
+                  <CorridorView value={shownCard.live_corridor} />
+                )}
                 <h3>
                   Прослизання <FieldHelp id="metric.slippage_report" />
                 </h3>
-                {slippage === null ? <p className="muted">Звіту немає.</p> : <SlippageView report={slippage} />}
-                {card.status === "CANDIDATE" && card.label_type !== "direct" ? (
+                <SourceState data={slippage.data} error={slippage.error} />
+                {slippage.data !== null && slippage.data.report === null ? (
+                  <p className="muted">Звіту немає.</p>
+                ) : null}
+                {slippage.data?.report ? <SlippageView report={slippage.data.report} /> : null}
+                {shownCard.status === "CANDIDATE" && shownCard.label_type !== "direct" ? (
                   <button type="button" onClick={() => setApproveOpen(true)}>
                     Затвердити <FieldHelp id="action.approve_model" />
                   </button>
@@ -653,14 +659,19 @@ export function Studio({ session, onUnauthorized }: Props) {
           </section>
         </div>
       </details>
-      {approveOpen && card !== null ? (
+      {approveOpen && shownCard !== null ? (
         <ApproveModelDialog
           session={session}
-          version={card.model_version}
+          version={shownCard.model_version}
           onClose={() => setApproveOpen(false)}
           onDone={(next) => {
-            setCard(next);
-            setModels((rows) => rows.map((row) => (row.model_version === next.model_version ? { ...row, status: next.status } : row)));
+            card.update(() => next);
+            models.update((listing) => ({
+              ...listing,
+              items: listing.items.map((row) =>
+                row.model_version === next.model_version ? { ...row, status: next.status } : row,
+              ),
+            }));
             setApproveOpen(false);
             setError(null);
           }}
@@ -691,45 +702,85 @@ function Metrics({ metrics }: { metrics: Fold["trading"] }) {
   if (metrics === null || metrics === undefined) return <span className="muted">—</span>;
   return (
     <span>
-      {show(metrics.n_trades)} угод · {show(metrics.total_net_usd)} USDT · PF {show(metrics.profit_factor)}{" "}
-      <FieldHelp id="metric.profit_factor" /> · просадка {show(metrics.max_drawdown_pct)}{" "}
-      <FieldHelp id="metric.drawdown" /> · Sharpe {show(metrics.sharpe)} <FieldHelp id="metric.sharpe" /> · влучання{" "}
-      {show(metrics.hit_rate)} <FieldHelp id="metric.hit_rate" />
+      {show(metrics.n_trades)} угод · {formatUsdt(num(metrics.total_net_usd))} · PF{" "}
+      {formatDecimal(num(metrics.profit_factor), 3)} <FieldHelp id="metric.profit_factor" /> · просадка{" "}
+      {formatPercent(num(metrics.max_drawdown_pct))} <FieldHelp id="metric.drawdown" /> · Sharpe{" "}
+      {formatDecimal(num(metrics.sharpe), 3)} <FieldHelp id="metric.sharpe" /> · влучання{" "}
+      {formatPercent(num(metrics.hit_rate))} <FieldHelp id="metric.hit_rate" />
     </span>
   );
 }
 
-function RecordView({ value }: { value: Record<string, unknown> }) {
+// The corridor of the model: for each count of live trades, the low bound of the summed R.
+function CorridorView({ value }: { value: Record<string, unknown> }) {
+  const { n_trades: counts, p5_cum_r: bounds, max_loss_streak: streak } = value;
+  if (!Array.isArray(counts) || !Array.isArray(bounds) || counts.length !== bounds.length) {
+    return <p className="muted">Коридор записаний у невідомому форматі.</p>;
+  }
   return (
-    <ul>
-      {Object.entries(value).map(([key, item]) => (
-        <li key={key}>
-          {key}: {show(item)}
-        </li>
-      ))}
-    </ul>
+    <>
+      <p>Найдовша серія збитків у коридорі: {show(streak)}.</p>
+      <details>
+        <summary>Нижні межі за кількістю угод ({counts.length})</summary>
+        <div className="table-wrap scroll-box">
+          <table>
+            <thead>
+              <tr>
+                <th>Угод</th>
+                <th>Нижня межа суми (5-й перцентиль), R</th>
+              </tr>
+            </thead>
+            <tbody>
+              {counts.map((count: unknown, index) => (
+                <tr key={index}>
+                  <td>{show(count)}</td>
+                  <td>{formatDecimal(num(bounds[index]), 2)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </>
   );
 }
 
 function SlippageView({ report }: { report: Slippage }) {
   return (
     <>
-      <p className="muted">Рекомендація з режимів {report.calibration_modes.join(", ")}. Поточна модель не змінюється.</p>
-      <ul>
-        {report.legs.map((leg, index) => (
-          <li key={`${show(leg.leg)}-${index}`}>
-            {show(leg.leg)} · {show(leg.status)} · зараз {show(leg.current_atr)} · рекомендовано {show(leg.recommended_atr)} ·
-            рядків {show(leg.rows)}
-          </li>
-        ))}
-      </ul>
+      <p className="muted">
+        Рекомендація рахується з режимів {report.calibration_modes.join(", ")}. Поточна модель не змінюється.
+      </p>
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Нога</th>
+              <th>Висновок</th>
+              <th>Зараз, ATR</th>
+              <th>Рекомендовано, ATR</th>
+              <th>Вчасних угод</th>
+            </tr>
+          </thead>
+          <tbody>
+            {report.legs.map((leg, index) => (
+              <tr key={`${show(leg.leg)}-${index}`}>
+                <td>
+                  <Word id={codeHelp("slippage.leg", show(leg.leg))} code={show(leg.leg)} hint={false} />
+                </td>
+                <td>
+                  <Word id={codeHelp("slippage", show(leg.status))} code={show(leg.status)} />
+                </td>
+                <td>{show(leg.current_atr)}</td>
+                <td>{show(leg.recommended_atr)}</td>
+                <td>{show(leg.rows)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </>
   );
-}
-
-function StatusHelp({ id }: { id: string | undefined }) {
-  if (id === undefined) return null;
-  return <FieldHelp id={id} />;
 }
 
 function show(value: unknown): string {
@@ -737,6 +788,23 @@ function show(value: unknown): string {
   if (Array.isArray(value)) return value.map((item) => show(item)).join(", ");
   if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return String(value);
   return "—";
+}
+
+// A model without a report (nothing traded yet) is an answer, not a failure.
+async function readSlippage(session: Session, version: string | null): Promise<{ report: Slippage | null }> {
+  if (version === null) return { report: null };
+  try {
+    return { report: await apiGet<Slippage>(session, `/models/${encodeURIComponent(version)}/slippage`) };
+  } catch (caught) {
+    if (caught instanceof ApiCallError && (caught.status === 404 || caught.status === 409)) return { report: null };
+    throw caught;
+  }
+}
+
+// An untyped metric from the API as a decimal string, or null.
+function num(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  return typeof value === "number" ? String(value) : null;
 }
 
 function isJob(data: unknown): data is Job {

@@ -1,9 +1,19 @@
 import { useState } from "react";
 
+import { formatPercent } from "../format";
 import { HELP_SECTIONS } from "./catalog";
 import { FieldHelp } from "./FieldHelp";
 import { formatLiveRisk, type LiveBasis } from "./live";
 import { fieldConstraints, resolveFieldHelp } from "./resolve";
+
+// Limits the API gives as a share of 1; next to the value the page writes the same number in percent.
+const FRACTION_LIMITS = new Set([
+  "risk.risk_per_trade_pct",
+  "risk.max_total_exposure_pct",
+  "risk.daily_loss_limit_pct",
+  "risk.max_drawdown_pct",
+  "risk.max_funding_rate_abs",
+]);
 
 const SAMPLE_BASIS: LiveBasis = {
   sizingEquityUsd: "1000",
@@ -77,12 +87,12 @@ export function HelpReview() {
               return (
                 <li key={id}>
                   <p className="help-review__id">
-                    <code>{id}</code>
+                    <strong title={`Код: ${id}`}>{help?.label ?? help?.short ?? id}</strong>{" "}
                     <FieldHelp id={id} value={risk ? value : undefined} basis={risk ? basis : undefined} />
                   </p>
                   {risk ? (
                     <label>
-                      Значення
+                      Значення{FRACTION_LIMITS.has(id) && (value ?? "") !== "" ? ` (= ${formatPercent(value)})` : ""}
                       <input
                         value={value ?? ""}
                         onChange={(event) =>
@@ -91,7 +101,7 @@ export function HelpReview() {
                       />
                     </label>
                   ) : null}
-                  <p>{help?.short}</p>
+                  {help?.label !== undefined ? <p>{help.short}</p> : null}
                   {help?.level === "popover" && help.long !== undefined ? <p>{help.long}</p> : null}
                   {live !== undefined ? (
                     <p>

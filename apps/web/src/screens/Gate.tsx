@@ -45,6 +45,10 @@ export function Gate({ onEnter }: Props) {
     <form className="gate" onSubmit={(event) => void submit(event)}>
       <h1>Crypto Trading Bot</h1>
       <p>Локальний дашборд. Токен не потрапляє в адресу сторінки і не зберігається в браузері.</p>
+      <p className="muted">
+        Токен — значення <code>API_TOKEN</code> з налаштувань бекенду, порт — <code>API_PORT</code>. Процес бота має
+        бути запущений.
+      </p>
       <label>
         <span>
           Порт API <FieldHelp id="session.api_port" />

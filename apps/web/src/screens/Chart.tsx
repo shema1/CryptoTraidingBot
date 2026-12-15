@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   CandlestickSeries,
   createChart,
@@ -21,12 +21,15 @@ import {
   utcTick,
   type ChartBody,
 } from "../chart/plot";
+import { usePolled } from "../api/usePolled";
 import { asError, type UiError } from "../errors";
-import { formatText } from "../format";
+import { formatText, formatUsdt } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
 import { ErrorBanner } from "../ui/ErrorBanner";
 import { ModeChip } from "../ui/ModeChip";
+import { Empty, SourceState } from "../ui/States";
 import { Time as LocalTime } from "../ui/Time";
+import { Word } from "../ui/Word";
 import { positionStatusHelp, protectionHelp } from "../labels";
 
 type DelayItem = Schemas["DataDelayItem"];
@@ -40,42 +43,26 @@ const LIMIT = "300";
 const POLL_MS = 15_000;
 
 export function ChartScreen({ session, onUnauthorized }: Props) {
-  const [seriesList, setSeriesList] = useState<DelayItem[]>([]);
+  // The list of candle series and the chart itself fail separately: one success never hides the other's error.
+  const series = usePolled(
+    useCallback(() => apiGet<Schemas["DataDelayResponse"]>(session, "/system/data-delay"), [session]),
+    onUnauthorized,
+    "Не вдалося прочитати ряди свічок",
+    { intervalMs: POLL_MS },
+  );
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<ChartBody | null>(null);
   const [error, setError] = useState<UiError | null>(null);
+  const [olderError, setOlderError] = useState<UiError | null>(null);
   const [olderExhausted, setOlderExhausted] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const ticket = useRef(0);
   const oldestRef = useRef<number | null>(null);
 
+  const seriesList = series.data?.items ?? [];
   const chosen = seriesList.find((item) => seriesKey(item) === selected) ?? seriesList[0] ?? null;
   const symbol = chosen?.symbol;
   const timeframe = chosen?.timeframe;
-
-  useEffect(() => {
-    let stop = false;
-    const load = () => {
-      void apiGet<Schemas["DataDelayResponse"]>(session, "/system/data-delay")
-        .then((body) => {
-          if (!stop) setSeriesList(body.items);
-        })
-        .catch((caught: unknown) => {
-          if (stop) return;
-          if (caught instanceof ApiCallError && caught.status === 401) {
-            onUnauthorized();
-            return;
-          }
-          setError(asError(caught, "Не вдалося прочитати ряди свічок"));
-        });
-    };
-    load();
-    const timer = window.setInterval(load, POLL_MS);
-    return () => {
-      stop = true;
-      window.clearInterval(timer);
-    };
-  }, [session, onUnauthorized]);
 
   useEffect(() => {
     if (symbol === undefined || timeframe === undefined) return;
@@ -99,7 +86,10 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
         });
     };
     setView(null);
+    setError(null);
+    setOlderError(null);
     setOlderExhausted(false);
+    setLoadingOlder(false);
     load();
     const timer = window.setInterval(load, POLL_MS);
     return () => {
@@ -120,6 +110,7 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
     const oldest = view.candles[0]?.open_time_ms;
     if (oldest === undefined) return;
     setLoadingOlder(true);
+    setOlderError(null);
     try {
       const body = await apiGet<ChartBody>(session, chartPath(symbol, timeframe, oldest, null));
       if (ticket.current !== mine) return;
@@ -131,7 +122,7 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
         onUnauthorized();
         return;
       }
-      setError(asError(caught, "Не вдалося прочитати раніші свічки"));
+      setOlderError(asError(caught, "Не вдалося прочитати раніші свічки"));
     } finally {
       if (ticket.current === mine) setLoadingOlder(false);
     }
@@ -164,7 +155,7 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
             symbol === undefined || view === null || view.candles.length === 0 || olderExhausted || loadingOlder
           }
         >
-          Раніше
+          {loadingOlder ? "Завантаження…" : "Раніші свічки"}
         </button>
       </div>
       <p className="muted">
@@ -185,10 +176,17 @@ export function ChartScreen({ session, onUnauthorized }: Props) {
           <span className="swatch swatch--tp" /> TP <FieldHelp id="chart.tp" />
         </li>
       </ul>
-      <ErrorBanner error={error} />
-      {chosen === null ? <p className="muted">Рядів свічок немає.</p> : null}
-      {view === null && chosen !== null && error === null ? <p className="muted">Завантаження…</p> : null}
-      {view !== null && view.candles.length === 0 ? <p className="muted">Свічок для цього ряду ще немає.</p> : null}
+      <SourceState data={series.data} error={series.error} />
+      {series.data !== null && chosen === null ? (
+        <Empty title="Рядів свічок ще немає">
+          Ряд з'являється, коли процес бота завантажив свічки символу бота чи символу досліджень з налаштувань.
+        </Empty>
+      ) : null}
+      {chosen !== null ? <SourceState data={view} error={error} /> : null}
+      <ErrorBanner error={olderError} onDismiss={() => setOlderError(null)} />
+      {view !== null && view.candles.length === 0 ? (
+        <Empty title="Свічок для цього ряду ще немає">Графік з'явиться після першої закритої свічки в базі.</Empty>
+      ) : null}
       {olderExhausted ? <p className="muted">Старіших свічок у базі немає.</p> : null}
       {view !== null ? <CandleChart key={`${view.symbol}|${view.timeframe}`} view={view} /> : null}
       {view !== null ? <LegendTable view={view} /> : null}
@@ -325,13 +323,13 @@ function LegendTable({ view }: { view: ChartBody }) {
               Захист <FieldHelp id="column.position.protection" />
             </th>
             <th>
-              Вхід <FieldHelp id="chart.entry" />
+              Вхід, USDT <FieldHelp id="chart.entry" />
             </th>
             <th>
-              SL <FieldHelp id="chart.sl" />
+              SL, USDT <FieldHelp id="chart.sl" />
             </th>
             <th>
-              TP <FieldHelp id="chart.tp" />
+              TP, USDT <FieldHelp id="chart.tp" />
             </th>
             <th>
               PnL <FieldHelp id="column.position.pnl" />
@@ -348,15 +346,15 @@ function LegendTable({ view }: { view: ChartBody }) {
                 {row.side} <ModeChip mode={row.mode} />
               </td>
               <td>
-                {row.status} <Hint id={positionStatusHelp(row.status)} />
+                <Word id={positionStatusHelp(row.status)} code={row.status} />
               </td>
               <td>
-                {formatText(row.protection)} <Hint id={protectionHelp(row.protection)} />
+                <Word id={protectionHelp(row.protection)} code={row.protection} />
               </td>
               <td>{formatText(row.entry)}</td>
               <td>{formatText(row.sl)}</td>
               <td>{formatText(row.tp)}</td>
-              <td>{formatText(row.pnl)}</td>
+              <td>{formatUsdt(row.pnl)}</td>
               <td><LocalTime ms={row.opened} /></td>
             </tr>
           ))}
@@ -364,11 +362,6 @@ function LegendTable({ view }: { view: ChartBody }) {
       </table>
     </div>
   );
-}
-
-function Hint({ id }: { id: string | undefined }) {
-  if (id === undefined) return null;
-  return <FieldHelp id={id} />;
 }
 
 function seriesKey(item: DelayItem): string {

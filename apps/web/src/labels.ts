@@ -67,6 +67,35 @@ export function orderStateHelp(state: string): string | undefined {
   return helpEntries[id] === undefined ? undefined : id;
 }
 
+export const ORDER_STATES = [
+  "CREATED",
+  "SUBMITTING",
+  "SUBMISSION_UNKNOWN",
+  "OPEN",
+  "PARTIALLY_FILLED",
+  "PENDING_CANCEL",
+  "FILLED",
+  "CANCELED",
+  "REJECTED",
+  "EXPIRED",
+] as const;
+
+// Values the API names by code; the word comes from the help entry, an unknown code stays as it is.
+export type CodeGroup =
+  | "order.side"
+  | "order.type"
+  | "order.origin"
+  | "order.exit"
+  | "strategy"
+  | "label_type"
+  | "slippage"
+  | "slippage.leg";
+
+export function codeHelp(group: CodeGroup, code: string): string | undefined {
+  const id = `status.${group}.${code}`;
+  return helpEntries[id] === undefined ? undefined : id;
+}
+
 export function triggerHelp(trigger: string): string | undefined {
   const id = `status.emergency.trigger.${trigger}`;
   return helpEntries[id] === undefined ? undefined : id;
