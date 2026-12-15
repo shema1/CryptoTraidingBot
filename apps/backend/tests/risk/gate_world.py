@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -49,13 +49,21 @@ PRICE = D("60000")
 INSTRUMENTS: dict[str, Instrument] = {INSTRUMENT.symbol: INSTRUMENT, OTHER_INSTRUMENT.symbol: OTHER_INSTRUMENT}
 
 
-def model_metadata(*, status: str = "CANDIDATE", label_type: str = "meta", **overrides: Any) -> dict[str, Any]:
+def model_metadata(
+    *,
+    status: str = "CANDIDATE",
+    label_type: str = "meta",
+    columns: Sequence[str] = COLUMNS,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Метадані моделі. `COLUMNS` за замовчуванням не відтворюються кодом фіч (`model_data_sources` — `ValueError`),
+    тож для прогалин gate бере всі джерела (fail-closed, T4.9); справжній набір — `feature_columns(джерела)`."""
     metadata: dict[str, Any] = {
         "status": status,
         "label_type": label_type,
-        "feature_schema_hash": feature_schema_hash(COLUMNS),
+        "feature_schema_hash": feature_schema_hash(columns),
         "preprocessing_version": PREPROCESSING_VERSION,
-        "recipe": {"feature_columns": list(COLUMNS)},
+        "recipe": {"feature_columns": list(columns)},
         "reproducibility": {"library_versions": current_library_versions()},
         "target_params": {"tp_atr_mult": "2", "sl_atr_mult": "1", "horizon_bars": 24},
         "cost_model": {key: None if value is None else str(value) for key, value in CostModel().model_dump().items()},
@@ -101,15 +109,20 @@ WIDE_CORRIDOR: dict[str, Any] = {"n_trades": [1], "p5_cum_r": ["-1000000"], "max
 
 
 async def insert_model(
-    conn: AsyncConnection, *, symbol: str = SYMBOL, status: str = "CANDIDATE", label_type: str = "meta"
+    conn: AsyncConnection,
+    *,
+    symbol: str = SYMBOL,
+    status: str = "CANDIDATE",
+    label_type: str = "meta",
+    columns: Sequence[str] = COLUMNS,
 ) -> str:
     version = f"m-{uuid.uuid4().hex[:8]}"
     overrides: dict[str, Any] = {
         "status": status,
         "label_type": label_type,
         "trade_symbol": symbol,
-        "feature_schema_hash": feature_schema_hash(COLUMNS),
-        "metadata_json": model_metadata(status=status, label_type=label_type),
+        "feature_schema_hash": feature_schema_hash(columns),
+        "metadata_json": model_metadata(status=status, label_type=label_type, columns=columns),
         "live_corridor": WIDE_CORRIDOR,
     }
     if label_type == "rule_only":
@@ -186,6 +199,8 @@ class World:
     mode: str = "demo"
     host_id: str | None = HOST
     models: dict[uuid.UUID, str] = field(default_factory=dict)
+    # Колонки фіч моделі бота: схема сигналу має збігатися з моделлю.
+    columns: tuple[str, ...] = tuple(COLUMNS)
 
     def gate(self, **overrides: Any) -> RiskGate:
         values: dict[str, Any] = {
@@ -214,7 +229,9 @@ class World:
 
     async def signal(self, *, bot: uuid.UUID | None = None, entry_ms: int = FAKE_NOW_MS, **overrides: Any) -> uuid.UUID:
         bot_id = bot or self.bot
-        fields: dict[str, Any] = {"computed_at_ms": entry_ms, "feature_schema_hash": feature_schema_hash(COLUMNS)}
+        # Інші боти світу (`add_bot`) мають модель з `COLUMNS` (`insert_model` за замовчуванням).
+        columns = self.columns if bot_id == self.bot else COLUMNS
+        fields: dict[str, Any] = {"computed_at_ms": entry_ms, "feature_schema_hash": feature_schema_hash(columns)}
         fields.update(overrides)
         values = signal_values(bot_id, self.models.get(bot_id, self.model), entry_ms, **fields)
         async with self.engine.begin() as conn:
@@ -323,11 +340,12 @@ async def build_world(
     wallet: str = "10000",
     config: bool = True,
     snapshot: bool = True,
+    columns: Sequence[str] = COLUMNS,
 ) -> World:
     fake = make_fake(wallet_balance=wallet)
     async with engine.begin() as conn:
         account = await make_account(conn, mode, host_id=HOST)
-        model = await insert_model(conn, status=model_status, label_type=label_type)
+        model = await insert_model(conn, status=model_status, label_type=label_type, columns=columns)
         bot = await make_bot(conn, account, mode, model_version=model)
         # Рядок `system_state` створює тригер при вставці акаунта (міграція 0010).
         await conn.execute(
@@ -346,6 +364,7 @@ async def build_world(
         lock=StubLock(),
         protection=StubProtection(),
         mode=mode,
+        columns=tuple(columns),
     )
     if config:
         await world.limits(risk_limits())

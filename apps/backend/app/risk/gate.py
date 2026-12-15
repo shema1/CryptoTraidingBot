@@ -24,7 +24,9 @@
    момент рішення від відкриття свічки входу минуло не більше `max_signal_age_ms`; `computed_at` не пізніше «зараз» +
    1 с; модель = модель бота й торгує в режимі бота (статус з БД, не з пам'яті), символ і ТФ моделі
    = бота, схема фіч сигналу = моделі, версії бібліотек і препроцесинг = рантайм (`assert_runtime`), немає відкритих
-   `data_gaps` символу у вікні фіч `[вхід − FEATURE_LOOKBACK_BARS год, вхід)`;
+   `data_gaps` символу у вікні фіч сигналу лише для рядів, які читає модель (`app/risk/entry_gaps.py`, T4.9): свічки —
+   завжди на `[вхід − FEATURE_LOOKBACK_BARS год, вхід)`, дериватив моделі — у `derivative_window` своєї фічі;
+   невідомий набір джерел моделі — усі ряди на повному вікні;
 2а. годинник (`ClockGuard.state(str(account_id)).entries_allowed`), правила інструмента (`entry_block`);
 3. немає `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» (PPM, T4.3), виконаних входів бота без позиції і позицій
    біржі без SL на символах ботів акаунта;
@@ -60,7 +62,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import now_ms
 from app.core.logging import get_logger
-from app.data.models import DataGap
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.instruments import entry_block
 from app.exchange.models import ExchangeAccount
@@ -75,9 +76,9 @@ from app.ml.artifacts import (
     require_model_for_start,
     target_params_of,
 )
-from app.ml.features import FEATURE_LOOKBACK_BARS
 from app.risk.config import RiskConfigMissing, RiskConfigVersion, load_risk_limits
 from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, CostModel, entry_is_stale
+from app.risk.entry_gaps import blocking_entry_gap, entry_gap_windows
 from app.risk.equity import utc_day_start_ms
 from app.risk.limits import RiskLimits, check_entry_slippage, loss_streak
 from app.risk.models import EquitySnapshot, RiskEvent, SystemState
@@ -90,7 +91,6 @@ from app.trading.models import Position as PositionRow
 _LOG = get_logger("app.risk.gate")
 
 _PRIORITY: Final = RequestPriority.RECONCILE
-_HOUR_MS: Final = 3_600_000
 # Біржа кешу інструментів і прогалин (ТЗ §15): поки лише Bybit.
 _EXCHANGE: Final = "bybit"
 # Сигнал не може бути порахований пізніше за «зараз» більше ніж на допуск годинника (ТЗ §4.3, 1 с).
@@ -501,7 +501,7 @@ class RiskGate:
             raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "signal_not_of_bot"})
         side = self._check_signal(signal, now)
         metadata = await self._check_model(session, bot, signal)
-        await self._check_gaps(session, bot.symbol, signal)
+        await self._check_gaps(session, bot.symbol, signal, metadata)
         # ---- 2а
         if not self._clock.state(str(account_id)).entries_allowed:
             raise _Reject(RiskReason.RISK_CLOCK, signal_ok=True)
@@ -788,22 +788,16 @@ class RiskGate:
             raise _Reject(RiskReason.RISK_MODEL_STATUS, {"error": str(exc)[:200]}, signal_ok=True) from None
         return metadata
 
-    async def _check_gaps(self, session: AsyncSession, symbol: str, signal: Signal) -> None:
-        window_end = signal.entry_candle_open_time_ms
-        window_start = window_end - FEATURE_LOOKBACK_BARS * _HOUR_MS
-        gap = await session.scalar(
-            select(DataGap.id)
-            .where(
-                DataGap.exchange == _EXCHANGE,
-                DataGap.symbol == symbol,
-                DataGap.resolved_at_ms.is_(None),
-                DataGap.from_ms < window_end,
-                DataGap.to_ms > window_start,
-            )
-            .limit(1)
-        )
-        if gap is not None:
-            raise _Reject(RiskReason.RISK_DATA_GAP, {"data_gap_id": gap}, signal_ok=True)
+    async def _check_gaps(
+        self, session: AsyncSession, symbol: str, signal: Signal, metadata: Mapping[str, Any]
+    ) -> None:
+        # ТЗ §4.2: прогалина у вікні фіч сигналу — лише рядів, які читає модель (T4.9, рішення 0061). Невідомий набір
+        # джерел — усі ряди (fail-closed), `entry_gap_windows`.
+        windows = entry_gap_windows(metadata, signal.entry_candle_open_time_ms)
+        found = await blocking_entry_gap(session, exchange=_EXCHANGE, symbol=symbol, windows=windows)
+        if found is not None:
+            gap_id, source = found
+            raise _Reject(RiskReason.RISK_DATA_GAP, {"data_gap_id": gap_id, "source": source}, signal_ok=True)
 
     async def _instrument(self, session: AsyncSession, mode: str, symbol: str, now: int) -> Instrument:
         row = await session.get(InstrumentRow, (_EXCHANGE, mode, symbol), populate_existing=True)

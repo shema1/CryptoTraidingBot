@@ -1820,7 +1820,7 @@
   },
   "status.decision.reason.RISK_DATA_GAP": {
     "label": "Дірка в даних",
-    "short": "У свічках є прогалина.",
+    "short": "У даних, які читає модель, є прогалина: свічки або дериватив моделі.",
     "level": "tooltip"
   },
   "status.decision.reason.RISK_CLOCK": {

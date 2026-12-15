@@ -30,6 +30,7 @@
 | `next_anchors`, `PreviousSnapshot`, `record_equity_snapshot`, `SnapshotResult`, `SnapshotOutcome`, `EquityRecorder`, `utc_day_start_ms`, `EQUITY_SNAPSHOT_INTERVAL_MS`, `EQUITY_STALL_ESCALATION_MS`, `JOURNAL_RETRY_MS`, `JOURNAL_FAST_RETRIES` | `equity.py` | знімки капіталу (ТЗ §15, T3.4) — див. «Облік капіталу» нижче |
 | `RiskReason` | `reasons.py` | коди відмови; запис у журнал — `gate.py` |
 | `RiskGate`, `EntryRequest`, `EntryRejection`, `ProcessLock`, `EntriesSupervisor`, `ClockSource`, `ProtectionState`, `IN_FLIGHT_ENTRY_STATES` | `gate.py` | pre-trade перевірки ТЗ §8.4 одного акаунта (Б1 §5, T4.1) — розділ «RiskGate» нижче. Окремо `app.risk` їх не реекспортує (gate імпортує `ml` і `trading`) |
+| `entry_gap_windows`, `blocking_entry_gap`, `GapWindow` | `entry_gaps.py` | які відкриті прогалини `data_gaps` блокують вхід бота (ТЗ §4.2, T4.9, рішення 0061) — перевірка 2 `RiskGate`; ту саму функцію бере «Потребує уваги» (T6.17). Розділ «Прогалини, що блокують вхід» нижче. Окремо `app.risk` їх не реекспортує: `entry_gaps` імпортує `app.trading.bot_data`, а той через `ml.trade_sim` — `app.risk.costs` (цикл імпорту) |
 | `EntryPermit`, `issue_entry_permit`, `PermitError`, `RISK_PERMIT_TTL_MS` | `permit.py` | одноразовий допуск на один вхід (рішення 0036); поле `loss_per_unit` (бюджет стопа на одиницю з `PositionSize`) `create_order` пише в журнал `RISK`/`APPROVE` — знаменник R коридору результатів (T5.8, рішення 0049): видає лише `RiskGate`, `create_order` / `begin_submission` без нього вхід не пишуть. `EntryPermit.remaining_ms` — залишок життя допуску за монотонним годинником (межа очікування `set_leverage` циклу бота, T5.2 4/5) |
 | `load_risk_limits`, `save_risk_limits`, `loosened_fields`, `RiskConfigVersion`, `RiskConfigMissing`, `RiskConfigLooseningUnconfirmed`, `LOOSER_WHEN`, `Looser` | `config.py` | версії `risk_config` акаунта (T4.1): чинна — найбільша; немає версії — `RiskConfigMissing` (входів немає, дефолти не підставляються). Нова версія — `save_risk_limits` у сесії викликача: послаблення (хоча б одне поле ризиковіше за попередню версію, для першої — за дефолт `RiskLimits`; напрям поля — `LOOSER_WHEN`, тест вимагає всі поля) без `confirmed_audit_id` — `RiskConfigLooseningUnconfirmed` (поле `fields` — проти чинної версії) ще до БД. Вимкнення `max_funding_rate_abs` (`None`) — теж послаблення |
 | `RiskConfig`, `RiskEvent`, `SystemState`, `EmergencyRun`, `EmergencyStep`, `EquitySnapshot`, `LedgerEntry` | `models.py` | таблиці ризику, Emergency Stop і обліку капіталу |
@@ -146,7 +147,7 @@ Testnet і mainnet різні.
 | --- | --- | --- |
 | 0 | `ensure_held()` (і до мережі) | `RISK_LOCK` |
 | 1 | бот `RUNNING`; є `system_state`; немає `emergency_run_id`; `risk_status` `NORMAL`; `HOST_ID` = `allowed_host_id`; `entries_confirmed` (і до мережі) | `RISK_BOT_NOT_RUNNING`, `RISK_CONFIG`, `RISK_EMERGENCY_STOP`, `RISK_HALTED`, `RISK_RESTRICTED`, `RISK_HOST_MISMATCH`, `RISK_RECONCILE_PENDING` |
-| 2 | сигнал цього бота: `ENTER`, `NEW`/`EXECUTING`, `prediction` = `primary_signal` (бік); `entry_is_stale` (ТЗ §5.5, як у бектесті: `computed_at − open` свічки входу ≤ `max_signal_age_ms`) і від відкриття свічки входу до рішення ≤ `max_signal_age_ms`; `computed_at` — не пізніше «зараз» + 1 с; модель = модель бота, `require_model_for_start` (статус з БД), символ і ТФ моделі = бота, схема фіч = моделі, `assert_runtime` на колонках рецепта; немає відкритих `data_gaps` символу в `[вхід − FEATURE_LOOKBACK_BARS год, вхід)` | `RISK_SIGNAL_INVALID`, `RISK_SIGNAL_STALE`, `RISK_MODEL_STATUS`, `RISK_DATA_GAP` |
+| 2 | сигнал цього бота: `ENTER`, `NEW`/`EXECUTING`, `prediction` = `primary_signal` (бік); `entry_is_stale` (ТЗ §5.5, як у бектесті: `computed_at − open` свічки входу ≤ `max_signal_age_ms`) і від відкриття свічки входу до рішення ≤ `max_signal_age_ms`; `computed_at` — не пізніше «зараз» + 1 с; модель = модель бота, `require_model_for_start` (статус з БД), символ і ТФ моделі = бота, схема фіч = моделі, `assert_runtime` на колонках рецепта; немає відкритих `data_gaps` символу у вікні фіч сигналу лише рядів, які читає модель (`entry_gaps.py`, T4.9, рішення 0061; деталі `{data_gap_id, source}`) — розділ «Прогалини, що блокують вхід» нижче | `RISK_SIGNAL_INVALID`, `RISK_SIGNAL_STALE`, `RISK_MODEL_STATUS`, `RISK_DATA_GAP` |
 | 2а | `ClockGuard.state(str(account_id)).entries_allowed`; `entry_block` рядка `instruments` режиму бота | `RISK_CLOCK`, `RISK_INSTRUMENT` |
 | 3 | немає `OPEN`-позиції акаунта з `ENTRY_FILLED_UNPROTECTED`, `degraded`, вхідних ордерів (крім `EXCHANGE`) з `filled_qty > 0` без `position_id`, позицій біржі без SL на символах ботів акаунта | `RISK_UNPROTECTED` |
 | 4 | чинний `risk_config`; останній знімок поточної доби UTC з додатними якорями; `assess_entry` (вхід — ask/bid, SL/TP — від нього за `target_params` моделі, витрати — `cost_model` моделі, MMR і deduction — тир 1, `max_notional_per_symbol_usd` стиснутий до межі тиру 1, funding — лише якщо задано `max_funding_rate_abs`, `entry_is_maker = False`); `rule_only` у Live — `minimum_legal_qty` з перевіркою ліквідації | `RISK_CONFIG`, `RISK_EQUITY_STALE`, коди `assess_entry`, `RISK_RISK_LIMIT_TIER` |
@@ -166,6 +167,24 @@ Testnet і mainnet різні.
 `decision_log` (`RISK`, `REJECT`). Статус бота й акаунта gate не змінює (це робить монітор лімітів, T4.2). Збій запису — CRITICAL
 `risk_gate_rejection_not_recorded`, входу однаково немає. Схвалення — лог `risk_gate_approved`; рядок
 `decision_log` (`RISK`, `APPROVE`) пише `create_order` разом з ордером (T4.1, частина 4).
+
+### Прогалини, що блокують вхід (`entry_gaps.py`, T4.9)
+
+ТЗ §4.2: вхід блокує відкрита прогалина у **вікні фіч сигналу** (рішення власника П9 і 2026-12-15, рішення 0061).
+`entry_gap_windows(metadata, T)` дає вікна, `blocking_entry_gap(session, exchange=, symbol=, windows=)` — найстаріший
+відкритий рядок `data_gaps` символу, що перетинає одне з них (`(id, source)` або `None`):
+
+| Ряд `data_gaps` | Коли блокує вхід на свічці `T` |
+| --- | --- |
+| `candles` | завжди, у `[T − FEATURE_LOOKBACK_BARS год, T)` |
+| `open_interest`, `premium_index`, `long_short`, `liquidations` | лише якщо модель його читає (`model_data_sources`, ті самі джерела, що старт і цикл бота), у `derivative_window` своєї фічі (до `T − 1 год`: OI — 25 год, ліквідації — 24, premium і long/short — 1). Так само рядок відкидають `compute_features` на навчанні й цикл бота |
+| `order_flow`, `mark_candles`, `index_candles` | ніколи: фічі моделі їх не читають (потік ордерів — лише дослідження, рішення 0060) |
+| будь-який | невідомий набір джерел моделі (немає чи зіпсовано `recipe.feature_columns`, `model_data_sources` → `ValueError`): усі `GAP_SOURCES` на повному вікні — fail-closed, як до T4.9 |
+
+Funding рядків у `data_gaps` не має: свіжість ставки (`[T − 8 год, T)`) перевіряє цикл бота з самих подій. `rule_only`
+читає лише свічки. Невирівняний на годину `T` для моделі з деривативами — `ValueError` у `derivative_window`, і gate
+відмовляє `RISK_ERROR`. Таймфрейм прогалини не фільтрується (суворіше). Testnet-бот, як і раніше, читає `data_gaps`
+mainnet свого символу (b2 §5).
 
 ## Монітор лімітів (`monitor.py`, T4.2)
 

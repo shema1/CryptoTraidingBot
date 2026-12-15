@@ -23,11 +23,12 @@ from app.exchange.fake import Fault
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import PositionProtection, PositionSide, RiskLimitTier
 from app.ml.backtest import EntrySignal, run_backtest
-from app.ml.features import FEATURE_LOOKBACK_BARS
+from app.ml.features import FEATURE_LOOKBACK_BARS, feature_columns
 from app.ml.models import ModelArtifact
 from app.ml.trade_sim import SimCandle, TargetParams
 from app.risk import gate as gate_module
 from app.risk.costs import CostModel, FundingEvent
+from app.risk.entry_gaps import GapWindow, blocking_entry_gap
 from app.risk.gate import EntryRejection, RiskGate
 from app.risk.models import EmergencyRun, RiskEvent, SystemState
 from app.risk.permit import RISK_PERMIT_TTL_MS, EntryPermit, PermitError
@@ -40,6 +41,7 @@ from tests.db.factories import fill_values, make_order, position_values
 from tests.exchange.factories import FAKE_NOW_MS, INSTRUMENT, OTHER_SYMBOL, SYMBOL
 from tests.risk.gate_world import (
     ATR,
+    COLUMNS,
     HOUR,
     PRICE,
     World,
@@ -520,6 +522,213 @@ async def test_2_open_data_gap_in_the_feature_window_blocks(
     finally:
         async with world.engine.begin() as conn:
             await conn.execute(delete(DataGap).where(DataGap.id == gap))
+
+
+# Прогалини лише джерел фіч моделі (T4.9, рішення 0061): свічки — завжди і на повному вікні; дериватив моделі — лише
+# у вікні його фічі (`derivative_window`, до `T − 1h`); невідомий набір джерел (`COLUMNS` світу) — усе (fail-closed).
+_PRICE_ONLY: tuple[str, ...] = ()
+_LIQ: tuple[str, ...] = ("liquidations",)
+_ALL = ("funding", "open_interest", "premium_index", "long_short", "liquidations")
+_UNKNOWN = None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sources", "gap_source", "from_h", "to_h", "blocks"),
+    [
+        (_PRICE_ONLY, "order_flow", -10, -9, False),
+        (_PRICE_ONLY, "liquidations", -10, -9, False),
+        (_PRICE_ONLY, "mark_candles", -10, -9, False),
+        (_PRICE_ONLY, "index_candles", -10, -9, False),
+        (_PRICE_ONLY, "open_interest", -2, -1, False),
+        (_PRICE_ONLY, "candles", -10, -9, True),
+        (_PRICE_ONLY, "candles", -1300, -1299, True),
+        (_PRICE_ONLY, "candles", -1301, -1300, False),
+        (_LIQ, "liquidations", -2, -1, True),
+        (_LIQ, "liquidations", -25, -24, True),
+        (_LIQ, "liquidations", -26, -25, False),
+        (_LIQ, "liquidations", -1, 0, False),
+        (_LIQ, "liquidations", -30, -29, False),
+        (_LIQ, "open_interest", -2, -1, False),
+        (_LIQ, "order_flow", -2, -1, False),
+        (_LIQ, "candles", -1000, -999, True),
+        (_ALL, "open_interest", -26, -25, True),
+        (_ALL, "open_interest", -27, -26, False),
+        (_ALL, "premium_index", -2, -1, True),
+        (_ALL, "premium_index", -3, -2, False),
+        (_ALL, "long_short", -2, -1, True),
+        (_ALL, "order_flow", -2, -1, False),
+        (_UNKNOWN, "order_flow", -10, -9, True),
+        (_UNKNOWN, "mark_candles", -1000, -999, True),
+        (_UNKNOWN, "liquidations", -1300, -1299, True),
+        (_LIQ, "liquidations", -100, 5, True),
+    ],
+    ids=[
+        "price-order_flow",
+        "price-liquidations",
+        "price-mark",
+        "price-index",
+        "price-open_interest",
+        "price-candles",
+        "price-candles-window-start",
+        "price-candles-before-window",
+        "liq-last-read-hour",
+        "liq-first-read-hour",
+        "liq-before-feature-window",
+        "liq-hour-closing-at-entry",
+        "liq-30h-ago",
+        "liq-open_interest",
+        "liq-order_flow",
+        "liq-candles",
+        "all-oi-first-read-hour",
+        "all-oi-before-window",
+        "all-premium-last-hour",
+        "all-premium-older",
+        "all-long_short",
+        "all-order_flow",
+        "unknown-order_flow",
+        "unknown-mark",
+        "unknown-liquidations-window-start",
+        "liq-long-gap-covers-feature-window",
+    ],
+)
+async def test_2_only_gaps_of_model_feature_sources_block(
+    gate_engine: AsyncEngine,
+    sources: tuple[str, ...] | None,
+    gap_source: str,
+    from_h: int,
+    to_h: int,
+    blocks: bool,
+) -> None:
+    columns = COLUMNS if sources is None else list(feature_columns(sources))
+    world = await build_world(gate_engine, columns=columns)
+    signal = await world.signal()
+    async with world.engine.begin() as conn:
+        gap = (
+            await conn.execute(
+                insert(DataGap)
+                .values(
+                    source=gap_source,
+                    exchange="bybit",
+                    symbol=SYMBOL,
+                    timeframe="1h",
+                    from_ms=FAKE_NOW_MS + from_h * HOUR,
+                    to_ms=FAKE_NOW_MS + to_h * HOUR,
+                    detected_at_ms=FAKE_NOW_MS - 2 * 86_400_000,
+                )
+                .returning(DataGap.id)
+            )
+        ).scalar_one()
+    try:
+        outcome = await admit(world, signal)
+        if blocks:
+            assert isinstance(outcome, EntryRejection)
+            assert outcome.reason is RiskReason.RISK_DATA_GAP
+            assert outcome.details == {"data_gap_id": gap, "source": gap_source}
+            await assert_logged(world, RiskReason.RISK_DATA_GAP)
+        else:
+            assert isinstance(outcome, PermitView), outcome
+    finally:
+        async with world.engine.begin() as conn:
+            await conn.execute(delete(DataGap).where(DataGap.id == gap))
+
+
+async def _open_gap(
+    world: World, source: str, from_h: int, to_h: int, *, symbol: str = SYMBOL, resolved: bool = False
+) -> int:
+    async with world.engine.begin() as conn:
+        gap: int = (
+            await conn.execute(
+                insert(DataGap)
+                .values(
+                    source=source,
+                    exchange="bybit",
+                    symbol=symbol,
+                    timeframe="1h",
+                    from_ms=FAKE_NOW_MS + from_h * HOUR,
+                    to_ms=FAKE_NOW_MS + to_h * HOUR,
+                    detected_at_ms=FAKE_NOW_MS - 2 * 86_400_000,
+                    resolved_at_ms=FAKE_NOW_MS if resolved else None,
+                )
+                .returning(DataGap.id)
+            )
+        ).scalar_one()
+    return gap
+
+
+async def _drop_gaps(world: World, *ids: int) -> None:
+    async with world.engine.begin() as conn:
+        await conn.execute(delete(DataGap).where(DataGap.id.in_(ids)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("gap_source", "blocks"),
+    [("candles", True), ("liquidations", False), ("open_interest", False), ("order_flow", False)],
+    ids=["candles", "liquidations", "open_interest", "order_flow"],
+)
+async def test_2_rule_only_is_blocked_only_by_candles(gate_engine: AsyncEngine, gap_source: str, blocks: bool) -> None:
+    world = await build_world(gate_engine, label_type="rule_only")
+    signal = await world.signal()
+    gap = await _open_gap(world, gap_source, -2, -1)
+    try:
+        outcome = await admit(world, signal)
+        if blocks:
+            assert isinstance(outcome, EntryRejection)
+            assert outcome.reason is RiskReason.RISK_DATA_GAP
+        else:
+            assert isinstance(outcome, PermitView), outcome
+    finally:
+        await _drop_gaps(world, gap)
+
+
+@pytest.mark.asyncio
+async def test_2_resolved_gap_of_a_model_source_does_not_block(gate_engine: AsyncEngine) -> None:
+    world = await build_world(gate_engine, columns=list(feature_columns(_LIQ)))
+    signal = await world.signal()
+    gap = await _open_gap(world, "liquidations", -2, -1, resolved=True)
+    try:
+        assert isinstance(await admit(world, signal), PermitView)
+    finally:
+        await _drop_gaps(world, gap)
+
+
+@pytest.mark.asyncio
+async def test_2_unaligned_entry_of_a_derivative_model_is_a_risk_error(gate_engine: AsyncEngine) -> None:
+    # Вікно дериватива від невирівняного `T` не визначене: відмова, а не пропуск перевірки (fail-closed).
+    world = await build_world(gate_engine, columns=list(feature_columns(_LIQ)))
+    outcome = await admit(world, await world.signal(entry_ms=FAKE_NOW_MS - 1_000))
+    assert isinstance(outcome, EntryRejection)
+    assert outcome.reason is RiskReason.RISK_ERROR
+    assert outcome.details == {"error_type": "ValueError"}
+
+
+@pytest.mark.asyncio
+async def test_blocking_entry_gap_returns_the_oldest_overlapping_open_gap_of_the_symbol(world: World) -> None:
+    other_symbol = await _open_gap(world, "candles", -10, -9, symbol=OTHER_SYMBOL)
+    first = await _open_gap(world, "liquidations", -5, -4)
+    second = await _open_gap(world, "candles", -3, -2)
+    candles = GapWindow("candles", FAKE_NOW_MS - 20 * HOUR, FAKE_NOW_MS)
+    liquidations = GapWindow("liquidations", FAKE_NOW_MS - 6 * HOUR, FAKE_NOW_MS)
+    try:
+        async with world.sessions() as session:
+            found = await blocking_entry_gap(session, exchange="bybit", symbol=SYMBOL, windows=(candles, liquidations))
+            assert found == (first, "liquidations")
+            assert await blocking_entry_gap(session, exchange="bybit", symbol=SYMBOL, windows=(candles,)) == (
+                second,
+                "candles",
+            )
+            # Ряд прогалини має збігатися з рядом вікна; інший символ — не наш.
+            order_flow = GapWindow("order_flow", FAKE_NOW_MS - 20 * HOUR, FAKE_NOW_MS)
+            assert await blocking_entry_gap(session, exchange="bybit", symbol=SYMBOL, windows=(order_flow,)) is None
+            assert (
+                await blocking_entry_gap(session, exchange="bybit", symbol=OTHER_SYMBOL, windows=(liquidations,))
+                is None
+            )
+            with pytest.raises(ValueError, match="вікно свічок"):
+                await blocking_entry_gap(session, exchange="bybit", symbol=SYMBOL, windows=())
+    finally:
+        await _drop_gaps(world, other_symbol, first, second)
 
 
 # ---------------------------------------------------------------- 2а
