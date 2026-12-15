@@ -191,6 +191,17 @@ def test_dependency_range_with_unknown_end(mod: ModuleType) -> None:
     assert has(errors(mod, index), "T1.5")
 
 
+def test_code_dependency_on_known_task(mod: ModuleType) -> None:
+    """`код T<ID>` — залежність від закоміченого коду задачі, а не від її `[x]` (рішення власника 2026-12-14)."""
+    index = INDEX.replace("| T0.1, T1.1–T1.2 |", "| T0.1, код T1.1 |")
+    assert errors(mod, index) == []
+
+
+def test_code_dependency_on_unknown_task(mod: ModuleType) -> None:
+    index = INDEX.replace("| T0.1, T1.1–T1.2 |", "| T0.1, код T9.9 |")
+    assert has(errors(mod, index), "T0.2", "T9.9")
+
+
 def test_header_missing_from_table(mod: ModuleType) -> None:
     index = INDEX.replace("| 2 | T0.2 | Відкрита задача | `[~]` | R2 | opus / high | T0.1, T1.1–T1.2 |\n", "")
     assert has(errors(mod, index), "T0.2", "таблиц")
