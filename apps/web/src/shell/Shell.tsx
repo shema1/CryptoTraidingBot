@@ -15,6 +15,7 @@ import { Orders } from "../screens/Orders";
 import { Positions } from "../screens/Positions";
 import { RiskScreen } from "../screens/Risk";
 import { Studio } from "../screens/Studio";
+import { ScreenBoundary } from "../ui/ScreenBoundary";
 import { Time } from "../ui/Time";
 import { ShellContext, type ShellValue } from "./context";
 import { Header } from "./Header";
@@ -88,18 +89,20 @@ export function Shell({ session, onLeave }: { session: Session; onLeave: () => v
               </button>
             </div>
           ) : null}
-          {screen === "dashboard" ? <Dashboard session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "bots" ? <Bots session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "chart" ? <ChartScreen session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "positions" ? <Positions session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "orders" ? <Orders session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "decisions" ? <Decisions session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "studio" ? <Studio session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "jobs" ? <JobsScreen session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "risk" ? <RiskScreen session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "stop" ? <EmergencyStopScreen session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "alerts" ? <AlertsScreen session={session} onUnauthorized={onLeave} /> : null}
-          {screen === "help" ? <HelpReview /> : null}
+          <ScreenBoundary key={screen}>
+            {screen === "dashboard" ? <Dashboard session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "bots" ? <Bots session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "chart" ? <ChartScreen session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "positions" ? <Positions session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "orders" ? <Orders session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "decisions" ? <Decisions session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "studio" ? <Studio session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "jobs" ? <JobsScreen session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "risk" ? <RiskScreen session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "stop" ? <EmergencyStopScreen session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "alerts" ? <AlertsScreen session={session} onUnauthorized={onLeave} /> : null}
+            {screen === "help" ? <HelpReview /> : null}
+          </ScreenBoundary>
         </main>
       </div>
       {stopScope !== null ? (
