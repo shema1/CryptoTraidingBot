@@ -17,10 +17,11 @@
 пізніше — наступний прохід закриє прогалини без нового завантаження. Інтерполяції немає.
 
 «Ще рано» (T6.18, b3-ui.md розділ 7): архів доби D з'являється близько 01:10 UTC доби D+1, тож до початку доби D+2 UTC
-(`pending_from_ms`) 404 і відсутня свічка 1h — не прогалина й не збій задачі, а доба «чекає» (`pending_days`,
-`pending_hours`); наступний прохід перевірить її знову. Після терміну — звичайна прогалина. `volume_mismatch`,
-`rpi_trades` і пошкоджений файл — прогалина одразу, без очікування. `TODO(verify-bybit)`: чи 404 — єдина ознака
-ще не опублікованої доби.
+(`pending_from_ms`) 404 і відсутня свічка 1h — не нова прогалина й не збій задачі, а доба «чекає» (`pending_days`,
+`pending_hours`); наступний прохід перевірить її знову. Уже відкриту прогалину «ще рано» не закриває: даних немає.
+Межа рахується на момент відповіді й перед зведенням прогалин, а не раз на старті задачі. Після терміну — звичайна
+прогалина. `volume_mismatch`, `rpi_trades` і пошкоджений файл — прогалина одразу, без очікування.
+`TODO(verify-bybit)`: чи 404 — єдина ознака ще не опублікованої доби.
 
 Постановка (`validate_order_flow_request`) — одна перевірка для CLI (`python -m app.jobs.enqueue order-flow`) і API
 (`POST /data/order-flow`): символи лише з налаштувань, від `ORDER_FLOW_START_MS`, не далі вчорашньої доби.
@@ -53,7 +54,7 @@ from app.core.logging import get_logger
 from app.data.backfill import EXCHANGE, GAP_SYNC_ATTEMPTS, SessionFactory, backfill_symbols
 from app.data.derivatives import _series_floor, derivative_symbols
 from app.data.gaps import find_gaps, is_open_gap_conflict, sync_open_gaps
-from app.data.models import Candle, OrderFlowHourly
+from app.data.models import Candle, DataGap, OrderFlowHourly
 from app.exchange.bybit import exchange_symbol
 from app.exchange.errors import ExchangeError
 from app.exchange.trade_archive import ArchiveDayMissing
@@ -658,9 +659,7 @@ async def run_order_flow_job(
     """
     job = parse_order_flow_job_params(params)
     parallel_days = job.parallel_days
-    current = now_ms()
-    end = today_start_ms(current) if job.end_ms is None else job.end_ms
-    pending_from = pending_from_ms(current)
+    end = today_start_ms(now_ms()) if job.end_ms is None else job.end_ms
     plans: list[tuple[str, int, list[int]]] = []
     stats = OrderFlowStats()
     async with _transaction(sessions) as session:
@@ -693,7 +692,6 @@ async def run_order_flow_job(
                 symbol=symbol,
                 day_ms=day,
                 floor_ms=floor,
-                pending_from_ms=pending_from,
                 sleep=sleep,
             )
             done += 1
@@ -706,6 +704,13 @@ async def run_order_flow_job(
                 group.create_task(lane())
     except BaseExceptionGroup as failure:
         raise failure.exceptions[0] from None
+    # Межа — на момент зведення прогалин, а не старту: довгий прохід міг перетнути північ (рев'ю T6.18). Доба, що
+    # «чекала», а термін тим часом настав, — уже відсутня: збій задачі й прогалина.
+    pending_from = pending_from_ms(now_ms())
+    for item in [item for item in stats.pending_days if int(item["day_ms"]) < pending_from]:
+        stats.pending_days.remove(item)
+        stats.failed_days.append({"symbol": item["symbol"], "day_ms": item["day_ms"], "reason": "missing"})
+        _LOG.warning("order_flow_day_missing", symbol=item["symbol"], day_ms=item["day_ms"], deadline_passed=True)
     for symbol, floor, _days in plans:
         stats.gap_hours[symbol], stats.pending_hours[symbol] = await _record_gaps(
             sessions,
@@ -763,14 +768,14 @@ async def _load_day(
     symbol: str,
     day_ms: int,
     floor_ms: int,
-    pending_from_ms: int,
     sleep: Sleep,
 ) -> None:
     for attempt in range(1, ARCHIVE_DAY_ATTEMPTS + 1):
         try:
             hours = await fetch_archive_day(source, symbol=symbol, day_ms=day_ms, floor_ms=floor_ms)
         except ArchiveDayMissing:
-            if day_ms >= pending_from_ms:
+            # Межа — на момент відповіді 404, не старту задачі: прохід міг перетнути північ (рев'ю T6.18).
+            if day_ms >= pending_from_ms(now_ms()):
                 _LOG.info("order_flow_day_not_published", symbol=symbol, day_ms=day_ms)
                 stats.pending_days.append({"symbol": symbol, "day_ms": day_ms, "reason": PENDING_REASON_NOT_PUBLISHED})
                 return
@@ -895,8 +900,9 @@ async def _sync_gaps(
 ) -> tuple[dict[str, int], int]:
     """Звести прогалини `order_flow` символу на `[floor, end)`: кількість годин за причиною і годин «ще рано».
 
-    Година від `pending_from_ms` без рядка чи без свічки 1h — «ще рано»: не прогалина (b3-ui.md розділ 7). Доба з
-    пошкодженим файлом (`corrupt_days`) — прогалина одразу: файл уже опубліковано, чекати нічого.
+    Година від `pending_from_ms` без рядка чи без свічки 1h — «ще рано»: нової прогалини не відкриває, але й уже
+    відкритої не закриває (даних немає; правило `data-jobs.md`, рев'ю T6.18). Доба з пошкодженим файлом
+    (`corrupt_days`) — прогалина одразу: файл уже опубліковано, чекати нічого.
     """
     reasons = {"missing_row": 0, "candle_missing": 0, "volume_mismatch": 0, "rpi_trades": 0}
     if end_ms <= configured_ms:
@@ -921,6 +927,12 @@ async def _sync_gaps(
         )
         .order_by(flow.open_time_ms)
     )
+    held = await _open_gap_ranges(session, symbol=symbol)
+
+    def waits(hour: int) -> bool:
+        """«Ще рано» не закриває прогалини: година під відкритою прогалиною лишається в ній."""
+        return not any(start <= hour < stop for start, stop in held)
+
     valid: list[int] = []
     seen: set[int] = set()
     pending = 0
@@ -930,7 +942,8 @@ async def _sync_gaps(
         archived = Decimal(buy_qty) + Decimal(sell_qty)
         if volume is None and open_ms >= pending_from_ms:
             pending += 1
-            valid.append(int(open_ms))  # не прогалина: свічку ще може докачати торговий процес
+            if waits(int(open_ms)):
+                valid.append(int(open_ms))  # не прогалина: свічку ще може докачати торговий процес
             continue
         if volume is None:
             reason = "candle_missing"
@@ -957,7 +970,8 @@ async def _sync_gaps(
                 continue
             if hour >= pending_from_ms and hour - hour % DAY_MS not in corrupt_days:
                 pending += 1
-                valid.append(hour)  # доба ще не опублікована: не прогалина
+                if waits(hour):
+                    valid.append(hour)  # доба ще не опублікована: не прогалина
             else:
                 reasons["missing_row"] += 1
         valid.sort()
@@ -977,6 +991,20 @@ async def _sync_gaps(
     else:
         _LOG.info("order_flow_hours_verified", symbol=symbol, hours=len(valid) - pending, pending_hours=pending)
     return reasons, pending
+
+
+async def _open_gap_ranges(session: AsyncSession, *, symbol: str) -> list[tuple[int, int]]:
+    """Відкриті прогалини `order_flow` символу як `[from, to)`."""
+    rows = await session.execute(
+        select(DataGap.from_ms, DataGap.to_ms).where(
+            DataGap.source == ORDER_FLOW_GAP_SOURCE,
+            DataGap.exchange == EXCHANGE,
+            DataGap.symbol == symbol,
+            DataGap.timeframe == ORDER_FLOW_TIMEFRAME,
+            DataGap.resolved_at_ms.is_(None),
+        )
+    )
+    return [(int(start), int(stop)) for start, stop in rows.all()]
 
 
 async def _active_job_id(session: AsyncSession) -> uuid.UUID | None:

@@ -563,3 +563,93 @@ async def test_order_flow_job_waits_behind_drift_check_in_the_queue() -> None:
 
     # Менше число воркер бере першим: задача потоку ордерів у черзі не випереджає `drift_check`.
     assert ORDER_FLOW_JOB_PRIORITY > DRIFT_JOB_PRIORITY
+
+
+# --- Рев'ю T6.18: «ще рано» не закриває наявних прогалин і межа рахується на момент кожної доби. ---
+
+
+async def _open_order_flow_gap(conn: AsyncConnection, start: int, end: int) -> None:
+    await conn.execute(
+        insert(DataGap).values(
+            source="order_flow",
+            exchange="bybit",
+            symbol=SYMBOL,
+            timeframe="1h",
+            from_ms=start,
+            to_ms=end,
+            detected_at_ms=FAKE_NOW_MS - DAY,
+        )
+    )
+
+
+async def test_unpublished_hours_do_not_resolve_an_already_open_gap(conn: AsyncConnection) -> None:
+    await _open_order_flow_gap(conn, D3, FAKE_NOW_MS)  # відкрив попередній прохід (чи код до T6.18)
+
+    stats = await run_order_flow_job(_sessions(conn), Archive(), _params(start=D3, end=None), sleep=_no_sleep)
+
+    assert stats.pending_days == [{"symbol": SYMBOL, "day_ms": D3, "reason": "not_published"}]
+    assert await _open_gaps(conn) == [(D3, FAKE_NOW_MS)]  # даних немає — прогалина лишається відкритою
+
+
+async def test_gap_of_a_corrupt_day_survives_a_network_failure_on_the_next_pass(conn: AsyncConnection) -> None:
+    archive = Archive()
+    archive.files[(SYMBOL, D3)] = gzip.compress(b"timestamp,symbol,side,size,price\n1,BTCUSDT,Buy,1,1\n")
+    sessions = _sessions(conn)
+    with pytest.raises(OrderFlowBackfillIncomplete):
+        await run_order_flow_job(sessions, archive, _params(start=D3, end=None), sleep=_no_sleep)
+    assert await _open_gaps(conn) == [(D3, FAKE_NOW_MS)]
+
+    archive.errors[(SYMBOL, D3)] = [ExchangeUnavailable("503")] * 3
+    with pytest.raises(OrderFlowBackfillIncomplete) as failed:
+        await run_order_flow_job(sessions, archive, _params(start=D3, end=None), sleep=_no_sleep)
+
+    assert failed.value.stats.failed_days == [{"symbol": SYMBOL, "day_ms": D3, "reason": "unavailable"}]
+    assert await _open_gaps(conn) == [(D3, FAKE_NOW_MS)]
+
+
+class _ClockAdvancingArchive(Archive):
+    """Архів, на якому довгий прохід перетинає північ: перед відповіддю за `trigger` годинник іде на добу вперед."""
+
+    def __init__(self, clock: Any, trigger: tuple[str, int]) -> None:
+        super().__init__()
+        self.clock = clock
+        self.trigger = trigger
+
+    @asynccontextmanager
+    async def open_trade_archive_day(self, *, symbol: str, day_ms: int) -> AsyncIterator[AsyncIterator[bytes]]:
+        if (symbol, day_ms) == self.trigger:
+            self.clock.advance(DAY)
+        async with super().open_trade_archive_day(symbol=symbol, day_ms=day_ms) as chunks:
+            yield chunks
+
+
+async def test_deadline_passed_before_the_404_makes_the_day_missing(conn: AsyncConnection, fake_clock: Any) -> None:
+    # Задача стартувала, поки D3 ще «рано», але 404 за D3 прийшов уже після початку доби D3 + 2.
+    archive = _ClockAdvancingArchive(fake_clock, (SYMBOL, D3))
+
+    with pytest.raises(OrderFlowBackfillIncomplete) as failed:
+        await run_order_flow_job(_sessions(conn), archive, _params(start=D3, end=FAKE_NOW_MS), sleep=_no_sleep)
+
+    assert failed.value.stats.failed_days == [{"symbol": SYMBOL, "day_ms": D3, "reason": "missing"}]
+    assert failed.value.stats.pending_days == []
+    assert await _open_gaps(conn) == [(D3, FAKE_NOW_MS)]
+
+
+async def test_day_that_waited_becomes_missing_when_the_deadline_passes_before_the_gap_sync(
+    conn: AsyncConnection, fake_clock: Any
+) -> None:
+    # 404 за SYMBOL D3 — ще «рано»; поки качався OTHER_SYMBOL, термін настав: доба вже не чекає, а відсутня.
+    archive = _ClockAdvancingArchive(fake_clock, (OTHER_SYMBOL, D3))
+    archive.put(OTHER_SYMBOL, D3, TRADES)
+    await _candles(conn, OTHER_SYMBOL, D3, _volumes(TRADES))
+
+    with pytest.raises(OrderFlowBackfillIncomplete) as failed:
+        await run_order_flow_job(
+            _sessions(conn), archive, _params((SYMBOL, OTHER_SYMBOL), start=D3, end=FAKE_NOW_MS), sleep=_no_sleep
+        )
+
+    assert failed.value.stats.failed_days == [{"symbol": SYMBOL, "day_ms": D3, "reason": "missing"}]
+    assert failed.value.stats.pending_days == []
+    assert failed.value.stats.pending_hours == {SYMBOL: 0, OTHER_SYMBOL: 0}
+    assert await _open_gaps(conn) == [(D3, FAKE_NOW_MS)]
+    assert await _open_gaps(conn, OTHER_SYMBOL) == []
