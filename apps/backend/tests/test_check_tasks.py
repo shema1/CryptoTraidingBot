@@ -1,4 +1,4 @@
-"""Формат плану задач: `docs/ai/TASKS.md` — індекс, `docs/ai/tasks/T<ID>.md` — картки (T0.12).
+"""Формат плану задач: `docs/ai/TASKS.md` — індекс, `docs/ai/tasks/T<ID>.md` — картки (T0.12, T0.13).
 
 `scripts/check_tasks.py` перевіряє узгодженість індексу й карток і бюджети розміру. Тести тут — на
 синтетичному індексі; останній тест перевіряє план самого репозиторію.
@@ -138,8 +138,47 @@ def test_status_mismatch_between_table_and_header(mod: ModuleType) -> None:
 
 
 def test_invalid_status(mod: ModuleType) -> None:
-    index = INDEX.replace("| T0.2 | Відкрита задача | `[~]`", "| T0.2 | Відкрита задача | `[?]`")
+    index = INDEX.replace("| T0.2 | Відкрита задача | `[~]`", "| T0.2 | Відкрита задача | `[*]`")
     assert has(errors(mod, index), "T0.2", "статус")
+
+
+def test_unparsable_status_cell(mod: ModuleType) -> None:
+    index = INDEX.replace("| T0.2 | Відкрита задача | `[~]`", "| T0.2 | Відкрита задача | в роботі")
+    assert has(errors(mod, index), "T0.2", "статус")
+
+
+OWNER_CHECK = "- **Перевірка власником:** перезавантажити й подивитись `status`. Потім `[x]`.\n"
+
+
+def waiting(index: str = INDEX) -> str:
+    """T0.2 у статусі `[?]` — код готовий, чекає перевірки власника (T0.13)."""
+    return index.replace("| T0.2 | Відкрита задача | `[~]`", "| T0.2 | Відкрита задача | `[?]`").replace(
+        "#### T0.2 · Відкрита задача `[~]`", "#### T0.2 · Відкрита задача `[?]`"
+    )
+
+
+def test_waiting_for_owner_with_check_passes(mod: ModuleType) -> None:
+    text = CARDS["T0.2"].replace("- **Поточний стан:**", OWNER_CHECK + "- **Поточний стан:**")
+    assert errors(mod, waiting(), T0_2=text) == []
+
+
+@pytest.mark.parametrize("check", ["", "—"], ids=["missing", "empty"])
+def test_waiting_for_owner_needs_owner_check(mod: ModuleType, check: str) -> None:
+    text = CARDS["T0.2"]
+    if check:
+        text = text.replace("- **Поточний стан:**", f"- **Перевірка власником:** {check}\n- **Поточний стан:**")
+    assert has(errors(mod, waiting(), T0_2=text), "T0.2", "Перевірка власником")
+
+
+def test_owner_check_only_in_journal_does_not_count(mod: ModuleType) -> None:
+    text = CARDS["T0.2"] + OWNER_CHECK
+    assert has(errors(mod, waiting(), T0_2=text), "T0.2", "Перевірка власником")
+
+
+def test_waiting_for_owner_living_part_is_budgeted(mod: ModuleType) -> None:
+    long = "".join(f"  - рядок {n}\n" for n in range(mod.LIVE_MAX_LINES))
+    text = CARDS["T0.2"].replace("- **Поточний стан:**", OWNER_CHECK + long + "- **Поточний стан:**")
+    assert has(errors(mod, waiting(), T0_2=text), "T0.2", "жива частина")
 
 
 def test_unknown_dependency(mod: ModuleType) -> None:
@@ -268,6 +307,12 @@ def test_live_summary(mod: ModuleType) -> None:
     assert summary.next_step == "частина 2/2."
     assert summary.has_questions
     assert not mod.live_summary(CARDS["T0.1"]).has_questions
+    assert summary.owner_check == ""
+
+
+def test_live_summary_owner_check(mod: ModuleType) -> None:
+    text = CARDS["T0.2"].replace("- **Поточний стан:**", OWNER_CHECK + "- **Поточний стан:**")
+    assert mod.live_summary(text).owner_check == "перезавантажити й подивитись `status`. Потім `[x]`."
 
 
 def test_repository_plan_passes(mod: ModuleType) -> None:

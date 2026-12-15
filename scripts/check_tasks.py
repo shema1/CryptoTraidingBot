@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Перевірка формату плану задач (задача T0.12): `docs/ai/TASKS.md` — індекс, `docs/ai/tasks/<ID>.md` — картки.
+"""Перевірка формату плану задач (задачі T0.12, T0.13): `docs/ai/TASKS.md` — індекс, `docs/ai/tasks/<ID>.md` — картки.
 
 Індекс (`TASKS.md`): зведені таблиці (стовпці `ID` і `Статус`, у розділі 2 ще й `Залежить від`) і по
 кожній задачі незгорнутого етапу — заголовок `#### <ID> · <Назва> `[s]``, рядок «Ризик» (з полем «ТЗ»)
@@ -9,14 +9,17 @@
 Картка (`docs/ai/tasks/<ID>.md`, шаблон `_template.md`): заголовок `# <ID> · <Назва>` без статусу,
 жива частина (до рядка `## Журнал`) і журнал. Жива частина містить «Зробити», «Готово, коли»,
 «Поточний стан», «Наступний крок» — пунктами `- **Ключ:**` або розділами `## Ключ`
-(`## Поточний стан / наступний крок` рахується за обидва).
+(`## Поточний стан / наступний крок` рахується за обидва). Задача `[?]` (код готовий, чекає перевірки
+власника) ще має в живій частині непорожній пункт «Перевірка власником»: що власнику відкрити чи запустити
+й що має бути.
 
 Що перевіряється (кожна знахідка — окремий рядок виводу, exit 1):
 - кожен ID таблиці має картку, кожна картка — рядок таблиці, кожен заголовок — рядок таблиці;
 - статус допустимий і однаковий у таблиці й заголовку; задача без заголовка (згорнута) — `[x]`;
 - залежності посилаються на наявні ID (діапазон `T1.1–T1.5` — на обидва кінці);
 - блок задачі в індексі — лише «Ризик» (з «ТЗ») і «Картка»;
-- обов'язкові розділи картки; жива частина відкритої задачі — у межах `LIVE_MAX_LINES` / `LIVE_MAX_BYTES`;
+- обов'язкові розділи картки, у `[?]` — ще «Перевірка власником»; жива частина відкритої задачі (`[ ]`, `[~]`,
+  `[?]`, `[!]`) — у межах `LIVE_MAX_LINES` / `LIVE_MAX_BYTES`;
 - `TASKS.md` — у межах `TASKS_MAX_BYTES`;
 - у закритої задачі немає відкритих питань; «Поточний стан» / «Наступний крок» — не заглушка переносу.
 
@@ -43,7 +46,8 @@ LIVE_MAX_BYTES = 8 * 1024
 PLACEHOLDER = "заповнити з журналу (T0.12)"
 
 ID_PATTERN = r"T\d+\.\d+\S*|D\d+"
-STATUSES = " ~x!"
+# `[ ]` не почато · `[~]` в роботі · `[?]` код готовий, чекає перевірки власника · `[x]` готово · `[!]` заблоковано
+STATUSES = (" ", "~", "?", "x", "!")
 HEAD_RE = re.compile(rf"^#### ({ID_PATTERN}) · (.*?)\s*`\[(.)\]`\s*$")
 LOOSE_HEAD_RE = re.compile(r"^#### (\S+) · ")
 BOUNDARY_RE = re.compile(r"^(#{1,4} |---\s*$)")
@@ -53,6 +57,7 @@ CARD_TITLE_RE = re.compile(rf"^# ({ID_PATTERN}) · (.+)$")
 RANGE_RE = re.compile(r"^(T\d+)\.(\d+)\s*[–-]\s*(T\d+)\.(\d+)$")
 JOURNAL = "## Журнал"
 REQUIRED = ("зробити", "готово, коли", "поточний стан", "наступний крок")
+OWNER_CHECK = "перевірка власником"
 EMPTY_ANSWERS = ("", "—", "-", "немає")
 
 
@@ -97,6 +102,7 @@ class LiveSummary:
     state: str
     next_step: str
     has_questions: bool
+    owner_check: str
 
 
 def cells(line: str) -> list[str]:
@@ -119,7 +125,7 @@ def parse_index(text: str) -> Index:
             if "ID" in table and "Статус" in table and len(row) == len(table):
                 tid = row[table.index("ID")]
                 m = STATUS_CELL_RE.match(row[table.index("Статус")])
-                status = m.group(1) if m else "?"
+                status = m.group(1) if m else ""
                 if status not in STATUSES:
                     idx.errors.append(f"TASKS.md:{n}: {tid}: невідомий статус «{row[table.index('Статус')]}»")
                 if tid in idx.rows:
@@ -188,6 +194,7 @@ def live_summary(text: str) -> LiveSummary:
         state=f.get("поточний стан", "").split("\n")[0],
         next_step=f.get("наступний крок", "").split("\n")[0],
         has_questions=questions not in EMPTY_ANSWERS,
+        owner_check=f.get(OWNER_CHECK, "").split("\n")[0],
     )
 
 
@@ -221,6 +228,11 @@ def check_card(task_id: str, text: str, header: Header | None, status: str) -> l
     for key in REQUIRED:
         if key not in f:
             errs.append(f"{where}: у живій частині немає «{key[0].upper() + key[1:]}»")
+    if status == "?" and f.get(OWNER_CHECK, "") in EMPTY_ANSWERS:
+        errs.append(
+            f"{where}: задача `[?]` чекає перевірки власника, а в живій частині немає «Перевірка власником» "
+            "(що відкрити чи запустити й що має бути)"
+        )
     for key in ("поточний стан", "наступний крок"):
         if PLACEHOLDER in f.get(key, ""):
             errs.append(f"{where}: «{key[0].upper() + key[1:]}» — заглушка переносу; заповніть з журналу")
