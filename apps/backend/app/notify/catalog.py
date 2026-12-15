@@ -58,6 +58,11 @@ RULES: Final[Mapping[str, EventRule]] = {
     # --- dead-man's switch (ТЗ §12, T5.7) ---
     "heartbeat_not_sent": EventRule("Торговий цикл не живий: heartbeat не надсилається"),
     "heartbeat_unreachable": EventRule("Heartbeat не доходить до зовнішнього сервісу"),
+    # T5.16: акаунти в БД є, але жоден не цього `HOST_ID` — одне warning при старті; CRITICAL — `heartbeat_not_sent`.
+    # `heartbeat_withheld` свідомо без правила: коротка тиша (старт, перезапуск задачі) і `no_accounts` — лише лог.
+    "no_own_accounts": EventRule(
+        "Жоден акаунт у БД не прив'язаний до цього комп'ютера (HOST_ID)", ("host_id",), warning=True
+    ),
     # --- відправка ордера (ТЗ §7.2, T3.3) ---
     "submission_unknown_escalated": EventRule("Стан ордера невідомий (SUBMISSION_UNKNOWN)", _ORDER),
     "submission_record_failed": EventRule("Результат відправки ордера не записано в БД", _ORDER),

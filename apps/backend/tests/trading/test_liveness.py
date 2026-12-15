@@ -1,4 +1,5 @@
-"""Критерії «торговий цикл живий» (`app/trading/liveness.py`, T5.7): будь-яка причина — heartbeat не надсилається."""
+"""Критерії «торговий цикл живий» (`app/trading/liveness.py`, T5.7, T5.16): будь-яка причина — heartbeat не
+надсилається."""
 
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ from app.trading.liveness import (
     LOOP_STALE_MS,
     AccountPulse,
     BotPulse,
+    RefusalReason,
+    RefusedAccount,
     liveness_problems,
 )
 
@@ -36,9 +39,20 @@ def _pulse(**overrides: Any) -> AccountPulse:
 
 
 def _problems(
-    *accounts: AccountPulse, assembled: bool = True, own: tuple[uuid.UUID, ...] = (ACCOUNT,)
+    *accounts: AccountPulse,
+    assembled: bool = True,
+    own: tuple[uuid.UUID, ...] = (ACCOUNT,),
+    any_accounts: bool = True,
+    refused: tuple[RefusedAccount, ...] = (),
 ) -> tuple[str, ...]:
-    return liveness_problems(now_mono_ms=NOW, assembled=assembled, own_accounts=own, accounts=accounts)
+    return liveness_problems(
+        now_mono_ms=NOW,
+        assembled=assembled,
+        own_accounts=own,
+        accounts=accounts,
+        any_accounts=any_accounts,
+        refused_accounts=refused,
+    )
 
 
 def test_working_loop_has_no_problems() -> None:
@@ -47,11 +61,35 @@ def test_working_loop_has_no_problems() -> None:
 
 def test_not_assembled_process_is_not_alive() -> None:
     assert _problems(assembled=False, own=()) == ("runtime_not_assembled",)
+    assert _problems(assembled=False, own=(), any_accounts=False) == ("runtime_not_assembled",)
+    refused = (RefusedAccount(OTHER, "key_set_mismatch"),)
+    assert _problems(assembled=False, own=(), refused=refused) == ("runtime_not_assembled",)
 
 
 def test_process_without_accounts_is_not_alive() -> None:
-    # Торгового циклу немає — heartbeat не має заспокоювати.
-    assert _problems(own=()) == ("no_accounts",)
+    # У БД немає жодного акаунта: торгового циклу немає — heartbeat не має заспокоювати. Єдина тиха причина (T5.16).
+    assert _problems(own=(), any_accounts=False) == ("no_accounts",)
+
+
+def test_accounts_of_another_computer_only_are_not_no_accounts() -> None:
+    # T5.16 (б): акаунти є, але жоден не цього `HOST_ID` — помилка `HOST_ID` або БД з іншого комп'ютера.
+    assert _problems(own=()) == ("no_own_accounts",)
+
+
+@pytest.mark.parametrize("reason", ["key_set_mismatch", "unknown_mode"])
+def test_refused_own_account_is_reported_instead_of_no_own_accounts(reason: RefusalReason) -> None:
+    # T5.16 (в): акаунт цього `HOST_ID`, який процес не збирає, — не «чужі акаунти».
+    refused = (RefusedAccount(OTHER, reason),)
+    assert _problems(own=(), refused=refused) == (f"account_{reason}:{OTHER}",)
+
+
+def test_refused_own_account_is_reported_next_to_a_working_one() -> None:
+    # Рішення власника 2026-12-15: свій акаунт без захисту з цього процесу — цикл не живий, навіть поруч із робочим.
+    refused = (RefusedAccount(OTHER, "key_set_mismatch"), RefusedAccount(BOT, "unknown_mode"))
+    assert _problems(_pulse(), refused=refused) == (
+        f"account_key_set_mismatch:{OTHER}",
+        f"account_unknown_mode:{BOT}",
+    )
 
 
 def test_own_account_that_was_not_assembled_is_reported() -> None:
@@ -107,6 +145,7 @@ def test_dead_process_task_is_reported() -> None:
         assembled=True,
         own_accounts=(ACCOUNT,),
         accounts=(_pulse(),),
+        any_accounts=True,
         down_process_tasks=("guard_clock",),
     )
     assert problems == ("task_down:guard_clock",)

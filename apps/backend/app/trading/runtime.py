@@ -6,7 +6,11 @@
 2026-11-27). Збій збирання **одного** акаунта — CRITICAL, акаунт не зібраний, решта працює.
 
 **Які акаунти.** Лише `allowed_host_id = HOST_ID` і набір ключів свого режиму (`expected_key_set`). Чужий `HOST_ID`,
-`KEY_SET_MISMATCH`, невідомий режим — процес акаунт не чіпає: ні статусів, ні адаптера, ні паузи інструмента.
+`KEY_SET_MISMATCH`, невідомий режим — процес акаунт не чіпає: ні статусів, ні адаптера, ні паузи інструмента. Вибір —
+`scan_accounts` без звернення до БД (T5.16): свій акаунт, який процес не збирає (`KEY_SET_MISMATCH`, невідомий
+режим), — CRITICAL і причина liveness `account_<причина>:<id>`; акаунти є, але жоден не цього `HOST_ID` — warning
+`no_own_accounts` і причина `no_own_accounts`; тиха `no_accounts` — лише порожня `exchange_accounts`
+(`app/trading/liveness.py`).
 
 **Порядок** (b2 §4, кроки 1–11):
 
@@ -81,7 +85,7 @@ import asyncio
 import functools
 import random
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from types import MappingProxyType
@@ -121,7 +125,7 @@ from app.risk.monitor import RiskMonitor
 from app.trading.bot_data import stores_candles
 from app.trading.bot_loop import ACTIVE_BOT_STATUSES, BotContext, MarketSource, run_bot
 from app.trading.bot_status import mark_error, mark_process_start
-from app.trading.liveness import AccountPulse, BotPulse, liveness_problems
+from app.trading.liveness import AccountPulse, BotPulse, RefusedAccount, liveness_problems
 from app.trading.manual import ManualOrderResult
 from app.trading.manual import close_position as close_manual_position
 from app.trading.manual import place_manual_test as place_manual_test_order
@@ -143,6 +147,7 @@ __all__ = [
     "AccountAdapter",
     "AccountAdapterFactory",
     "AccountRuntime",
+    "AccountScan",
     "BotLocks",
     "BotRunner",
     "PublicAdapter",
@@ -150,6 +155,7 @@ __all__ = [
     "TradingRuntime",
     "bybit_account_adapter",
     "bybit_public_adapter",
+    "scan_accounts",
 ]
 
 _LOG = get_logger(__name__)
@@ -362,6 +368,57 @@ class _OwnAccount:
     mode: ExchangeMode
 
 
+@dataclass(frozen=True, slots=True)
+class AccountScan:
+    """Акаунти БД очима цього комп'ютера: `own` — процес збирає, `refused` — свій `HOST_ID`, але процес не збирає,
+    решта з `total` — чужі. Знімок на момент збирання: акаунт, доданий пізніше (API), процес бачить лише після
+    перезапуску."""
+
+    own: tuple[_OwnAccount, ...]
+    refused: tuple[RefusedAccount, ...]
+    total: int
+
+
+def scan_accounts(rows: Sequence[ExchangeAccount], host_id: str) -> AccountScan:
+    """Розібрати рядки `exchange_accounts` (b2 §4, T5.16). Чужий `HOST_ID` — info: акаунт, свідомо перенесений на інший
+    комп'ютер, не шумить на кожному старті. Свій, але не зібраний — CRITICAL: захисту з цього процесу в нього немає."""
+    own: list[_OwnAccount] = []
+    refused: list[RefusedAccount] = []
+    for row in rows:
+        if row.allowed_host_id != host_id:
+            _LOG.info(
+                "account_skipped_foreign_host",
+                account_id=str(row.id),
+                allowed_host_id=row.allowed_host_id,
+                host_id=host_id,
+            )
+            continue
+        try:
+            mode = ExchangeMode(row.mode)
+        except ValueError:
+            _LOG.critical(
+                "account_skipped_unknown_mode",
+                account_id=str(row.id),
+                mode=row.mode,
+                hint="режим акаунта невідомий цій версії коду: акаунт не збирається, захисту з цього процесу немає",
+            )
+            refused.append(RefusedAccount(row.id, "unknown_mode"))
+            continue
+        if row.env_key_set != expected_key_set(mode):
+            _LOG.critical(
+                "account_skipped_key_set_mismatch",
+                account_id=str(row.id),
+                mode=mode.value,
+                env_key_set=row.env_key_set,
+                expected=expected_key_set(mode),
+                hint="акаунт не збирається: захисту з цього процесу немає, статуси ботів не змінюються",
+            )
+            refused.append(RefusedAccount(row.id, "key_set_mismatch"))
+            continue
+        own.append(_OwnAccount(account_id=row.id, mode=mode))
+    return AccountScan(own=tuple(own), refused=tuple(refused), total=len(rows))
+
+
 class TradingRuntime:
     """Торговий процес поверх API: акаунти цього `HOST_ID`. Див. docstring модуля."""
 
@@ -401,6 +458,7 @@ class TradingRuntime:
         self._on_mark = on_mark
         self._accounts: dict[uuid.UUID, AccountRuntime] = {}
         self._own: dict[uuid.UUID, _OwnAccount] = {}
+        self._scan = AccountScan(own=(), refused=(), total=0)
         self._keys: dict[uuid.UUID, _KeyWatch] = {}
         self._public: dict[ExchangeMode, PublicAdapter] = {}
         self._process_tasks: dict[str, asyncio.Task[None]] = {}
@@ -493,6 +551,8 @@ class TradingRuntime:
             assembled=self._assembled.is_set() and not self._stopping,
             own_accounts=tuple(self._own),
             accounts=[_account_pulse(runtime) for runtime in self._accounts.values()],
+            any_accounts=self._scan.total > 0,
+            refused_accounts=self._scan.refused,
             down_process_tasks=[
                 name for name in _PROCESS_LOOPS if (task := self._process_tasks.get(name)) is not None and task.done()
             ],
@@ -523,7 +583,19 @@ class TradingRuntime:
             await self._shutdown()
 
     async def _assemble(self) -> None:
-        own = await self._own_accounts()
+        scan = await self._scan_accounts()
+        self._scan = scan
+        own = list(scan.own)
+        if scan.total and not own and not scan.refused:
+            # T5.16 (б): помилка `HOST_ID` або БД з іншого комп'ютера. Одне зведене warning (рішення власника
+            # 2026-12-15); CRITICAL дає heartbeat (`no_own_accounts`) через 5 хв тиші.
+            _LOG.warning(
+                "no_own_accounts",
+                host_id=self._host_id,
+                accounts=scan.total,
+                hint="у БД є акаунти, але жоден не прив'язаний до HOST_ID цього комп'ютера: позиції звідси ніхто не "
+                "захищає — перевірте HOST_ID у .env і чи БД не з іншого комп'ютера",
+            )
         # Крок 1: до потоку, звірок і до кінця перевірки ключів — і для акаунта без ключа.
         for account in own:
             await self._mark_process_start(account.account_id)
@@ -567,36 +639,10 @@ class TradingRuntime:
             assembled=[str(account_id) for account_id in self._accounts],
         )
 
-    async def _own_accounts(self) -> list[_OwnAccount]:
+    async def _scan_accounts(self) -> AccountScan:
         async with self._sessions() as session:
             rows = list((await session.execute(select(ExchangeAccount).order_by(ExchangeAccount.name))).scalars())
-        own: list[_OwnAccount] = []
-        for row in rows:
-            if row.allowed_host_id != self._host_id:
-                _LOG.info(
-                    "account_skipped_foreign_host",
-                    account_id=str(row.id),
-                    allowed_host_id=row.allowed_host_id,
-                    host_id=self._host_id,
-                )
-                continue
-            try:
-                mode = ExchangeMode(row.mode)
-            except ValueError:
-                _LOG.error("account_skipped_unknown_mode", account_id=str(row.id), mode=row.mode)
-                continue
-            if row.env_key_set != expected_key_set(mode):
-                _LOG.critical(
-                    "account_skipped_key_set_mismatch",
-                    account_id=str(row.id),
-                    mode=mode.value,
-                    env_key_set=row.env_key_set,
-                    expected=expected_key_set(mode),
-                    hint="акаунт не збирається: захисту з цього процесу немає, статуси ботів не змінюються",
-                )
-                continue
-            own.append(_OwnAccount(account_id=row.id, mode=mode))
-        return own
+        return scan_accounts(rows, self._host_id)
 
     async def _mark_process_start(self, account_id: uuid.UUID) -> None:
         async with self._sessions() as session, session.begin():

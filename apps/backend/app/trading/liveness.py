@@ -5,7 +5,13 @@
 коли бот мовчить. Будь-яка причина зі списку — heartbeat не надсилається (fail-closed). Завислий event loop окремо
 перевіряти не треба: тоді не виконується й сама задача heartbeat.
 
-Знімок складає `TradingRuntime.liveness_problems()`.
+**Акаунти (T5.16).** Тиха причина одна — `no_accounts`: у БД цього комп'ютера немає жодного акаунта, торгувати й
+захищати нічого (`QUIET_PROBLEMS` у `app/core/heartbeat.py`). Акаунти є, але жоден не цього `HOST_ID` —
+`no_own_accounts`: помилка `HOST_ID` або БД з іншого комп'ютера, позицію звідси ніхто не захищає. Акаунт цього
+`HOST_ID`, який процес не збирає (`KEY_SET_MISMATCH`, невідомий `mode`), — `account_<причина>:<id>` завжди, навіть
+поруч із робочими (рішення власника 2026-12-15). Чужі акаунти поруч зі своїми — не проблема (ТЗ §6.4).
+
+Знімок складає `TradingRuntime.liveness_problems()`; акаунти — `scan_accounts` при збиранні.
 """
 
 from __future__ import annotations
@@ -13,7 +19,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 __all__ = [
     "BOT_CANDLE_MARGIN_MS",
@@ -21,6 +27,8 @@ __all__ = [
     "LOOP_STALE_MS",
     "AccountPulse",
     "BotPulse",
+    "RefusalReason",
+    "RefusedAccount",
     "liveness_problems",
 ]
 
@@ -42,6 +50,18 @@ class BotPulse:
     timeframe_ms: int | None
 
 
+# Чому процес не збирає акаунт цього `HOST_ID`: набір ключів не свого режиму, режим, якого код не знає.
+RefusalReason = Literal["key_set_mismatch", "unknown_mode"]
+
+
+@dataclass(frozen=True, slots=True)
+class RefusedAccount:
+    """Акаунт цього `HOST_ID`, який процес не збирає: захисту з цього процесу в нього немає."""
+
+    account_id: uuid.UUID
+    reason: RefusalReason
+
+
 @dataclass(frozen=True, slots=True)
 class AccountPulse:
     """Поступ зібраного акаунта. `None` — жоден прохід ще не завершився."""
@@ -61,15 +81,24 @@ def liveness_problems(
     assembled: bool,
     own_accounts: Collection[uuid.UUID],
     accounts: Sequence[AccountPulse],
+    any_accounts: bool,
+    refused_accounts: Sequence[RefusedAccount] = (),
     down_process_tasks: Sequence[str] = (),
 ) -> tuple[str, ...]:
-    """Причини, чому торговий цикл не вважається живим; порожньо — живий. Коди без часу й лічильників."""
+    """Причини, чому торговий цикл не вважається живим; порожньо — живий. Коди без часу й лічильників.
+
+    `any_accounts` — чи є в БД хоч один акаунт (будь-якого `HOST_ID`); `refused_accounts` — акаунти цього `HOST_ID`, які
+    процес не збирає. Обидва — знімок на момент збирання.
+    """
     if not assembled:
         return ("runtime_not_assembled",)
-    if not own_accounts:
+    if not any_accounts:
         return ("no_accounts",)
+    problems = [f"account_{refused.reason}:{refused.account_id}" for refused in refused_accounts]
+    if not own_accounts:
+        return tuple(problems) or ("no_own_accounts",)
     present = {pulse.account_id for pulse in accounts}
-    problems = [f"account_not_assembled:{account}" for account in own_accounts if account not in present]
+    problems += [f"account_not_assembled:{account}" for account in own_accounts if account not in present]
 
     problems += [f"task_down:{name}" for name in down_process_tasks]
 

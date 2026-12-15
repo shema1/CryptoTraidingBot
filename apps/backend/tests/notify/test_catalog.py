@@ -117,6 +117,35 @@ def test_uncatalogued_noncritical_is_not_an_alert(level: str) -> None:
     assert alert_for(level, fields("something_routine")) is None
 
 
+def test_withheld_heartbeat_alone_is_not_an_alert() -> None:
+    # T5.16: при одній `no_accounts` (у БД немає жодного акаунта) у Telegram не йде нічого — лише warning у лозі;
+    # тиша понад 5 хв за іншої причини — окремий CRITICAL `heartbeat_not_sent`.
+    assert not wants("warning", "heartbeat_withheld")
+    assert alert_for("warning", fields("heartbeat_withheld", problems=["no_accounts"])) is None
+
+
+def test_accounts_of_another_computer_warn_once_per_host() -> None:
+    # T5.16 (б), рішення власника 2026-12-15: одне зведене warning при старті, ключ — комп'ютер, не кількість.
+    alert = alert_for("warning", fields("no_own_accounts", host_id="ab", accounts=2))
+    same = alert_for("warning", fields("no_own_accounts", host_id="ab", accounts=3))
+    other = alert_for("warning", fields("no_own_accounts", host_id="cd", accounts=2))
+    assert alert is not None
+    assert same is not None
+    assert other is not None
+    assert alert.severity is Severity.WARNING
+    assert alert.key == same.key
+    assert alert.key != other.key
+
+
+def test_account_skipped_on_this_host_is_critical_but_a_foreign_one_is_silent() -> None:
+    # T5.16 (в): свій акаунт, який процес не збирає, — CRITICAL; чужий `HOST_ID` поруч зі своїми — лише info.
+    for event in ("account_skipped_unknown_mode", "account_skipped_key_set_mismatch"):
+        alert = alert_for("critical", fields(event, account_id=ACCOUNT))
+        assert alert is not None
+        assert alert.severity is Severity.CRITICAL
+    assert alert_for("info", fields("account_skipped_foreign_host", account_id=ACCOUNT)) is None
+
+
 def test_catalogued_critical_only_event_at_warning_level_is_silent() -> None:
     # `startup_reconcile_blocked` з `STREAM_NOT_CONNECTED` — warning на кожному старті; це не сповіщення.
     assert alert_for("warning", fields("startup_reconcile_blocked", account_id=ACCOUNT)) is None

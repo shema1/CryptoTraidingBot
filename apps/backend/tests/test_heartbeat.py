@@ -107,6 +107,26 @@ async def test_no_accounts_alone_is_not_critical(fake_clock: FakeClock) -> None:
     assert _count(logs, "heartbeat_not_sent", "critical") == 0
 
 
+async def test_accounts_of_another_computer_escalate(fake_clock: FakeClock) -> None:
+    # T5.16 (б): акаунти в БД є, але жоден не цього `HOST_ID` — позицію звідси ніхто не захищає, тиша неприпустима.
+    client, probe = _Client(), _Probe()
+    probe.problems = ("no_own_accounts",)
+    with capture_logs() as logs:
+        await _steps(Heartbeat(client, probe), fake_clock, ESCALATING)
+    assert client.pings == 0
+    assert _count(logs, "heartbeat_not_sent", "critical") == 1
+
+
+@pytest.mark.parametrize("problem", ["account_key_set_mismatch:x", "account_unknown_mode:x"])
+async def test_refused_own_account_escalates(fake_clock: FakeClock, problem: str) -> None:
+    # T5.16 (в): свій акаунт, який процес не збирає, ескалює як звичайна причина.
+    client, probe = _Client(), _Probe()
+    probe.problems = (problem,)
+    with capture_logs() as logs:
+        await _steps(Heartbeat(client, probe), fake_clock, ESCALATING)
+    assert _count(logs, "heartbeat_not_sent", "critical") == 1
+
+
 async def test_no_accounts_with_another_reason_still_escalates(fake_clock: FakeClock) -> None:
     client, probe = _Client(), _Probe()
     probe.problems = ("no_accounts", "task_down:guard_clock")
@@ -125,6 +145,7 @@ async def test_account_without_key_still_escalates(fake_clock: FakeClock) -> Non
 
 async def test_silence_without_accounts_counts_once_a_real_reason_appears(fake_clock: FakeClock) -> None:
     # Тиша без акаунтів для зовнішнього сервісу — теж тиша: справжня причина після неї ескалює одразу (fail-closed).
+    # Рівень `Heartbeat` не знає, звідки причина; у живому процесі це насамперед збій проби (тест нижче).
     client, probe = _Client(), _Probe()
     beat = Heartbeat(client, probe)
     with capture_logs() as logs:
@@ -133,6 +154,22 @@ async def test_silence_without_accounts_counts_once_a_real_reason_appears(fake_c
         probe.problems = ("reconcile_stalled:x",)
         await _steps(beat, fake_clock, 1)
     assert _count(logs, "heartbeat_not_sent", "critical") == 1
+
+
+async def test_failed_liveness_check_after_a_quiet_silence_escalates_at_once(fake_clock: FakeClock) -> None:
+    # Знімок акаунтів `TradingRuntime` фіксується при збиранні, тож у живому процесі після `no_accounts` інша причина —
+    # насамперед `liveness_check_failed:*` (T5.16): тиша без акаунтів уже довша за межу, CRITICAL — на першому кроці.
+    client, probe = _Client(), _Probe()
+    beat = Heartbeat(client, probe)
+    with capture_logs() as logs:
+        probe.problems = ("no_accounts",)
+        await _steps(beat, fake_clock, ESCALATING)
+        assert _count(logs, "heartbeat_not_sent", "critical") == 0
+        probe.error = RuntimeError("boom")
+        await _steps(beat, fake_clock, 1)
+    (critical,) = [row for row in logs if row["event"] == "heartbeat_not_sent"]
+    assert critical["problems"] == ["liveness_check_failed:RuntimeError"]
+    assert client.pings == 0
 
 
 async def test_short_startup_gap_is_not_critical(fake_clock: FakeClock) -> None:

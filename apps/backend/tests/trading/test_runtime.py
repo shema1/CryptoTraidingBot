@@ -15,15 +15,15 @@ import asyncio
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import pytest
 import pytest_asyncio
 from pydantic import SecretStr
-from sqlalchemy import select, text, update
+from sqlalchemy import pool, select, text, update
 from sqlalchemy.engine import URL
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
@@ -1215,3 +1215,91 @@ async def test_liveness_reports_a_dead_account_task_and_a_missing_account(world:
         # Компонент Б1, що тримає задачі сам (Emergency Stop), чекає перезапуску — теж не живий.
         runtime._emergency_died(account)
         assert f"task_down:emergency:{account}" in runtime.liveness_problems()
+
+
+# --- dead-man's switch: акаунти, яких процес не збирає (T5.16) ---
+
+
+async def _accounts_in_db(world: World) -> int:
+    async with world.sessions() as session:
+        return int((await session.execute(text("SELECT count(*) FROM exchange_accounts"))).scalar_one())
+
+
+async def test_only_foreign_accounts_are_an_escalating_reason_with_a_warning(world: World) -> None:
+    # T5.16 (б): помилка `HOST_ID` або БД з іншого комп'ютера — не «немає акаунтів» (`no_accounts` — лише порожня
+    # таблиця), а ескалююча причина; і одне зведене warning при старті (рішення власника 2026-12-15).
+    async with world.engine.begin() as conn:
+        foreign = await make_account(conn, "demo", host_id=FOREIGN_HOST)
+        await make_bot(conn, foreign, "demo", status="RUNNING")
+    total = await _accounts_in_db(world)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await runtime.wait_assembled()
+            assert runtime.liveness_problems() == ("no_own_accounts",)
+    (warning,) = [entry for entry in logs if entry["event"] == "no_own_accounts"]
+    assert warning["log_level"] == "warning"
+    assert warning["host_id"] == HOST
+    assert warning["accounts"] == total
+
+
+async def test_empty_accounts_table_is_the_only_quiet_reason(world: World) -> None:
+    # T5.16 (а): `no_accounts` — лише коли в `exchange_accounts` немає жодного рядка, і без warning. Спільну БД воркера
+    # не спорожнити (FK, append-only тригери), тож процес читає порожню копію таблиці в окремій схемі (`search_path`).
+    schema = f"t516_{uuid.uuid4().hex[:12]}"
+    async with world.engine.begin() as conn:
+        await conn.execute(text(f"CREATE SCHEMA {schema}"))
+        await conn.execute(
+            text(f"CREATE TABLE {schema}.exchange_accounts (LIKE public.exchange_accounts INCLUDING ALL)")
+        )
+    empty = create_async_engine(
+        world.engine.url, poolclass=pool.NullPool, connect_args={"server_settings": {"search_path": schema}}
+    )
+    try:
+        runtime = replace(world, sessions=async_sessionmaker(empty, expire_on_commit=False)).runtime(_settings("demo"))
+        with capture_logs() as logs:
+            async with _running(runtime):
+                await runtime.wait_assembled()
+                assert runtime.liveness_problems() == ("no_accounts",)
+        assert _events(logs, "no_own_accounts") == 0
+    finally:
+        await empty.dispose()
+        async with world.engine.begin() as conn:
+            await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+
+
+async def test_own_account_with_a_foreign_key_set_is_its_own_reason(world: World) -> None:
+    # T5.16 (в): акаунт цього `HOST_ID`, який процес не збирає, — окремий код, а не «чужі акаунти», навіть коли решта
+    # акаунтів чужі; зведеного warning `no_own_accounts` немає — про такий акаунт уже є CRITICAL.
+    async with world.engine.begin() as conn:
+        mismatched = await make_account(conn, "demo", host_id=HOST)
+        await make_account(conn, "demo", host_id=FOREIGN_HOST)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await runtime.wait_assembled()
+            assert runtime.liveness_problems() == (f"account_key_set_mismatch:{mismatched}",)
+    assert _events(logs, "no_own_accounts") == 0
+
+
+async def test_refused_own_account_is_reported_next_to_a_working_one(world: World) -> None:
+    # Рішення власника 2026-12-15: свій акаунт без захисту з цього процесу — цикл не живий, навіть поруч із робочим.
+    await _own_account(world, "demo")
+    async with world.engine.begin() as conn:
+        mismatched = await make_account(conn, "demo", host_id=HOST)
+    runtime = world.runtime(_settings("demo"))
+    async with _running(runtime):
+        code = f"account_key_set_mismatch:{mismatched}"
+        await _until(lambda: runtime.liveness_problems() == (code,), "живий свій акаунт і відхилений")
+
+
+async def test_foreign_account_next_to_an_own_one_does_not_disturb_liveness(world: World) -> None:
+    # Акаунт, перенесений на інший комп'ютер (ТЗ §6.4), — не проблема, поки свої акаунти працюють.
+    await _own_account(world, "demo")
+    async with world.engine.begin() as conn:
+        await make_account(conn, "demo", host_id=FOREIGN_HOST)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: runtime.liveness_problems() == (), "живий торговий цикл")
+    assert _events(logs, "no_own_accounts") == 0
