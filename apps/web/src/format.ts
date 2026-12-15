@@ -81,3 +81,21 @@ export function formatPercent(fraction: string | null | undefined): string {
   const percent = multiplyDecimal(fraction, "100");
   return percent === undefined ? `${fraction} (частка)` : `${formatDecimal(percent, 2)} %`;
 }
+
+export const DAY_MS = 86_400_000;
+
+// A UTC day as `YYYY-MM-DD` (job ranges are whole UTC days).
+export function formatUtcDay(ms: number): string {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return String(ms);
+  return date.toISOString().slice(0, 10);
+}
+
+// The value of `<input type="date">` read as the start of that UTC day; empty or malformed → null.
+// Input only: the backend checks the bounds and the day alignment itself.
+export function utcDayStartMs(value: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(value);
+  if (match === null) return null;
+  const ms = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  return Number.isNaN(ms) ? null : ms;
+}

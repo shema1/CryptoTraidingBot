@@ -2687,7 +2687,8 @@ export interface components {
             id: string;
             /**
              * Kind
-             * @description Вид задачі: `backfill_candles`, `backfill_derivatives`, `refresh_instruments`, `optuna_meta`, `drift_check`.
+             * @description Вид задачі: `backfill_candles`, `backfill_derivatives`, `backfill_order_flow`, `refresh_instruments`,
+             *     `optuna_meta`, `drift_check`; інший — невідомий цьому коду (`writes_journal`).
              */
             kind: string;
             /**

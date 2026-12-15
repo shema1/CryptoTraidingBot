@@ -10,6 +10,7 @@ import { ChartScreen } from "../screens/Chart";
 import { Dashboard } from "../screens/Dashboard";
 import { Decisions } from "../screens/Decisions";
 import { EmergencyStopScreen } from "../screens/EmergencyStop";
+import { JobsScreen } from "../screens/Jobs";
 import { Orders } from "../screens/Orders";
 import { Positions } from "../screens/Positions";
 import { RiskScreen } from "../screens/Risk";
@@ -38,22 +39,23 @@ export function Shell({ session, onLeave }: { session: Session; onLeave: () => v
     setStopScope(null);
   }, []);
 
+  const go = useCallback((next: Screen) => {
+    saveScreen(next);
+    setScreen(next);
+  }, []);
+
   const value = useMemo<ShellValue>(() => {
     const link: LinkState = { health: data.health, socket: data.socket };
     return {
       link,
       allowed: (kind) => commandAllowed(kind, link),
+      openScreen: go,
       openStop,
       stopIsOpen: () => stopOpen.current,
       stopTick,
       alerts: data.alerts,
     };
-  }, [data.health, data.socket, data.alerts, openStop, stopTick]);
-
-  function go(next: Screen) {
-    saveScreen(next);
-    setScreen(next);
-  }
+  }, [data.health, data.socket, data.alerts, go, openStop, stopTick]);
 
   return (
     <ShellContext.Provider value={value}>
@@ -93,6 +95,7 @@ export function Shell({ session, onLeave }: { session: Session; onLeave: () => v
           {screen === "orders" ? <Orders session={session} onUnauthorized={onLeave} /> : null}
           {screen === "decisions" ? <Decisions session={session} onUnauthorized={onLeave} /> : null}
           {screen === "studio" ? <Studio session={session} onUnauthorized={onLeave} /> : null}
+          {screen === "jobs" ? <JobsScreen session={session} onUnauthorized={onLeave} /> : null}
           {screen === "risk" ? <RiskScreen session={session} onUnauthorized={onLeave} /> : null}
           {screen === "stop" ? <EmergencyStopScreen session={session} onUnauthorized={onLeave} /> : null}
           {screen === "alerts" ? <AlertsScreen session={session} onUnauthorized={onLeave} /> : null}

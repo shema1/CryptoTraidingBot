@@ -2,11 +2,14 @@
 import { createContext, useContext } from "react";
 
 import type { CommandKind, LinkState } from "./link";
+import type { Screen } from "./nav";
 import type { Alert } from "./useShellData";
 
 export type ShellValue = {
   link: LinkState;
   allowed: (kind: CommandKind) => boolean;
+  // A move to another screen by a button (never automatic).
+  openScreen: (screen: Screen) => void;
   // "all" or an account id.
   openStop: (scope: string) => void;
   // Read synchronously: a late confirmation demand must not open over (or replace) the stop dialog.

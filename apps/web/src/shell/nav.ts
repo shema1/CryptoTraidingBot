@@ -1,7 +1,7 @@
-// Navigation by goals (b3-ui.md section 4). "Дані" and "Старт" appear with T6.18 and T6.21.
+// Navigation by goals (b3-ui.md section 4). "Дані" holds «Задачі» (T6.18); «Покриття», «Розклад» and "Старт" come with T6.19–T6.21.
 // The chosen screen is the only UI state kept in the browser; it holds no account data.
 
-export type Screen = "dashboard" | "bots" | "chart" | "positions" | "orders" | "decisions" | "studio" | "risk" | "stop" | "alerts" | "help";
+export type Screen = "dashboard" | "bots" | "chart" | "positions" | "orders" | "decisions" | "studio" | "jobs" | "risk" | "stop" | "alerts" | "help";
 
 type Group = { title: string | null; items: readonly { id: Screen; label: string }[] };
 
@@ -18,6 +18,7 @@ export const NAV_GROUPS: readonly Group[] = [
     ],
   },
   { title: "Дослідження", items: [{ id: "studio", label: "ML Studio" }] },
+  { title: "Дані", items: [{ id: "jobs", label: "Задачі" }] },
   {
     title: "Захист",
     items: [

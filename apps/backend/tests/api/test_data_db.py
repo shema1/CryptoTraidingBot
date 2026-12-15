@@ -229,6 +229,63 @@ async def test_order_flow_is_queued_once_with_audit_and_an_active_job_is_reporte
         await _cancel_active_order_flow(api)
 
 
+async def test_order_flow_retry_with_same_key_is_replayed_once(api_factory: Any) -> None:
+    """Повтор з тим самим `Idempotency-Key` — та сама відповідь, один рядок `jobs` і один `audit_log`."""
+    from app.data.order_flow import ORDER_FLOW_DEDUP_KEY
+
+    api: Api = await api_factory()
+    await _cancel_active_order_flow(api)
+    body = {"symbols": [_research()], "start_ms": _today() - 2 * DAY, "end_ms": _today()}
+    key = f"of-{uuid.uuid4()}"
+    try:
+        first = await api.call("POST", "/data/order-flow", key=key, json=body)
+        second = await api.call("POST", "/data/order-flow", key=key, json=body)
+        assert first.status_code == second.status_code == 202, second.text
+        assert second.headers["Idempotency-Replayed"] == "true"
+        assert second.json() == first.json()
+        assert first.json()["existing"] is False
+        job_id = first.json()["job"]["id"]
+        assert len(await api.audit("data.order_flow", target=job_id)) == 1
+        async with api.engine.connect() as conn:
+            active = (
+                await conn.execute(
+                    select(Job.id).where(Job.dedup_key == ORDER_FLOW_DEDUP_KEY, Job.status.in_(("QUEUED", "RUNNING")))
+                )
+            ).all()
+        assert [str(row.id) for row in active] == [job_id]
+    finally:
+        await _cancel_active_order_flow(api)
+
+
+async def test_order_flow_is_not_queued_when_the_audit_write_fails(
+    api_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`audit_log` у тій самій транзакції (b3-ui.md М3, розділ 10): збій аудиту відкочує й задачу."""
+    from app.api.audit import AuditWriter
+    from app.data.order_flow import ORDER_FLOW_DEDUP_KEY
+
+    async def broken(self: AuditWriter, *args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("audit down")
+
+    api: Api = await api_factory()
+    await _cancel_active_order_flow(api)
+    monkeypatch.setattr(AuditWriter, "write", broken)
+    body = {"symbols": [_research()], "start_ms": _today() - 2 * DAY, "end_ms": _today()}
+    try:
+        response = await api.call("POST", "/data/order-flow", json=body)
+        assert response.status_code == 500, response.text
+        assert error_of(response)["code"] == "INTERNAL_ERROR"
+        async with api.engine.connect() as conn:
+            active = (
+                await conn.execute(
+                    select(Job.id).where(Job.dedup_key == ORDER_FLOW_DEDUP_KEY, Job.status.in_(("QUEUED", "RUNNING")))
+                )
+            ).all()
+        assert active == []
+    finally:
+        await _cancel_active_order_flow(api)
+
+
 async def test_order_flow_without_a_body_queues_the_configured_defaults(api_factory: Any) -> None:
     from tests.api.fakes import make_settings
 

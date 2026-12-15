@@ -25,6 +25,8 @@ export const COMMANDS = {
   save_limits: "always",
   approve_model: "always",
   invalidate_trial: "always",
+  // Cancelling a job only stops work (b3-ui.md, M6).
+  cancel_job: "always",
 
   start_bot: "needs_link",
   resume_bot: "needs_link",
@@ -38,6 +40,8 @@ export const COMMANDS = {
   test_entry: "needs_link",
   start_search: "needs_link",
   resume_job: "needs_link",
+  restart_job: "needs_link",
+  enqueue_job: "needs_link",
 } as const satisfies Record<string, Gate>;
 
 export type CommandKind = keyof typeof COMMANDS;

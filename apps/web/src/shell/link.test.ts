@@ -17,6 +17,7 @@ describe("command availability (b3-ui.md, M6)", () => {
       "pause_bot",
       "stop_bot",
       "clear_pending",
+      "cancel_job",
     ];
     for (const link of links) {
       for (const kind of protective) {
@@ -39,6 +40,8 @@ describe("command availability (b3-ui.md, M6)", () => {
       "test_entry",
       "start_search",
       "resume_job",
+      "restart_job",
+      "enqueue_job",
     ];
     for (const link of links) {
       const healthy = link.health === "ok" && link.socket === "open";
@@ -52,12 +55,14 @@ describe("command availability (b3-ui.md, M6)", () => {
     const gated = kinds.filter((kind) => COMMANDS[kind] === "needs_link").sort();
     expect(gated).toEqual(
       [
+        "enqueue_job",
         "exit_emergency_stop",
         "loosen_limits",
         "release_halt",
         "release_pause",
         "reset_anchors",
         "resume_bot",
+        "restart_job",
         "resume_job",
         "rollback_model",
         "start_bot",

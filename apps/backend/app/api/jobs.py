@@ -72,7 +72,8 @@ class JobOut(ApiModel):
     id: uuid.UUID
     """Ідентифікатор задачі."""
     kind: str
-    """Вид задачі: `backfill_candles`, `backfill_derivatives`, `refresh_instruments`, `optuna_meta`, `drift_check`."""
+    """Вид задачі: `backfill_candles`, `backfill_derivatives`, `backfill_order_flow`, `refresh_instruments`,
+    `optuna_meta`, `drift_check`; інший — невідомий цьому коду (`writes_journal`)."""
     status: str
     """`QUEUED` / `RUNNING` / `DONE` / `FAILED` / `CANCELED` (ТЗ §5.6)."""
     priority: int

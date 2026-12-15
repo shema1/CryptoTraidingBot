@@ -147,3 +147,12 @@ export function researchText(group: ResearchHelpGroup, code: string): string {
   const id = researchHelp(group, code);
   return id === undefined ? code : (helpEntries[id]?.short ?? code);
 }
+
+// Worker jobs (T6.18): kind, failure code, process state and reason. An unknown code stays as text (M4).
+export type JobHelpGroup = "job.kind" | "job.error" | "process" | "process.reason";
+
+export function jobHelp(group: JobHelpGroup, code: string | null): string | undefined {
+  if (code === null) return undefined;
+  const id = `status.${group}.${code}`;
+  return helpEntries[id] === undefined ? undefined : id;
+}
