@@ -1,5 +1,7 @@
 """Формат плану задач: `docs/ai/TASKS.md` — індекс, `docs/ai/tasks/T<ID>.md` — картки (T0.12, T0.13).
 
+Статуси задач — у Linear (рішення 0063): в індексі замість стовпця «Статус» — «Linear» (`GEN-<N>` або `—`).
+
 `scripts/check_tasks.py` перевіряє узгодженість індексу й карток і бюджети розміру. Тести тут — на
 синтетичному індексі; останній тест перевіряє план самого репозиторію.
 """
@@ -20,22 +22,22 @@ INDEX = """# План
 
 ## 2. Зведена таблиця
 
-| № | ID | Задача | Статус | Ризик | Модель / effort | Залежить від |
+| № | ID | Задача | Linear | Ризик | Модель / effort | Залежить від |
 |---|---|---|---|---|---|---|
-| 1 | T0.1 | Готова задача | `[x]` | R1 | sonnet / high | — |
-| 2 | T0.2 | Відкрита задача | `[~]` | R2 | opus / high | T0.1, T1.1–T1.2 |
-| 3 | T1.1 | Згорнута перша | `[x]` | R1 | sonnet / high | — |
-| 4 | T1.2 | Згорнута друга | `[x]` | R1 | sonnet / high | T1.1 |
+| 1 | T0.1 | Готова задача | — | R1 | sonnet / high | — |
+| 2 | T0.2 | Відкрита задача | GEN-12 | R2 | opus / high | T0.1, T1.1–T1.2 |
+| 3 | T1.1 | Згорнута перша | — | R1 | sonnet / high | — |
+| 4 | T1.2 | Згорнута друга | — | R1 | sonnet / high | T1.1 |
 
 ## 3. Задачі
 
 ### Етап 0. Фундамент
 
-#### T0.1 · Готова задача `[x]`
+#### T0.1 · Готова задача
 - **Ризик:** R1 · **Модель:** Sonnet 5.5 (`sonnet`, `high`) · **ТЗ:** §2
 - **Картка:** [`docs/ai/tasks/T0.1.md`](tasks/T0.1.md)
 
-#### T0.2 · Відкрита задача `[~]`
+#### T0.2 · Відкрита задача
 - **Ризик:** R2 · **Модель:** Opus 5.5 (`opus`, `high`) · **ТЗ:** —
 - **Картка:** [`docs/ai/tasks/T0.2.md`](tasks/T0.2.md)
 
@@ -45,17 +47,17 @@ INDEX = """# План
 
 ## 4. Відкладені задачі
 
-| ID | Задача | Статус | Ризик | Модель / effort | Умова повернення |
+| ID | Задача | Linear | Ризик | Модель / effort | Умова повернення |
 |---|---|---|---|---|---|
-| D1 | Відкладена | `[ ]` | R0 | sonnet / medium | колись |
+| D1 | Відкладена | GEN-20, GEN-21 | R0 | sonnet / medium | колись |
 
-#### D1 · Відкладена задача `[ ]`
+#### D1 · Відкладена задача
 - **Ризик:** R0 · **Модель:** Sonnet 5.5 (`sonnet`, `medium`) · **ТЗ:** §5.6
 - **Картка:** [`docs/ai/tasks/D1.md`](tasks/D1.md)
 """
 
 HEAD = (
-    "> Картка задачі. Статус — лише в `docs/ai/TASKS.md`. Жива частина (до «## Журнал») кожна сесія "
+    "> Картка задачі. План і статус — у Linear. Жива частина (до «## Журнал») кожна сесія "
     "переписує; журнал лише дописується й для продовження роботи не читається.\n"
 )
 
@@ -132,53 +134,25 @@ def test_card_without_index_entry(mod: ModuleType) -> None:
     assert has(errors(mod, T9_9=extra), "T9.9")
 
 
-def test_status_mismatch_between_table_and_header(mod: ModuleType) -> None:
-    index = INDEX.replace("| T0.2 | Відкрита задача | `[~]`", "| T0.2 | Відкрита задача | `[x]`")
+def test_status_in_header_rejected(mod: ModuleType) -> None:
+    """Статус живе лише в Linear (рішення 0063): старий формат заголовка — помилка."""
+    index = INDEX.replace("#### T0.2 · Відкрита задача\n", "#### T0.2 · Відкрита задача `[~]`\n")
     assert has(errors(mod, index), "T0.2", "статус")
 
 
-def test_invalid_status(mod: ModuleType) -> None:
-    index = INDEX.replace("| T0.2 | Відкрита задача | `[~]`", "| T0.2 | Відкрита задача | `[*]`")
-    assert has(errors(mod, index), "T0.2", "статус")
+@pytest.mark.parametrize("cell", ["`[~]`", "в роботі", "GEN-", "gen-12", "GEN-12 GEN-13"])
+def test_invalid_linear_cell(mod: ModuleType, cell: str) -> None:
+    index = INDEX.replace("| T0.2 | Відкрита задача | GEN-12 |", f"| T0.2 | Відкрита задача | {cell} |")
+    assert has(errors(mod, index), "T0.2", "Linear")
 
 
-def test_unparsable_status_cell(mod: ModuleType) -> None:
-    index = INDEX.replace("| T0.2 | Відкрита задача | `[~]`", "| T0.2 | Відкрита задача | в роботі")
-    assert has(errors(mod, index), "T0.2", "статус")
+def test_table_without_linear_column_is_not_index(mod: ModuleType) -> None:
+    """Таблиця без стовпця «Linear» — не індекс: її рядки не рахуються задачами."""
+    index = INDEX.replace("| № | ID | Задача | Linear |", "| № | ID | Задача | Статус |")
+    assert has(errors(mod, index), "T0.2", "таблиц")
 
 
 OWNER_CHECK = "- **Перевірка власником:** перезавантажити й подивитись `status`. Потім `[x]`.\n"
-
-
-def waiting(index: str = INDEX) -> str:
-    """T0.2 у статусі `[?]` — код готовий, чекає перевірки власника (T0.13)."""
-    return index.replace("| T0.2 | Відкрита задача | `[~]`", "| T0.2 | Відкрита задача | `[?]`").replace(
-        "#### T0.2 · Відкрита задача `[~]`", "#### T0.2 · Відкрита задача `[?]`"
-    )
-
-
-def test_waiting_for_owner_with_check_passes(mod: ModuleType) -> None:
-    text = CARDS["T0.2"].replace("- **Поточний стан:**", OWNER_CHECK + "- **Поточний стан:**")
-    assert errors(mod, waiting(), T0_2=text) == []
-
-
-@pytest.mark.parametrize("check", ["", "—"], ids=["missing", "empty"])
-def test_waiting_for_owner_needs_owner_check(mod: ModuleType, check: str) -> None:
-    text = CARDS["T0.2"]
-    if check:
-        text = text.replace("- **Поточний стан:**", f"- **Перевірка власником:** {check}\n- **Поточний стан:**")
-    assert has(errors(mod, waiting(), T0_2=text), "T0.2", "Перевірка власником")
-
-
-def test_owner_check_only_in_journal_does_not_count(mod: ModuleType) -> None:
-    text = CARDS["T0.2"] + OWNER_CHECK
-    assert has(errors(mod, waiting(), T0_2=text), "T0.2", "Перевірка власником")
-
-
-def test_waiting_for_owner_living_part_is_budgeted(mod: ModuleType) -> None:
-    long = "".join(f"  - рядок {n}\n" for n in range(mod.LIVE_MAX_LINES))
-    text = CARDS["T0.2"].replace("- **Поточний стан:**", OWNER_CHECK + long + "- **Поточний стан:**")
-    assert has(errors(mod, waiting(), T0_2=text), "T0.2", "жива частина")
 
 
 def test_unknown_dependency(mod: ModuleType) -> None:
@@ -203,13 +177,14 @@ def test_code_dependency_on_unknown_task(mod: ModuleType) -> None:
 
 
 def test_header_missing_from_table(mod: ModuleType) -> None:
-    index = INDEX.replace("| 2 | T0.2 | Відкрита задача | `[~]` | R2 | opus / high | T0.1, T1.1–T1.2 |\n", "")
+    index = INDEX.replace("| 2 | T0.2 | Відкрита задача | GEN-12 | R2 | opus / high | T0.1, T1.1–T1.2 |\n", "")
     assert has(errors(mod, index), "T0.2", "таблиц")
 
 
-def test_collapsed_task_must_be_done(mod: ModuleType) -> None:
-    index = INDEX.replace("| T1.2 | Згорнута друга | `[x]`", "| T1.2 | Згорнута друга | `[ ]`")
-    assert has(errors(mod, index), "T1.2")
+def test_collapsed_plan_task_allowed_with_risk_in_card(mod: ModuleType) -> None:
+    """Без статусів згортання не залежить від закриття: досить рядка «Ризик» у картці."""
+    index = INDEX.replace("| T1.2 | Згорнута друга | — |", "| T1.2 | Згорнута друга | GEN-30 |")
+    assert errors(mod, index) == []
 
 
 def test_collapsed_card_needs_risk_line(mod: ModuleType) -> None:
@@ -284,6 +259,12 @@ def test_journal_not_budgeted(mod: ModuleType) -> None:
     assert errors(mod, T0_2=text) == []
 
 
+def test_plan_task_living_part_budgeted_with_owner_check(mod: ModuleType) -> None:
+    long = "".join(f"  - рядок {n}\n" for n in range(mod.LIVE_MAX_LINES))
+    text = CARDS["T0.2"].replace("- **Поточний стан:**", OWNER_CHECK + long + "- **Поточний стан:**")
+    assert has(errors(mod, T0_2=text), "T0.2", "жива частина")
+
+
 def test_closed_task_living_part_not_budgeted(mod: ModuleType) -> None:
     filler = "".join(f"  - пункт {i}\n" for i in range(mod.LIVE_MAX_LINES))
     text = CARDS["T0.1"].replace("- **Поточний стан:**", filler + "- **Поточний стан:**")
@@ -293,6 +274,11 @@ def test_closed_task_living_part_not_budgeted(mod: ModuleType) -> None:
 def test_tasks_md_budget(mod: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mod, "TASKS_MAX_BYTES", 100)
     assert has(errors(mod), "TASKS.md")
+
+
+def test_plan_task_may_have_open_questions(mod: ModuleType) -> None:
+    assert mod.live_summary(CARDS["T0.2"]).has_questions
+    assert errors(mod) == []
 
 
 def test_closed_task_with_open_questions(mod: ModuleType) -> None:

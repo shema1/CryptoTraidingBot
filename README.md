@@ -5,7 +5,7 @@
 
 - ТЗ: [`AppInfo.md`](AppInfo.md)
 - Інструкції для AI-агентів та інваріанти: [`AGENTS.md`](AGENTS.md)
-- План робіт: [`docs/ai/TASKS.md`](docs/ai/TASKS.md), налаштування AI-інструментів: [`docs/ai/AI_SETUP.md`](docs/ai/AI_SETUP.md)
+- План робіт: Linear, проєкт TradingBot (епіки й статуси, [рішення 0063](docs/decisions/0063-linear-main-plan.md)); індекс карток задач: [`docs/ai/TASKS.md`](docs/ai/TASKS.md), налаштування AI-інструментів: [`docs/ai/AI_SETUP.md`](docs/ai/AI_SETUP.md)
 - Рішення та відхилення від ТЗ: [`docs/decisions/`](docs/decisions/)
 - Перший запуск: [`docs/runbooks/getting-started.md`](docs/runbooks/getting-started.md)
 - Автозапуск після перезавантаження (macOS, Windows + WSL2): [`docs/runbooks/autostart.md`](docs/runbooks/autostart.md)

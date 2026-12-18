@@ -1,28 +1,31 @@
 #!/usr/bin/env python3
-"""Перевірка формату плану задач (задачі T0.12, T0.13): `docs/ai/TASKS.md` — індекс, `docs/ai/tasks/<ID>.md` — картки.
+"""Перевірка формату плану задач (T0.12, T0.13, рішення 0063).
 
-Індекс (`TASKS.md`): зведені таблиці (стовпці `ID` і `Статус`, у розділі 2 ще й `Залежить від`) і по
-кожній задачі незгорнутого етапу — заголовок `#### <ID> · <Назва> `[s]``, рядок «Ризик» (з полем «ТЗ»)
-і рядок «Картка». Етап, у якому всі задачі виконано, згорнуто: заголовків його задач в індексі немає,
-а рядок «Ризик» лежить у картці.
+`docs/ai/TASKS.md` — індекс, `docs/ai/tasks/<ID>.md` — картки.
+
+План, порядок і статуси задач ведуться в Linear (рішення 0063), тож статусів у репозиторії немає.
+Індекс (`TASKS.md`): зведені таблиці (стовпці `ID` і `Linear`, у розділі 2 ще й `Залежить від`) і по
+кожній задачі незгорнутого етапу — заголовок `#### <ID> · <Назва>`, рядок «Ризик» (з полем «ТЗ»)
+і рядок «Картка». Стовпець `Linear`: `GEN-<N>` (кілька — через кому) — задача плану в Linear;
+`—` — задачу виконано до переходу на Linear (закрита). Етап, у якому всі задачі виконано, можна згорнути:
+заголовків його задач в індексі немає, а рядок «Ризик» лежить у картці.
 
 Картка (`docs/ai/tasks/<ID>.md`, шаблон `_template.md`): заголовок `# <ID> · <Назва>` без статусу,
 жива частина (до рядка `## Журнал`) і журнал. Жива частина містить «Зробити», «Готово, коли»,
 «Поточний стан», «Наступний крок» — пунктами `- **Ключ:**` або розділами `## Ключ`
-(`## Поточний стан / наступний крок` рахується за обидва). Задача `[?]` (код готовий, чекає перевірки
-власника) ще має в живій частині непорожній пункт «Перевірка власником»: що власнику відкрити чи запустити
-й що має бути.
+(`## Поточний стан / наступний крок` рахується за обидва). Задача, що чекає перевірки власника (мітка
+`Перевірка власника` в Linear), має в живій частині пункт «Перевірка власником» — його показує hook
+`SessionStart`, але перевірити мітку звідси неможливо.
 
 Що перевіряється (кожна знахідка — окремий рядок виводу, exit 1):
 - кожен ID таблиці має картку, кожна картка — рядок таблиці, кожен заголовок — рядок таблиці;
-- статус допустимий і однаковий у таблиці й заголовку; задача без заголовка (згорнута) — `[x]`;
+- комірка `Linear` — `—` або `GEN-<N>[, GEN-<N>…]`; у заголовку задачі статусу немає;
 - залежності посилаються на наявні ID (діапазон `T1.1–T1.5` — на обидва кінці; `код T6.12` — залежність від
-  закоміченого коду задачі, а не від її `[x]`);
+  закоміченого коду задачі, а не від її закриття);
 - блок задачі в індексі — лише «Ризик» (з «ТЗ») і «Картка»;
-- обов'язкові розділи картки, у `[?]` — ще «Перевірка власником»; жива частина відкритої задачі (`[ ]`, `[~]`,
-  `[?]`, `[!]`) — у межах `LIVE_MAX_LINES` / `LIVE_MAX_BYTES`;
+- обов'язкові розділи картки; жива частина задачі з `GEN-<N>` — у межах `LIVE_MAX_LINES` / `LIVE_MAX_BYTES`;
 - `TASKS.md` — у межах `TASKS_MAX_BYTES`;
-- у закритої задачі немає відкритих питань; «Поточний стан» / «Наступний крок» — не заглушка переносу.
+- у закритої задачі (`—`) немає відкритих питань; «Поточний стан» / «Наступний крок» — не заглушка переносу.
 
 Бюджети — сигнал прибрати (перенести знання в постійне місце, стиснути живу частину), а не обрізати.
 
@@ -47,16 +50,16 @@ LIVE_MAX_BYTES = 8 * 1024
 PLACEHOLDER = "заповнити з журналу (T0.12)"
 
 ID_PATTERN = r"T\d+\.\d+\S*|D\d+"
-# `[ ]` не почато · `[~]` в роботі · `[?]` код готовий, чекає перевірки власника · `[x]` готово · `[!]` заблоковано
-STATUSES = (" ", "~", "?", "x", "!")
-HEAD_RE = re.compile(rf"^#### ({ID_PATTERN}) · (.*?)\s*`\[(.)\]`\s*$")
+CLOSED = "—"  # задачу виконано до переходу на Linear (рішення 0063)
+LINEAR_RE = re.compile(r"^(—|GEN-\d+(, GEN-\d+)*)$")
+STATUS_SUFFIX_RE = re.compile(r"`\[.\]`\s*$")
+HEAD_RE = re.compile(rf"^#### ({ID_PATTERN}) · (.*?)\s*$")
 LOOSE_HEAD_RE = re.compile(r"^#### (\S+) · ")
 BOUNDARY_RE = re.compile(r"^(#{1,4} |---\s*$)")
-STATUS_CELL_RE = re.compile(r"^`\[(.)\]`$")
 BULLET_RE = re.compile(r"^- \*\*([^*]+?)\*\*(.*)$")
 CARD_TITLE_RE = re.compile(rf"^# ({ID_PATTERN}) · (.+)$")
 RANGE_RE = re.compile(r"^(T\d+)\.(\d+)\s*[–-]\s*(T\d+)\.(\d+)$")
-CODE_DEP = "код "  # «код T6.12» — достатньо закоміченого коду задачі, її `[x]` не потрібен
+CODE_DEP = "код "  # «код T6.12» — достатньо закоміченого коду задачі, її закриття не потрібне
 JOURNAL = "## Журнал"
 REQUIRED = ("зробити", "готово, коли", "поточний стан", "наступний крок")
 OWNER_CHECK = "перевірка власником"
@@ -71,7 +74,6 @@ def link_line(task_id: str) -> str:
 class Header:
     task_id: str
     title: str
-    status: str
     lineno: int
     block: list[str] = field(default_factory=list)  # непорожні рядки після заголовка
 
@@ -79,7 +81,7 @@ class Header:
 @dataclass
 class Row:
     task_id: str
-    status: str
+    linear: str
     deps: str | None
     lineno: int
 
@@ -124,29 +126,33 @@ def parse_index(text: str) -> Index:
                 continue
             if all(set(c) <= set("-: ") for c in row):
                 continue
-            if "ID" in table and "Статус" in table and len(row) == len(table):
+            if "ID" in table and "Linear" in table and len(row) == len(table):
                 tid = row[table.index("ID")]
-                m = STATUS_CELL_RE.match(row[table.index("Статус")])
-                status = m.group(1) if m else ""
-                if status not in STATUSES:
-                    idx.errors.append(f"TASKS.md:{n}: {tid}: невідомий статус «{row[table.index('Статус')]}»")
+                linear = row[table.index("Linear")]
+                if not LINEAR_RE.match(linear):
+                    idx.errors.append(
+                        f"TASKS.md:{n}: {tid}: у стовпці «Linear» — «{linear}», а має бути `—` або `GEN-<N>` "
+                        "(статус задачі — лише в Linear, рішення 0063)"
+                    )
                 if tid in idx.rows:
                     idx.errors.append(f"TASKS.md:{n}: {tid}: повторний рядок таблиці")
                 deps = row[table.index("Залежить від")] if "Залежить від" in table else None
-                idx.rows[tid] = Row(tid, status, deps, n)
+                idx.rows[tid] = Row(tid, linear, deps, n)
             continue
         table = None
         m = HEAD_RE.match(line)
         if m:
-            cur = Header(m.group(1), m.group(2), m.group(3), n)
-            if cur.status not in STATUSES:
-                idx.errors.append(f"TASKS.md:{n}: {cur.task_id}: невідомий статус `[{cur.status}]`")
+            cur = Header(m.group(1), m.group(2), n)
+            if STATUS_SUFFIX_RE.search(cur.title):
+                idx.errors.append(
+                    f"TASKS.md:{n}: {cur.task_id}: статус у заголовку не пишеться — він лише в Linear (рішення 0063)"
+                )
             if cur.task_id in idx.headers:
                 idx.errors.append(f"TASKS.md:{n}: {cur.task_id}: повторний заголовок")
             idx.headers[cur.task_id] = cur
             continue
         if LOOSE_HEAD_RE.match(line):
-            idx.errors.append(f"TASKS.md:{n}: заголовок задачі не за форматом `#### <ID> · <Назва> `[s]``")
+            idx.errors.append(f"TASKS.md:{n}: заголовок задачі не за форматом `#### <ID> · <Назва>`")
             cur = None
             continue
         if BOUNDARY_RE.match(line):
@@ -214,7 +220,7 @@ def expand_deps(deps: str, known: set[str]) -> list[str]:
     return unknown
 
 
-def check_card(task_id: str, text: str, header: Header | None, status: str) -> list[str]:
+def check_card(task_id: str, text: str, header: Header | None, closed: bool) -> list[str]:
     errs: list[str] = []
     where = f"docs/ai/tasks/{task_id}.md"
     card = parse_card(text)
@@ -223,28 +229,23 @@ def check_card(task_id: str, text: str, header: Header | None, status: str) -> l
     elif header is not None and card.title != header.title:
         errs.append(f"{where}: заголовок картки «{card.title}» ≠ назві в TASKS.md «{header.title}»")
     if card.title.endswith("]`"):
-        errs.append(f"{where}: статус у заголовку картки не пишеться — він лише в TASKS.md")
+        errs.append(f"{where}: статус у заголовку картки не пишеться — він лише в Linear")
     if card.journal is None:
         errs.append(f"{where}: немає рядка `{JOURNAL}` (жива частина — до нього, журнал — після)")
     f = fields(card.living)
     for key in REQUIRED:
         if key not in f:
             errs.append(f"{where}: у живій частині немає «{key[0].upper() + key[1:]}»")
-    if status == "?" and f.get(OWNER_CHECK, "") in EMPTY_ANSWERS:
-        errs.append(
-            f"{where}: задача `[?]` чекає перевірки власника, а в живій частині немає «Перевірка власником» "
-            "(що відкрити чи запустити й що має бути)"
-        )
     for key in ("поточний стан", "наступний крок"):
         if PLACEHOLDER in f.get(key, ""):
             errs.append(f"{where}: «{key[0].upper() + key[1:]}» — заглушка переносу; заповніть з журналу")
     if header is None:
         risk = f.get("ризик")
         if risk is None:
-            errs.append(f"{where}: етап згорнуто, тож рядок «Ризик» (з «ТЗ») має бути в живій частині картки")
+            errs.append(f"{where}: заголовка в індексі немає, тож рядок «Ризик» (з «ТЗ») має бути в живій частині")
         elif "**ТЗ:**" not in risk:
             errs.append(f"{where}: у рядку «Ризик» немає поля «ТЗ» (або «—»)")
-    if status == "x":
+    if closed:
         if f.get("відкриті питання", "") not in EMPTY_ANSWERS:
             errs.append(f"{where}: задача закрита, а «Відкриті питання» не порожні — відповідь або нова задача")
     else:
@@ -266,8 +267,6 @@ def check(index_text: str, cards: dict[str, str]) -> list[str]:
         row = idx.rows.get(tid)
         if row is None:
             errs.append(f"TASKS.md:{h.lineno}: {tid}: заголовок є, а рядка зведеної таблиці немає")
-        elif row.status != h.status:
-            errs.append(f"TASKS.md:{h.lineno}: {tid}: статус `[{h.status}]` ≠ статусу в таблиці `[{row.status}]`")
         risk = h.block[0] if h.block else ""
         if not risk.startswith("- **Ризик:**"):
             errs.append(f"TASKS.md:{h.lineno}: {tid}: перший рядок блоку — «Ризик»")
@@ -285,12 +284,10 @@ def check(index_text: str, cards: dict[str, str]) -> list[str]:
         if row.deps is not None:
             errs.extend(f"TASKS.md:{row.lineno}: {tid}: невідома залежність {d}" for d in expand_deps(row.deps, known))
         header = idx.headers.get(tid)
-        if header is None and row.status != "x":
-            errs.append(f"TASKS.md:{row.lineno}: {tid}: задача не `[x]`, а заголовка в розділі задач немає")
         if tid not in cards:
             errs.append(f"TASKS.md:{row.lineno}: {tid}: немає картки docs/ai/tasks/{tid}.md")
             continue
-        errs.extend(check_card(tid, cards[tid], header, row.status))
+        errs.extend(check_card(tid, cards[tid], header, row.linear == CLOSED))
     errs.extend(
         f"docs/ai/tasks/{tid}.md: картки немає в зведеній таблиці TASKS.md" for tid in sorted(set(cards) - known)
     )
@@ -298,7 +295,7 @@ def check(index_text: str, cards: dict[str, str]) -> list[str]:
     if size > TASKS_MAX_BYTES:
         errs.append(
             f"TASKS.md: {size // 1024} КБ > {TASKS_MAX_BYTES // 1024} КБ: згорніть виконані етапи "
-            "(python3 scripts/migrate_tasks.py) і перенесіть зайве з індексу"
+            "(заголовки задач — геть, рядок «Ризик» — у картку) і перенесіть зайве з індексу"
         )
     return errs
 
