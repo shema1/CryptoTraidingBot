@@ -48,6 +48,31 @@ BACKUPS="backup-dump:dump:4:20:0 backup-verify:verify:5:20:1"
 
 label() { echo "com.cryptotradingbot.$1"; }
 
+# `launchctl bootout` повертається раніше, ніж launchd прибирає завдання (SIGTERM → штатна зупинка до ExitTimeOut):
+# негайний `bootstrap` падає з «Bootstrap failed: 5: Input/output error», і агент лишається не завантаженим (T5.10).
+# Тому після bootout чекаємо, доки `launchctl print` перестане знаходити завдання. Межа — ExitTimeOut агента (30 с) і
+# запас 10 с; після неї — явна помилка, а не тихий bootstrap. Перевірка двічі на секунду; CTB_BOOTOUT_WAIT_S
+# (межа, с) і CTB_BOOTOUT_SLEEP (пауза між перевірками, с) — лише для тестів.
+BOOTOUT_WAIT_S="${CTB_BOOTOUT_WAIT_S:-40}"
+BOOTOUT_SLEEP="${CTB_BOOTOUT_SLEEP:-0.5}"
+
+# $1 — ім'я служби. Зупиняє агент (якщо завантажений) і повертається, лише коли launchd його вже не бачить.
+bootout_and_wait() {
+    target="$DOMAIN/$(label "$1")"
+    launchctl bootout "$target" 2>/dev/null || true
+    ticks=0
+    limit=$((BOOTOUT_WAIT_S * 2))
+    while launchctl print "$target" >/dev/null 2>&1; do
+        if [ "$ticks" -ge "$limit" ]; then
+            echo "launchd не вивантажив $(label "$1") за ${BOOTOUT_WAIT_S} с після bootout: агент не перезапущено." \
+                "Дочекайтеся зупинки процесу й повторіть команду." >&2
+            exit 1
+        fi
+        ticks=$((ticks + 1))
+        sleep "$BOOTOUT_SLEEP"
+    done
+}
+
 render() {
     name="$1"
     module="$2"
@@ -108,7 +133,7 @@ install_backup_agents() {
         render_backup "$name" "${item#*:}" > "$target.tmp"
         plutil -lint "$target.tmp" >/dev/null
         mv "$target.tmp" "$target"
-        launchctl bootout "$DOMAIN/$(label "$name")" 2>/dev/null || true
+        bootout_and_wait "$name"
         launchctl bootstrap "$DOMAIN" "$target"
         echo "встановлено: $(label "$name") (за розкладом)"
     done
@@ -118,7 +143,7 @@ install_backup_agents() {
 uninstall_backup_agents() {
     for item in $BACKUPS; do
         name="${item%%:*}"
-        launchctl bootout "$DOMAIN/$(label "$name")" 2>/dev/null || true
+        bootout_and_wait "$name"
         rm -f "$AGENTS/$(label "$name").plist"
         echo "прибрано: $(label "$name")"
     done
@@ -140,7 +165,7 @@ install_agents() {
         plutil -lint "$target.tmp" >/dev/null
         mv "$target.tmp" "$target"
         # Оновлення: спершу зупинити наявний агент (SIGTERM → штатна зупинка, код 0).
-        launchctl bootout "$DOMAIN/$(label "$name")" 2>/dev/null || true
+        bootout_and_wait "$name"
         launchctl bootstrap "$DOMAIN" "$target"
         echo "запущено: $(label "$name") ($module)"
     done
@@ -150,7 +175,7 @@ uninstall_agents() {
     for item in $1; do
         name="${item%%:*}"
         target="$AGENTS/$(label "$name").plist"
-        launchctl bootout "$DOMAIN/$(label "$name")" 2>/dev/null || true
+        bootout_and_wait "$name"
         rm -f "$target"
         echo "прибрано: $(label "$name")"
     done

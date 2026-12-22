@@ -107,7 +107,9 @@ install_services() {
     for item in $1; do
         name="${item%%:*}"
         systemctl --user enable "$name.service" >/dev/null
-        # Оновлення: restart = SIGTERM (штатна зупинка, код 0) і новий старт зі звіркою.
+        # Оновлення: restart = SIGTERM (штатна зупинка, код 0) і новий старт зі звіркою. `systemctl restart` ставить
+        # у чергу stop+start і повертається після завершення завдання, тож гонки зупинки з повторним стартом, як у
+        # launchd (`bootout` без очікування), тут немає: до TimeoutStopSec команда чекає, далі SIGKILL (T5.10).
         systemctl --user restart "$name.service"
         echo "запущено: $name.service (${item#*:})"
     done
