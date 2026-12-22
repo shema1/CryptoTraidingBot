@@ -6,6 +6,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { ApiCallError, confirmationDemand } from "../api/client";
 import { asError, type UiError } from "../errors";
 import { FieldHelp } from "../help/FieldHelp";
+import { HelpExample } from "../help/HelpExample";
 import { helpEntries, resolveFieldHelp } from "../help/resolve";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
@@ -99,7 +100,7 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
         </h2>
         {help !== undefined ? <p>{help.short}</p> : null}
         {help?.long !== undefined ? <p>{help.long}</p> : null}
-        {help?.example !== undefined ? <p className="muted">{help.example}</p> : null}
+        {help?.example !== undefined ? <HelpExample example={help.example} /> : null}
         {help?.warning !== undefined ? <p className="banner banner--warn">{help.warning}</p> : null}
         {prompt.facts.length > 0 ? (
           <ul>

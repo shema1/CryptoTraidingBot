@@ -6,6 +6,7 @@ import { useEffect, useId, useRef, useState } from "react";
 import { ApiCallError, apiSend, type Schemas, type Session } from "../api/client";
 import { asError, type UiError } from "../errors";
 import { FieldHelp } from "../help/FieldHelp";
+import { HelpExample } from "../help/HelpExample";
 import { resolveFieldHelp } from "../help/resolve";
 import type { Account } from "../shell/useShellData";
 import { ErrorBanner } from "../ui/ErrorBanner";
@@ -110,7 +111,7 @@ export function StopDialog({ session, accounts, initialScope, onClose, onDone, o
           </select>
         </label>
         {help?.long !== undefined ? <p>{help.long}</p> : null}
-        {help?.example !== undefined ? <p className="muted">{help.example}</p> : null}
+        {help?.example !== undefined ? <HelpExample example={help.example} /> : null}
         {help?.warning !== undefined ? <p className="banner banner--warn">{help.warning}</p> : null}
         <ErrorBanner error={error} />
         <div className="row-controls">

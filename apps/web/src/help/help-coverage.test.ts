@@ -164,6 +164,16 @@ describe("help coverage", () => {
     expect(helpEntries["status.ENTRY_FILLED_UNPROTECTED"]?.short).toMatch(/примусово/);
     expect(helpEntries["status.SUBMISSION_UNKNOWN"]?.short).toMatch(/не повторюється/);
   });
+
+  it("shows an example sentence only under the «Приклад.» label (T6.6)", () => {
+    // A dialog printed `help.example` as plain text, and the owner read it as a description of his own change.
+    // A file that prints the example as a child element must carry the label; dialogs use <HelpExample>.
+    const bare = /(?:^|>)\s*\{\s*help\??\.example\s*\}/mu;
+    const offenders = Object.entries(screenSources)
+      .filter(([, text]) => bare.test(text) && !text.includes("Приклад."))
+      .map(([path]) => path);
+    expect(offenders).toEqual([]);
+  });
 });
 
 const sampleBasis = { sizingEquityUsd: "1000", dayStartEquityUsd: "1000", peakEquityUsd: "1000" };
