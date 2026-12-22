@@ -54,7 +54,7 @@ from app.ml.decision import (
     fit_decision,
     past_fold_pool,
 )
-from app.ml.features import HOUR_MS, FeatureRows, SymbolData, compute_features
+from app.ml.features import HOUR_MS, FeatureRows, SymbolData, compute_features, require_tradable_columns
 from app.ml.meta_model import (
     HoldoutGrant,
     _as_probability,
@@ -826,6 +826,8 @@ def fit_frozen_direct(
         )
     )
     features = compute_features(series, coverage_start_ms=coverage[0], coverage_end_ms=coverage[1])
+    # Потік ордерів — лише дослідження (рішення 0060, розділ 5): модель допуску з ним не будується.
+    require_tradable_columns(features.columns)
     if expected_schema_hash is not None and features.schema_hash != expected_schema_hash:
         raise DirectTrainError("схема фіч не збігається з моделлю, що пройшла hold-out")
     columns = _Columns(features=features, lookup=_lookup(features))
@@ -904,6 +906,7 @@ def _holdout_signals(
     books = _books(histories, trading_symbol)
     series = _feature_series(books, feature_data, split.holdout_from_ms, cutoff_ms=split.data_to_ms)
     features = compute_features(series, coverage_start_ms=fit.coverage_ms[0], coverage_end_ms=fit.coverage_ms[1])
+    require_tradable_columns(features.columns)
     if features.schema_hash != fit.model.schema_hash:
         raise DirectTrainError("схема фіч hold-out не збігається з моделлю допуску")
     columns = _Columns(features=features, lookup=_lookup(features))

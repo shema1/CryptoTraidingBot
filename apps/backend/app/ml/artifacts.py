@@ -66,7 +66,15 @@ from app.ml.decision import (
     calibrator_from_payload,
     decide_entry,
 )
-from app.ml.features import FEATURE_LOOKBACK_BARS, HOUR_MS, PREPROCESSING_VERSION, SymbolData, feature_schema_hash
+from app.ml.features import (
+    FEATURE_LOOKBACK_BARS,
+    HOUR_MS,
+    PREPROCESSING_VERSION,
+    ResearchOnlyFeatures,
+    SymbolData,
+    feature_schema_hash,
+    require_tradable_columns,
+)
 from app.ml.meta_model import (
     SIDE_COLUMN,
     HoldoutGrant,
@@ -471,6 +479,10 @@ def build_metadata(
         raise ArtifactError("колонки фіч порожні або повторюються")
     if SIDE_COLUMN in columns:
         raise ArtifactError("side_long не входить у feature_schema_hash")
+    try:
+        require_tradable_columns(columns)
+    except ResearchOnlyFeatures as exc:
+        raise ArtifactError(str(exc)) from exc
     _symbol(trade_symbol)
     symbols = tuple(train_symbols)
     if trade_symbol not in symbols or len(symbols) != len(set(symbols)):
@@ -650,6 +662,10 @@ def assert_runtime(
     stored_columns = recipe.get("feature_columns")
     if not isinstance(stored_columns, list) or not stored_columns:
         raise InferenceBlocked("у метаданих немає колонок фіч")
+    try:
+        require_tradable_columns([str(name) for name in stored_columns])
+    except ResearchOnlyFeatures as exc:
+        raise InferenceBlocked(str(exc)) from exc
     stored_hash = metadata.get("feature_schema_hash")
     if type(stored_hash) is not str or stored_hash != feature_schema_hash(stored_columns):
         raise InferenceBlocked("feature_schema_hash не збігається з колонками артефакту")

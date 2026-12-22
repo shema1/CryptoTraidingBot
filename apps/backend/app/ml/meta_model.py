@@ -57,6 +57,7 @@ from app.ml.features import (
     TimedValue,
     compute_features,
     feature_columns,
+    require_tradable_columns,
     sources_covering,
 )
 from app.ml.lgbm_space import EARLY_STOP_FRACTION, EARLY_STOPPING_ROUNDS, lgbm_search_record, search_point
@@ -582,6 +583,8 @@ def fit_frozen_meta(
         sorted((item.row for item in by_key.values()), key=lambda row: (row.time_ms, row.symbol, row.index))
     )
     features = compute_features(series, coverage_start_ms=coverage[0], coverage_end_ms=coverage[1])
+    # Потік ордерів — лише дослідження (рішення 0060, розділ 5): модель допуску з ним не будується.
+    require_tradable_columns(features.columns)
     if expected_schema_hash is not None and features.schema_hash != expected_schema_hash:
         raise MetaTrainError("схема фіч не збігається з моделлю, що пройшла hold-out")
     train = [item for item in _join(candidates, by_key, features) if item.candidate.sample is not None]
@@ -689,6 +692,7 @@ def _holdout_meta_signals(
     unfiltered = _holdout_rule_signals(trading, spec, split=split, seed=seed)
     series = _feature_series(books, feature_data, split.holdout_from_ms, cutoff_ms=split.data_to_ms)
     features = compute_features(series, coverage_start_ms=fit.coverage_ms[0], coverage_end_ms=fit.coverage_ms[1])
+    require_tradable_columns(features.columns)
     if features.schema_hash != fit.model.schema_hash:
         raise MetaTrainError("схема фіч hold-out не збігається з моделлю допуску")
     by_key: dict[tuple[str, int], _Candidate] = {}
@@ -1629,6 +1633,7 @@ def _feature_series(
             long_short=tuple(point for point in extra.long_short if point.ts_ms < candle_before),
             liquidations=tuple(bar for bar in extra.liquidations if bar.ts_ms < candle_before),
             funding=_before(extra.funding, candle_before),
+            order_flow=tuple(bar for bar in extra.order_flow if bar.ts_ms < candle_before),
             gaps=extra.gaps,
         )
     return built
@@ -1646,6 +1651,7 @@ def _before_cut(data: SymbolData, cut_ms: int) -> SymbolData:
         long_short=tuple(point for point in data.long_short if point.ts_ms < cut_ms),
         liquidations=tuple(bar for bar in data.liquidations if bar.ts_ms < cut_ms),
         funding=_before(data.funding, cut_ms),
+        order_flow=tuple(bar for bar in data.order_flow if bar.ts_ms < cut_ms),
         gaps=data.gaps,
     )
 

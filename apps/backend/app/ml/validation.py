@@ -67,6 +67,13 @@ DERIVATIVES_STAGES: frozenset[str] = frozenset(
     {DERIVATIVES_CATALOG_STAGE, DERIVATIVES_META_STAGE, DERIVATIVES_RULE_ONLY_STAGE}
 )
 
+# `experiments.params.stage` дослідження потоку ордерів (рішення 0060, T2.27): `direct` і meta етапу 1, Optuna етапу 2.
+# Окремі від стадій ітерацій 1/2 і деривативів; hold-out цими експериментами не відкривається (live-шляху немає).
+ORDER_FLOW_DIRECT_STAGE: str = "order_flow_direct"
+ORDER_FLOW_META_STAGE: str = "order_flow_meta"
+ORDER_FLOW_OPTUNA_STAGE: str = "order_flow_optuna"
+ORDER_FLOW_STAGES: frozenset[str] = frozenset({ORDER_FLOW_DIRECT_STAGE, ORDER_FLOW_META_STAGE, ORDER_FLOW_OPTUNA_STAGE})
+
 # Назва таймфрейму в журналі (`experiments.timeframe`) — з `bar_ms` розбивки, не константа (рішення 0025).
 TIMEFRAME_NAMES: dict[int, str] = {HOUR_MS: "1h", H4_MS: "4h"}
 _SYMBOL = re.compile(SYMBOL_RE)

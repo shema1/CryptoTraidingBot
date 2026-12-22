@@ -56,12 +56,15 @@ from app.jobs.models import Job
 from app.ml.derivative_rules import DerivativeSeries
 from app.ml.features import (
     HOUR_MS,
+    SOURCE_ORDER_FLOW,
     CandleBar,
     LiquidationBar,
     LongShortPoint,
+    OrderFlowBar,
     SymbolData,
     TimedValue,
     load_feature_gaps,
+    load_order_flow,
 )
 from app.ml.lgbm_space import (
     EARLY_STOPPING_ROUNDS,
@@ -204,6 +207,8 @@ class _SymbolRows:
     long_short: tuple[LongShortPoint, ...]
     liquidations: tuple[LiquidationBar, ...]
     gaps: Mapping[str, tuple[GapRange, ...]]
+    # Лише для стадії `order_flow` (рішення 0060): інші стадії ряду не завантажують, і колонки в них не змінюються.
+    order_flow: tuple[OrderFlowBar, ...] = ()
 
 
 @dataclass(slots=True)
@@ -525,6 +530,7 @@ async def load_research_inputs(
     bar_ms: int = HOUR_MS,
     data_to_ms: int | None = None,
     derivatives: bool = False,
+    order_flow: bool = False,
 ) -> OptunaInputs:
     """Історії, фічі й нова розбивка для дослідницького циклу (T2.12 (а), T2.14). Hold-out не відкривається.
 
@@ -533,6 +539,9 @@ async def load_research_inputs(
     `derivatives=True` (дослідження рішення 0057, T2.24) — кожна історія несе `DerivativeSeries` з тих самих
     обрізаних до hold-out рядів, що бачать фічі (`SymbolData`). За замовчуванням — ні: ряди входять у `data_hash`
     історій, і ітерація 1/2 та допуск мають лишатися такими, як були.
+    `order_flow=True` (дослідження рішення 0060, T2.27) — `SymbolData` несуть години `order_flow_hourly` і прогалини
+    `order_flow` (обрізані до hold-out); тоді фічі з вікном покриття вмикають потік ордерів. За замовчуванням — ні:
+    колонки інших стадій не змінюються.
 
     Той самий завантажувач, що в Optuna: свічки, mark, funding, деривативи і кеш інструментів режиму `demo`
     однією короткою транзакцією; ряди ріжуться по початку hold-out до вирівнювання mark (`_assemble`).
@@ -543,7 +552,7 @@ async def load_research_inputs(
     if trading_symbol not in chosen or len(set(chosen)) != len(chosen):
         raise OptunaParamsError("торговий символ має бути серед символів дослідження, без дублів")
     async with sessions() as session, session.begin():
-        rows = await _load_rows(session, chosen)
+        rows = await _load_rows(session, chosen, order_flow=order_flow)
     return await asyncio.to_thread(
         _prepare_research,
         rows,
@@ -1011,7 +1020,9 @@ def _match_experiment(
         raise OptunaParamsError("діапазони пошуку експерименту не збігаються з ТЗ §5А.7")
 
 
-async def _load_rows(session: AsyncSession, symbols: Sequence[str]) -> tuple[_SymbolRows, ...]:
+async def _load_rows(
+    session: AsyncSession, symbols: Sequence[str], *, order_flow: bool = False
+) -> tuple[_SymbolRows, ...]:
     loaded: list[_SymbolRows] = []
     for symbol in symbols:
         candles = await _candle_rows(session, symbol)
@@ -1019,6 +1030,13 @@ async def _load_rows(session: AsyncSession, symbols: Sequence[str]) -> tuple[_Sy
             raise OptunaDataError("немає свічок для символу задачі")
         start = candles[0][0].open_time_ms
         end = candles[-1][0].open_time_ms + HOUR_MS
+        gaps = await load_feature_gaps(session, exchange=_EXCHANGE, symbol=symbol, start_ms=start, end_ms=end)
+        flow: tuple[OrderFlowBar, ...] = ()
+        if order_flow:
+            flow, flow_gaps = await load_order_flow(
+                session, exchange=_EXCHANGE, symbol=symbol, start_ms=start, end_ms=end
+            )
+            gaps = {**gaps, SOURCE_ORDER_FLOW: flow_gaps}
         loaded.append(
             _SymbolRows(
                 symbol=symbol,
@@ -1030,7 +1048,8 @@ async def _load_rows(session: AsyncSession, symbols: Sequence[str]) -> tuple[_Sy
                 premium=await _timed(session, PremiumIndex, PremiumIndex.close, symbol),
                 long_short=await _long_short(session, symbol),
                 liquidations=await _liquidations(session, symbol),
-                gaps=await load_feature_gaps(session, exchange=_EXCHANGE, symbol=symbol, start_ms=start, end_ms=end),
+                gaps=gaps,
+                order_flow=flow,
             )
         )
     return tuple(loaded)
@@ -1077,6 +1096,7 @@ def _assemble(
             long_short=tuple(point for point in item.long_short if point.ts_ms < cut_ms),
             liquidations=tuple(point for point in item.liquidations if point.ts_ms < cut_ms),
             funding=tuple(TimedValue(event.time_ms, float(event.rate)) for event in funding),
+            order_flow=tuple(bar for bar in item.order_flow if bar.ts_ms < cut_ms),
             gaps=dict(item.gaps),
         )
         histories.append(
@@ -1298,6 +1318,7 @@ def _trim_features(data: SymbolData, data_to_ms: int) -> SymbolData:
         long_short=tuple(point for point in data.long_short if point.ts_ms < data_to_ms),
         liquidations=tuple(point for point in data.liquidations if point.ts_ms < data_to_ms),
         funding=tuple(point for point in data.funding if point.ts_ms < data_to_ms),
+        order_flow=tuple(bar for bar in data.order_flow if bar.ts_ms < data_to_ms),
         gaps=dict(data.gaps),
     )
 

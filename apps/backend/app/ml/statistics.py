@@ -39,6 +39,7 @@ from app.ml.validation import (
     DERIVATIVES_STAGES,
     DIRECT_STAGE,
     MIN_TRADES_PER_FOLD,
+    ORDER_FLOW_STAGES,
     RecordedOpening,
     SplitLeakError,
     _lock_journal,
@@ -1224,10 +1225,12 @@ async def open_holdout_after_gate(
     Експеримент дослідження правил з даних деривативів (рішення 0057: стадія `DERIVATIVES_STAGES` або правило з
     `DERIVATIVE_CANDIDATES`) відмовляє (`ValueError`) до розрахунку: допуск, артефакт і live для цих правил не
     підтримуються, і до hold-out потрібна окрема задача.
+    Так само — експеримент дослідження потоку ордерів (рішення 0060: стадія `ORDER_FLOW_STAGES`).
     """
     if type(model_version) is not str or not model_version:
         raise ValueError("відкриття hold-out потребує model_version моделі допуску")
     await _require_not_derivatives_research(session, experiment_id)
+    await _require_not_order_flow_research(session, experiment_id)
     await _require_one_hour_line_experiment(session, experiment_id)
     await _require_current_backtest(session, experiment_id)
     ev = await _evaluate_g1(
@@ -1597,6 +1600,22 @@ async def _require_not_derivatives_research(session: AsyncSession, experiment_id
     if experiment.params.get("stage") in DERIVATIVES_STAGES or any(item.get("name") in names for item in chosen):
         raise ValueError(
             "hold-out не відкривається експериментом правил з даних деривативів: лише дослідження (рішення 0057)"
+        )
+
+
+async def _require_not_order_flow_research(session: AsyncSession, experiment_id: str) -> None:
+    """Hold-out не відкривається експериментом дослідження потоку ордерів (рішення 0060, розділ 5; T2.27).
+
+    Допуск, артефакт і live для моделей з цими фічами відмовляють (`require_tradable_columns`), а до hold-out
+    потрібна окрема задача live (колектор `publicTrade`, звірка годин з архівом за ≥ 7 діб, 4h у live). Відкриття
+    лише витратило б одне з двох відкриттів запечатаного відрізка. Ознака — стадія журналу.
+    """
+    experiment = await session.get(Experiment, experiment_id)
+    if experiment is None:
+        return  # Відсутній експеримент відхиляє `_evaluate_g1` своєю помилкою.
+    if experiment.params.get("stage") in ORDER_FLOW_STAGES:
+        raise ValueError(
+            "hold-out не відкривається експериментом дослідження потоку ордерів: лише дослідження (рішення 0060)"
         )
 
 

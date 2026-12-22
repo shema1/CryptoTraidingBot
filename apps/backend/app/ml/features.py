@@ -18,6 +18,14 @@ Funding пише прохід свічок: це подія строго до р
 (`derivative_window`). Дірка ряду — `find_gaps`, явна дірка — `window_has_gap`; обидва предикати з
 `app/data/gaps.py`. Інтерполяції немає. Фіча дериватива вмикається на весь набір колонок, лише коли її історія
 покриває переданий навчальний діапазон у кожному символі.
+
+Потік ордерів (`SOURCE_ORDER_FLOW`, рішення 0060 розділ 3, T2.27) — лише дослідження. Годинні агрегати
+`order_flow_hourly` читаються за тим самим правилом часу, що інші годинні деривативи (години, що закрились до
+`T - DERIVATIVE_LAG_MS`, вікно `ORDER_FLOW_BARS`). Нульовий знаменник дає NaN, і рядок не рахується, як за прогалини.
+Джерело не входить у `DERIVATIVE_SOURCES` і `FEATURE_GAP_SOURCES` (їх читає live): без вікна покриття воно вмикається
+лише явно, а з вікном — лише коли ряд завантажено (це робить тільки стадія `order_flow`). З ним колонок рівно 30:
+`liq_ratio` і дві колонки `ORDER_FLOW_REPLACED_PRICE_COLUMNS` поступаються трьом фічам `ORDER_FLOW_COLUMNS`.
+Допуск, артефакт і live таких колонок не приймають (`require_tradable_columns`).
 """
 
 from __future__ import annotations
@@ -32,11 +40,13 @@ from typing import Final, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import H1_MS
 from app.core.db import SYMBOL_RE
 from app.data.gaps import CANDLE_SOURCE, GapRange, find_gaps, open_gaps_in_window, window_has_gap
+from app.data.models import OrderFlowHourly
 
 HOUR_MS: Final = H1_MS
 H4_MS: Final = 4 * HOUR_MS
@@ -45,7 +55,7 @@ D1_MS: Final = 24 * HOUR_MS
 FEATURE_LOOKBACK_BARS: Final = 1300
 FEATURE_LOOKBACK_MS: Final = FEATURE_LOOKBACK_BARS * HOUR_MS
 # Будь-яка зміна формули без зміни чисел нижче — підняти версію вручну. Вона входить у schema hash.
-PREPROCESSING_VERSION: Final = "1.0.0"
+PREPROCESSING_VERSION: Final = "2.0.0"
 
 ATR_PERIOD: Final = 14
 RSI_PERIOD: Final = 14
@@ -57,6 +67,8 @@ STD_BARS: Final = 24
 VOL_BARS: Final = 24
 OI_CHANGE_BARS: Final = 24
 LIQ_BARS: Final = 24
+# Вікно `taker_imb_24` і `trade_size_ratio_24` (рішення 0060 розділ 3).
+ORDER_FLOW_BARS: Final = 24
 DAILY_SLOPE_LAG: Final = 10
 # Скільки повністю закритих старших свічок є у вікні за будь-якої години рішення. Найгірше остання закрита
 # закінчилась на `крок - 1h` раніше за `T`, тож вміщається `(FEATURE_LOOKBACK_BARS + 1) // годин_у_свічці - 1`.
@@ -76,6 +88,8 @@ SOURCE_PREMIUM: Final = "premium_index"
 SOURCE_LONG_SHORT: Final = "long_short"
 SOURCE_LIQUIDATIONS: Final = "liquidations"
 SOURCE_FUNDING: Final = "funding"
+# Збігається з `data_gaps.source` потоку ордерів (`app/data/order_flow.py`).
+SOURCE_ORDER_FLOW: Final = "order_flow"
 # У `data_gaps` немає джерела funding (його пише прохід свічок). Дірки funding рахуються з самих подій.
 DERIVATIVE_SOURCES: Final = (
     SOURCE_FUNDING,
@@ -91,7 +105,10 @@ FEATURE_GAP_SOURCES: Final = (
     SOURCE_LONG_SHORT,
     SOURCE_LIQUIDATIONS,
 )
-_GAP_KEYS: Final = frozenset((*FEATURE_GAP_SOURCES, SOURCE_FUNDING))
+# Джерела лише для дослідження: моделі з їхніми колонками допуск, артефакт і live відхиляють (рішення 0060 розділ 5).
+RESEARCH_ONLY_SOURCES: Final = frozenset({SOURCE_ORDER_FLOW})
+ALL_SOURCES: Final = (*DERIVATIVE_SOURCES, SOURCE_ORDER_FLOW)
+_GAP_KEYS: Final = frozenset((*FEATURE_GAP_SOURCES, SOURCE_FUNDING, SOURCE_ORDER_FLOW))
 # Скільки останніх годин (до `T - DERIVATIVE_LAG_MS`) читає фіча годинного дериватива: зміна OI — дві точки на
 # відстані `OI_CHANGE_BARS`, ліквідації — середнє за `LIQ_BARS`, premium і long/short — одна година.
 _DERIVATIVE_SPAN_BARS: Final = {
@@ -99,6 +116,7 @@ _DERIVATIVE_SPAN_BARS: Final = {
     SOURCE_PREMIUM: 1,
     SOURCE_LONG_SHORT: 1,
     SOURCE_LIQUIDATIONS: LIQ_BARS,
+    SOURCE_ORDER_FLOW: ORDER_FLOW_BARS,
 }
 
 # Корельовані вікна зі списку прикладів ТЗ §5А.4 навмисно не входять: log-return 3 і 12, std за 12,
@@ -134,12 +152,21 @@ DERIVATIVE_COLUMNS: Final = (
     "liq_ratio",
 )
 TIME_COLUMNS: Final = ("hour_sin", "hour_cos", "dow_sin", "dow_cos")
+# Потік ордерів (рішення 0060 розділ 3): дисбаланс taker останньої години й доби, середня угода години ÷ доби.
+ORDER_FLOW_COLUMNS: Final = ("taker_imb_1", "taker_imb_24", "trade_size_ratio_24")
+# Колонки, що поступаються потоку ордерів (стеля 30, ТЗ §5А.4). Обирає `python -m app.ml.order_flow_columns`
+# (`select_replaced_price_columns` на train першого фолду ліній BTC і ETH; рішення власника 2026-12-22 у T2.27) до
+# першого прогону, результат — у рішенні 0060, розділ 3. Порожньо — ще не обрано: потік ордерів не вмикається
+# (`OrderFlowColumnsNotChosen`). Зміна після першого прогону — лише новим рішенням.
+ORDER_FLOW_REPLACED_PRICE_COLUMNS: tuple[str, ...] = ()
+ORDER_FLOW_REPLACED_COUNT: Final = 2
 _COLUMN_SOURCE: Final = {
     "funding_rate": SOURCE_FUNDING,
     "oi_chg_24": SOURCE_OPEN_INTEREST,
     "premium_close": SOURCE_PREMIUM,
     "ls_buy_ratio": SOURCE_LONG_SHORT,
     "liq_ratio": SOURCE_LIQUIDATIONS,
+    **dict.fromkeys(ORDER_FLOW_COLUMNS, SOURCE_ORDER_FLOW),
 }
 
 FloatArray = NDArray[np.float64]
@@ -161,14 +188,28 @@ _SCHEMA_TAGS: Final = {
     "premium_field": "close",
     "derivative_asof": "hour_closed_by_T_minus_lag",
     "funding_asof": "strictly_before",
+    "taker_imbalance": "(buy_notional-sell_notional)/(buy_notional+sell_notional)",
+    "trade_size_ratio": "(notional/n_trades)_last_hour/(notional/n_trades)_window",
+    "order_flow_zero_denominator": "nan",
+    "order_flow_drops_liquidations": "1",
 }
 
 
 def feature_columns(enabled_sources: Collection[str]) -> tuple[str, ...]:
-    """Колонки в сталому порядку. Вимкнене джерело дериватива не входить у вектор і в schema hash."""
-    enabled = _require_sources(enabled_sources)
+    """Колонки в сталому порядку. Вимкнене джерело дериватива не входить у вектор і в schema hash.
+
+    З потоком ордерів ліквідації вимкнені (їх місце займає `taker_imb_*`, рішення 0060), а дві колонки
+    `ORDER_FLOW_REPLACED_PRICE_COLUMNS` не входять.
+    """
+    enabled = _effective(_require_sources(enabled_sources))
+    price: tuple[str, ...] = PRICE_COLUMNS
+    flow: tuple[str, ...] = ()
+    if SOURCE_ORDER_FLOW in enabled:
+        _require_replaced_chosen()
+        price = tuple(name for name in PRICE_COLUMNS if name not in ORDER_FLOW_REPLACED_PRICE_COLUMNS)
+        flow = ORDER_FLOW_COLUMNS
     derivative = tuple(name for name in DERIVATIVE_COLUMNS if _COLUMN_SOURCE[name] in enabled)
-    columns = (*PRICE_COLUMNS, *derivative, *TIME_COLUMNS)
+    columns = (*price, *derivative, *flow, *TIME_COLUMNS)
     if len(columns) > 30:
         raise ValueError("набір фіч довший за 30")
     return columns
@@ -178,13 +219,54 @@ def sources_from_columns(columns: Sequence[str]) -> frozenset[str]:
     """Джерела деривативів, з якими `feature_columns` дає рівно ці колонки (артефакт моделі зберігає колонки).
 
     Колонки, яких цей код не відтворює (інший порядок, чужа колонка, повтор), — `ValueError`: буфер з іншим набором
-    джерел порахував би інший вектор, ніж той, на якому вчилась модель.
+    джерел порахував би інший вектор, ніж той, на якому вчилась модель. Викликачі — live і drift, тож колонки
+    дослідницьких джерел (потік ордерів) — `ResearchOnlyFeatures` (теж `ValueError`): live-шляху для них немає.
     """
     wanted = tuple(columns)
+    require_tradable_columns(wanted)
     sources = frozenset(_COLUMN_SOURCE[name] for name in wanted if name in _COLUMN_SOURCE)
     if feature_columns(sources) != wanted:
         raise ValueError("колонки фіч не відтворюються жодним набором джерел")
     return sources
+
+
+class OrderFlowColumnsNotChosen(ValueError):
+    """Колонки `PRICE_COLUMNS`, що поступаються потоку ордерів, ще не записані (рішення 0060, розділ 3)."""
+
+
+def _require_replaced_chosen() -> None:
+    chosen = ORDER_FLOW_REPLACED_PRICE_COLUMNS
+    if (
+        len(chosen) != ORDER_FLOW_REPLACED_COUNT
+        or len(set(chosen)) != len(chosen)
+        or not set(chosen) <= set(PRICE_COLUMNS)
+    ):
+        raise OrderFlowColumnsNotChosen(
+            "колонки, що поступаються потоку ордерів, ще не обрано: `python -m app.ml.order_flow_columns`, результат — "
+            "у рішення 0060 і ORDER_FLOW_REPLACED_PRICE_COLUMNS до першого прогону"
+        )
+
+
+class ResearchOnlyFeatures(ValueError):
+    """Колонки лише дослідницького джерела (потік ордерів, рішення 0060 розділ 5): не для допуску, артефакту й live."""
+
+
+def research_only_columns(columns: Sequence[str]) -> tuple[str, ...]:
+    """Колонки набору, що належать дослідницьким джерелам (`RESEARCH_ONLY_SOURCES`), у порядку набору."""
+    return tuple(name for name in columns if _COLUMN_SOURCE.get(name) in RESEARCH_ONLY_SOURCES)
+
+
+def require_tradable_columns(columns: Sequence[str]) -> None:
+    """`ResearchOnlyFeatures`, якщо модель з такими колонками не може йти в допуск, артефакт чи live.
+
+    Live-шляху для потоку ордерів немає (колектор `publicTrade`, паритет з архівом — окрема задача R3 до hold-out).
+    """
+    found = research_only_columns(columns)
+    if found:
+        raise ResearchOnlyFeatures(
+            f"фічі потоку ордерів ({', '.join(found)}) — лише дослідження: допуск, артефакт і live для них "
+            "не підтримуються (рішення 0060, розділ 5)"
+        )
 
 
 def feature_schema_hash(columns: Sequence[str]) -> str:
@@ -204,6 +286,8 @@ def feature_schema_hash(columns: Sequence[str]) -> str:
             "vol_bars": VOL_BARS,
             "oi_change_bars": OI_CHANGE_BARS,
             "liq_bars": LIQ_BARS,
+            "order_flow_bars": ORDER_FLOW_BARS,
+            "order_flow_replaced_price_columns": list(ORDER_FLOW_REPLACED_PRICE_COLUMNS),
             "daily_slope_lag": DAILY_SLOPE_LAG,
             "funding_max_stale_ms": FUNDING_MAX_STALE_MS,
             "derivative_lag_ms": DERIVATIVE_LAG_MS,
@@ -275,6 +359,20 @@ class LiquidationBar:
 
 
 @dataclass(frozen=True, slots=True)
+class OrderFlowBar:
+    """Угоди години `ts_ms` з `order_flow_hourly`: кількість і номінал USDT за стороною taker (рішення 0060).
+
+    Година без угод — нулі (дані, не прогалина). Година з RPI-угодами чи розбіжністю з `volume` до фіч не доходить:
+    вона — прогалина `order_flow` (завантажувач її не передає).
+    """
+
+    ts_ms: int
+    n_trades: int
+    buy_notional: float
+    sell_notional: float
+
+
+@dataclass(frozen=True, slots=True)
 class SymbolData:
     """Ряди одного символу і відкриті прогалини за ключем джерела (`GapRange`, інтервал `[from, to)`)."""
 
@@ -284,6 +382,7 @@ class SymbolData:
     long_short: tuple[LongShortPoint, ...] = ()
     liquidations: tuple[LiquidationBar, ...] = ()
     funding: tuple[TimedValue, ...] = ()
+    order_flow: tuple[OrderFlowBar, ...] = ()
     gaps: Mapping[str, tuple[GapRange, ...]] = field(default_factory=dict)
 
 
@@ -328,7 +427,7 @@ def sources_covering(
     start_ms: int,
     end_ms: int,
 ) -> frozenset[str]:
-    """Джерела деривативів, чия історія покриває `[start_ms, end_ms)` в кожному символі.
+    """Джерела деривативів і потоку ордерів, чия історія покриває `[start_ms, end_ms)` в кожному символі.
 
     Межі вирівняні за годиною. Порожній набір символів не вмикає жодного джерела.
     """
@@ -336,7 +435,7 @@ def sources_covering(
     if not series:
         return frozenset()
     kept: set[str] = set()
-    for source in DERIVATIVE_SOURCES:
+    for source in ALL_SOURCES:
         if all(_source_covers(data, source, start, end) for data in series.values()):
             kept.add(source)
     return frozenset(kept)
@@ -448,6 +547,8 @@ class FeatureBuffer:
     входить (`DERIVATIVE_LAG_MS`); остаточне значення замінює її за тим самим `ts_ms`. Funding з міткою рівно `T`
     у буфері лишається, але у фічу не входить.
     Буфер не дивиться на годинник: сюди кладуть лише вже закриті свічки.
+    Потік ордерів (`upsert_order_flow`) — для parity-тесту: live-колектора `publicTrade` немає, і модель з цими
+    колонками до live не доходить (`require_tradable_columns`).
     """
 
     def __init__(self, symbol: str, *, enabled_sources: Collection[str] | None = None) -> None:
@@ -463,6 +564,7 @@ class FeatureBuffer:
         self._long_short: dict[int, tuple[float, float]] = {}
         self._liquidations: dict[int, tuple[float, float]] = {}
         self._funding: dict[int, float] = {}
+        self._order_flow: dict[int, OrderFlowBar] = {}
         self._gaps: dict[str, tuple[GapRange, ...]] = {}
 
     @property
@@ -498,6 +600,10 @@ class FeatureBuffer:
         if self._keeps(bar.ts_ms):
             self._liquidations[bar.ts_ms] = (bar.long_notional, bar.short_notional)
 
+    def upsert_order_flow(self, bar: OrderFlowBar) -> None:
+        if self._keeps(bar.ts_ms):
+            self._order_flow[bar.ts_ms] = bar
+
     def upsert_funding(self, point: TimedValue) -> None:
         # Ставка трохи до вікна ще може бути свіжою на його першій годині.
         if self._keeps(point.ts_ms + FUNDING_MAX_STALE_MS):
@@ -529,6 +635,7 @@ class FeatureBuffer:
                 for ts in sorted(self._liquidations)
             ),
             funding=tuple(TimedValue(ts, self._funding[ts]) for ts in sorted(self._funding)),
+            order_flow=tuple(self._order_flow[ts] for ts in sorted(self._order_flow)),
             gaps=dict(self._gaps),
         )
 
@@ -551,7 +658,67 @@ class FeatureBuffer:
         self._premium = _drop_before(self._premium, start)
         self._long_short = _drop_before(self._long_short, start)
         self._liquidations = _drop_before(self._liquidations, start)
+        self._order_flow = _drop_before(self._order_flow, start)
         self._funding = _drop_before(self._funding, start - FUNDING_MAX_STALE_MS)
+
+
+@dataclass(frozen=True, slots=True)
+class PriceColumnChoice:
+    """Вибір колонок `PRICE_COLUMNS`, що поступаються потоку ордерів (рішення 0060 розділ 3).
+
+    `pairs[k]` — найсильніша пара кроку `k` (`a`, `b`, кореляція Пірсона зі знаком), `dropped[k]` — прибрана з неї.
+    `n_rows` — скільки валідних рядків прочитано.
+    """
+
+    dropped: tuple[str, ...]
+    pairs: tuple[tuple[str, str, float], ...]
+    n_rows: int
+
+
+def select_replaced_price_columns(rows: FeatureRows, *, drop: int = 2) -> PriceColumnChoice:
+    """Які `drop` колонок `PRICE_COLUMNS` прибрати: за кореляцією фіч, а не за результатом угод (власник 2026-12-22).
+
+    Пірсон на валідних рядках `rows` (усі символи разом; викликач дає рядки train першого фолду). На кожному кроці —
+    пара з найбільшою |кореляцією| серед ще не прибраних; з неї йде колонка з більшою середньою |кореляцією| до решти
+    не прибраних. Нічия пари — перша в порядку `PRICE_COLUMNS`; нічия середніх — прибирається друга з пари.
+    Міток, угод і часу функція не бачить: лише значення фіч.
+    """
+    missing = [name for name in PRICE_COLUMNS if name not in rows.columns]
+    if missing:
+        raise ValueError(f"у рядках немає колонок PRICE_COLUMNS: {missing}")
+    if type(drop) is not int or not 0 < drop < len(PRICE_COLUMNS) - 1:
+        raise ValueError("drop поза межами")
+    positions = [rows.columns.index(name) for name in PRICE_COLUMNS]
+    values = rows.values[rows.valid][:, positions]
+    if values.shape[0] < 3:
+        raise ValueError("замало валідних рядків для кореляції")
+    if not np.isfinite(values).all() or bool(np.any(np.std(values, axis=0) == 0.0)):
+        raise ValueError("стала або нескінченна колонка: кореляція не визначена")
+    corr: FloatArray = np.asarray(np.corrcoef(values, rowvar=False), dtype=np.float64)
+    remaining = list(range(len(PRICE_COLUMNS)))
+    dropped: list[str] = []
+    pairs: list[tuple[str, str, float]] = []
+    for _ in range(drop):
+        best: tuple[int, int] | None = None
+        best_abs = -1.0
+        for left_pos, left in enumerate(remaining):
+            for right in remaining[left_pos + 1 :]:
+                strength = abs(float(corr[left, right]))
+                if strength > best_abs:
+                    best, best_abs = (left, right), strength
+        if best is None:
+            raise RuntimeError("немає пари колонок для вибору")
+        left, right = best
+
+        def _mean_abs(index: int) -> float:
+            others = [other for other in remaining if other != index]
+            return math.fsum(abs(float(corr[index, other])) for other in others) / len(others)
+
+        gone = left if _mean_abs(left) > _mean_abs(right) else right
+        pairs.append((PRICE_COLUMNS[left], PRICE_COLUMNS[right], float(corr[left, right])))
+        dropped.append(PRICE_COLUMNS[gone])
+        remaining.remove(gone)
+    return PriceColumnChoice(dropped=tuple(dropped), pairs=tuple(pairs), n_rows=int(values.shape[0]))
 
 
 async def load_feature_gaps(
@@ -580,11 +747,55 @@ async def load_feature_gaps(
     return found
 
 
+async def load_order_flow(
+    session: AsyncSession,
+    *,
+    exchange: str,
+    symbol: str,
+    start_ms: int,
+    end_ms: int,
+) -> tuple[tuple[OrderFlowBar, ...], tuple[GapRange, ...]]:
+    """Години `order_flow_hourly` у `[start_ms, end_ms)` і відкриті прогалини `order_flow` того самого вікна.
+
+    Година з RPI-угодами (`rpi_n_trades > 0`) у ряд не потрапляє, тож у фічах вона — прогалина, навіть якщо
+    `data_gaps` її ще не знає (рішення 0060 розділ 1 п. 2). `Decimal` → `float` — межа ML.
+    """
+    start, end = _aligned_bounds(start_ms, end_ms)
+    rows = (
+        await session.scalars(
+            select(OrderFlowHourly)
+            .where(
+                OrderFlowHourly.exchange == exchange,
+                OrderFlowHourly.symbol == symbol,
+                OrderFlowHourly.open_time_ms >= start,
+                OrderFlowHourly.open_time_ms < end,
+            )
+            .order_by(OrderFlowHourly.open_time_ms)
+        )
+    ).all()
+    bars = tuple(
+        OrderFlowBar(row.open_time_ms, int(row.n_trades), float(row.buy_notional), float(row.sell_notional))
+        for row in rows
+        if row.rpi_n_trades == 0
+    )
+    gaps = await open_gaps_in_window(
+        session,
+        source=SOURCE_ORDER_FLOW,
+        exchange=exchange,
+        symbol=symbol,
+        timeframe="1h",
+        start_ms=start,
+        end_ms=end,
+    )
+    return bars, gaps
+
+
 @dataclass(frozen=True, slots=True)
 class _Series:
     """Провалідовані ряди символу. Funding — відсортовані масиви для пошуку останньої події до `T`."""
 
     hourly: Mapping[str, Mapping[int, float]]
+    order_flow: Mapping[int, OrderFlowBar]
     funding_times: IntArray
     funding_rates: FloatArray
     gaps: Mapping[str, tuple[GapRange, ...]]
@@ -605,6 +816,7 @@ def _compute_symbol(
             SOURCE_LONG_SHORT: _validate_long_short(data.long_short),
             SOURCE_LIQUIDATIONS: _validate_liquidations(data.liquidations),
         },
+        order_flow=_validate_order_flow(data.order_flow),
         funding_times=funding_times,
         funding_rates=np.array([funding[stamp] for stamp in funding_times.tolist()], dtype=np.float64),
         gaps=_validate_gaps(data.gaps),
@@ -686,6 +898,8 @@ def _row_features(
         computed["ls_buy_ratio"] = _last_value(series.hourly[SOURCE_LONG_SHORT], end)
     if SOURCE_LIQUIDATIONS in enabled:
         computed["liq_ratio"] = _trailing_ratio(series.hourly[SOURCE_LIQUIDATIONS], end, LIQ_BARS)
+    if SOURCE_ORDER_FLOW in enabled:
+        computed.update(_order_flow_features(series.order_flow, end))
     vector = np.array([computed[name] for name in columns], dtype=np.float64)
     if not np.isfinite(vector).all():
         return None
@@ -991,6 +1205,39 @@ def _trailing_ratio(series: Mapping[int, float], end: int, bars: int) -> float:
     return _ratio_to_mean(np.array(window, dtype=np.float64), bars)
 
 
+def _order_flow_features(bars: Mapping[int, OrderFlowBar], end: int) -> dict[str, float]:
+    """Фічі потоку ордерів з годин `[end - ORDER_FLOW_BARS h, end)`. Нульовий знаменник — NaN, а не 0.
+
+    Усі години вікна є (дірку відкинув `_derivative_blocked` раніше); відсутня тут — теж NaN.
+    """
+    window = [bars.get(stamp) for stamp in range(end - ORDER_FLOW_BARS * HOUR_MS, end, HOUR_MS)]
+    if any(bar is None for bar in window):
+        return dict.fromkeys(ORDER_FLOW_COLUMNS, math.nan)
+    present = [bar for bar in window if bar is not None]
+    last = present[-1]
+    buy = math.fsum(bar.buy_notional for bar in present)
+    sell = math.fsum(bar.sell_notional for bar in present)
+    trades = sum(bar.n_trades for bar in present)
+    last_total = last.buy_notional + last.sell_notional
+    total = buy + sell
+    if last.n_trades == 0 or last_total == 0.0 or trades == 0 or total == 0.0:
+        size_ratio = math.nan
+    else:
+        size_ratio = (last_total / last.n_trades) / (total / trades)
+    return {
+        "taker_imb_1": _imbalance(last.buy_notional, last.sell_notional),
+        "taker_imb_24": _imbalance(buy, sell),
+        "trade_size_ratio_24": size_ratio,
+    }
+
+
+def _imbalance(buy: float, sell: float) -> float:
+    total = buy + sell
+    if total == 0.0:
+        return math.nan
+    return (buy - sell) / total
+
+
 def _derivative_blocked(source: str, series: _Series, as_of: int) -> bool:
     """Чи перетинає дірка години, які читає фіча джерела. Решта вікна свічок на дериватив не впливає."""
     start, end = derivative_window(source, as_of)
@@ -999,7 +1246,7 @@ def _derivative_blocked(source: str, series: _Series, as_of: int) -> bool:
     if source == SOURCE_FUNDING:
         # Свіжість ставки перевіряє `_funding_rate`: без свіжої події фіча NaN і рядок не рахується.
         return False
-    points = series.hourly[source]
+    points: Mapping[int, object] = series.order_flow if source == SOURCE_ORDER_FLOW else series.hourly[source]
     present = [stamp for stamp in range(start, end, HOUR_MS) if stamp in points]
     holes = find_gaps(present, start_ms=start, end_ms=end, step_ms=HOUR_MS)
     return window_has_gap(holes, start_ms=start, end_ms=end)
@@ -1032,6 +1279,8 @@ def _source_timestamps(data: SymbolData, source: str) -> list[int]:
         return [point.ts_ms for point in data.long_short]
     if source == SOURCE_LIQUIDATIONS:
         return [point.ts_ms for point in data.liquidations]
+    if source == SOURCE_ORDER_FLOW:
+        return [bar.ts_ms for bar in data.order_flow]
     raise ValueError(f"невідоме джерело: {source}")
 
 
@@ -1041,17 +1290,27 @@ def _resolve_enabled(
     coverage_start_ms: int | None,
     coverage_end_ms: int | None,
 ) -> frozenset[str]:
+    """Увімкнені джерела рядка. Без вікна покриття — `DERIVATIVE_SOURCES` (потік ордерів лише явно); з вікном —
+    усі, що покривають train (ряд потоку ордерів завантажує лише стадія `order_flow`)."""
     if (coverage_start_ms is None) != (coverage_end_ms is None):
         raise ValueError("межі навчального діапазону задаються разом")
-    base = frozenset(DERIVATIVE_SOURCES) if enabled_sources is None else _require_sources(enabled_sources)
     if coverage_start_ms is None or coverage_end_ms is None:
-        return base
+        base = frozenset(DERIVATIVE_SOURCES) if enabled_sources is None else _require_sources(enabled_sources)
+        return _effective(base)
+    base = frozenset(ALL_SOURCES) if enabled_sources is None else _require_sources(enabled_sources)
     covered = sources_covering(series, start_ms=coverage_start_ms, end_ms=coverage_end_ms)
-    return base & covered
+    return _effective(base & covered)
+
+
+def _effective(enabled: frozenset[str]) -> frozenset[str]:
+    """З потоком ордерів ліквідації не читаються: `liq_ratio` повертається лише окремим рішенням (0060, розділ 3)."""
+    if SOURCE_ORDER_FLOW in enabled:
+        return enabled - {SOURCE_LIQUIDATIONS}
+    return enabled
 
 
 def _require_sources(sources: Collection[str]) -> frozenset[str]:
-    unknown = set(sources) - set(DERIVATIVE_SOURCES)
+    unknown = set(sources) - set(ALL_SOURCES)
     if unknown:
         raise ValueError(f"невідоме джерело деривативів: {sorted(unknown)}")
     return frozenset(sources)
@@ -1134,6 +1393,26 @@ def _validate_liquidations(bars: Sequence[LiquidationBar]) -> dict[int, float]:
         if long_notional < 0.0 or short_notional < 0.0:
             raise ValueError("liquidations: номінал від'ємний")
         found[stamp] = long_notional + short_notional
+    return found
+
+
+def _validate_order_flow(bars: Sequence[OrderFlowBar]) -> dict[int, OrderFlowBar]:
+    found: dict[int, OrderFlowBar] = {}
+    for bar in bars:
+        stamp = _require_ms("order_flow.ts_ms", bar.ts_ms)
+        if stamp % HOUR_MS != 0:
+            raise ValueError("order_flow: ts_ms не вирівняний за 1h")
+        if stamp in found:
+            raise ValueError("order_flow: дубль ts_ms")
+        if type(bar.n_trades) is not int or bar.n_trades < 0:
+            raise ValueError("order_flow: n_trades має бути невід'ємним int")
+        buy = _as_float("order_flow.buy_notional", bar.buy_notional)
+        sell = _as_float("order_flow.sell_notional", bar.sell_notional)
+        if buy < 0.0 or sell < 0.0:
+            raise ValueError("order_flow: номінал від'ємний")
+        if bar.n_trades == 0 and (buy != 0.0 or sell != 0.0):
+            raise ValueError("order_flow: номінал без угод")
+        found[stamp] = OrderFlowBar(stamp, bar.n_trades, buy, sell)
     return found
 
 

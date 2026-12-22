@@ -238,7 +238,7 @@ def test_schema_is_bounded_and_stable() -> None:
     rows = _rows(_symbol(FEATURE_LOOKBACK_BARS))
     assert rows.columns == columns
     assert rows.schema_hash == feature_schema_hash(columns)
-    assert rows.preprocessing_version == PREPROCESSING_VERSION == "1.0.0"
+    assert rows.preprocessing_version == PREPROCESSING_VERSION == "2.0.0"
     readme = (Path(__file__).resolve().parents[2] / "app" / "ml" / "README.md").read_text(encoding="utf-8")
     assert PREPROCESSING_VERSION in readme
     assert str(FEATURE_LOOKBACK_BARS) in readme
