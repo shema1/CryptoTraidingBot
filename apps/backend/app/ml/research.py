@@ -25,6 +25,16 @@ OI (`load_research_inputs(derivatives=True)`), `run_derivatives_research` пиш
 запису (`DERIVATIVES_REFUSAL_HINTS`). Допуск, артефакт і live для цих правил відмовляють: навіть пройдений G1 — лише
 окрема задача до hold-out.
 
+`python -m app.ml.research order-flow [--trading-symbol …]` (T2.27, рішення 0060): етап 1 дослідження потоку ордерів на
+варіанті B (`ORDER_FLOW_VARIANTS`) тієї самої лінії й тих самих фолдів. `SymbolData` несуть години `order_flow_hourly`
+(`load_research_inputs(order_flow=True)`), `run_order_flow_research` пише `direct` і meta на правилі лінії
+(`ORDER_FLOW_META_RULES`) з рецептом журналу у власних стадіях і рахує умову етапу 2 з журналу.
+`python -m app.ml.research order-flow-optuna [--trading-symbol …]` — етап 2: лише якщо meta етапу 1 виконала умову,
+Optuna (межі §5А.7) до 30 точок на лінію (`run_order_flow_search`); перерваний пошук продовжується тією самою командою.
+Колонки не обрано, потік ордерів не покриває train фолду, повтор, відкритий відрізок, бюджет (етап 1 — 2 спроби на
+лінію, N ≤ 42; етап 2 — 30 точок на лінію, N ≤ 102), немає етапу 1 чи його сигналу — код 18 без запису
+(`ORDER_FLOW_REFUSAL_HINTS`). Допуск, артефакт і live для моделей з цими фічами відмовляють.
+
 Hold-out не відкривається ніколи: рішення відкрити його приймає людина окремим викликом `open_holdout_after_gate`
 (ТЗ §5А.10). На одній БД одночасно працює лише один прогін (advisory lock `RESEARCH_LOCK_ID`).
 
@@ -43,7 +53,8 @@ Hold-out не відкривається ніколи: рішення відкр
 прогоном, а нове вікно даних дає інший: повторний прогін лінії — рішення людини, T2.17); 15 — конфіг невалідний;
 16 — ітерацію 2 не запущено: ітерації 1 цього варіанта в журналі немає, вона неоднозначна чи не збігається з даними,
 пройшла G1, hold-out лінії вже відкривали або ітерацію 2 на цих фолдах уже прогнано; 17 — дослідження деривативів не
-запущено: на цих фолдах уже прогнано, відрізок уже відкривали або план не вміщується в бюджет лінії чи журналу.
+запущено: на цих фолдах уже прогнано, відрізок уже відкривали або план не вміщується в бюджет лінії чи журналу;
+18 — стадію потоку ордерів не запущено (колонки, покриття, повтор, відрізок, бюджет, етап 1 або його сигнал).
 """
 
 from __future__ import annotations
@@ -79,19 +90,34 @@ from app.ml.research_cycle import (
     DERIVATIVES_SEPARATE_TASK,
     DERIVATIVES_STOP,
     ITERATION_TWO,
+    ORDER_FLOW_DIRECT_SEARCH,
+    ORDER_FLOW_JOURNAL_LIMIT,
+    ORDER_FLOW_MIN_POSITIVE_FOLDS,
+    ORDER_FLOW_OPTUNA,
+    ORDER_FLOW_OPTUNA_LINE_BUDGET,
+    ORDER_FLOW_SEPARATE_TASK,
+    ORDER_FLOW_STAGE_ONE_JOURNAL_LIMIT,
+    ORDER_FLOW_STAGE_ONE_TRIALS,
+    ORDER_FLOW_STOP,
     WAIT_FOR_HUMAN_HOLDOUT,
     DerivativesRefused,
     DerivativesReport,
     IterationOneReport,
     IterationTwoReport,
     JournalMismatch,
+    OrderFlowRefused,
+    OrderFlowReport,
+    OrderFlowSearchReport,
     RuleResult,
     SessionFactory,
+    StageTwoSignal,
     direct_runs_on_same_folds,
     iteration_one_from_journal,
     run_derivatives_research,
     run_iteration_one,
     run_iteration_two,
+    run_order_flow_research,
+    run_order_flow_search,
 )
 from app.ml.statistics import (
     DSR_MIN,
@@ -141,10 +167,14 @@ EXIT_SPLIT_REJECTED: Final = 14
 EXIT_CONFIG_INVALID: Final = 15
 EXIT_ITERATION_TWO_REFUSED: Final = 16
 EXIT_DERIVATIVES_REFUSED: Final = 17
+EXIT_ORDER_FLOW_REFUSED: Final = 18
 
 COMMAND_ITERATION_ONE: Final = "iteration-one"
 COMMAND_ITERATION_TWO: Final = "iteration-two"
 COMMAND_DERIVATIVES: Final = "derivatives"
+COMMAND_ORDER_FLOW: Final = "order-flow"
+COMMAND_ORDER_FLOW_OPTUNA: Final = "order-flow-optuna"
+ORDER_FLOW_COMMANDS: Final = frozenset({COMMAND_ORDER_FLOW, COMMAND_ORDER_FLOW_OPTUNA})
 REPORT_DIR: Final = REPO_ROOT / "docs" / "research"
 # Параметри рахунку бектесту за замовчуванням (не live). Розмір угоди задає ризик 0,5% (ТЗ §8.2), тож межа номіналу
 # символу з запасом не обмежує угоди на 10 000 USDT; підтримуюча маржа 1% — консервативніша за 0,5% першого тиру BTC.
@@ -191,6 +221,24 @@ NEXT_STEP_TEXT: Final[Mapping[str, str]] = {
         "відмовляють (рішення 0057): до hold-out — окрема задача (live-дані деривативів у `primary_side`, торговий "
         "шлях R3, 4h у live). Hold-out не відкривати."
     ),
+    ORDER_FLOW_STOP: (
+        "Потік ордерів не дав сигналу на цій лінії (умову етапу 2 не виконано або G1 не пройдено): лінія зупиняється. "
+        "Якщо так на обох лініях — висновок «переваги в потоці ордерів на цьому таргеті немає», задачі live не "
+        "відкриваються (рішення 0060, розділ 5). Hold-out не відкривати."
+    ),
+    ORDER_FLOW_OPTUNA: (
+        "Meta з потоком ордерів виконала умову етапу 2 (рішення 0060, розділ 4): далі — `python -m app.ml.research "
+        f"order-flow-optuna` для цієї лінії, не більше {ORDER_FLOW_OPTUNA_LINE_BUDGET} точок. Hold-out не відкривати."
+    ),
+    ORDER_FLOW_DIRECT_SEARCH: (
+        "Умову етапу 2 виконав лише `direct`: пошуку Optuna для `direct` немає (рішення власника 2026-12-22) — його "
+        "додає окрема робота за рішенням власника. Hold-out не відкривати."
+    ),
+    ORDER_FLOW_SEPARATE_TASK: (
+        "Спроба пройшла перегляд G1 на порогах ТЗ. Допуск, артефакт і live для моделей з фічами потоку ордерів "
+        "відмовляють (рішення 0060, розділ 5): до hold-out — окрема задача live (колектор `publicTrade`, звірка годин "
+        "з архівом ≥ 7 діб, 4h у live). Hold-out не відкривати."
+    ),
 }
 
 _LOG = get_logger("app.ml.research")
@@ -230,6 +278,30 @@ DERIVATIVES_REFUSAL_HINTS: Final[Mapping[str, str]] = {
     "budget_journal": (
         f"N журналу після прогону — не більше {DERIVATIVES_JOURNAL_LIMIT} (рішення 0057): більше — лише новим рішенням"
     ),
+}
+
+
+# Підказки до коду 18 (`OrderFlowRefused.kind`, рішення 0060).
+ORDER_FLOW_REFUSAL_HINTS: Final[Mapping[str, str]] = {
+    "columns_not_chosen": (
+        "колонки, що поступаються потоку ордерів, ще не обрано: python -m app.ml.order_flow_columns, результат — у "
+        "рішення 0060 і ORDER_FLOW_REPLACED_PRICE_COLUMNS (T2.27, частина 3/3)"
+    ),
+    "not_covered": (
+        "потік ордерів не покриває train якогось фолду (прогалина order_flow чи немає годин): python -m "
+        "app.jobs.enqueue order-flow; прогалини, які не закриваються (ADA 2021), — рішення власника (рішення 0060)"
+    ),
+    "repeated": "етап на цих фолдах уже прогнано (або пошук пройшов бюджет): повтор — прихований вибір",
+    "holdout_opened": "hold-out відрізка вже відкривали: дослідження після перегляду — підгонка під нього",
+    "budget_line": "план не вміщується в бюджет лінії рішення 0060: більше — лише новим рішенням",
+    "budget_journal": (
+        f"N журналу — не більше {ORDER_FLOW_STAGE_ONE_JOURNAL_LIMIT} після етапу 1 і {ORDER_FLOW_JOURNAL_LIMIT} після "
+        "етапу 2 (рішення 0060): більше — лише новим рішенням"
+    ),
+    "missing": "спершу python -m app.ml.research order-flow з тим самим --trading-symbol і --seed",
+    "inconsistent": "журнал етапу 1 не збігається з даними прогону: розібратись; order-flow повторно не запускати (+N)",
+    "no_signal": "етап 1 не виконав умови етапу 2: Optuna не запускається, лінія зупиняється (рішення 0060)",
+    "direct_search_missing": "умову виконав лише direct: пошук для direct — окрема робота за рішенням власника",
 }
 
 
@@ -310,6 +382,8 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
                 data_to_ms=None if sealed is None else sealed[1],
                 # Ряди funding і OI для правил рішення 0057 — лише цій команді: вони входять у `data_hash` історій.
                 derivatives=args.command == COMMAND_DERIVATIVES,
+                # Години потоку ордерів (рішення 0060) — лише стадії `order_flow`: колонки інших стадій не змінюються.
+                order_flow=args.command in ORDER_FLOW_COMMANDS,
             )
             if sealed is not None and (inputs.split.holdout_from_ms, inputs.split.holdout_to_ms) != sealed:
                 raise SplitLeakError("розбивка не відтворює запечатаний hold-out лінії")
@@ -319,8 +393,36 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
                 data_from_ms=inputs.split.data_from_ms,
                 holdout_from_ms=inputs.split.holdout_from_ms,
             )
-            outcome: IterationOneReport | IterationTwoRun | DerivativesReport
-            if args.command == COMMAND_DERIVATIVES:
+            outcome: IterationOneReport | IterationTwoRun | DerivativesReport | OrderFlowReport | OrderFlowSearchReport
+            if args.command == COMMAND_ORDER_FLOW:
+                outcome = await run_order_flow_research(
+                    sessions,
+                    inputs.histories,
+                    split=inputs.split,
+                    trading_symbol=line,
+                    limits=limits,
+                    initial_equity=args.initial_equity,
+                    maintenance_margin_rate=args.maintenance_margin_rate,
+                    seed=args.seed,
+                    costs=costs,
+                    params=target,
+                    feature_data=inputs.feature_data,
+                )
+            elif args.command == COMMAND_ORDER_FLOW_OPTUNA:
+                outcome = await run_order_flow_search(
+                    sessions,
+                    inputs.histories,
+                    split=inputs.split,
+                    trading_symbol=line,
+                    limits=limits,
+                    initial_equity=args.initial_equity,
+                    maintenance_margin_rate=args.maintenance_margin_rate,
+                    seed=args.seed,
+                    costs=costs,
+                    params=target,
+                    feature_data=inputs.feature_data,
+                )
+            elif args.command == COMMAND_DERIVATIVES:
                 outcome = await run_derivatives_research(
                     sessions,
                     inputs.histories,
@@ -383,6 +485,14 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
             hint=DERIVATIVES_REFUSAL_HINTS.get(exc.kind, ""),
         )
         return EXIT_DERIVATIVES_REFUSED
+    except OrderFlowRefused as exc:
+        _LOG.error(
+            "research_order_flow_refused",
+            kind=exc.kind,
+            error=str(exc),
+            hint=ORDER_FLOW_REFUSAL_HINTS.get(exc.kind, ""),
+        )
+        return EXIT_ORDER_FLOW_REFUSED
     except OptunaDataError as exc:
         _LOG.error("research_data_insufficient", error=str(exc), hint="python -m app.jobs.enqueue market-data")
         return EXIT_DATA
@@ -402,7 +512,41 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
         f"-sl{_fmt_mult(target.sl_atr_mult)}-h{target.horizon_bars}"
     )
     path = args.report or REPORT_DIR / f"{_date(finished)}-{args.command}-{_slug(line)}-{variant}.md"
-    if isinstance(outcome, DerivativesReport):
+    if isinstance(outcome, OrderFlowReport):
+        markdown = render_order_flow(
+            outcome,
+            inputs,
+            trading_symbol=line,
+            n_line_trials=n_line,
+            n_journal_trials=n_journal,
+            initial_equity=args.initial_equity,
+            target=target,
+            costs=costs,
+            started_ms=started,
+            finished_ms=finished,
+        )
+        next_step = outcome.next_step
+        passed = [rule.spec_name for rule in outcome.rules if rule.passed]
+        hold_out_opened = outcome.hold_out_opened
+        chosen_rules: list[str] = [rule.spec_name for rule in outcome.rules]
+    elif isinstance(outcome, OrderFlowSearchReport):
+        markdown = render_order_flow_search(
+            outcome,
+            inputs,
+            trading_symbol=line,
+            n_line_trials=n_line,
+            n_journal_trials=n_journal,
+            initial_equity=args.initial_equity,
+            target=target,
+            costs=costs,
+            started_ms=started,
+            finished_ms=finished,
+        )
+        next_step = outcome.next_step
+        passed = [outcome.best.spec_name] if outcome.best is not None and outcome.best.passed else []
+        hold_out_opened = outcome.hold_out_opened
+        chosen_rules = [] if outcome.best is None else [outcome.best.spec_name]
+    elif isinstance(outcome, DerivativesReport):
         markdown = render_derivatives(
             outcome,
             inputs,
@@ -418,7 +562,7 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
         next_step = outcome.next_step
         passed = [rule.spec_name for rule in outcome.rules if rule.passed]
         hold_out_opened = outcome.hold_out_opened
-        chosen_rules: list[str] = [] if outcome.selection.chosen is None else [outcome.selection.chosen.name]
+        chosen_rules = [] if outcome.selection.chosen is None else [outcome.selection.chosen.name]
     elif isinstance(outcome, IterationTwoRun):
         markdown = render_iteration_two(
             outcome,
@@ -788,6 +932,153 @@ def render_derivatives(
     return "\n".join(lines)
 
 
+_ORDER_FLOW_NOTE: Final = (
+    "Лише дослідження (рішення 0060): допуск, артефакт і live для моделей з цими фічами відмовляють. Кожна спроба "
+    "нижче вже записана в журнал лінії (власні стадії потоку ордерів) і рахується в N для DSR."
+)
+
+
+def render_order_flow(
+    report: OrderFlowReport,
+    inputs: OptunaInputs,
+    *,
+    trading_symbol: str,
+    n_line_trials: int,
+    n_journal_trials: int,
+    initial_equity: Decimal,
+    target: TargetParams,
+    costs: CostModel,
+    started_ms: int,
+    finished_ms: int,
+) -> str:
+    """Звіт етапу 1 стадії `order_flow` людині (рішення 0060). Числа — з циклу і журналу, пороги — ТЗ."""
+    split = inputs.split
+    lines: list[str] = [
+        f"# Потік ордерів, етап 1, на ринкових даних — {trading_symbol}, {_date(finished_ms)}",
+        "",
+        "> Згенеровано `python -m app.ml.research order-flow` (T2.27, рішення 0060). "
+        + ("Hold-out **відкривався**." if report.hold_out_opened else "Hold-out **не відкривався**.")
+        + " "
+        + _ORDER_FLOW_NOTE,
+        "",
+        *_data_section(
+            inputs,
+            trading_symbol=trading_symbol,
+            n_line_trials=n_line_trials,
+            n_journal_trials=n_journal_trials,
+            initial_equity=initial_equity,
+            target=target,
+            costs=costs,
+            started_ms=started_ms,
+            finished_ms=finished_ms,
+        ),
+        "## Перегляд Gate G1",
+        "",
+        "`direct` (пряме 3-класове прогнозування) і meta на правилі лінії з ітерації 1 варіанта B — з фічами потоку "
+        "ордерів, рецепт журналу `lgbm_journal_params()`, без Optuna.",
+        "",
+        *_rules_section(report.rules, split),
+        *_signals_section(report.signals),
+        "## Висновок",
+        "",
+        f"Наступний крок (`{report.next_step}`): {NEXT_STEP_TEXT.get(report.next_step, report.next_step)}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def render_order_flow_search(
+    report: OrderFlowSearchReport,
+    inputs: OptunaInputs,
+    *,
+    trading_symbol: str,
+    n_line_trials: int,
+    n_journal_trials: int,
+    initial_equity: Decimal,
+    target: TargetParams,
+    costs: CostModel,
+    started_ms: int,
+    finished_ms: int,
+) -> str:
+    """Звіт етапу 2 (Optuna) стадії `order_flow` людині (рішення 0060)."""
+    split = inputs.split
+    lines: list[str] = [
+        f"# Потік ордерів, етап 2 (Optuna), на ринкових даних — {trading_symbol}, {_date(finished_ms)}",
+        "",
+        "> Згенеровано `python -m app.ml.research order-flow-optuna` (T2.27, рішення 0060). "
+        + ("Hold-out **відкривався**." if report.hold_out_opened else "Hold-out **не відкривався**.")
+        + " "
+        + _ORDER_FLOW_NOTE,
+        "",
+        *_data_section(
+            inputs,
+            trading_symbol=trading_symbol,
+            n_line_trials=n_line_trials,
+            n_journal_trials=n_journal_trials,
+            initial_equity=initial_equity,
+            target=target,
+            costs=costs,
+            started_ms=started_ms,
+            finished_ms=finished_ms,
+        ),
+        *_signals_section(report.signals),
+        "## Пошук",
+        "",
+        f"- Експеримент `{report.experiment_id}`: точок у журналі {report.trials_total} із "
+        f"{ORDER_FLOW_OPTUNA_LINE_BUDGET} (бюджет лінії), цим прогоном — {report.trials_recorded}. Межі LightGBM — "
+        "ТЗ §5А.7, метрика — медіана фолдів мінус розкид; кожна точка (і `PRUNED`, і `FAILED`) — +1 до N.",
+    ]
+    if report.stopped:
+        lines.append(
+            f"- Пошук зупинено межею N журналу ({ORDER_FLOW_JOURNAL_LIMIT}, рішення 0060) до бюджету лінії: більше — "
+            "лише новим рішенням."
+        )
+    lines.append("")
+    if report.best is None:
+        lines.extend(["Жодна точка пошуку не завершилась (`COMPLETE`): перегляду G1 немає.", ""])
+    else:
+        lines.extend(
+            [
+                "## Перегляд Gate G1 найкращої точки (за метрикою пошуку)",
+                "",
+                *_rules_section((report.best,), split),
+            ]
+        )
+    lines.extend(
+        [
+            "## Висновок",
+            "",
+            f"Наступний крок (`{report.next_step}`): {NEXT_STEP_TEXT.get(report.next_step, report.next_step)}",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _signals_section(signals: Sequence[StageTwoSignal]) -> list[str]:
+    lines = [
+        "## Умова етапу 2 (рішення 0060, розділ 4)",
+        "",
+        "| Спроба | Експеримент | Стан | Медіана фолду, USDT | Фолдів у плюсі | Умова |",
+        "| --- | --- | --- | ---: | ---: | --- |",
+    ]
+    for signal in signals:
+        lines.append(
+            f"| `{signal.spec_name}` | `{signal.experiment_id}` | {signal.state} | {_fmt(signal.median_net_usd)} "
+            f"| {signal.positive_folds}/{signal.n_folds} | {'так' if signal.passed else 'ні'} |"
+        )
+    lines.extend(
+        [
+            "",
+            f"Умова: медіана чистого результату торгового символу по всіх фолдах (прогрівні теж) > 0 і ≥ "
+            f"{ORDER_FLOW_MIN_POSITIVE_FOLDS} фолдів у плюсі після витрат. Спроба не `COMPLETE` сигналу не дає. "
+            f"Optuna — лише для meta; бюджет етапу 1 — {ORDER_FLOW_STAGE_ONE_TRIALS} спроби на лінію.",
+            "",
+        ]
+    )
+    return lines
+
+
 def _data_section(
     inputs: OptunaInputs,
     *,
@@ -922,6 +1213,8 @@ VARIANTS: Final[Mapping[str, Variant]] = {
 ITERATION_TWO_VARIANTS: Final[tuple[str, ...]] = ("B",)
 # Дослідження деривативів — лише на варіанті B (рішення 0057, розділ 2): інший таргет — новий перебір, лише рішенням.
 DERIVATIVES_VARIANTS: Final[tuple[str, ...]] = ("B",)
+# Потік ордерів — лише на варіанті B (рішення 0060, розділ 4): інший таргет — новий перебір, лише рішенням.
+ORDER_FLOW_VARIANTS: Final[tuple[str, ...]] = ("B",)
 # Дослідницькі лінії і дозволені їм варіанти (рішення 0025 — BTC, 0026 — ETH лише з обраним B). Новий символ чи
 # варіант — лише новим рішенням: перебір символів і таргетів по черзі — прихований вибір.
 LINE_VARIANTS: Final[Mapping[str, tuple[str, ...]]] = {
@@ -1016,10 +1309,23 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         COMMAND_DERIVATIVES,
         help="правила з даних деривативів (рішення 0057): каталог проти «завжди FLAT», meta і rule_only, перегляд G1",
     )
+    order_flow = commands.add_parser(
+        COMMAND_ORDER_FLOW,
+        help="потік ордерів, етап 1 (рішення 0060): direct і meta з новими фічами, умова етапу 2, перегляд G1",
+    )
+    order_flow_optuna = commands.add_parser(
+        COMMAND_ORDER_FLOW_OPTUNA,
+        help=(
+            f"потік ордерів, етап 2 (рішення 0060): Optuna meta за умовою етапу 1, ≤ {ORDER_FLOW_OPTUNA_LINE_BUDGET} "
+            "точок на лінію; продовжує перерваний пошук"
+        ),
+    )
     for command, variants, default in (
         (one, sorted(VARIANTS), "baseline"),
         (two, list(ITERATION_TWO_VARIANTS), ITERATION_TWO_VARIANTS[0]),
         (derivatives, list(DERIVATIVES_VARIANTS), DERIVATIVES_VARIANTS[0]),
+        (order_flow, list(ORDER_FLOW_VARIANTS), ORDER_FLOW_VARIANTS[0]),
+        (order_flow_optuna, list(ORDER_FLOW_VARIANTS), ORDER_FLOW_VARIANTS[0]),
     ):
         command.add_argument("--seed", type=int, default=DEFAULT_SEED)
         command.add_argument("--initial-equity", type=_decimal, default=DEFAULT_INITIAL_EQUITY)

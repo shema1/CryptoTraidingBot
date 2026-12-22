@@ -74,6 +74,7 @@ from app.ml.strategy import (
 from app.ml.trade_sim import MetaSample, NoAtr, TargetParams, atr_before_entry, label_meta, label_span, sample_weights
 from app.ml.validation import (
     DERIVATIVES_META_STAGE,
+    ORDER_FLOW_META_STAGE,
     SUPPORTED_BAR_MS,
     Fold,
     FoldRecord,
@@ -93,6 +94,7 @@ from app.ml.validation import (
     label_diagnostics,
     record_trial,
     reject_holdout,
+    require_order_flow_features,
     require_train_coverage,
     rows_for,
     target_payload,
@@ -749,7 +751,9 @@ async def run_meta_experiment(
 
     `stage` — `experiments.params.stage`: `meta_model` для кандидатів ітерації 1, `DERIVATIVES_META_STAGE` — для
     правила деривативів рішення 0057 і лише для нього (звіт ітерації 1 з журналу не має бачити цієї спроби, а кандидат
-    ітерації 1 не має від нього ховатись). Інша пара — `ValueError` до створення експерименту.
+    ітерації 1 не має від нього ховатись), `ORDER_FLOW_META_STAGE` — кандидат ітерації 1 з фічами потоку ордерів
+    (рішення 0060): тоді потік ордерів має покривати train кожного фолду (`require_order_flow_features`). Інша пара
+    чи непокритий потік ордерів — `ValueError` до створення експерименту.
 
     Пише в сесію викликача і не комітить. Викликач комітить і після винятку: інакше спроба `FAILED`
     (модель навчена) зникне з журналу разом з rollback. `run_iteration_one` так і робить.
@@ -761,9 +765,16 @@ async def run_meta_experiment(
     `primary_strategy` — `StrategySpec.metadata()` цього правила, не словник вибору з T2.7.
     """
     _research_spec(spec)
-    own_stage = DERIVATIVES_META_STAGE if spec.needs_derivatives else _META_STAGE
-    if stage != own_stage:
+    # Правило деривативів — лише у своїй стадії (рішення 0057); кандидат ітерації 1 — у стадії ітерації 1 або
+    # дослідження потоку ордерів (рішення 0060, T2.27).
+    own_stages = (DERIVATIVES_META_STAGE,) if spec.needs_derivatives else (_META_STAGE, ORDER_FLOW_META_STAGE)
+    if stage not in own_stages:
         raise ValueError("стадія meta-експерименту не відповідає правилу (рішення 0057: деривативи — власна стадія)")
+    if stage == ORDER_FLOW_META_STAGE:
+        # Спроба стадії потоку ордерів без його фіч лише збільшила б N (рішення 0060): відмова до експерименту.
+        require_order_flow_features(
+            feature_data, tuple(history.symbol for history in _books(histories, trading_symbol)), split
+        )
     recipe = meta_recipe(shuffled_labels=shuffled_labels, min_probability=min_probability)
     # Спроба лишається meta (`stage` у її `params` — з `meta_recipe`), а експеримент — у своїй стадії.
     recipe["stage"] = stage

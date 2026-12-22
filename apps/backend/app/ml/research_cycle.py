@@ -28,18 +28,29 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
+import optuna
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.logging import get_logger
-from app.ml.direct_model import run_direct_experiment
-from app.ml.features import SymbolData
+from app.ml.direct_model import DirectExperiment, run_direct_experiment
+from app.ml.features import OrderFlowColumnsNotChosen, SymbolData
 from app.ml.meta_model import MetaExperiment, run_meta_experiment
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
-from app.ml.statistics import FoldOutcome, G1Preview, GateThresholds, fold_outcome_from_report, preview_gate_g1
+from app.ml.optuna_search import run_optuna_study
+from app.ml.statistics import (
+    FoldOutcome,
+    G1Preview,
+    GateThresholds,
+    fold_outcome_from_report,
+    fold_outcomes_from_metrics,
+    preview_gate_g1,
+)
 from app.ml.strategy import (
+    BREAKOUT,
     DERIVATIVE_RUN_SPECS,
+    EMA_CROSS,
     PRIMARY_CANDIDATES,
     SELECTION_CRITERION,
     DerivativeSelection,
@@ -61,6 +72,10 @@ from app.ml.validation import (
     DERIVATIVES_RULE_ONLY_STAGE,
     DERIVATIVES_STAGES,
     DIRECT_STAGE,
+    ORDER_FLOW_DIRECT_STAGE,
+    ORDER_FLOW_META_STAGE,
+    ORDER_FLOW_OPTUNA_STAGE,
+    OrderFlowNotCovered,
     RecordedTrial,
     ResearchSplit,
     _lock_journal,
@@ -71,6 +86,7 @@ from app.ml.validation import (
     is_current_backtest,
     journal_trial_count,
     record_trial,
+    require_order_flow_features,
     target_payload,
     validation_payload,
 )
@@ -903,6 +919,585 @@ async def _derivatives_line_trials(session: AsyncSession, trading_symbol: str) -
         select(Experiment.id, Experiment.params).where(Experiment.research_line == trading_symbol)
     )
     ids = [row.id for row in found if isinstance(row.params, dict) and row.params.get("stage") in DERIVATIVES_STAGES]
+    if not ids:
+        return 0
+    count = await session.scalar(
+        select(func.count()).select_from(ExperimentTrial).where(ExperimentTrial.experiment_id.in_(ids))
+    )
+    return int(count or 0)
+
+
+# ---------------------------------------------------------------- дослідження потоку ордерів (рішення 0060, T2.27)
+
+# Етап 1 (рішення 0060, розділ 4): `direct` і meta з фічами потоку ордерів на лінію, рецепт журналу, без Optuna;
+# N журналу після етапу 1 — не більше 42. Етап 2 — лише за умовою, ≤ 30 точок Optuna на лінію, N ≤ 102.
+# Перевищити — лише новим рішенням.
+ORDER_FLOW_STAGE_ONE_TRIALS: int = 2
+ORDER_FLOW_STAGE_ONE_JOURNAL_LIMIT: int = 42
+ORDER_FLOW_OPTUNA_LINE_BUDGET: int = 30
+ORDER_FLOW_JOURNAL_LIMIT: int = 102
+# Умова етапу 2: медіана чистого результату торгового символу по фолдах > 0 і стільки фолдів у плюсі. Фолди — усі
+# фолди розбивки, прогрівні теж (рішення власника 2026-12-22): угод у них немає, результат 0, і в плюсі вони не бувають.
+ORDER_FLOW_MIN_POSITIVE_FOLDS: int = 4
+# Правило meta лінії — те, яке обрала ітерація 1 варіанта B (BTC — `exp-0005`/`exp-0006`, ETH — `exp-0010`/`exp-0011`).
+ORDER_FLOW_META_RULES: Mapping[str, StrategySpec] = {"BTC/USDT:USDT": EMA_CROSS, "ETH/USDT:USDT": BREAKOUT}
+ORDER_FLOW_STAGE_ONE_STAGES: frozenset[str] = frozenset({ORDER_FLOW_DIRECT_STAGE, ORDER_FLOW_META_STAGE})
+# Наступний крок після етапу 1 або пошуку. G1 на порогах ТЗ — окрема задача live до hold-out (рішення 0060, розділ 5).
+ORDER_FLOW_STOP = "order_flow_stop"
+ORDER_FLOW_OPTUNA = "order_flow_optuna"
+ORDER_FLOW_DIRECT_SEARCH = "order_flow_direct_search"
+ORDER_FLOW_SEPARATE_TASK = "order_flow_separate_task"
+# Ім'я перегляду meta в `RuleResult.spec_name` (direct — `DIRECT_SPEC_NAME`).
+_META_SUFFIX = " · meta"
+
+OrderFlowProblem = Literal[
+    "columns_not_chosen",
+    "not_covered",
+    "repeated",
+    "holdout_opened",
+    "budget_line",
+    "budget_journal",
+    "missing",
+    "inconsistent",
+    "no_signal",
+    "direct_search_missing",
+]
+OrderFlowRole = Literal["direct", "meta"]
+
+
+class OrderFlowRefused(ValueError):
+    """Стадію `order_flow` відмовлено до будь-якого запису (рішення 0060). `kind` — щоб людина знала, що робити.
+
+    `columns_not_chosen` — колонки, що поступаються потоку ордерів, ще не обрано; `not_covered` — потік ордерів не
+    покриває train якогось фолду (без нових фіч спроба лише збільшила б N); `repeated` — етап 1 на цих фолдах уже
+    прогнано або пошук пройшов бюджет; `holdout_opened` — відрізок уже відкривали; `budget_line` / `budget_journal` —
+    план не вміщується в бюджет; `missing` / `inconsistent` — для пошуку немає етапу 1 лінії на цих фолдах або журнал
+    не збігається з прогоном; `no_signal` — етап 1 не виконав умови етапу 2; `direct_search_missing` — умову виконав
+    лише `direct`, а пошуку для `direct` немає (рішення власника 2026-12-22: лише окремою роботою).
+    """
+
+    def __init__(self, kind: OrderFlowProblem, message: str) -> None:
+        super().__init__(message)
+        self.kind: OrderFlowProblem = kind
+
+
+@dataclass(frozen=True, slots=True)
+class StageTwoSignal:
+    """Умова етапу 2 для однієї спроби етапу 1 — з журналу (фолди торгового символу після витрат).
+
+    Спроба не `COMPLETE` сигналу не дає (`median_net_usd` — `None`).
+    """
+
+    role: OrderFlowRole
+    spec_name: str
+    experiment_id: str
+    trial_id: int
+    state: str
+    median_net_usd: Decimal | None
+    positive_folds: int
+    n_folds: int
+    passed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFlowReport:
+    """Етап 1 стадії `order_flow` однієї лінії: перегляди G1 і умова етапу 2. Hold-out не відкривається."""
+
+    rules: tuple[RuleResult, ...]
+    signals: tuple[StageTwoSignal, ...]
+    next_step: str
+    hold_out_opened: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFlowSearchReport:
+    """Етап 2 (Optuna) стадії `order_flow` однієї лінії. `best` — найкраща `COMPLETE`-точка за метрикою пошуку.
+
+    `stopped` — пошук зупинено межею N журналу (`ORDER_FLOW_JOURNAL_LIMIT`) до бюджету лінії.
+    """
+
+    experiment_id: str
+    trials_recorded: int
+    trials_total: int
+    stopped: bool
+    best: RuleResult | None
+    signals: tuple[StageTwoSignal, ...]
+    next_step: str
+    hold_out_opened: bool = False
+
+
+def stage_two_condition(nets: Sequence[Decimal]) -> bool:
+    """Умова етапу 2 (рішення 0060, розділ 4): медіана фолдів > 0 і ≥ `ORDER_FLOW_MIN_POSITIVE_FOLDS` у плюсі.
+
+    `nets` — чистий результат торгового символу кожного фолду розбивки, прогрівних теж. Нуль — не плюс.
+    """
+    if not nets:
+        raise ValueError("умова етапу 2 потребує хоча б одного фолду")
+    positive = sum(1 for net in nets if net > 0)
+    return _median(nets) > 0 and positive >= ORDER_FLOW_MIN_POSITIVE_FOLDS
+
+
+def _signal_passes(role: OrderFlowRole, nets: Sequence[Decimal]) -> bool:
+    """Умова однієї спроби. Однакова для `direct` і meta; `role` — щоб тести могли розвести спроби."""
+    del role
+    return stage_two_condition(nets)
+
+
+def _median(values: Sequence[Decimal]) -> Decimal:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def choose_order_flow_search(signals: Sequence[StageTwoSignal]) -> OrderFlowRole:
+    """Яку спробу етапу 1 шукати Optuna (не більше однієї на лінію). Лише meta: пошуку для `direct` немає.
+
+    Meta виконала умову — пошук для неї (і коли `direct` теж виконав). Лише `direct` — `direct_search_missing`
+    (рішення власника 2026-12-22: пошук для `direct` — окремою роботою). Ніхто — `no_signal`, лінія зупиняється.
+    """
+    by_role = {signal.role: signal for signal in signals}
+    if set(by_role) != {"direct", "meta"} or len(signals) != 2:
+        raise ValueError("етап 1 — рівно одна спроба direct і одна meta")
+    if by_role["meta"].passed:
+        return "meta"
+    if by_role["direct"].passed:
+        raise OrderFlowRefused(
+            "direct_search_missing",
+            "умову етапу 2 виконав лише direct: пошуку Optuna для direct немає, лише окремою роботою (рішення 0060)",
+        )
+    raise OrderFlowRefused("no_signal", "етап 1 не виконав умови етапу 2: Optuna не запускається (рішення 0060)")
+
+
+def order_flow_verdict(signals: Sequence[StageTwoSignal], *, g1_passed: bool) -> str:
+    """Що далі після етапу 1. Жодного відкриття hold-out тут не відбувається."""
+    if g1_passed:
+        return ORDER_FLOW_SEPARATE_TASK
+    by_role = {signal.role: signal for signal in signals}
+    if by_role.get("meta") is not None and by_role["meta"].passed:
+        return ORDER_FLOW_OPTUNA
+    if by_role.get("direct") is not None and by_role["direct"].passed:
+        return ORDER_FLOW_DIRECT_SEARCH
+    return ORDER_FLOW_STOP
+
+
+def _order_flow_meta_rule(trading_symbol: str) -> StrategySpec:
+    spec = ORDER_FLOW_META_RULES.get(trading_symbol)
+    if spec is None:
+        raise ValueError("стадія order_flow — лише для ліній рішення 0060 (BTC, ETH)")
+    return spec
+
+
+def _require_order_flow_inputs(
+    histories: Sequence[SymbolHistory],
+    feature_data: Mapping[str, SymbolData] | None,
+    split: ResearchSplit,
+) -> None:
+    """Колонки обрано і потік ордерів покриває train кожного фолду — інакше `OrderFlowRefused` до будь-якого запису."""
+    try:
+        require_order_flow_features(feature_data, tuple(history.symbol for history in histories), split)
+    except OrderFlowColumnsNotChosen as exc:
+        raise OrderFlowRefused("columns_not_chosen", str(exc)) from exc
+    except OrderFlowNotCovered as exc:
+        raise OrderFlowRefused("not_covered", str(exc)) from exc
+
+
+async def run_order_flow_research(
+    sessions: SessionFactory,
+    histories: Sequence[SymbolHistory],
+    *,
+    split: ResearchSplit,
+    trading_symbol: str,
+    limits: RiskLimits,
+    initial_equity: Decimal,
+    maintenance_margin_rate: Decimal,
+    seed: int,
+    costs: CostModel | None = None,
+    params: TargetParams | None = None,
+    feature_data: Mapping[str, SymbolData] | None = None,
+    thresholds: GateThresholds | None = None,
+) -> OrderFlowReport:
+    """Етап 1 стадії `order_flow` на одній лінії (рішення 0060, розділ 4). Hold-out не відкриває.
+
+    1. `direct` (`run_direct_experiment`, стадія `ORDER_FLOW_DIRECT_STAGE`) і meta на правилі лінії
+       (`ORDER_FLOW_META_RULES`, стадія `ORDER_FLOW_META_STAGE`), обидва з `lgbm_journal_params()` і фічами потоку
+       ордерів. Кожен — окремий експеримент і окрема транзакція; `FAILED` фіксується до прокидання винятку.
+       Збій `direct` після запису його спроби не скасовує meta (повтор етапу 1 потім заборонено): виняток летить після
+       meta.
+    2. Перегляди G1 — після запису обох спроб; умова етапу 2 (`stage_two_condition`) — з фолдів спроб у журналі.
+
+    Колонки потоку ордерів мають бути обрані, а його ряд — покривати train кожного фолду (`not_covered`); повтор на
+    тих самих фолдах (будь-який seed), відкритий відрізок, бюджет лінії (`ORDER_FLOW_STAGE_ONE_TRIALS` спроб етапу 1)
+    і журналу (`ORDER_FLOW_STAGE_ONE_JOURNAL_LIMIT` після етапу) — `OrderFlowRefused` до будь-якого запису; перевірка
+    повторюється під lock журналу й лінії в транзакції `direct`. Таймфрейм і таргет (варіант B) задає раннер.
+    """
+    meta_spec = _order_flow_meta_rule(trading_symbol)
+    _require_order_flow_inputs(histories, feature_data, split)
+    target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
+    cost_model = costs if costs is not None else CostModel()
+    async with sessions() as session:
+        await _require_stage_one_allowed(
+            session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model
+        )
+    direct_failure: Exception | None = None
+    direct: DirectExperiment | None = None
+    async with sessions() as session:
+        # Під lock журналу й лінії: паралельний прогін не пройде перевірку разом з цим.
+        await _lock_journal(session)
+        await _lock_line(session, trading_symbol)
+        await _require_stage_one_allowed(
+            session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model
+        )
+        try:
+            direct = await run_direct_experiment(
+                session,
+                histories,
+                split=split,
+                trading_symbol=trading_symbol,
+                limits=limits,
+                initial_equity=initial_equity,
+                maintenance_margin_rate=maintenance_margin_rate,
+                seed=seed,
+                costs=cost_model,
+                params=target,
+                feature_data=feature_data,
+                stage=ORDER_FLOW_DIRECT_STAGE,
+            )
+        except Exception as exc:  # noqa: BLE001 — спроба FAILED фіксується, виняток летить після meta
+            await _keep_failed_trial(session, DIRECT_SPEC_NAME)
+            _LOG.error("order_flow_direct_failed", symbol=trading_symbol, error=type(exc).__name__)
+            direct_failure = exc
+        else:
+            await session.commit()
+    if direct_failure is not None:
+        async with sessions() as session:
+            same = await _same_folds(
+                session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model
+            )
+        if not any(item.params.get("stage") == ORDER_FLOW_DIRECT_STAGE for item in same):
+            # Збій до запису спроби: етап 1 лінії ще не почався, meta без `direct` не запускається.
+            raise direct_failure
+    async with sessions() as session:
+        try:
+            meta = await run_meta_experiment(
+                session,
+                histories,
+                spec=meta_spec,
+                split=split,
+                trading_symbol=trading_symbol,
+                limits=limits,
+                initial_equity=initial_equity,
+                maintenance_margin_rate=maintenance_margin_rate,
+                seed=seed,
+                costs=cost_model,
+                params=target,
+                feature_data=feature_data,
+                stage=ORDER_FLOW_META_STAGE,
+            )
+        except Exception:
+            # Спроба `FAILED` meta — у журнал; збій `direct` (якщо був) уже в лозі `order_flow_direct_failed`.
+            await _keep_failed_trial(session, meta_spec.name)
+            raise
+        await session.commit()
+    if direct_failure is not None:
+        raise direct_failure
+    if direct is None:
+        raise RuntimeError("спроби direct етапу 1 немає після запису")
+    async with sessions() as session:
+        direct_preview = await preview_gate_g1(
+            session, experiment_id=direct.experiment_id, trial_id=direct.trial.trial_id, thresholds=thresholds
+        )
+        meta_preview = await preview_gate_g1(
+            session,
+            experiment_id=meta.experiment_id,
+            trial_id=meta.trial.trial_id,
+            stress=meta.run.stress,
+            thresholds=thresholds,
+        )
+        signals = (
+            await _journal_signal(session, "direct", DIRECT_SPEC_NAME, direct.experiment_id, split),
+            await _journal_signal(session, "meta", meta_spec.name + _META_SUFFIX, meta.experiment_id, split),
+        )
+    rules = (
+        RuleResult(
+            spec_name=DIRECT_SPEC_NAME,
+            experiment_id=direct.experiment_id,
+            trial_id=direct.trial.trial_id,
+            decision_error=direct.evaluation.decision_error or direct.evaluation.cross_error,
+            preview=direct_preview,
+        ),
+        RuleResult(
+            spec_name=meta_spec.name + _META_SUFFIX,
+            experiment_id=meta.experiment_id,
+            trial_id=meta.trial.trial_id,
+            decision_error=meta.decision_error,
+            preview=meta_preview,
+        ),
+    )
+    return OrderFlowReport(
+        rules=rules,
+        signals=signals,
+        next_step=order_flow_verdict(signals, g1_passed=any(item.passed for item in rules)),
+    )
+
+
+async def run_order_flow_search(
+    sessions: SessionFactory,
+    histories: Sequence[SymbolHistory],
+    *,
+    split: ResearchSplit,
+    trading_symbol: str,
+    limits: RiskLimits,
+    initial_equity: Decimal,
+    maintenance_margin_rate: Decimal,
+    seed: int,
+    costs: CostModel | None = None,
+    params: TargetParams | None = None,
+    feature_data: Mapping[str, SymbolData] | None = None,
+    thresholds: GateThresholds | None = None,
+    sampler: optuna.samplers.BaseSampler | None = None,
+    pruner: optuna.pruners.BasePruner | None = None,
+) -> OrderFlowSearchReport:
+    """Етап 2 стадії `order_flow` (рішення 0060, розділ 4): Optuna лише за умовою, ≤ 30 точок на лінію. Hold-out не
+    відкриває.
+
+    Етап 1 читається з журналу лінії (рівно один `direct` і одна meta стадії `order_flow` на тих самих фолдах, таргеті,
+    витратах, символах і seed), умова — з фолдів їхніх спроб (`stage_two_condition`). Пошук — для meta
+    (`choose_order_flow_search`), у власній стадії `ORDER_FLOW_OPTUNA_STAGE`, ті самі дані, фолди, таргет і рецепт
+    правила входу (`run_optuna_study`, межі §5А.7). Перерваний пошук продовжує той самий експеримент до
+    `ORDER_FLOW_OPTUNA_LINE_BUDGET` точок; більше — `repeated`. План має вміститись у бюджет лінії й
+    `ORDER_FLOW_JOURNAL_LIMIT`, а перед кожною точкою межа N перевіряється знову: спроби інших ліній, записані під час
+    пошуку, не проштовхують N за межу (пошук зупиняється, `stopped`).
+
+    `sampler` і `pruner` — лише для тестів: пошук бере TPE із seed і медіанний pruner, як задача воркера.
+    """
+    meta_spec = _order_flow_meta_rule(trading_symbol)
+    _require_order_flow_inputs(histories, feature_data, split)
+    target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
+    cost_model = costs if costs is not None else CostModel()
+    symbols = tuple(history.symbol for history in histories)
+    budget = ORDER_FLOW_OPTUNA_LINE_BUDGET
+    limit = ORDER_FLOW_JOURNAL_LIMIT
+    async with sessions() as session:
+        if await _segment_opened(session, split=split, trading_symbol=trading_symbol):
+            raise OrderFlowRefused(
+                "holdout_opened", "hold-out цього відрізка вже відкривали: дослідження після перегляду — не дослідження"
+            )
+        same = await _same_folds(session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model)
+        signals = await _stage_one_signals(session, same, split=split, symbols=symbols, seed=seed, meta_spec=meta_spec)
+        choose_order_flow_search(signals)
+        searches = [item for item in same if item.params.get("stage") == ORDER_FLOW_OPTUNA_STAGE]
+        if len(searches) > 1:
+            names = ", ".join(item.id for item in searches)
+            raise OrderFlowRefused("inconsistent", f"у лінії кілька пошуків потоку ордерів на цих фолдах ({names})")
+        resume_id = searches[0].id if searches else None
+        done = 0 if resume_id is None else len(await _trials(session, resume_id))
+        if done >= budget:
+            raise OrderFlowRefused(
+                "repeated", f"пошук {resume_id} уже пройшов бюджет {budget} точок лінії (рішення 0060)"
+            )
+        planned = budget - done
+        used = await _line_trials_in_stages(session, trading_symbol, frozenset({ORDER_FLOW_OPTUNA_STAGE}))
+        if used + planned > budget:
+            raise OrderFlowRefused(
+                "budget_line",
+                f"у лінії вже {used} точок пошуку потоку ордерів, план {planned}: бюджет лінії {budget} (рішення 0060)",
+            )
+        total = await journal_trial_count(session)
+        if total + planned > limit:
+            raise OrderFlowRefused(
+                "budget_journal", f"у журналі {total} спроб, план {planned}: межа N {limit} (рішення 0060)"
+            )
+
+    async def _over_limit() -> bool:
+        # Перед кожною точкою: спроби інших ліній (воркер Optuna) теж у N (рішення 0026).
+        async with sessions() as check:
+            return await journal_trial_count(check) + 1 > limit
+
+    async def _only_search(session: AsyncSession, experiment_id: str) -> None:
+        # У транзакції створення, під lock журналу й лінії (`create_experiment`): другий пошук на цих фолдах — відмова.
+        others = [
+            item.id
+            for item in await _same_folds(
+                session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model
+            )
+            if item.params.get("stage") == ORDER_FLOW_OPTUNA_STAGE and item.id != experiment_id
+        ]
+        if others:
+            raise OrderFlowRefused("repeated", f"пошук потоку ордерів на цих фолдах уже є ({', '.join(others)})")
+
+    result = await run_optuna_study(
+        sessions,
+        histories,
+        spec=meta_spec,
+        split=split,
+        trading_symbol=trading_symbol,
+        limits=limits,
+        initial_equity=initial_equity,
+        maintenance_margin_rate=maintenance_margin_rate,
+        seed=seed,
+        n_trials=budget,
+        costs=cost_model,
+        params=target,
+        feature_data=feature_data,
+        experiment_id=resume_id,
+        on_created=_only_search,
+        should_stop=_over_limit,
+        trial_bounds=(1, budget),
+        sampler=sampler,
+        pruner=pruner,
+        stage=ORDER_FLOW_OPTUNA_STAGE,
+    )
+    async with sessions() as session:
+        best = _best_search_trial(await _trials(session, result.experiment_id))
+        rule: RuleResult | None = None
+        if best is not None:
+            preview = await preview_gate_g1(
+                session, experiment_id=result.experiment_id, trial_id=best.id, thresholds=thresholds
+            )
+            error = best.params.get("decision_error")
+            rule = RuleResult(
+                spec_name=meta_spec.name + _META_SUFFIX + " · optuna",
+                experiment_id=result.experiment_id,
+                trial_id=best.id,
+                decision_error=None if error is None else str(error),
+                preview=preview,
+            )
+    return OrderFlowSearchReport(
+        experiment_id=result.experiment_id,
+        trials_recorded=result.trials_recorded,
+        trials_total=result.trials_total,
+        stopped=result.stopped,
+        best=rule,
+        signals=signals,
+        next_step=ORDER_FLOW_SEPARATE_TASK if rule is not None and rule.passed else ORDER_FLOW_STOP,
+    )
+
+
+def _best_search_trial(trials: Sequence[ExperimentTrial]) -> ExperimentTrial | None:
+    """Найкраща `COMPLETE`-точка за метрикою пошуку (нічия — раніша), як `research_summary.representative_trial`."""
+    scored: list[tuple[Decimal, ExperimentTrial]] = []
+    for trial in trials:
+        if trial.state != "COMPLETE":
+            continue
+        record = trial.params.get("optuna")
+        value = record.get("value") if isinstance(record, dict) else None
+        if isinstance(value, str):
+            scored.append((Decimal(value), trial))
+    if not scored:
+        return None
+    return max(scored, key=lambda item: (item[0], -item[1].trial_no))[1]
+
+
+async def _stage_one_signals(
+    session: AsyncSession,
+    same: Sequence[Experiment],
+    *,
+    split: ResearchSplit,
+    symbols: Sequence[str],
+    seed: int,
+    meta_spec: StrategySpec,
+) -> tuple[StageTwoSignal, ...]:
+    """Етап 1 лінії з журналу: рівно один `direct` і одна meta стадії `order_flow` на цих фолдах — інакше відмова."""
+    direct = [item for item in same if item.params.get("stage") == ORDER_FLOW_DIRECT_STAGE]
+    meta = [item for item in same if item.params.get("stage") == ORDER_FLOW_META_STAGE]
+    if not direct and not meta:
+        raise OrderFlowRefused("missing", "етапу 1 потоку ордерів на цих фолдах у журналі лінії немає")
+    if len(direct) != 1 or len(meta) != 1:
+        raise OrderFlowRefused("inconsistent", "етап 1 потоку ордерів — рівно один direct і одна meta на цих фолдах")
+    for item in (direct[0], meta[0]):
+        if list(item.symbols) != list(symbols):
+            raise OrderFlowRefused("inconsistent", f"символи експерименту {item.id} не ті, що в цьому прогоні")
+        if item.seed != seed:
+            raise OrderFlowRefused("inconsistent", f"seed експерименту {item.id} — {item.seed}, а не {seed}")
+        if not is_current_backtest(item.params.get("backtest")):
+            raise OrderFlowRefused("inconsistent", f"бектест експерименту {item.id} іншої семантики (рішення 0056)")
+    if meta[0].primary_strategy != meta_spec.metadata():
+        raise OrderFlowRefused("inconsistent", f"правило meta {meta[0].id} не те, що в рішенні 0060 для лінії")
+    return (
+        await _journal_signal(session, "direct", DIRECT_SPEC_NAME, direct[0].id, split),
+        await _journal_signal(session, "meta", meta_spec.name + _META_SUFFIX, meta[0].id, split),
+    )
+
+
+async def _journal_signal(
+    session: AsyncSession, role: OrderFlowRole, spec_name: str, experiment_id: str, split: ResearchSplit
+) -> StageTwoSignal:
+    trials = await _trials(session, experiment_id)
+    if len(trials) != 1:
+        raise OrderFlowRefused("inconsistent", f"експеримент {experiment_id} етапу 1 має не одну спробу")
+    trial = trials[0]
+    if trial.state != "COMPLETE":
+        return StageTwoSignal(
+            role=role,
+            spec_name=spec_name,
+            experiment_id=experiment_id,
+            trial_id=trial.id,
+            state=trial.state,
+            median_net_usd=None,
+            positive_folds=0,
+            n_folds=len(split.folds),
+            passed=False,
+        )
+    nets = tuple(fold.total_net_usd for fold in fold_outcomes_from_metrics(trial.metrics))
+    if len(nets) != len(split.folds):
+        raise OrderFlowRefused("inconsistent", f"спроба {trial.id} етапу 1 має не всі фолди розбивки")
+    return StageTwoSignal(
+        role=role,
+        spec_name=spec_name,
+        experiment_id=experiment_id,
+        trial_id=trial.id,
+        state=trial.state,
+        median_net_usd=_median(nets),
+        positive_folds=sum(1 for net in nets if net > 0),
+        n_folds=len(nets),
+        passed=_signal_passes(role, nets),
+    )
+
+
+async def _require_stage_one_allowed(
+    session: AsyncSession,
+    *,
+    split: ResearchSplit,
+    trading_symbol: str,
+    target: TargetParams,
+    costs: CostModel,
+) -> None:
+    """Повтор, відкритий відрізок і бюджет етапу 1 (рішення 0060, розділ 4) — `OrderFlowRefused` до запису."""
+    same = await _same_folds(session, split=split, trading_symbol=trading_symbol, target=target, costs=costs)
+    earlier = [item.id for item in same if item.params.get("stage") in ORDER_FLOW_STAGE_ONE_STAGES]
+    if earlier:
+        raise OrderFlowRefused(
+            "repeated",
+            f"етап 1 потоку ордерів на цих фолдах уже прогнано ({', '.join(earlier)}): повтор — лише новим рішенням",
+        )
+    if await _segment_opened(session, split=split, trading_symbol=trading_symbol):
+        raise OrderFlowRefused(
+            "holdout_opened", "hold-out цього відрізка вже відкривали: дослідження після перегляду — не дослідження"
+        )
+    used = await _line_trials_in_stages(session, trading_symbol, ORDER_FLOW_STAGE_ONE_STAGES)
+    if used + ORDER_FLOW_STAGE_ONE_TRIALS > ORDER_FLOW_STAGE_ONE_TRIALS:
+        raise OrderFlowRefused(
+            "budget_line",
+            f"у лінії вже {used} спроб етапу 1 потоку ордерів, план {ORDER_FLOW_STAGE_ONE_TRIALS}: бюджет лінії "
+            f"{ORDER_FLOW_STAGE_ONE_TRIALS} (рішення 0060)",
+        )
+    total = await journal_trial_count(session)
+    if total + ORDER_FLOW_STAGE_ONE_TRIALS > ORDER_FLOW_STAGE_ONE_JOURNAL_LIMIT:
+        raise OrderFlowRefused(
+            "budget_journal",
+            f"у журналі {total} спроб, план {ORDER_FLOW_STAGE_ONE_TRIALS}: межа N {ORDER_FLOW_STAGE_ONE_JOURNAL_LIMIT} "
+            "після етапу 1 (рішення 0060)",
+        )
+
+
+async def _line_trials_in_stages(session: AsyncSession, trading_symbol: str, stages: frozenset[str]) -> int:
+    """Спроби лінії в експериментах зі стадією з `stages`: будь-які фолди, seed і стан."""
+    found = await session.execute(
+        select(Experiment.id, Experiment.params).where(Experiment.research_line == trading_symbol)
+    )
+    ids = [row.id for row in found if isinstance(row.params, dict) and row.params.get("stage") in stages]
     if not ids:
         return 0
     count = await session.scalar(

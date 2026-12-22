@@ -790,3 +790,198 @@ async def test_derivatives_refusal_exits_17_without_a_report(
     assert seen["loader"]["target"] == research.VARIANTS["B"].target
     assert seen["cycle"]["params"] == research.VARIANTS["B"].target
     assert not (tmp_path / "report.md").exists()
+
+
+# ---------------------------------------------------------------- стадія order_flow (рішення 0060, T2.27)
+
+
+def test_cli_order_flow_runs_only_variant_b_on_the_decided_lines() -> None:
+    from app.ml.research import COMMAND_ORDER_FLOW, COMMAND_ORDER_FLOW_OPTUNA, ORDER_FLOW_VARIANTS, _parse_args
+
+    assert ORDER_FLOW_VARIANTS == ("B",)
+    for command in (COMMAND_ORDER_FLOW, COMMAND_ORDER_FLOW_OPTUNA):
+        args = _parse_args([command, "--trading-symbol", ETH])
+        assert (args.command, args.variant, args.trading_symbol) == (command, "B", ETH)
+        assert _parse_args([command, "--trading-symbol", BTC]).trading_symbol == BTC
+        for argv in (
+            [command, "--variant", "A"],
+            [command, "--variant", "C"],
+            [command, "--trading-symbol", "SOL/USDT:USDT"],
+            [command, "--n-trials", "100"],
+        ):
+            with pytest.raises(SystemExit):
+                _parse_args(argv)
+
+
+def test_order_flow_refusal_hints_and_next_steps_cover_every_kind() -> None:
+    from typing import get_args
+
+    from app.ml.research import EXIT_ORDER_FLOW_REFUSED, NEXT_STEP_TEXT, ORDER_FLOW_REFUSAL_HINTS
+    from app.ml.research_cycle import (
+        ORDER_FLOW_DIRECT_SEARCH,
+        ORDER_FLOW_OPTUNA,
+        ORDER_FLOW_SEPARATE_TASK,
+        ORDER_FLOW_STOP,
+        OrderFlowProblem,
+    )
+
+    assert EXIT_ORDER_FLOW_REFUSED == 18
+    assert set(ORDER_FLOW_REFUSAL_HINTS) == set(get_args(OrderFlowProblem))
+    assert all(ORDER_FLOW_REFUSAL_HINTS.values())
+    for step in (ORDER_FLOW_STOP, ORDER_FLOW_OPTUNA, ORDER_FLOW_DIRECT_SEARCH, ORDER_FLOW_SEPARATE_TASK):
+        assert NEXT_STEP_TEXT[step]
+
+
+def _order_flow_signals() -> tuple[Any, ...]:
+    from app.ml.research_cycle import StageTwoSignal
+
+    return (
+        StageTwoSignal(
+            role="direct",
+            spec_name="direct_3class",
+            experiment_id="exp-0040",
+            trial_id=41,
+            state="COMPLETE",
+            median_net_usd=Decimal("-2.5"),
+            positive_folds=1,
+            n_folds=6,
+            passed=False,
+        ),
+        StageTwoSignal(
+            role="meta",
+            spec_name="ema_cross · meta",
+            experiment_id="exp-0041",
+            trial_id=42,
+            state="FAILED",
+            median_net_usd=None,
+            positive_folds=0,
+            n_folds=6,
+            passed=False,
+        ),
+    )
+
+
+def _order_flow_inputs() -> Any:
+    split = build_split(
+        data_from_ms=0,
+        data_to_ms=1500 * HOUR,
+        horizon_bars=4,
+        count_trades=lambda _start, _end: 1,
+        min_train_ms=48 * HOUR,
+        test_segment_ms=24 * HOUR,
+        test_segment_extended_ms=48 * HOUR,
+        min_trades_per_fold=1,
+    )
+    return SimpleNamespace(split=split, histories=(SimpleNamespace(symbol=BTC, candles=_flat_bars(1500)),))
+
+
+_RENDER: dict[str, Any] = {
+    "trading_symbol": BTC,
+    "n_line_trials": 27,
+    "n_journal_trials": 40,
+    "initial_equity": Decimal(10000),
+    "target": TargetParams(),
+    "costs": CostModel(),
+    "started_ms": 0,
+    "finished_ms": 60 * 60_000,
+}
+
+
+def test_order_flow_report_shows_gate_condition_and_that_it_is_research_only() -> None:
+    from app.ml.research import NEXT_STEP_TEXT, render_order_flow
+    from app.ml.research_cycle import ORDER_FLOW_STOP, OrderFlowReport
+
+    report = OrderFlowReport(
+        rules=(
+            _renamed(_rule(EMA_CROSS, (G1_DSR,)), "direct_3class", "exp-0040"),
+            _renamed(_rule(EMA_CROSS, (G1_DSR,)), "ema_cross · meta", "exp-0041"),
+        ),
+        signals=_order_flow_signals(),
+        next_step=ORDER_FLOW_STOP,
+    )
+    markdown = render_order_flow(report, _order_flow_inputs(), **_RENDER)
+    assert "Hold-out **не відкривався**" in markdown
+    assert "допуск, артефакт і live для моделей з цими фічами відмовляють" in markdown
+    assert "| `direct_3class` (`exp-0040`, спроба 7) |" in markdown
+    assert "| `ema_cross · meta` (`exp-0041`, спроба 7) |" in markdown
+    # Умова етапу 2 — з журналу; спроба не COMPLETE сигналу не дає.
+    assert "| `direct_3class` | `exp-0040` | COMPLETE | -2.50 | 1/6 | ні |" in markdown
+    assert "| `ema_cross · meta` | `exp-0041` | FAILED | — | 0/6 | ні |" in markdown
+    assert f"`{ORDER_FLOW_STOP}`" in markdown
+    assert NEXT_STEP_TEXT[ORDER_FLOW_STOP] in markdown
+    assert "Спроб у лінії BTC/USDT:USDT після прогону: **27**" in markdown
+
+
+def test_order_flow_search_report_shows_the_best_point_and_a_stop_by_the_journal_limit() -> None:
+    from app.ml.research import render_order_flow_search
+    from app.ml.research_cycle import ORDER_FLOW_STOP, OrderFlowSearchReport
+
+    report = OrderFlowSearchReport(
+        experiment_id="exp-0042",
+        trials_recorded=12,
+        trials_total=12,
+        stopped=True,
+        best=_renamed(_rule(EMA_CROSS, (G1_DSR,)), "ema_cross · meta · optuna", "exp-0042"),
+        signals=_order_flow_signals(),
+        next_step=ORDER_FLOW_STOP,
+    )
+    markdown = render_order_flow_search(report, _order_flow_inputs(), **_RENDER)
+    assert "`exp-0042`" in markdown
+    assert "12 із 30" in markdown
+    assert "межею N журналу" in markdown
+    assert "| `ema_cross · meta · optuna` (`exp-0042`, спроба 7) |" in markdown
+    empty = render_order_flow_search(
+        OrderFlowSearchReport(
+            experiment_id="exp-0042",
+            trials_recorded=2,
+            trials_total=2,
+            stopped=False,
+            best=None,
+            signals=_order_flow_signals(),
+            next_step=ORDER_FLOW_STOP,
+        ),
+        _order_flow_inputs(),
+        **_RENDER,
+    )
+    assert "Жодна точка пошуку не завершилась" in empty
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["order-flow", "order-flow-optuna"])
+async def test_order_flow_refusal_exits_18_without_a_report(
+    command: str, test_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ml import research
+    from app.ml.research_cycle import OrderFlowRefused
+
+    seen: dict[str, Any] = {}
+
+    async def _none(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def _inputs(*_args: object, **kwargs: Any) -> Any:
+        seen["loader"] = kwargs
+        split = SimpleNamespace(folds=(), data_from_ms=0, holdout_from_ms=HOUR, holdout_to_ms=2 * HOUR)
+        return SimpleNamespace(split=split, histories=(), feature_data={})
+
+    async def _refused(*_args: object, **kwargs: Any) -> Any:
+        seen["cycle"] = kwargs
+        raise OrderFlowRefused("columns_not_chosen", "колонки ще не обрано")
+
+    monkeypatch.setattr(research, "sealed_holdout", _none)
+    monkeypatch.setattr(research, "program_sealed_holdout", _none)
+    monkeypatch.setattr(research, "load_research_inputs", _inputs)
+    monkeypatch.setattr(research, "run_order_flow_research", _refused)
+    monkeypatch.setattr(research, "run_order_flow_search", _refused)
+    args = _args(tmp_path)
+    args.command = command
+    args.variant = "B"
+    assert await run(test_settings, args) == research.EXIT_ORDER_FLOW_REFUSED
+    # Потік ордерів вантажить лише ця стадія; ряди деривативів для правил рішення 0057 — ні.
+    assert seen["loader"]["order_flow"] is True
+    assert seen["loader"]["derivatives"] is False
+    assert seen["loader"]["target"] == research.VARIANTS["B"].target
+    assert seen["cycle"]["params"] == research.VARIANTS["B"].target
+    assert seen["cycle"]["feature_data"] == {}
+    assert not (tmp_path / "report.md").exists()

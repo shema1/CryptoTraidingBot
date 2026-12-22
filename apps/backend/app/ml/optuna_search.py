@@ -82,6 +82,7 @@ from app.ml.models import Experiment, ExperimentTrial
 from app.ml.strategy import PRIMARY_CANDIDATES, StrategySpec, SymbolHistory, executed_trade_count
 from app.ml.trade_sim import SimCandle, TargetParams
 from app.ml.validation import (
+    ORDER_FLOW_OPTUNA_STAGE,
     ResearchSplit,
     SplitLeakError,
     backtest_payload,
@@ -91,6 +92,7 @@ from app.ml.validation import (
     holdout_bounds,
     is_current_backtest,
     record_trial,
+    require_order_flow_features,
     split_from_payload,
     target_payload,
     validation_payload,
@@ -108,6 +110,8 @@ OPTUNA_JOB_PRIORITY: int = 300
 OPTUNA_TRIALS_MIN: int = 100
 OPTUNA_TRIALS_MAX: int = 200
 OBJECTIVE_NAME: str = "median_fold_net_minus_spread"
+# `experiments.params.stage` пошуку задачі воркера — той самий, що в `meta_recipe` (`meta_model`).
+OPTUNA_META_STAGE: str = "meta_model"
 SPREAD_PENALTY: Decimal = Decimal(1)
 _EXCHANGE: str = EXCHANGE
 _TIMEFRAME: str = "1h"
@@ -679,12 +683,17 @@ async def run_optuna_study(
     trial_bounds: tuple[int, int] = (OPTUNA_TRIALS_MIN, OPTUNA_TRIALS_MAX),
     sampler: optuna.samplers.BaseSampler | None = None,
     pruner: optuna.pruners.BasePruner | None = None,
+    stage: str = OPTUNA_META_STAGE,
 ) -> OptunaResult:
     """Пройти бюджет ask/tell. Кожна спроба комітиться окремо, перш ніж питати наступну.
 
     Скасування посеред навчання не пише перервану спробу: потік довчає поточний фолд і зупиняється.
-    `trial_bounds` звужує бюджет лише для тестів. Задача воркера його не передає, тож лишається 100–200.
-    `sampler` і `pruner` теж для тестів: задача бере TPE із seed і медіанний pruner.
+    `trial_bounds` звужує бюджет для тестів і для етапу 2 дослідження потоку ордерів (≤ 30 точок на лінію, рішення
+    0060). Задача воркера його не передає, тож лишається 100–200.
+    `sampler` і `pruner` для тестів: задача бере TPE із seed і медіанний pruner.
+    `stage` — `experiments.params.stage`: `meta_model` (задача воркера) або `ORDER_FLOW_OPTUNA_STAGE` (етап 2
+    стадії `order_flow`, `research_cycle.run_order_flow_search`); тоді потік ордерів має покривати train кожного фолду.
+    Продовження — лише експерименту тієї самої стадії. Інша стадія чи непокритий потік ордерів — відмова до БД.
     """
     from app.ml.meta_model import (
         META_MIN_PROBABILITY,
@@ -696,9 +705,14 @@ async def run_optuna_study(
     )
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
+    if stage not in (OPTUNA_META_STAGE, ORDER_FLOW_OPTUNA_STAGE):
+        raise OptunaParamsError("стадія пошуку — meta_model або етап 2 потоку ордерів (рішення 0060)")
     _budget(n_trials, trial_bounds)
     if type(spec) is not StrategySpec or spec not in PRIMARY_CANDIDATES:
         raise OptunaParamsError("Optuna вчиться лише на зафіксованому кандидаті")
+    if stage == ORDER_FLOW_OPTUNA_STAGE:
+        # Точка пошуку потоку ордерів без його фіч лише збільшила б N (рішення 0060): відмова до будь-якого запису.
+        require_order_flow_features(feature_data, tuple(history.symbol for history in histories), split)
     target = params if params is not None else TargetParams()
     if type(target) is not TargetParams:
         raise OptunaParamsError("таргет має бути TargetParams")
@@ -723,6 +737,7 @@ async def run_optuna_study(
         ),
         experiment_id=experiment_id,
         on_created=on_created,
+        stage=stage,
     )
     replayed = await _load_replay(sessions, created)
     if len(replayed) >= n_trials:
@@ -996,9 +1011,14 @@ def _match_experiment(
     target: TargetParams,
     costs: CostModel,
     backtest: Mapping[str, Any],
+    *,
+    stage: str = OPTUNA_META_STAGE,
 ) -> None:
     if experiment.label_type != "meta" or experiment.research_line != request.trading_symbol:
         raise OptunaParamsError("експеримент не цієї meta-лінії")
+    # Задача воркера не продовжує пошук потоку ордерів (без його рядів фічі були б інші), і навпаки (рішення 0060).
+    if experiment.params.get("stage") != stage:
+        raise OptunaParamsError("стадія експерименту не та, що в цього пошуку")
     if list(experiment.symbols) != list(request.symbols):
         raise OptunaParamsError("символи експерименту не збігаються із задачею")
     if experiment.seed != request.seed:
@@ -1336,6 +1356,7 @@ async def _ensure_experiment(
     backtest: Mapping[str, Any],
     experiment_id: str | None,
     on_created: CreatedHook | None,
+    stage: str,
 ) -> str:
     from app.ml.meta_model import META_MIN_PROBABILITY, meta_recipe
 
@@ -1356,9 +1377,11 @@ async def _ensure_experiment(
                 max_notional_per_symbol_usd=Decimal(1),
                 experiment_id=experiment_id,
             )
-            _match_experiment(experiment, request, target, costs, backtest)
+            _match_experiment(experiment, request, target, costs, backtest, stage=stage)
         return experiment_id
     recipe = meta_recipe(shuffled_labels=False, min_probability=META_MIN_PROBABILITY)
+    # Стадія — лише в експерименті: спроби лишаються meta (`MetaRun.trial_params()`), як у стадіях деривативів.
+    recipe["stage"] = stage
     recipe["optuna_search"] = search_space_payload()
     recipe["target"] = target_payload(target)
     recipe["costs"] = costs_payload(costs)

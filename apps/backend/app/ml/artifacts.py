@@ -333,16 +333,29 @@ def hash_inputs(histories: Sequence[SymbolHistory], feature_data: Mapping[str, S
     """`data_hash` — усі ряди, з якими вчиться модель: свічки last і mark, funding, інструмент і деривативи фіч.
 
     Канонічний JSON (Decimal рядком, float — hex), символи за алфавітом. Рядок викликача не приймається.
-    Історія без рядів деривативів (`derivatives is None`) хешується без цього ключа (`_history_payload`).
+    Історія без рядів деривативів (`derivatives is None`) хешується без цього ключа (`_history_payload`), ряди фіч без
+    годин потоку ордерів — без ключа `order_flow` (`_feature_payload`).
     """
     payload = {
         "histories": [_history_payload(history) for history in sorted(histories, key=lambda item: item.symbol)],
         "feature_data": None
         if feature_data is None
-        else {symbol: _canonical(feature_data[symbol]) for symbol in sorted(feature_data)},
+        else {symbol: _feature_payload(feature_data[symbol]) for symbol in sorted(feature_data)},
     }
     text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def _feature_payload(data: SymbolData) -> Any:
+    """Ряди фіч символу для `data_hash`. Поле `order_flow` (T2.27, рішення 0060) — лише коли години є.
+
+    Як `derivatives` в історії: порожній список нового поля змінив би `data_hash` рядів, записаних до нього. Години
+    потоку ордерів, коли їх завантажено (стадія `order_flow`), — частина даних і входять у хеш.
+    """
+    payload = _canonical(data)
+    if not data.order_flow:
+        del payload["order_flow"]
+    return payload
 
 
 def _history_payload(history: SymbolHistory) -> Any:

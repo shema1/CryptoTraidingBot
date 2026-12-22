@@ -61,7 +61,10 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `select_derivative_rule`, `DerivativeSelection`, `rule_fold_signals`, `DERIVATIVE_DECISION` | `strategy.py` | вибір одного правила `DERIVATIVE_RUN_SPECS` строго над медіаною `always_flat` (інакше `chosen=None`); сигнали правила в тесті фолду — ті самі, що торгував каталог (стрес `rule_only`, T2.24) |
 | `run_derivatives_research`, `DerivativesReport`, `DerivativesRefused`, `DERIVATIVES_LINE_BUDGET`, `DERIVATIVES_JOURNAL_LIMIT`, `DERIVATIVES_PLANNED_TRIALS`, `DERIVATIVES_STOP`, `DERIVATIVES_SEPARATE_TASK` | `research_cycle.py` | дослідження деривативів однієї лінії (рішення 0057): каталог → вибір → meta (без Optuna) і `rule_only`, перегляди G1; повтор, відкритий відрізок і бюджет — відмова до запису; hold-out не відкриває |
 | `DERIVATIVES_CATALOG_STAGE`, `DERIVATIVES_META_STAGE`, `DERIVATIVES_RULE_ONLY_STAGE`, `DERIVATIVES_STAGES` | `validation.py` | `params.stage` експериментів дослідження деривативів — окремі від ітерації 1, тож `iteration_one_from_journal` їх не бачить |
-| `ORDER_FLOW_DIRECT_STAGE`, `ORDER_FLOW_META_STAGE`, `ORDER_FLOW_OPTUNA_STAGE`, `ORDER_FLOW_STAGES` | `validation.py` | `params.stage` експериментів дослідження потоку ордерів (рішення 0060, T2.27); hold-out ними не відкривається (`open_holdout_after_gate`). Цикл стадії — T2.27 2/3 |
+| `ORDER_FLOW_DIRECT_STAGE`, `ORDER_FLOW_META_STAGE`, `ORDER_FLOW_OPTUNA_STAGE`, `ORDER_FLOW_STAGES` | `validation.py` | `params.stage` експериментів дослідження потоку ордерів (рішення 0060, T2.27); hold-out ними не відкривається (`open_holdout_after_gate`) |
+| `require_order_flow_features`, `OrderFlowNotCovered` | `validation.py` | стадія `order_flow` вчить кожен фолд з потоком ордерів: колонки обрано (`OrderFlowColumnsNotChosen`), ряд покриває train кожного фолду в кожному символі (`sources_covering` на `train_coverage_ms`); кличуть `run_meta_experiment`, `run_direct_experiment`, `run_optuna_study` зі стадією потоку ордерів до створення експерименту |
+| `run_order_flow_research`, `run_order_flow_search`, `OrderFlowReport`, `OrderFlowSearchReport`, `OrderFlowRefused`, `StageTwoSignal`, `stage_two_condition`, `choose_order_flow_search`, `order_flow_verdict`, `ORDER_FLOW_*` | `research_cycle.py` | стадія `order_flow` однієї лінії (рішення 0060, T2.27): етап 1 — `direct` і meta з рецептом журналу, етап 2 — Optuna meta за умовою, ≤ 30 точок; бюджет, повтор, відрізок, колонки й покриття — відмова до запису; hold-out не відкриває |
+| `render_order_flow`, `render_order_flow_search`, `ORDER_FLOW_VARIANTS`, `ORDER_FLOW_REFUSAL_HINTS`, `EXIT_ORDER_FLOW_REFUSED` | `research.py` | `python -m app.ml.research order-flow` і `order-flow-optuna [--trading-symbol …]` (T2.27): лише варіант B, лінії BTC і ETH; звіт у `docs/research/`; відмова — код 18 |
 | `render_derivatives`, `DERIVATIVES_VARIANTS`, `DERIVATIVES_REFUSAL_HINTS`, `EXIT_DERIVATIVES_REFUSED` | `research.py` | `python -m app.ml.research derivatives [--trading-symbol …]` (T2.24): лише варіант B, лінії BTC і ETH; звіт у `docs/research/`; відмова — код 17 |
 | `executed_trade_count` | `strategy.py` | `count_trades` для `build_split`: найменше число угод серед `specs` (за замовчуванням `PRIMARY_CANDIDATES`) з порожнім рахунком на `[start, end)` |
 | `compare_strategies`, `select_primary`, `record_strategy_comparison` | `strategy.py` | прогін каталогу, вибір 1–2 за OOS і запис кожного варіанту спробою |
@@ -284,7 +287,7 @@ B (`DERIVATIVES_VARIANTS`) і лінії BTC, ETH; ті самі фолди, щ�
 
 Метрика і проміжні кроки pruner рахуються з угод `keep(0.5)`: правило входу калібрується на OOF-рядках фолдів, а pruner вирішує після кожного. Записані угоди COMPLETE-спроби — оцінка правила входу лише минулими фолдами (`recipe_trial`, як у `run_meta_experiment`), разом із `params.decision`, `params.feature_schema_hash`, `params.entry_evaluation` і `params.entry_rules`; G1 читає їх, а не `optuna.value` (рішення 0020, 0024). Збій після навчання (підгонка правила входу, поля рецепта) — спроба `FAILED` з `failed_at = "entry_rule"`, задача зупиняється з винятком. `PRUNED` і `FAILED` лишаються з угодами `keep` і кандидатами G1 не бувають.
 
-Бюджет задачі — 100–200 (`OPTUNA_TRIALS_MIN` / `MAX`). Кожна спроба, включно з `PRUNED` і `FAILED`, комітиться в `experiment_trials` до наступної і входить у `line_trial_count`. `PRUNED` — префікс фолдів: останній фолд не обрізається, повний прохід лишається `COMPLETE`. `FAILED` пише префікс, який встиг навчитися (`MetaTrainError.completed_folds`), без дірки. Свічки, mark, funding і деривативи від `holdout_from_ms` відрізаються ще при завантаженні (`_assemble`), до вирівнювання mark і цін funding: інакше відсутня mark-свічка в hold-out вимикала б mark (SL за last) для всього walk-forward. Hold-out не відкривається.
+Бюджет задачі — 100–200 (`OPTUNA_TRIALS_MIN` / `MAX`); етап 2 стадії `order_flow` кличе `run_optuna_study` з `trial_bounds = (1, 30)` і `stage = order_flow_optuna` (розділ «Дослідження потоку ордерів»), задача воркера — лише `meta_model`. Кожна спроба, включно з `PRUNED` і `FAILED`, комітиться в `experiment_trials` до наступної і входить у `line_trial_count`. `PRUNED` — префікс фолдів: останній фолд не обрізається, повний прохід лишається `COMPLETE`. `FAILED` пише префікс, який встиг навчитися (`MetaTrainError.completed_folds`), без дірки. Свічки, mark, funding і деривативи від `holdout_from_ms` відрізаються ще при завантаженні (`_assemble`), до вирівнювання mark і цін funding: інакше відсутня mark-свічка в hold-out вимикала б mark (SL за last) для всього walk-forward. Hold-out не відкривається.
 
 Скасування (`cancel_job`), SIGTERM або втрата lock посеред навчання знімають обробник одразу (контракт `run_exclusive`: зупинка до `BODY_STOP_TIMEOUT_MS`, без lock не писати). Перервана спроба в журнал не пишеться: її результат нікуди не потрапив, тож N не занижене, а продовження спитає цей номер знову. Потік навчання не зупинити ззовні, тому `stop_after` отримує прапорець зупинки, і потік довчає лише поточний фолд. Прогрес задачі — `done/total` у `jobs.progress`.
 
@@ -428,6 +431,58 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 
 Зроблено (T2.11-розширення, рішення 0022): реєстрація, допуск hold-out, перенавчання і статуси `direct`. Не зроблено: live-інференс `direct` (T5.x) — `predict_probability` і `infer_entry` приймають лише `meta`. Рев'ю `ml-leakage-auditor` виконано (2026-11-04, «чисто»).
 
+## Дослідження потоку ордерів (T2.27, рішення 0060 розділ 4, ТЗ §5А.3, §5.2.5, §5А.11 п. 5)
+
+Фічі — розділ «Фічі» вище. Стадія — лише варіант B (`ORDER_FLOW_VARIANTS`), лінії BTC і ETH, ті самі фолди, що
+ітерація 1 варіанта B (`exp-0005`, `exp-0010`: детермінована розбивка за `PRIMARY_CANDIDATES` і запечатаний hold-out).
+Завантажувач — `load_research_inputs(order_flow=True)`; інші команди годин потоку ордерів не отримують.
+
+**Перевірки до будь-якого запису** (`OrderFlowRefused`, код виходу 18): `columns_not_chosen` —
+`ORDER_FLOW_REPLACED_PRICE_COLUMNS` порожня; `not_covered` — ряд `order_flow` не покриває train якогось фолду в якомусь
+символі (`require_order_flow_features`: те саме правило `sources_covering`, яким навчання вмикає джерело; одна
+прогалина `order_flow` у train вимикає джерело на весь фолд, і спроба без нових фіч лише збільшила б N); `repeated`,
+`holdout_opened`, `budget_line`, `budget_journal` — як у стадії деривативів. Ті самі перевірки колонок і покриття
+роблять `run_meta_experiment(stage=order_flow_meta)`, `run_direct_experiment(stage=order_flow_direct)` і
+`run_optuna_study(stage=order_flow_optuna)` до створення експерименту.
+
+**Етап 1** — `python -m app.ml.research order-flow --trading-symbol …`, `run_order_flow_research`:
+
+1. `direct` — `run_direct_experiment(stage=order_flow_direct)`; meta на правилі лінії (`ORDER_FLOW_META_RULES`: BTC —
+   `ema_cross`, ETH — `breakout`, як обрала ітерація 1 варіанта B) — `run_meta_experiment(stage=order_flow_meta)`. Обидва
+   — рецепт `lgbm_journal_params()`, без Optuna, +1 до N кожен. Стадія потоку ордерів — лише в експерименті; спроба
+   лишається `direct_model` / `meta_model` (за `params.stage` спроби G1 відрізняє `direct` від meta), тож
+   `direct_runs_on_same_folds` і `iteration_one_from_journal` цих експериментів не бачать.
+2. Кожен — окрема транзакція; `direct` — під lock журналу й лінії з повторною перевіркою. Збій `direct` після запису
+   його `FAILED`-спроби не скасовує meta (повтор етапу 1 потім заборонено): виняток летить після meta. Збій до запису
+   — етап не починається.
+3. Перегляди G1 — після запису обох спроб; умова етапу 2 — з фолдів спроб у журналі (`StageTwoSignal`).
+
+Бюджет: `ORDER_FLOW_STAGE_ONE_TRIALS` (2) спроби етапу 1 на лінію (будь-які фолди) і N ≤
+`ORDER_FLOW_STAGE_ONE_JOURNAL_LIMIT` (42) після етапу; повтор — будь-який експеримент етапу 1 на тих самих фолдах,
+таргеті й витратах (будь-який seed).
+
+**Умова етапу 2** (`stage_two_condition`): медіана чистого результату торгового символу по **всіх** фолдах розбивки
+> 0 і ≥ `ORDER_FLOW_MIN_POSITIVE_FOLDS` (4) фолдів у плюсі. Прогрівні фолди (рішення 0024) угод не мають, результат 0,
+у плюсі не бувають (рішення власника 2026-12-22): на шести фолдах це всі чотири оцінені в плюсі. Спроба не `COMPLETE`
+сигналу не дає. Наступний крок (`order_flow_verdict`): G1 пройдено — `order_flow_separate_task` (окрема задача live до
+hold-out); умову виконала meta — `order_flow_optuna`; лише `direct` — `order_flow_direct_search` (пошуку для `direct`
+немає: окрема робота за рішенням власника); ніхто — `order_flow_stop`.
+
+**Етап 2** — `python -m app.ml.research order-flow-optuna --trading-symbol …`, `run_order_flow_search`. Етап 1
+читається з журналу (рівно один `direct` і одна meta на тих самих фолдах, символах, seed і поточній семантиці
+бектесту; інакше `missing` / `inconsistent`), умова — з їхніх фолдів (`choose_order_flow_search`: лише meta; лише
+`direct` — `direct_search_missing`; ніхто — `no_signal`). Пошук — `run_optuna_study(stage=order_flow_optuna)` у
+власному експерименті, межі §5А.7, ті самі дані, фолди, таргет і рецепт правила входу, `trial_bounds = (1, 30)`.
+Перерваний пошук продовжує той самий експеримент тією самою командою; `ORDER_FLOW_OPTUNA_LINE_BUDGET` (30) точок на
+лінію (будь-які фолди), після нього — `repeated`; другий пошук на тих самих фолдах відхиляє хук створення під lock.
+N ≤ `ORDER_FLOW_JOURNAL_LIMIT` (102): план перевіряється до пошуку, а перед кожною точкою — знову (спроби інших ліній,
+записані під час пошуку, зупиняють його, `stopped`). Перегляд G1 — найкращої `COMPLETE`-точки за метрикою пошуку.
+Задача воркера `optuna_meta` експериментів стадії потоку ордерів не продовжує (`_match_experiment` звіряє стадію).
+
+`data_hash` (`artifacts.hash_inputs`): ряди фіч без годин потоку ордерів хешуються без ключа `order_flow`
+(`_feature_payload`) — хеш той самий, що до T2.27; години, коли є, входять у хеш. Тести —
+`tests/ml/test_order_flow_research.py`, `tests/ml/test_research_runner.py`.
+
 ## Калібрування slippage (T5.8 3/4, ТЗ §5.2.2, рішення 0049 п. 9)
 
 `slippage_calibration.py` читає рядки `decision_log` `RESULT`/`SLIPPAGE`, які пише цикл бота (`app/trading/slippage.py`):
@@ -501,6 +556,7 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 | T6.13 1/2 | `[~]` | `research_summary.py`: зведення досліджень для ML Studio (етапи, вердикт, причини, числа з порогами), `G1Preview` з числами рішення, `holdout_blockers`. Тести: `tests/ml/test_research_summary.py` (кожен етап зупинки, вибір спроби, каталог, справжній G1 без запису) |
 | T2.24 | `[x]` | правила з даних деривативів `funding_extreme`, `oi_flush` (`derivative_rules.py`), `DerivativeSeries`, `derivatives` у `primary_side`; цикл `run_derivatives_research` (каталог, вибір проти `always_flat`, meta без Optuna, `rule_only`, бюджет 4/40, заборона повтору), стадії журналу `derivatives_*`, команда `python -m app.ml.research derivatives`, відмова hold-out. Прогін — T2.25 |
 | T2.27 1/3 | `[~]` | фічі потоку ордерів (`OrderFlowBar`, три колонки, лаг, прогалини, нульові знаменники, стеля 30), `PREPROCESSING_VERSION` 2.0.0, `load_order_flow` і `load_research_inputs(order_flow=True)`, вибір двох колонок (`select_replaced_price_columns`, CLI `python -m app.ml.order_flow_columns`), відмови допуску/артефакту/live/hold-out. Тести: `tests/ml/test_order_flow_features.py`, `test_order_flow_columns.py`, `test_order_flow_refusals.py`. Стадія `order_flow` — частина 2/3 |
+| T2.27 2/3 | `[~]` | стадія `order_flow`: етап 1 (`run_order_flow_research`, `direct` і meta у власних стадіях, бюджет 2 на лінію і N ≤ 42), умова етапу 2 з журналу, етап 2 (`run_order_flow_search`, Optuna meta ≤ 30 точок на лінію, N ≤ 102, продовження), `require_order_flow_features`, команди `order-flow` і `order-flow-optuna` (код 18), `data_hash` без порожнього `order_flow`. Тести: `tests/ml/test_order_flow_research.py`, `test_research_runner.py`. Аудит і стала колонок — частина 3/3 |
 | T2.25 | `[x]` | прогін на ринкових даних (2026-12-09), код не змінювався: BTC — `funding_extreme` не обійшло `always_flat`, ETH — `rule_only` і meta не пройшли G1; переваги немає, N журналу 38 (рішення 0057, «Результат») |
 | T5.8 3/4 | `[x]` | калібрування slippage: `slippage_calibration.py`, CLI `python -m app.ml.slippage_calibration`. Тести: `tests/ml/test_slippage_calibration.py` (ноги, пізні рядки, мінімум, лише підвищення — hypothesis, Testnet окремо, рядки з БД) |
 | T5.8 2/3 | `[x]` | drift фіч: PSI топ-5 за gain на квантильних кошиках еталона `train_range_ms`, таблиця `drift_checks`; рахує задача воркера `drift_check` (`app/jobs/drift.py`). Тести: `tests/ml/test_drift.py` (PSI, кошики, gain, синтетичний зсув і той самий режим, look-ahead), `tests/jobs/test_drift_db.py` |

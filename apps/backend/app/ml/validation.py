@@ -36,7 +36,7 @@ from app.core.clock import now_ms
 from app.core.db import SYMBOL_RE
 from app.exchange.types import PositionSide
 from app.ml.backtest import BACKTEST_SEMANTICS, BacktestMetrics, BacktestReport, BacktestTrade
-from app.ml.features import HOUR_MS
+from app.ml.features import HOUR_MS, SOURCE_ORDER_FLOW, SymbolData, feature_columns, sources_covering
 from app.ml.models import LABEL_TYPES, TRIAL_STATES, Experiment, ExperimentTrial, HoldoutOpening, TrialInvalidation
 from app.ml.trade_sim import DirectSample, ExitReason, MetaSample, StopPriceSource, TargetParams
 from app.risk.costs import CostModel
@@ -371,6 +371,35 @@ def require_train_coverage(split: ResearchSplit, fold_index: int, start_ms: int,
         raise ValueError("межі покриття мають бути int і start < end")
     if start_ms < lo or end_ms > hi:
         raise SplitLeakError("покриття фіч виходить за train фолду")
+
+
+class OrderFlowNotCovered(ValueError):
+    """Потік ордерів не покриває train якогось фолду (рішення 0060, T2.27): модель вчилась би без нових фіч."""
+
+
+def require_order_flow_features(
+    feature_data: Mapping[str, SymbolData] | None,
+    symbols: Sequence[str],
+    split: ResearchSplit,
+) -> None:
+    """Стадія `order_flow` мусить вчити кожен фолд з фічами потоку ордерів. Інакше — відмова до запису.
+
+    Колонки, що поступаються потоку ордерів, мають бути обрані (`OrderFlowColumnsNotChosen`), а ряд `order_flow` —
+    покривати train кожного фолду в кожному символі (`OrderFlowNotCovered`) тим самим правилом, яким навчання вмикає
+    джерело (`sources_covering` на `train_coverage_ms`). Прогалина `order_flow` у train вимикає джерело на весь фолд:
+    без цієї перевірки спроба стадії `order_flow` тихо повторила б спробу без нових фіч і лише збільшила б N.
+    """
+    feature_columns(frozenset({SOURCE_ORDER_FLOW}))
+    if feature_data is None or not symbols or any(symbol not in feature_data for symbol in symbols):
+        raise OrderFlowNotCovered("стадія order_flow потребує рядів фіч кожного символу (feature_data)")
+    series = {symbol: feature_data[symbol] for symbol in symbols}
+    for fold in split.folds:
+        start, end = train_coverage_ms(split, fold.index)
+        if SOURCE_ORDER_FLOW not in sources_covering(series, start_ms=start, end_ms=end):
+            raise OrderFlowNotCovered(
+                f"потік ордерів не покриває train фолду {fold.index} у всіх символах (прогалина order_flow або "
+                "немає годин): фічі потоку ордерів у цьому фолді не ввімкнулись би"
+            )
 
 
 def label_overlaps_test(row: SampleRow, split: ResearchSplit, fold_index: int) -> bool:

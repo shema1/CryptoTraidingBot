@@ -84,6 +84,7 @@ from app.ml.trade_sim import (
 )
 from app.ml.validation import (
     DIRECT_STAGE,
+    ORDER_FLOW_DIRECT_STAGE,
     SUPPORTED_BAR_MS,
     DirectFoldRuns,
     FoldRecord,
@@ -101,6 +102,7 @@ from app.ml.validation import (
     label_diagnostics,
     record_trial,
     reject_holdout,
+    require_order_flow_features,
     rows_for,
     target_payload,
 )
@@ -371,13 +373,26 @@ async def run_direct_experiment(
     params: TargetParams | None = None,
     feature_data: Mapping[str, SymbolData] | None = None,
     shuffled_labels: bool = False,
+    stage: str = DIRECT_STAGE,
 ) -> DirectExperiment:
     """Створити експеримент `label_type=direct`, навчити і записати одну спробу в журнал лінії.
 
     Пише в сесію викликача і не комітить: викликач комітить і після винятку, інакше `FAILED` зникне
     разом з rollback (як `run_meta_experiment`). Збій навчання — `FAILED` без фолдів, збій після навчання
     (правило входу, оцінка минулими фолдами) — `FAILED` з `failed_at = "entry_rule"`. Обидва збільшують N лінії.
+
+    `stage` — `experiments.params.stage`: `DIRECT_STAGE` для ітерації 2, `ORDER_FLOW_DIRECT_STAGE` — для етапу 1
+    дослідження потоку ордерів (рішення 0060, T2.27); тоді потік ордерів має покривати train кожного фолду
+    (`require_order_flow_features`). Спроба лишається `direct` (`params.stage` спроби — `DIRECT_STAGE`, за ним G1
+    відрізняє її від meta), стадія дослідження — лише в експерименті. Інша стадія чи непокритий потік ордерів —
+    `ValueError` до створення експерименту.
     """
+    if stage not in (DIRECT_STAGE, ORDER_FLOW_DIRECT_STAGE):
+        raise ValueError("стадія direct-експерименту — ітерація 2 або етап 1 потоку ордерів (рішення 0060)")
+    if stage == ORDER_FLOW_DIRECT_STAGE:
+        require_order_flow_features(
+            feature_data, tuple(history.symbol for history in _books(histories, trading_symbol)), split
+        )
     target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
     cost_model = costs if costs is not None else CostModel()
     recipe = {
@@ -397,7 +412,7 @@ async def run_direct_experiment(
         symbols=symbols,
         label_type="direct",
         primary_strategy={},
-        params=recipe,
+        params={**recipe, "stage": stage},
         seed=seed,
     )
     try:
