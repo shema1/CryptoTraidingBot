@@ -232,7 +232,7 @@ Heartbeat надсилається, лише поки торговий цикл 
    `uv run python -m app.jobs.backup dump`, потім `uv run python -m app.jobs.backup verify` — у лозі
    `backup_created` і `restore_verified`.
 3. Розклад на Mac: `scripts/macos/launch_agents.sh install-backup` (копія щодня о 04:20, перевірка 1-го о 05:20);
-   на WSL2 — `scripts/wsl/systemd_units.sh install-backup` ([`autostart.md`](autostart.md)).
+   на WSL2 і нативній Ubuntu — `scripts/wsl/systemd_units.sh install-backup` ([`autostart.md`](autostart.md)).
 4. Стан копій — `uv run python -m app.jobs.backup status` (код 24 — найновіша копія старша за 26 год).
 
 Збій копії чи перевірки приходить у Telegram (якщо його налаштовано). Повне відновлення після аварії і що робити з
@@ -292,7 +292,7 @@ cd apps/backend && uv run alembic upgrade head
 cd apps/backend && uv run python -m app
 ```
 
-Як службу з автозапуском після перезавантаження (macOS — `scripts/macos/launch_agents.sh install-backend`, WSL2 —
+Як службу з автозапуском після перезавантаження (macOS — `scripts/macos/launch_agents.sh install-backend`, WSL2 і нативна Ubuntu —
 `scripts/wsl/systemd_units.sh install-backend`) — [`autostart.md`](autostart.md). Служба й ручний запуск на одній БД
 одночасно не працюють: другий чекає lock і завершується з кодом 10.
 

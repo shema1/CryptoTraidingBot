@@ -1,4 +1,4 @@
-# Автозапуск після перезавантаження (macOS і Windows + WSL2)
+# Автозапуск після перезавантаження (macOS, Windows + WSL2, нативна Ubuntu)
 
 T5.10, ТЗ §6.4, §12, §12.1, §12.1.1, рішення [0051](../decisions/0051-autostart-services.md). Перший запуск, `.env` і
 БД — [`getting-started.md`](getting-started.md); копії БД — [`backup-restore.md`](backup-restore.md).
@@ -250,7 +250,57 @@ sudo systemctl restart chrony
   а задача з кроку 6 піднімає WSL за ≤ 5 хв. Щоб одразу — `Start-ScheduledTask -TaskName 'CryptoTradingBot WSL'`;
 - розбіжність понад 1 с блокує нові входи, стрибок годинника переводить ботів у звірку (ТЗ §4.3, T1.6).
 
-## 3. Перевірка після перезавантаження («Готово, коли»: macOS — T5.10, Windows + WSL2 — T5.13)
+## 2а. Нативна Ubuntu (без WSL)
+
+T5.14. Ті самі user-служби systemd, що й у WSL, лише без Windows-частини: Task Scheduler, `/etc/wsl.conf` і живлення
+Windows не потрібні, бо Ubuntu працює на залозі. Скрипт — той самий `scripts/wsl/systemd_units.sh` (назва історична,
+WSL у ньому не перевіряється; текст помилки про `wsl.conf` до Ubuntu не стосується).
+
+**Передумови** (перевіряються один раз):
+- Docker Engine: `systemctl is-enabled docker` має бути `enabled`, а користувач у групі `docker` (`id -nG`). Після
+  `sudo usermod -aG docker "$USER"` потрібен новий вхід у систему, інакше `docker` дає `permission denied`;
+- linger — без нього служби стартують лише після входу в графічний сеанс:
+
+```bash
+sudo loginctl enable-linger "$USER"
+```
+
+- `HOST_ID` і `API_TOKEN` у `.env` (див. вище), `uv sync` в `apps/backend`.
+
+**Установка** (з кореня репозиторію). Якщо `python -m app` чи воркер уже запущені вручну, спершу зупиніть їх
+(SIGTERM): інакше служба чекає lock `LOCK_WAIT_S` і виходить з кодом 10.
+
+```bash
+scripts/wsl/systemd_units.sh install
+```
+
+```bash
+scripts/wsl/systemd_units.sh install-backend
+```
+
+```bash
+scripts/wsl/systemd_units.sh status
+```
+
+- `collector`, `worker`, `backend` мають бути `state=active`, `linger: yes`; логи — `logs/<процес>/`, вивід systemd —
+  `logs/systemd/`;
+- після `git pull` повторіть `install` / `install-backend`;
+- **копії БД** (`install-backup`) на Ubuntu лише за рішенням про релізний комп'ютер (GEN-212). Якщо Ubuntu — релізний ПК
+  для Live, копії обов'язкові, а `BACKUP_DIR` має лежати на іншому фізичному диску, ніж volume БД (команда та сама
+  `install-backup`, розклад — як у розділі 2, крок 5). На ПК, що лише розробляє й працює з Demo/Testnet, таймерів
+  немає (стан 2026-12-22);
+- **web** (`apps/web`) службою не є: це dev-сервер `npm run dev` (`vite --host 127.0.0.1`, порт 5173), який запускають
+  вручну, коли дивляться UI. Торгівлі й даних він не стосується.
+
+**Годинник.** На залозі час синхронізує `systemd-timesyncd` або chrony; розбіжність понад 1 с блокує нові входи
+(ТЗ §4.3). Перевірка — `timedatectl` (`System clock synchronized: yes`). Налаштування `SYNC_IN_CONTAINER` з розділу 2
+потрібне лише в WSL.
+
+**Живлення.** Якщо це ноутбук, вимкніть сон від мережі (Налаштування → Живлення) і дію при закритій кришці
+(`HandleLidSwitchExternalPower=ignore` у `/etc/systemd/logind.conf`). Сервер на залозі без UPS після зникнення
+живлення стартує сам лише за BIOS-опцією «Restore on AC power loss».
+
+## 3. Перевірка після перезавантаження («Готово, коли»: macOS — T5.10, Windows + WSL2 — T5.13, нативна Ubuntu — T5.14)
 
 Робиться на кожній ОС окремо.
 
@@ -258,7 +308,7 @@ sudo systemctl restart chrony
 2. Через 2–3 хв запустіть `status` (`launch_agents.sh` або `systemd_units.sh`). Очікування:
    - `collector`, `worker` і `backend` працюють (`state=running` на Mac, `state=active` у WSL);
    - лічильник перезапусків малий;
-   - для WSL ще `linger: yes`.
+   - для WSL і Ubuntu ще `linger: yes`.
 3. `logs/backend/app.log` має містити:
    - `trading_runtime_assembled`;
    - для кожного акаунта цього комп'ютера — `startup_reconcile_started`, а потім `startup_reconcile_done`;
