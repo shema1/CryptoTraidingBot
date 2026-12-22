@@ -95,7 +95,7 @@ export interface paths {
         get?: never;
         /**
          * Призначити pending-модель
-         * @description Бот перейде на модель на межі свічки без позиції (`MODEL_SWAP`, ТЗ §5.4.1); поточну модель не змінює. Попередній pending замінюється. Зупиненому боту не призначається. Live — з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `SWAP LIVE <symbol> <model_version>`.
+         * @description Бот перейде на модель на межі свічки без позиції (`MODEL_SWAP`, ТЗ §5.4.1); поточну модель не змінює. Попередній pending замінюється. Зупиненому боту не призначається. Модель іншого символу чи таймфрейму — 409 (`model_market_differs`). Live — з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `SWAP LIVE <symbol> <model_version>`.
          */
         put: operations["set_pending_bots__bot_id__pending_model_put"];
         post?: never;
@@ -120,7 +120,7 @@ export interface paths {
         put?: never;
         /**
          * Відкотити модель бота
-         * @description Pending ← попередня модель бота (`previous_model_version`); перемикає та сама процедура `MODEL_SWAP`. Попередньої моделі немає — 409 (`no_previous_model`). Live — з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `ROLLBACK LIVE <symbol> <previous_model_version>`.
+         * @description Pending ← попередня модель бота (`previous_model_version`); перемикає та сама процедура `MODEL_SWAP`. Попередньої моделі немає — 409 (`no_previous_model`), вона для іншого символу чи таймфрейму — 409 (`model_market_differs`). Live — з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `ROLLBACK LIVE <symbol> <previous_model_version>`.
          */
         post: operations["rollback_bots__bot_id__pending_model_rollback_post"];
         delete?: never;
@@ -160,7 +160,7 @@ export interface paths {
         put?: never;
         /**
          * Запустити бота
-         * @description `STOPPED → STARTING`: далі в `RUNNING`/`PAUSED` бота виводить звірка. Умови — `app/trading/bot_control.py` (допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель, модель не на паузі дрейфу, вільний символ, дані моделі на ринку режиму). Live — з підтвердженням людини в тому самому запиті: `X-Confirm-Token` і `X-Confirm-Phrase` = `START LIVE <symbol> <model_version>`.
+         * @description `STOPPED → STARTING`: далі в `RUNNING`/`PAUSED` бота виводить звірка. Умови — `app/trading/bot_control.py` (допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель для символу й таймфрейму бота (`model_market_differs`), модель не на паузі дрейфу, вільний символ, дані моделі на ринку режиму). Live — з підтвердженням людини в тому самому запиті: `X-Confirm-Token` і `X-Confirm-Phrase` = `START LIVE <symbol> <model_version>`.
          */
         post: operations["start_bots__bot_id__start_post"];
         delete?: never;

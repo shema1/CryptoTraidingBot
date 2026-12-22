@@ -49,7 +49,7 @@ from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import lightgbm as lgb
 import numpy as np
@@ -134,6 +134,7 @@ from app.risk.limits import RiskLimits
 from app.risk.numbers import fixed_context, require_decimal
 
 SessionFactory = async_sessionmaker[AsyncSession]
+MarketField = Literal["symbol", "timeframe"]
 METADATA_FILE = "model_metadata.json"
 MODEL_FILE = "model.txt"
 CALIBRATOR_FILE = "calibrator.json"
@@ -205,6 +206,16 @@ class InferenceBlocked(RuntimeError):
 
 class ModelNotTradable(ArtifactError):
     """Ця модель не торгує в заданому режимі. Live приймає лише APPROVED і ніколи — механічний артефакт."""
+
+
+class ModelMarketDiffers(ArtifactError):
+    """Модель навчена для іншого символу або таймфрейму, ніж у бота. `field` — що саме розійшлося."""
+
+    def __init__(self, model_version: str, field: MarketField, *, model_value: str, bot_value: str) -> None:
+        super().__init__(f"модель {model_version}: {field} {model_value}, у бота {bot_value}")
+        self.field = field
+        self.model_value = model_value
+        self.bot_value = bot_value
 
 
 @dataclass(frozen=True, slots=True)
@@ -1327,6 +1338,28 @@ def _require_mode_accepts(mode: str, *, status: str, label_type: object, metadat
         raise ModelNotTradable(f"{mode}: direct не торгує до T5.x (рішення 0022)")
     if status not in _TRADABLE[mode]:
         raise ModelNotTradable(f"{mode} не торгує моделлю у статусі {status}")
+
+
+def model_market_mismatch(model: ModelArtifact, *, symbol: str, timeframe: str) -> MarketField | None:
+    """Єдине правило «модель торгує лише свій символ і таймфрейм»: створення бота, старт, pending, `MODEL_SWAP`,
+    `RiskGate`. Повертає поле, що розійшлося, або `None`. Механічний артефакт — без винятку."""
+    if model.trade_symbol != symbol:
+        return "symbol"
+    if model.timeframe != timeframe:
+        return "timeframe"
+    return None
+
+
+async def require_model_market(session: AsyncSession, *, model_version: str, symbol: str, timeframe: str) -> None:
+    """Модель — для цього символу й таймфрейму бота, інакше `ModelMarketDiffers`. Рядок моделі — свіжий, з БД.
+
+    Окремо від `require_model_for_start` (статус і режим): викликач розрізняє ці відмови за кодом причини.
+    """
+    row = await _model(session, model_version)
+    field = model_market_mismatch(row, symbol=symbol, timeframe=timeframe)
+    if field is not None:
+        model_value, bot_value = (row.trade_symbol, symbol) if field == "symbol" else (row.timeframe, timeframe)
+        raise ModelMarketDiffers(model_version, field, model_value=model_value, bot_value=bot_value)
 
 
 def _refuse_mechanical(row: ModelArtifact, action: str) -> None:

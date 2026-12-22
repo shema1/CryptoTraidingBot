@@ -14,7 +14,8 @@
 3. немає активного (не `RELEASED`) запуску Emergency Stop і `risk_status ≠ HALTED`;
 4. модель придатна для режиму (`require_model_for_start`: Live — `APPROVED`, Demo/Testnet — ще `CANDIDATE` і
    механічний артефакт `MECHANICAL`, рішення 0065) і файли збігаються з БД (`load_registered_model`); збій — відмова
-   лише цього бота. Дані моделі мають бути на ринку режиму:
+   лише цього бота. Символ і таймфрейм моделі — ті самі, що в бота (`require_model_market`, інакше
+   `model_market_differs`, T5.19). Дані моделі мають бути на ринку режиму:
    поза mainnet модель на ліквідаціях не стартує (`liquidations_unavailable_for_mode`, рішення 0044 — колектор слухає
    лише mainnet, REST історії ліквідацій не віддає);
 5. на символі немає іншого не-`STOPPED` бота (ТЗ §6.2; остаточно — `uq_bots_account_id_symbol_active`);
@@ -27,8 +28,8 @@
 Запис — одна транзакція в порядку Б1 §8 (рядок бота → `system_state`), перед яким — advisory lock дрейфу моделі
 (`lock_model_drift`, першим, як у щоденній перевірці) і повторна перевірка п. 5а: рядок `bot_starts` (на верхньому рівні
 транзакції) → OCC `STOPPED → STARTING` → повторні перевірки під блокуванням рядка бота (модель бота та сама, у бота
-немає власної `OPEN`-позиції чи живого ордера, статус моделі) → `system_state FOR SHARE` (Emergency Stop і `HALTED`
-могли з'явитися після першого читання) → `RESTRICTED` одразу дописує `DAILY_LOSS` (не чекати знімка; знімає
+немає власної `OPEN`-позиції чи живого ордера, статус і ринок моделі) → `system_state FOR SHARE` (Emergency Stop і
+`HALTED` могли з'явитися після першого читання) → `RESTRICTED` одразу дописує `DAILY_LOSS` (не чекати знімка; знімає
 монітор, коли акаунт `NORMAL`). Блокування чекає не довше `COMMAND_LOCK_TIMEOUT_MS` (довше — `locked`).
 **БД — другий рубіж:** гард `ctb_bot_start_guard` (міграція 0012) не випускає бота зі `STOPPED` в активний статус
 без рядка `bot_starts` цієї самої транзакції, а тригер на `bot_starts` — Live без свіжого (за часом БД) одноразового
@@ -78,7 +79,13 @@ from app.core.config import Settings
 from app.core.logging import get_logger
 from app.exchange.accounts import account_trading_block
 from app.exchange.bybit import ExchangeMode
-from app.ml.artifacts import ArtifactError, load_registered_model, require_model_for_start
+from app.ml.artifacts import (
+    ArtifactError,
+    ModelMarketDiffers,
+    load_registered_model,
+    require_model_for_start,
+    require_model_market,
+)
 from app.ml.models import ModelArtifact
 from app.risk.models import EmergencyRun, SystemState
 from app.trading.bot_data import mode_data_refusal, model_data_sources
@@ -157,6 +164,7 @@ class _BotRow:
     account_id: uuid.UUID
     mode: str
     symbol: str
+    timeframe: str
     status: str
     model_version: str | None
 
@@ -164,7 +172,9 @@ class _BotRow:
 async def _bot_row(session: AsyncSession, bot_id: uuid.UUID) -> _BotRow | None:
     row = (
         await session.execute(
-            select(Bot.account_id, Bot.mode, Bot.symbol, Bot.status, Bot.model_version).where(Bot.id == bot_id)
+            select(Bot.account_id, Bot.mode, Bot.symbol, Bot.timeframe, Bot.status, Bot.model_version).where(
+                Bot.id == bot_id
+            )
         )
     ).one_or_none()
     if row is None:
@@ -173,6 +183,7 @@ async def _bot_row(session: AsyncSession, bot_id: uuid.UUID) -> _BotRow | None:
         account_id=row.account_id,
         mode=row.mode,
         symbol=row.symbol,
+        timeframe=row.timeframe,
         status=row.status,
         model_version=row.model_version,
     )
@@ -251,7 +262,7 @@ async def start_bot(
             current_ms=current,
         )
         await _check_model(
-            session, command=command, bot_id=bot_id, model_version=model_version, mode=bot.mode, loader=model_loader
+            session, command=command, bot_id=bot_id, model_version=model_version, bot=bot, loader=model_loader
         )
         await _check_drift(session, command=command, bot_id=bot_id, model_version=model_version)
     started = await _write_start(
@@ -302,14 +313,15 @@ async def _check_risk_state(
 
 
 async def _check_model(
-    session: AsyncSession, *, command: str, bot_id: uuid.UUID, model_version: str, mode: str, loader: ModelLoader
+    session: AsyncSession, *, command: str, bot_id: uuid.UUID, model_version: str, bot: _BotRow, loader: ModelLoader
 ) -> None:
     """Модель торгує в режимі бота (`require_model_for_start`: Live — `APPROVED`, Demo/Testnet — ще `CANDIDATE`,
-    `MECHANICAL`),
-    файли збігаються з БД (`loader` = `load_registered_model`) і її дані є на ринку режиму. Інакше — відмова лише цієї
+    `MECHANICAL`), навчена для його символу й таймфрейму (`_check_model_market`), файли збігаються з БД (`loader` =
+    `load_registered_model`) і її дані є на ринку режиму. Інакше — відмова лише цієї
     команди: захист, звірку й інших ботів акаунта це не зупиняє."""
     try:
-        await require_model_for_start(session, model_version=model_version, mode=mode)
+        await require_model_for_start(session, model_version=model_version, mode=bot.mode)
+        await _check_model_market(session, command=command, bot_id=bot_id, model_version=model_version, bot=bot)
         loaded = await loader(session, model_version)
         metadata = getattr(loaded, "metadata", None)
         if not isinstance(metadata, Mapping):
@@ -321,9 +333,27 @@ async def _check_model(
             command, bot_id, "model_not_tradable", model_version=model_version, error_type=type(exc).__name__
         ) from exc
     # Дані моделі мають існувати на ринку режиму: ліквідацій поза mainnet немає (рішення 0044).
-    data_refusal = mode_data_refusal(ExchangeMode(mode), sources)
+    data_refusal = mode_data_refusal(ExchangeMode(bot.mode), sources)
     if data_refusal is not None:
-        raise _refuse(command, bot_id, data_refusal, model_version=model_version, mode=mode)
+        raise _refuse(command, bot_id, data_refusal, model_version=model_version, mode=bot.mode)
+
+
+async def _check_model_market(
+    session: AsyncSession, *, command: str, bot_id: uuid.UUID, model_version: str, bot: _BotRow
+) -> None:
+    """Символ і таймфрейм моделі — ті самі, що в бота (T5.19). Інакше gate мовчки відхиляв би кожен сигнал."""
+    try:
+        await require_model_market(session, model_version=model_version, symbol=bot.symbol, timeframe=bot.timeframe)
+    except ModelMarketDiffers as exc:
+        raise _refuse(
+            command,
+            bot_id,
+            "model_market_differs",
+            model_version=model_version,
+            field=exc.field,
+            model_value=exc.model_value,
+            bot_value=exc.bot_value,
+        ) from exc
 
 
 async def _check_drift(session: AsyncSession, *, command: str, bot_id: uuid.UUID, model_version: str) -> None:
@@ -455,6 +485,9 @@ async def _write_start(
                     .with_for_update(read=True)
                 )
                 await require_model_for_start(session, model_version=model_version, mode=bot.mode)
+                await _check_model_market(
+                    session, command=command, bot_id=bot_id, model_version=model_version, bot=fresh
+                )
             except ArtifactError as exc:
                 raise _refuse(
                     command, bot_id, "model_not_tradable", model_version=model_version, error_type=type(exc).__name__
@@ -804,6 +837,7 @@ async def _swap_row(session: AsyncSession, bot_id: uuid.UUID) -> _SwapRow | None
                 Bot.account_id,
                 Bot.mode,
                 Bot.symbol,
+                Bot.timeframe,
                 Bot.status,
                 Bot.model_version,
                 Bot.pending_model_version,
@@ -818,6 +852,7 @@ async def _swap_row(session: AsyncSession, bot_id: uuid.UUID) -> _SwapRow | None
             account_id=row.account_id,
             mode=row.mode,
             symbol=row.symbol,
+            timeframe=row.timeframe,
             status=row.status,
             model_version=row.model_version,
         ),
@@ -840,7 +875,8 @@ async def set_pending_model(
     Умови, інакше `BotControlRefused` і pending не змінено: бот є, не `STOPPED` (`stopped`, доповнення 0047) і не
     `ERROR`/`EMERGENCY_STOP` (`not_active`), у
     бота є модель (`no_model`), нова модель — інша (`same_model`), торгує в режимі бота й файли збігаються з БД
-    (`model_not_tradable`, як на старті), її дані є на ринку режиму (`liquidations_unavailable_for_mode`); Live —
+    (`model_not_tradable`, як на старті), вона для символу й таймфрейму бота (`model_market_differs`), її дані є на
+    ринку режиму (`liquidations_unavailable_for_mode`); Live —
     `confirm_audit_id`: підтверджений `audit_log` `bot.model.swap.live` цього бота, акаунта й нової моделі, не старший
     `LIVE_START_CONFIRM_MAX_AGE_MS`, ще не використаний (`bot_model_swaps`, `UNIQUE (confirmed_audit_id)`; удруге
     перевіряє тригер БД, рішення 0047)."""
@@ -963,9 +999,7 @@ async def _request_swap(
             action=AUDIT_ACTION_BOT_MODEL_SWAP_LIVE,
             used_by=BotModelSwap.confirmed_audit_id,
         )
-        await _check_model(
-            session, command=command, bot_id=bot_id, model_version=target, mode=bot.mode, loader=model_loader
-        )
+        await _check_model(session, command=command, bot_id=bot_id, model_version=target, bot=bot, loader=model_loader)
         # Модель на паузі drift не стає моделлю бота і через pending (рев'ю T6.2: інакше MODEL_SWAP обходив би п. 12
         # рішення 0049 — щоденна перевірка ставить `DRIFT` лише ботам, у яких модель уже чинна).
         await _check_drift(session, command=command, bot_id=bot_id, model_version=target)
@@ -1009,8 +1043,8 @@ async def _write_swap(
     """Транзакція запиту. Порядок блокувань — як у старту: advisory lock drift цільової моделі (першим, і ще раз
     `drift_paused`) → бот → модель: вставка `bot_model_swaps` на верхньому
     рівні транзакції (гард `ctb_bot_model_guard` для Live вимагає рядок цієї транзакції) → pending бота, лише якщо
-    модель і статус бота ті самі, що перевірені (інакше `bot_changed`) → статус моделі ще раз під `FOR SHARE`
-    (`RETIRED` після перевірки — `model_not_tradable`, усе відкочується)."""
+    модель і статус бота ті самі, що перевірені (інакше `bot_changed`) → статус і ринок моделі ще раз під `FOR SHARE`
+    (`RETIRED` після перевірки — `model_not_tradable`, інший ринок — `model_market_differs`, усе відкочується)."""
     bot = row.bot
     try:
         async with sessions() as session, session.begin():
@@ -1056,6 +1090,7 @@ async def _write_swap(
                     .with_for_update(read=True)
                 )
                 await require_model_for_start(session, model_version=target, mode=bot.mode)
+                await _check_model_market(session, command=command, bot_id=bot_id, model_version=target, bot=bot)
             except ArtifactError as exc:
                 raise _refuse(
                     command, bot_id, "model_not_tradable", model_version=target, error_type=type(exc).__name__

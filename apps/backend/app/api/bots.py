@@ -78,6 +78,7 @@ from app.core.db import MODES, SYMBOL_RE
 from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
 from app.exchange.types import PositionSide
+from app.ml.artifacts import model_market_mismatch
 from app.ml.models import MECHANICAL_KEY, MODEL_MECHANICAL, ModelArtifact, is_mechanical
 from app.trading.bot_control import (
     NO_PENDING_STATUSES,
@@ -391,9 +392,10 @@ async def create_bot(body: BotCreate, request: Request) -> BotOut:
 
 def _check_model_fits(model: ModelArtifact, body: BotCreate, *, mode: str) -> None:
     problems: dict[str, Any] = {}
-    if model.trade_symbol != body.symbol:
+    market = model_market_mismatch(model, symbol=body.symbol, timeframe=body.timeframe)
+    if market == "symbol":
         problems = {"field": "symbol", "reason": "model_symbol_mismatch", "model_symbol": model.trade_symbol}
-    elif model.timeframe != body.timeframe:
+    elif market == "timeframe":
         problems = {"field": "timeframe", "reason": "model_timeframe_mismatch", "model_timeframe": model.timeframe}
     elif model.status not in _BINDABLE_MODEL_STATUSES:
         problems = {"field": "model_version", "reason": "model_not_bindable", "model_status": model.status}
@@ -479,8 +481,9 @@ async def get_bot(bot_id: BotIdPath, request: Request) -> BotCard:
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "`STOPPED → STARTING`: далі в `RUNNING`/`PAUSED` бота виводить звірка. Умови — `app/trading/bot_control.py` "
-        "(допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель, модель не на паузі дрейфу, вільний "
-        "символ, дані моделі на ринку режиму). Live — з підтвердженням людини в тому самому запиті: "
+        "(допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель для символу й таймфрейму бота "
+        "(`model_market_differs`), модель не на паузі дрейфу, вільний символ, дані моделі на ринку режиму). "
+        "Live — з підтвердженням людини в тому самому запиті: "
         "`X-Confirm-Token` і `X-Confirm-Phrase` = `START LIVE <symbol> <model_version>`."
     ),
 )
@@ -603,7 +606,8 @@ async def stop(bot_id: BotIdPath, request: Request) -> BotOut:
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "Бот перейде на модель на межі свічки без позиції (`MODEL_SWAP`, ТЗ §5.4.1); поточну модель не змінює. "
-        "Попередній pending замінюється. Зупиненому боту не призначається. Live — з підтвердженням людини: "
+        "Попередній pending замінюється. Зупиненому боту не призначається. Модель іншого символу чи таймфрейму "
+        "— 409 (`model_market_differs`). Live — з підтвердженням людини: "
         "`X-Confirm-Token` і `X-Confirm-Phrase` = `SWAP LIVE <symbol> <model_version>`."
     ),
 )
@@ -658,7 +662,8 @@ async def set_pending(
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "Pending ← попередня модель бота (`previous_model_version`); перемикає та сама процедура `MODEL_SWAP`. "
-        "Попередньої моделі немає — 409 (`no_previous_model`). Live — з підтвердженням людини: `X-Confirm-Token` і "
+        "Попередньої моделі немає — 409 (`no_previous_model`), вона для іншого символу чи таймфрейму — 409 "
+        "(`model_market_differs`). Live — з підтвердженням людини: `X-Confirm-Token` і "
         "`X-Confirm-Phrase` = `ROLLBACK LIVE <symbol> <previous_model_version>`."
     ),
 )

@@ -34,6 +34,7 @@ from app.trading.bot_control import (
     BotControlRefused,
     PendingModelChange,
     clear_pending_model,
+    pause_bot,
     rollback_model,
     set_pending_model,
     stop_bot,
@@ -41,6 +42,7 @@ from app.trading.bot_control import (
 from app.trading.bot_status import mark_emergency_released, mark_error, mark_reconciling
 from app.trading.models import Bot, BotModelSwap
 from tests.db.dbutil import make_engine
+from tests.exchange.factories import OTHER_SYMBOL
 from tests.risk.gate_world import insert_model
 from tests.trading.test_bot_control_db import World, _model_stub, _refused
 from tests.trading.test_bot_control_db import _world as _control_world
@@ -771,3 +773,96 @@ async def test_status_change_other_than_stop_keeps_the_pending_model(engine: Asy
             assert change is not None
             assert change.pending_cleared is False
     assert (await _bot(world)).pending_model_version == new
+
+
+# --- модель іншого ринку (T5.19) ---
+
+
+FOREIGN_MARKETS = [
+    pytest.param({"symbol": OTHER_SYMBOL}, "symbol", id="symbol"),
+    pytest.param({"timeframe": "4h"}, "timeframe", id="timeframe"),
+]
+
+
+async def _foreign_model(world: World, market: dict[str, str]) -> str:
+    async with world.engine.begin() as conn:
+        return await insert_model(conn, status="APPROVED" if world.mode == "live" else "CANDIDATE", **market)
+
+
+@pytest.mark.parametrize("mode", ["demo", "testnet", "live"])
+@pytest.mark.parametrize(("market", "field"), FOREIGN_MARKETS)
+async def test_set_pending_is_refused_for_a_model_of_another_market(
+    engine: AsyncEngine, mode: str, market: dict[str, str], field: str
+) -> None:
+    world = await _world(engine, mode=mode)
+    new = await _foreign_model(world, market)
+    before = await _bot(world)
+    kw: dict[str, Any] = {"confirm_audit_id": await _swap_audit(world, new)} if mode == "live" else {}
+    refused = await _refused(_set(world, new, **kw))
+    assert (refused.command, refused.reason) == ("set_pending_model", "model_market_differs")
+    assert (refused.details["field"], refused.details["model_version"]) == (field, new)
+    await _assert_unchanged(world, before)
+    assert await _swaps(world) == []  # підтвердження Live не витрачене
+
+
+async def test_refused_foreign_model_keeps_the_previous_pending(engine: AsyncEngine) -> None:
+    world = await _world(engine)
+    good = await _model(world)
+    await _set(world, good)
+    refused = await _refused(_set(world, await _foreign_model(world, {"symbol": OTHER_SYMBOL})))
+    assert refused.reason == "model_market_differs"
+    assert (await _bot(world)).pending_model_version == good
+
+
+@pytest.mark.parametrize("command", ["set", "rollback"])
+async def test_pending_rechecks_the_model_market_under_the_lock(engine: AsyncEngine, command: str) -> None:
+    world = await _world(engine)
+    new = await _model(world)
+    if command == "rollback":
+        await _set_previous(world, new)
+    before, swaps = await _bot(world), await _swaps(world)
+
+    async def move_then_load(session: AsyncSession, model_version: str) -> object:
+        await world.sql(
+            update(ModelArtifact).where(ModelArtifact.model_version == new).values(trade_symbol=OTHER_SYMBOL)
+        )
+        return _model_stub()
+
+    request = _set(world, new, model_loader=move_then_load) if command == "set" else None
+    refused = await _refused(request or _rollback(world, model_loader=move_then_load))
+    assert refused.reason == "model_market_differs"
+    await _assert_unchanged(world, before)
+    assert await _swaps(world) == swaps
+
+
+@pytest.mark.parametrize("mode", ["demo", "live"])
+@pytest.mark.parametrize(
+    ("market", "field"), [({"trade_symbol": OTHER_SYMBOL}, "symbol"), ({"timeframe": "4h"}, "timeframe")]
+)
+async def test_rollback_to_a_model_of_another_market_is_refused(
+    engine: AsyncEngine, mode: str, market: dict[str, str], field: str
+) -> None:
+    world = await _world(engine, mode=mode)
+    previous = await _model(world)
+    await _set_previous(world, previous)
+    await world.sql(update(ModelArtifact).where(ModelArtifact.model_version == previous).values(**market))
+    before, swaps = await _bot(world), await _swaps(world)
+    kw: dict[str, Any] = {"confirm_audit_id": await _swap_audit(world, previous)} if mode == "live" else {}
+    refused = await _refused(_rollback(world, **kw))
+    assert (refused.reason, refused.details["field"]) == ("model_market_differs", field)
+    await _assert_unchanged(world, before)
+    assert await _swaps(world) == swaps
+
+
+async def test_foreign_pending_does_not_block_pause_clear_or_stop(engine: AsyncEngine) -> None:
+    """Чужий pending міг лишитися з часів до T5.19: команди, що зменшують ризик, моделі не читають."""
+    world = await _world(engine)
+    foreign = await _foreign_model(world, {"symbol": OTHER_SYMBOL})
+    await world.sql(update(Bot).where(Bot.id == world.bot).values(pending_model_version=foreign))
+    await pause_bot(world.sessions, world.bot)
+    assert ((await _bot(world)).status, (await _bot(world)).pending_model_version) == ("PAUSED", foreign)
+    await clear_pending_model(world.sessions, world.bot)
+    assert (await _bot(world)).pending_model_version is None
+    await world.sql(update(Bot).where(Bot.id == world.bot).values(pending_model_version=foreign))
+    await stop_bot(world.sessions, world.bot)
+    assert ((await _bot(world)).status, (await _bot(world)).pending_model_version) == ("STOPPED", None)

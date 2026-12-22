@@ -28,6 +28,7 @@ from app.core.config import Settings
 from app.exchange.key_check import key_fingerprint
 from app.exchange.models import ExchangeAccount
 from app.ml.features import DERIVATIVE_SOURCES, SOURCE_LIQUIDATIONS, feature_columns
+from app.ml.models import ModelArtifact
 from app.trading.models import Bot, BotStart, Position
 from tests.api.fakes import API_TOKEN, BASE_URL, FakeLockState, FakeTrading, make_app, make_settings
 from tests.db.dbutil import make_engine
@@ -557,6 +558,18 @@ async def test_set_pending_same_model_and_stopped_bot_are_refused(make: Any) -> 
     assert (await stopped.row()).pending_model_version is None
 
 
+@pytest.mark.parametrize(
+    ("market", "field"), [({"symbol": OTHER_SYMBOL}, "symbol"), ({"timeframe": "4h"}, "timeframe")]
+)
+async def test_set_pending_model_of_another_market_is_409(make: Any, market: dict[str, str], field: str) -> None:
+    world = await make(status="RUNNING")
+    other = await world.extra_model(**market)
+    response = await world.call("PUT", f"/bots/{world.bot}/pending-model", json={"model_version": other})
+    details = _error(response)["details"]
+    assert (response.status_code, details["reason"], details["field"]) == (409, "model_market_differs", field)
+    assert (await world.row()).pending_model_version is None
+
+
 async def test_rollback_without_previous_model_is_409(make: Any) -> None:
     world = await make(status="RUNNING")
     response = await world.call("POST", f"/bots/{world.bot}/pending-model/rollback")
@@ -579,6 +592,32 @@ async def test_rollback_sets_previous_model_as_pending(make: Any) -> None:
     assert response.status_code == 200, response.text
     assert response.json()["pending_model_version"] == previous
     assert [r.target for r in await world.audit("bot.model.rollback")] == [previous]
+
+
+async def test_start_on_a_model_of_another_market_is_409(make: Any) -> None:
+    world = await make()
+    await world.sql(
+        update(ModelArtifact).where(ModelArtifact.model_version == world.model).values(trade_symbol=OTHER_SYMBOL)
+    )
+    response = await world.call("POST", f"/bots/{world.bot}/start")
+    assert (response.status_code, _error(response)["details"]["reason"]) == (409, "model_market_differs")
+    assert (await world.row()).status == "STOPPED"
+
+
+async def test_rollback_to_a_model_of_another_market_is_409(make: Any) -> None:
+    world = await make(status="RUNNING")
+    previous = world.model
+    current = await world.extra_model()
+    await world.sql(update(Bot).where(Bot.id == world.bot).values(pending_model_version=current))
+    await world.sql(
+        update(Bot)
+        .where(Bot.id == world.bot)
+        .values(model_version=current, pending_model_version=None, previous_model_version=previous)
+    )
+    await world.sql(update(ModelArtifact).where(ModelArtifact.model_version == previous).values(timeframe="4h"))
+    response = await world.call("POST", f"/bots/{world.bot}/pending-model/rollback")
+    assert (response.status_code, _error(response)["details"]["reason"]) == (409, "model_market_differs")
+    assert (await world.row()).pending_model_version is None
 
 
 async def test_live_pending_model_without_confirmation_is_403(make: Any) -> None:

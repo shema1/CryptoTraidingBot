@@ -220,7 +220,7 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 | `ALERTS_UNAVAILABLE` | 503 | центру сповіщень немає (без `TELEGRAM_*`; центр без Telegram — T6.3) |
 | `ALERT_NOT_FOUND` | 404 | сповіщення минуло або було до рестарту |
 | `BOT_NOT_FOUND` / `ACCOUNT_NOT_FOUND` / `MODEL_NOT_FOUND` / `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND` | 404 | сутності немає (`ACCOUNT_*`/`MODEL_*` — у тілі `POST /bots`) |
-| `COMMAND_REFUSED` | 409 | доменна команда відхилена (`BotControlRefused`); `details`: `command`, `reason` (код `app/trading/bot_control.py`: `not_stopped`, `symbol_busy`, `position_open`, `account_not_assembled`, `trading_blocked`, `model_not_tradable`, `locked` …) і деталі відмови (без секретів). Стан не змінено |
+| `COMMAND_REFUSED` | 409 | доменна команда відхилена (`BotControlRefused`); `details`: `command`, `reason` (код `app/trading/bot_control.py`: `not_stopped`, `symbol_busy`, `position_open`, `account_not_assembled`, `trading_blocked`, `model_not_tradable`, `model_market_differs`, `locked` …) і деталі відмови (без секретів). Стан не змінено |
 | `CONFIRMATION_REQUIRED` | 403 | дія потребує підтвердження людини: немає `X-Confirm-Token`/`X-Confirm-Phrase` (`details`: `action`, `phrase` — фраза, яку набирає людина) або домен відповів `confirmation_required` (стан бота змінився між читанням обробника й операцією; `details.action` і `details.phrase` — за свіжим рядком бота); `PUT /risk/…/config` з послабленням — ті самі `action`/`phrase` і ще `details.reason = risk_loosening_unconfirmed`, `loosened_fields` |
 | `CONFIRMATION_INVALID` | 403 | токен чи фраза не збіглися (без підказки, що саме), або домен відхилив підтвердження (`confirmation_rejected`: чуже, старше 10 хв, використане, стан бота змінився) — підтвердити ще раз з новим `Idempotency-Key` |
 | `CONFIRMATION_UNAVAILABLE` | 503 | `CONFIRM_TOKEN` не задано — небезпечні дії вимкнені (решта API працює) |
@@ -396,8 +396,8 @@ DSR/PBO (T6.2 2/4). Вихід з Emergency Stop, з `HALTED` і перезак�
 | `POST /bots/{id}/resume` | зняти `MANUAL` (`resume_bot`) | `BotOut` |
 | `POST /bots/{id}/stop` | у `STOPPED` (`stop_bot`); позицію не закриває: відкрита позиція чи живий ордер — 409 | `BotOut` |
 | `POST /bots/{id}/test` | `[Test Long]`/`[Test Short]`: `{side, sl_pct?=0.01}` лише Demo/Testnet, бот `RUNNING`, зібраний акаунт; фраза `TEST LONG`/`TEST SHORT <symbol>` (`bot.manual_test`). Live — 409 `manual_test_live` до діалогу. Розмір — `calc_position_size`, без TP і time-stop | `ManualOrderOut` |
-| `PUT /bots/{id}/pending-model` | `{model_version}` → pending (`set_pending_model`); модель на паузі дрейфу — 409 `drift_paused` (T6.2) | `BotOut` |
-| `POST /bots/{id}/pending-model/rollback` | pending ← попередня модель (`rollback_model`); вона на паузі дрейфу — 409 `drift_paused` | `BotOut` |
+| `PUT /bots/{id}/pending-model` | `{model_version}` → pending (`set_pending_model`); модель іншого символу чи таймфрейму — 409 `model_market_differs` (T5.19); на паузі дрейфу — 409 `drift_paused` (T6.2) | `BotOut` |
+| `POST /bots/{id}/pending-model/rollback` | pending ← попередня модель (`rollback_model`); вона для іншого символу чи таймфрейму — 409 `model_market_differs` (T5.19); на паузі дрейфу — 409 `drift_paused` | `BotOut` |
 | `DELETE /bots/{id}/pending-model` | скасувати pending (`clear_pending_model`); pending немає — без змін | `BotOut` |
 | `DELETE /bots/{id}/pause-reasons/{reason}` | зняти причину «лише вручну» (`release_pause_reason`, T6.2): `DRIFT`, `MODEL_UNDERPERFORMS`, `UNKNOWN_POSITION`, `FOREIGN_HOST_ORDERS` (інше — 422; `MANUAL` — `/resume`). Інші причини лишаються; у `RUNNING` — лише при порожньому допуску акаунта (`trading_blocked`); `DRIFT` — не поки остання перевірка дрейфу моделі каже «пауза» (`drift_paused`); причини немає — без змін | `BotOut` |
 

@@ -683,9 +683,8 @@ async def test_other_symbol_bot_of_the_same_account_starts(engine: AsyncEngine) 
     world = await _world(engine)
     async with engine.begin() as conn:
         await make_bot(conn, world.account, "demo", status="RUNNING")
-        other = await make_bot(
-            conn, world.account, "demo", status="STOPPED", symbol=OTHER_SYMBOL, model_version=world.model
-        )
+        model = await insert_model(conn, symbol=OTHER_SYMBOL)  # модель торгує лише свій символ (T5.19)
+        other = await make_bot(conn, world.account, "demo", status="STOPPED", symbol=OTHER_SYMBOL, model_version=model)
     assert SYMBOL != OTHER_SYMBOL
     await world.start(bot=other)
     assert (await world.row(other)).status == "STARTING"
@@ -975,3 +974,57 @@ async def test_start_gives_up_when_the_risk_state_is_locked(
         await holder.rollback()
     assert refused.reason == "locked"
     await _assert_still_stopped(world)
+
+
+# --- модель іншого ринку (T5.19) ---
+
+
+FOREIGN_MARKETS = [
+    pytest.param({"trade_symbol": OTHER_SYMBOL}, "symbol", id="symbol"),
+    pytest.param({"timeframe": "4h"}, "timeframe", id="timeframe"),
+]
+
+
+async def _to_foreign_market(world: World, market: dict[str, str]) -> None:
+    await world.sql(update(ModelArtifact).where(ModelArtifact.model_version == world.model).values(**market))
+
+
+@pytest.mark.parametrize("mode", ["demo", "testnet", LIVE])
+@pytest.mark.parametrize(("market", "field"), FOREIGN_MARKETS)
+async def test_start_is_refused_for_a_model_of_another_market(
+    engine: AsyncEngine, mode: str, market: dict[str, str], field: str
+) -> None:
+    """Раніше бот стартував, а gate мовчки відхиляв кожен сигнал. Файли моделі не читаються; підтвердження Live
+    лишається невикористаним."""
+    world = await _world(engine, mode=mode)
+    await _to_foreign_market(world, market)
+
+    async def never(session: AsyncSession, model_version: str) -> object:
+        raise AssertionError("файли моделі чужого ринку читати нема чого")
+
+    audit = await world.audit() if mode == LIVE else None
+    refused = await _refused(world.start(confirm_audit_id=audit, model_loader=never))
+    assert refused.reason == "model_market_differs"
+    assert refused.details["field"] == field
+    assert refused.details["model_version"] == world.model
+    assert refused.details["model_value"] == next(iter(market.values()))
+    assert refused.details["bot_value"] == {"symbol": SYMBOL, "timeframe": "1h"}[field]
+    assert await world.starts() == []
+    await _assert_still_stopped(world)
+
+
+@pytest.mark.parametrize(("market", "field"), FOREIGN_MARKETS)
+async def test_start_rechecks_the_model_market_in_the_write(
+    engine: AsyncEngine, market: dict[str, str], field: str
+) -> None:
+    world = await _world(engine)
+    refused = await _refused(world.start(model_loader=_loader_doing(lambda: _to_foreign_market(world, market))))
+    assert (refused.reason, refused.details["field"]) == ("model_market_differs", field)
+    assert await world.starts() == []
+    await _assert_still_stopped(world)
+
+
+async def test_untradable_status_is_reported_before_the_market(engine: AsyncEngine) -> None:
+    world = await _world(engine, model_status="RETIRED")
+    await _to_foreign_market(world, {"trade_symbol": OTHER_SYMBOL})
+    assert (await _refused(world.start())).reason == "model_not_tradable"

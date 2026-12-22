@@ -31,7 +31,7 @@ from app.trading.model_swap import MODEL_SWAP_STUCK_DEFERRALS, ModelSwap, ModelS
 from app.trading.models import Bot, Order, Position, Signal
 from app.trading.models import Fill as Fill_
 from tests.db.factories import fill_values, order_values, position_values, signal_values
-from tests.exchange.factories import SYMBOL
+from tests.exchange.factories import OTHER_SYMBOL, SYMBOL
 from tests.risk.gate_world import PRICE, insert_model
 from tests.trading.test_bot_control_db import _model_stub
 from tests.trading.test_bot_loop import (
@@ -979,3 +979,109 @@ async def test_deferral_in_the_precondition_breaks_the_stuck_series(harness: Har
         for bar in range(MODEL_SWAP_STUCK_DEFERRALS - 10):
             await swap.run(current=harness.model, data=harness.data, decision_ms=T + (11 + bar) * HOUR)
     assert _events(logs, "model_swap_stuck") == []
+
+
+# --- модель іншого ринку (T5.19) ---
+
+
+FOREIGN_MARKETS = [
+    pytest.param({"symbol": OTHER_SYMBOL}, "symbol", id="symbol"),
+    pytest.param({"timeframe": "4h"}, "timeframe", id="timeframe"),
+]
+
+
+async def _foreign_pending(harness: Harness, market: Mapping[str, str], *, status: str = "CANDIDATE") -> str:
+    """Pending чужого ринку: `set_pending_model` його вже не приймає, але він міг лишитися з часів до T5.19."""
+    async with harness.world.engine.begin() as conn:
+        model = await insert_model(conn, status=status, **market)
+    await harness.set_bot(pending_model_version=model)
+    return model
+
+
+@pytest.mark.parametrize("status", ["CANDIDATE", "MECHANICAL"])
+@pytest.mark.parametrize(("market", "field"), FOREIGN_MARKETS)
+@pytest.mark.asyncio
+async def test_model_of_another_market_is_rejected_and_old_model_keeps_trading(
+    harness: Harness, market: dict[str, str], field: str, status: str
+) -> None:
+    old = harness.world.model
+    new = await _foreign_pending(harness, market, status=status)
+    loop = harness.loop()
+    with capture_logs() as logs:
+        await loop.on_candle(_candle())
+    [rejected] = _events(logs, "model_swap_rejected")
+    assert (rejected["log_level"], rejected["reason"], rejected["field"], rejected["pending_cleared"]) == (
+        "critical",
+        "model_market_differs",
+        field,
+        True,
+    )
+    bot = await _bot(harness)
+    assert (bot.status, bot.pause_reasons) == ("RUNNING", [])
+    assert (bot.model_version, bot.pending_model_version, bot.previous_model_version) == (old, None, None)
+    assert loop.model_version == old
+    assert await _signal_models(harness) == [(T, old, "EXECUTING")]
+    assert new not in harness.models  # файли моделі не читались
+    assert harness.built == []
+
+
+@pytest.mark.parametrize(
+    ("market", "field"), [({"trade_symbol": OTHER_SYMBOL}, "symbol"), ({"timeframe": "4h"}, "timeframe")]
+)
+@pytest.mark.asyncio
+async def test_model_market_is_checked_again_in_the_write(harness: Harness, market: dict[str, str], field: str) -> None:
+    old = harness.world.model
+    await _pending(harness)
+
+    async def move_while_loading(version: str) -> StubModel:
+        async with harness.world.engine.begin() as conn:
+            await conn.execute(update(ModelArtifact).where(ModelArtifact.model_version == version).values(**market))
+        return StubModel(version)
+
+    harness.load_model = move_while_loading  # type: ignore[method-assign,assignment]
+    loop = harness.loop()
+    with capture_logs() as logs:
+        await loop.on_candle(_candle())
+    [rejected] = _events(logs, "model_swap_rejected")
+    assert (rejected["reason"], rejected["field"]) == ("model_market_differs", field)
+    bot = await _bot(harness)
+    assert (bot.status, bot.model_version, bot.pending_model_version) == ("RUNNING", old, None)
+    assert loop.model_version == old
+
+
+@pytest.mark.asyncio
+async def test_foreign_pending_under_an_open_position_leaves_the_position_and_its_exits_alone(
+    harness: Harness,
+) -> None:
+    """З відкритою позицією до перевірки моделі не доходить: без паузи, без мережі, виконавець time-stop
+    пробуджується. Позицію закрито — наступна межа відхиляє pending."""
+    old = harness.world.model
+    new = await _foreign_pending(harness, {"symbol": OTHER_SYMBOL})
+    _signal_id, position_id = await _bot_position(harness)
+    loop = harness.loop()
+    with capture_logs() as logs:
+        await loop.on_candle(_candle())
+    [deferred] = _events(logs, "model_swap_deferred")
+    assert (deferred["stage"], deferred["reason"]) == ("precondition", "position_open")
+    assert not _events(logs, "model_swap_rejected")
+    assert not _events(logs, "bot_pause_reason_added")
+    assert harness.time_stop.wakes == [("candle", True)]
+    assert not harness.world.fake.calls_to("fetch_open_orders")
+    assert harness.calls == []  # ні входу, ні скасування, ні зміни захисту
+    async with harness.world.sessions() as session:
+        position = await session.get(Position, position_id)
+    assert position is not None
+    assert (position.status, position.sl_price, position.tp_price) == ("OPEN", D("59400"), D("61200"))
+    bot = await _bot(harness)
+    assert (bot.status, bot.model_version, bot.pending_model_version) == ("RUNNING", old, new)
+
+    await _close_position(harness, position_id)
+    with capture_logs() as logs:
+        await _candle_at(harness, loop, T + HOUR)
+    [rejected] = _events(logs, "model_swap_rejected")
+    assert rejected["reason"] == "model_market_differs"
+    bot = await _bot(harness)
+    # Позицію закрито без fills, тож коридор ставить свою паузу (`MODEL_UNDERPERFORMS`); `MODEL_SWAP` знято.
+    assert "MODEL_SWAP" not in bot.pause_reasons
+    assert (bot.model_version, bot.pending_model_version) == (old, None)
+    assert loop.model_version == old
