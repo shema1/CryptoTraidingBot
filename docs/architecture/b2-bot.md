@@ -273,7 +273,8 @@ Demo не скасовує захист Live (інваріант 13). Реакц
 - немає не-`RELEASED` запуску Emergency Stop (`load_active_run`) — бот у `STARTING` не дав би кроку 6 завершитись;
 - `risk_status` не `HALTED`;
 - `require_model_for_start(session, model_version, mode)` і `load_registered_model` (файли = БД). Live — лише
-  `APPROVED`, Demo/Testnet — ще `CANDIDATE`. `TRAINED` і `RETIRED` не стартують. `ModelNotTradable` / `ArtifactError`
+  `APPROVED`, Demo/Testnet — ще `CANDIDATE` і механічний артефакт `MECHANICAL` (рішення 0065; у Live його не пускає і
+  тригер `ctb_bot_mechanical_guard`). `TRAINED` і `RETIRED` не стартують. `ModelNotTradable` / `ArtifactError`
   — цей бот не стартує. Захист, звірка й закриття інших ботів акаунта від цього не зупиняються;
 - на символі немає іншого не-`STOPPED` бота;
 - у самого бота немає власної `OPEN`-позиції чи живого ордера (пізній fill після зупинки розбирає людина після
@@ -507,6 +508,7 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
   `SIGNAL_STALE`, `BOT_NOT_RUNNING`, `CORRIDOR_PENDING` (закрита угода бота без оцінки коридору, T5.8, рішення 0049),
   `CLOCK_BLOCKED`, `INSTRUMENT_BLOCKED`. Оцінка закритих угод за коридором (`evaluate_closed_trades`) — на кожній
   свічці після `MODEL_SWAP`, до кандидата; збій — CRITICAL `corridor_evaluation_failed`, вхід блокує `CORRIDOR_PENDING`.
+  Механічний артефакт коридору не має: оцінка — `NO_CORRIDOR`, лише R без порогу й паузи (рішення 0065).
 - **Крок 14.** Коди відмов після допуску, `stage = ORDER`: `LEVERAGE_FAILED` (мережа, 5xx, відмова біржі або межа
   `EntryPermit.remaining_ms`), `ENTRIES_NOT_CONFIRMED` (повторна перевірка потоку під локом входів), `ENTRY_BLOCKED`
   (`check_entry_allowed`), `PERMIT_EXPIRED` (`create_order`). `NEW → EXECUTING` і `create_order` — одна транзакція.

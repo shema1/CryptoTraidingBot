@@ -12,8 +12,9 @@
 2. допуск акаунта порожній (`account_trading_block`: акаунт цього `HOST_ID`, ключ перевірено цим процесом, ТЗ §6.4,
    §14) і акаунт зібраний цим процесом (`assembled`: інакше `STARTING` ніколи не вийде зі звірки);
 3. немає активного (не `RELEASED`) запуску Emergency Stop і `risk_status ≠ HALTED`;
-4. модель придатна для режиму (`require_model_for_start`: Live — `APPROVED`, Demo/Testnet — ще `CANDIDATE`) і файли
-   збігаються з БД (`load_registered_model`); збій — відмова лише цього бота. Дані моделі мають бути на ринку режиму:
+4. модель придатна для режиму (`require_model_for_start`: Live — `APPROVED`, Demo/Testnet — ще `CANDIDATE` і
+   механічний артефакт `MECHANICAL`, рішення 0065) і файли збігаються з БД (`load_registered_model`); збій — відмова
+   лише цього бота. Дані моделі мають бути на ринку режиму:
    поза mainnet модель на ліквідаціях не стартує (`liquidations_unavailable_for_mode`, рішення 0044 — колектор слухає
    лише mainnet, REST історії ліквідацій не віддає);
 5. на символі немає іншого не-`STOPPED` бота (ТЗ §6.2; остаточно — `uq_bots_account_id_symbol_active`);
@@ -303,7 +304,8 @@ async def _check_risk_state(
 async def _check_model(
     session: AsyncSession, *, command: str, bot_id: uuid.UUID, model_version: str, mode: str, loader: ModelLoader
 ) -> None:
-    """Модель торгує в режимі бота (`require_model_for_start`: Live — `APPROVED`, Demo/Testnet — ще `CANDIDATE`),
+    """Модель торгує в режимі бота (`require_model_for_start`: Live — `APPROVED`, Demo/Testnet — ще `CANDIDATE`,
+    `MECHANICAL`),
     файли збігаються з БД (`loader` = `load_registered_model`) і її дані є на ринку режиму. Інакше — відмова лише цієї
     команди: захист, звірку й інших ботів акаунта це не зупиняє."""
     try:

@@ -274,6 +274,43 @@ async def test_create_bot_refuses_model_that_cannot_trade(make: Any, model_statu
     assert _error(response)["details"]["reason"] == "model_not_bindable"
 
 
+@pytest.mark.parametrize("mode", ["demo", "testnet"])
+async def test_mechanical_model_makes_a_mechanical_bot_in_demo_and_testnet(make: Any, mode: str) -> None:
+    world = await make(mode=mode)
+    model = await world.extra_model(status="MECHANICAL")
+    response = await world.call(
+        "POST", "/bots", json={"account_id": str(world.account), "symbol": SYMBOL, "model_version": model}
+    )
+    assert response.status_code == 201, response.text
+    created = response.json()
+    assert (created["mechanical"], created["pending_mechanical"]) == (True, False)
+    card = (await world.get(f"/bots/{created['id']}")).json()
+    assert card["mechanical"] is True
+    listed = (await world.get("/bots", params={"account_id": str(world.account)})).json()["items"]
+    assert {item["id"]: item["mechanical"] for item in listed} == {created["id"]: True, str(world.bot): False}
+
+
+async def test_live_account_never_gets_a_bot_with_a_mechanical_model(make: Any) -> None:
+    world = await make(mode="live")
+    model = await world.extra_model(status="MECHANICAL")
+    response = await world.call(
+        "POST", "/bots", json={"account_id": str(world.account), "symbol": SYMBOL, "model_version": model}
+    )
+    assert response.status_code == 422
+    assert _error(response)["details"]["reason"] == "mechanical_model_live"
+    listed = (await world.get("/bots", params={"account_id": str(world.account)})).json()["items"]
+    assert [item["id"] for item in listed] == [str(world.bot)]
+
+
+async def test_pending_mechanical_model_is_marked(make: Any) -> None:
+    world = await make(status="RUNNING")
+    model = await world.extra_model(status="MECHANICAL")
+    response = await world.call("PUT", f"/bots/{world.bot}/pending-model", json={"model_version": model})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["pending_model_version"], body["mechanical"], body["pending_mechanical"]) == (model, False, True)
+
+
 # --- список, картка, пагінація ---
 
 

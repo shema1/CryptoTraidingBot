@@ -17,6 +17,7 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | --- | --- | --- |
 | `ModelArtifact`, `Experiment`, `ExperimentTrial`, `HoldoutOpening` | `models.py` | `models`, `experiments`, `experiment_trials`, `holdout_openings` |
 | `MODEL_STATUSES`, `LABEL_TYPES`, `TRIAL_STATES` | `models.py` | статуси моделі, `meta`/`direct`/`rule_only`, `COMPLETE`/`PRUNED`/`FAILED` |
+| `MODEL_MECHANICAL`, `MECHANICAL_KEY`, `is_mechanical` | `models.py` | статус і незмінна позначка механічного артефакту (T5.18, рішення 0065) |
 | `compute_features`, `FeatureBuffer`, `FeatureRows` | `features.py` | фічі свічки `t` з даних, відомих на закриття `t-1`; буфер останнього рядка |
 | `feature_columns`, `feature_schema_hash`, `PREPROCESSING_VERSION` | `features.py` | склад вектора і `sha256` опису; версія формул `2.0.0` (T2.27: потік ордерів, нові теги схеми) |
 | `OrderFlowBar`, `load_order_flow`, `SOURCE_ORDER_FLOW`, `ORDER_FLOW_COLUMNS`, `ORDER_FLOW_REPLACED_PRICE_COLUMNS`, `OrderFlowColumnsNotChosen` | `features.py` | потік ордерів — лише дослідження (рішення 0060, T2.27): години `order_flow_hourly` без RPI-годин і прогалини `order_flow` з БД; три фічі замість `liq_ratio` і двох колонок `PRICE_COLUMNS`; поки дві колонки не обрано — відмова |
@@ -102,7 +103,8 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `ProbabilityCalibrator.payload`, `calibrator_from_payload` | `decision.py` | калібратор у JSON (hex float), без pickle і без нового fit |
 | `build_metadata`, `write_artifact`, `load_model`, `load_registered_model`, `allocate_version`, `hash_inputs`, `decision_payload` | `artifacts.py` | каталог `models/<version>/` і `model_metadata.json`; модель для торгівлі — лише звірена з БД |
 | `register_model`, `promote_to_candidate`, `approve_model`, `retire_model` | `artifacts.py` | `TRAINED → CANDIDATE → APPROVED → RETIRED`; `approve_model` з API — `POST /models/{version}/approve` (T6.2 2/4) |
-| `require_model_for_start` | `artifacts.py` | Live — лише `APPROVED`; Demo і Testnet — ще й `CANDIDATE` |
+| `require_model_for_start` | `artifacts.py` | Live — лише `APPROVED`; Demo і Testnet — ще й `CANDIDATE` та `MECHANICAL`; статус і позначка `mechanical` мають збігатися |
+| `create_mechanical_model`, `build_mechanical_metadata` | `artifacts.py` | механічний артефакт `rule_only` для Demo/Testnet (T5.18, рішення 0065): без експерименту, допуску й коридору. CLI `python -m app.ml.mechanical create` (`mechanical.py`) |
 | `target_params_of`, `cost_model_of` | `artifacts.py` | таргет (множники SL/TP, горизонт) і модель витрат з метаданих артефакту: з ними `RiskGate` рахує SL/TP і розмір live-входу (T4.1) |
 | `assess_holdout`, `record_holdout_admission`, `rows_for_opened_holdout` | `artifacts.py` | пороги §5.3 п. 2–4 на звітах запечатаного вікна (`assess_holdout` — чиста функція); допуск сам рахує звіти з даних і відтвореної моделі допуску, один допуск (T2.18, рішення 0030); рядки hold-out лише за відкриттям експерименту |
 | `retrain_registered_recipe` | `artifacts.py` | відтворення моделі допуску і той самий рецепт на всіх даних, без підбору |
@@ -309,7 +311,7 @@ B (`DERIVATIVES_VARIANTS`) і лінії BTC, ETH; ті самі фолди, щ�
 
 ## Артефакти, статуси, перенавчання (T2.11, ТЗ §5.3, §5.4, §5.4.1, §5.7)
 
-`artifacts.py` пише `models/<model_version>/`. Імена: `lgbm-meta-YYYY-MM-DD-NNN`, `lgbm-direct-…`, `rule-only-…`. День — UTC з годинника проєкту (`now_ms`), не локальна північ. `meta` — `model.txt` (текст `Booster.save_model`) і `calibrator.json`. `direct` — той самий склад, що `meta`: `model.txt` і `calibrator.json` (рішення 0022). `rule_only` файлу моделі не має (`artifact_path` у БД порожній). Калібратор — hex-рядки вузлів isotonic або коефіцієнта Platt (`ProbabilityCalibrator.payload`); відновлення не викликає `fit`. Повторний запис тієї самої теки відхиляється. Каталог `models/*/` у git не входить.
+`artifacts.py` пише `models/<model_version>/`. Імена: `lgbm-meta-YYYY-MM-DD-NNN`, `lgbm-direct-…`, `rule-only-…`, `mechanical-<правило>-…`. День — UTC з годинника проєкту (`now_ms`), не локальна північ. `meta` — `model.txt` (текст `Booster.save_model`) і `calibrator.json`. `direct` — той самий склад, що `meta`: `model.txt` і `calibrator.json` (рішення 0022). `rule_only` файлу моделі не має (`artifact_path` у БД порожній). Калібратор — hex-рядки вузлів isotonic або коефіцієнта Platt (`ProbabilityCalibrator.payload`); відновлення не викликає `fit`. Повторний запис тієї самої теки відхиляється. Каталог `models/*/` у git не входить.
 
 `model_metadata.json` — рядки Decimal, без float. `primary_strategy` — `StrategySpec.metadata()` одного правила з `PRIMARY_CANDIDATES` (`name` і `params`), не `PrimarySelection.metadata()`. `decision_rule` — `DecisionRule.metadata()` (`min_edge_atr`, `min_confidence`; дефолт `0.10` і `0.40`). `cost_model` — поля `CostModel` рядками Decimal (`null` у `slippage_sl_*` лишається `null`, тобто 2× вхід). `timeframe` — `1h`. Рецепт LightGBM — рівно ключі журналу, частки рядками, `n_jobs=1`, `deterministic`, `class_weight` порожній; `device` у файл не пишеться. `feature_schema_hash` не містить `side_long`. Поверх прикладу ТЗ §5.4 є `validated_opening_id`, `recipe` (`lgbm`, `feature_columns`, `feature_coverage_ms`, `train_rows`, `include_holdout`, `calibrator`), `reproducibility.model_sha256`, `reproducibility.calibrator_sha256`, `reproducibility.corridor_replicates` (число реплік коридора, з `CANDIDATE`), `metrics.g1_trial_id` і `artifact_dir` (шлях, щоб оновити JSON, коли `artifact_path` порожній). `library_versions` — python і встановлені пакети з `lightgbm`, `numpy`, `scikit-learn`; `pandas` і `xgboost` — лише якщо пакет є (фічі на numpy, pandas у залежностях немає). Якщо `git rev-parse` не відповів або завис (таймаут `GIT_TIMEOUT_S`, 10 с), `read_git_state` повертає `commit=unknown` і `dirty=true`.
 
@@ -328,6 +330,16 @@ B (`DERIVATIVES_VARIANTS`) і лінії BTC, ETH; ті самі фолди, щ�
 Інференс (`assert_runtime`) блокується, якщо хеш колонок, `preprocessing_version` або записана версія `lightgbm` (і `xgboost`, якщо вона в файлі; для `meta` і `direct` — і `scikit-learn`, бо калібратор відновлюється в його об'єкти) не збігаються з кодом. Бустер читається з тих самих байтів, що хешувались (`Booster(model_str=…)`). Хеш колонок артефакту перераховується поточним кодом (зміна вікон чи параметрів фіч його змінює). `predict_probability` і `infer_entry` вимагають `columns=` — колонки вектора з поточного `compute_features` / `FeatureBuffer` (`FeatureRows.columns`), а не з файлу: інший набір або порядок — `InferenceBlocked`. `predict_probability` дописує `side_long` сам. `infer_entry(…, mode=)` і `accept_primary(…, mode=)` пропускають лише модель із `db_status` (його ставить тільки `load_registered_model`), чий статус торгує в цьому режимі (Live — `APPROVED`). `infer_entry` калібрує і кличе `decide_entry`; `accept_primary` — лише `rule_only`.
 
 Для торгівлі модель читає `load_registered_model(session, model_version)` (файли каталогу читаються в потоці — `asyncio.to_thread`, торговий процес не блокує event loop, T5.2 4/5). Рецепт у `model_metadata.json` має дорівнювати `models.metadata_json`: `decision_rule`, витрати, таргет, схема, рецепт, хеші. sha256 `model.txt` — `artifact_sha256` у БД, sha256 `calibrator.json` — `calibrator_sha256`. Інакше `ArtifactError`. Поля переходу (`status`, `live_corridor`, `n_trials_total`, `metrics`, `approval_audit_after_id`, `corridor_replicates`) беруться з БД, а `db_status` — статус рядка. Файл — копія, яку `_transition` пише після запису в БД атомарно (tmp + rename). Збій запису лише логується (`model_metadata_write_failed`) і перехід не блокує, зокрема `RETIRED`. Відкат транзакції після запису файлу модель не «заморожує». `load_model` будь-яку помилку читання (немає файлу, зіпсований JSON, ключ, `InvalidOperation`, `AttributeError`, LightGBM) теж перетворює на `ArtifactError`. `write_artifact` на зайнятий каталог — теж `ArtifactError`. Джерело істини для статусу — БД.
+
+**Механічний артефакт** (T5.18, рішення 0065, ТЗ §13) — `rule_only` для перевірки механіки бота, коли допущеної моделі
+немає. `create_mechanical_model(sessions, spec=, trade_symbol=, root=)` бере правило лише з `PRIMARY_CANDIDATES`, а
+`TargetParams()`, `CostModel()` і `DecisionRule()` — за замовчуванням; таймфрейм 1h. `git_dirty` — відмова. Рядок одразу
+вставляється зі статусом `MECHANICAL`; перехід лише в `RETIRED`. Позначка `mechanical: true` у файлі й у
+`metadata_json` незмінна (тригер БД), лишається після `RETIRED`. `experiment_id`, `validated_by`, `live_corridor`,
+`n_trials_total`, `data_hash`, `train_range_ms` порожні: у журнал спроб нічого не пишеться, N той самий, hold-out не
+читається. `register_model`, `promote_to_candidate`, `approve_model` і перенавчання йому відмовляють. Модель із
+позначкою, але іншим статусом (чи навпаки), не торгує в жодному режимі. Збій вставки в БД прибирає щойно записаний
+каталог. Drift для `rule_only` не рахується; зведення ML Studio механічну модель не враховує.
 
 ## Статистика і Gate G1 (T2.6, ТЗ §5.2.5, §5.3, §5.7, §5А.10)
 
@@ -515,10 +527,12 @@ N ≤ `ORDER_FLOW_JOURNAL_LIMIT` (102): план перевіряється до
 ## Таблиці БД
 
 - `models` — PK `model_version`; поля з `model_metadata.json` (ТЗ §5.4) + повний JSON у `metadata_json`;
-  `status` `TRAINED`/`CANDIDATE`/`APPROVED`/`RETIRED`. Обмеження: `git_dirty` → не `CANDIDATE`/`APPROVED`;
+  `status` `TRAINED`/`CANDIDATE`/`APPROVED`/`RETIRED`/`MECHANICAL`. Обмеження: `git_dirty` → не `CANDIDATE`/`APPROVED`;
   `CANDIDATE`/`APPROVED` мають `live_corridor`; `APPROVED` має `confirmed_audit_id` — підтверджений запис `audit_log` з дією `model.approve` і `target = model_version`
   (тригер; один запис — одна модель; ставить лише людина); `trade_symbol` і `research_line` — канонічний символ;
-  `artifact_path` порожній ⇔ `label_type = 'rule_only'`; `validated_by` — інша модель.
+  `artifact_path` порожній ⇔ `label_type = 'rule_only'`; `validated_by` — інша модель. `MECHANICAL` (міграція `0021`,
+  T5.18) — лише `rule_only` з позначкою `mechanical`, не `git_dirty`, без експерименту, `validated_by`, коридору й
+  підтвердження; склад тримається й після `RETIRED`; тригер: з'являється лише вставкою, далі лише `RETIRED`, позначка не змінюється.
 - `experiments` — `id` (`exp-0042`), `research_line` (= торговий символ), `symbols` (кожен — канонічний символ), первинна стратегія, параметри,
   seed, діапазон даних, `n_trials_line`, `dsr`, `pbo` ∈ [0, 1] — знімок останнього відкриття hold-out цього експерименту (спроба — `result.trial_id` того відкриття).
 - `experiment_trials` — **append-only** (тригер): `UNIQUE (experiment_id, trial_no)`, `state`, `params`,
@@ -561,3 +575,4 @@ N ≤ `ORDER_FLOW_JOURNAL_LIMIT` (102): план перевіряється до
 | T5.8 3/4 | `[x]` | калібрування slippage: `slippage_calibration.py`, CLI `python -m app.ml.slippage_calibration`. Тести: `tests/ml/test_slippage_calibration.py` (ноги, пізні рядки, мінімум, лише підвищення — hypothesis, Testnet окремо, рядки з БД) |
 | T5.8 2/3 | `[x]` | drift фіч: PSI топ-5 за gain на квантильних кошиках еталона `train_range_ms`, таблиця `drift_checks`; рахує задача воркера `drift_check` (`app/jobs/drift.py`). Тести: `tests/ml/test_drift.py` (PSI, кошики, gain, синтетичний зсув і той самий режим, look-ahead), `tests/jobs/test_drift_db.py` |
 | T5.8 4/4 | `[x]` | поріг фічі — емпіричний нуль `max(0.25, p95 PSI вікон еталона)` (`null_windows`, `null_psi`, `drift_threshold`). Тести: `tests/ml/test_drift.py` (вікна нуля, пропуск коротких вікон, поріг, стеля PSI, повільна фіча без зсуву, поріг не залежить від поточного вікна, закороткий еталон), `tests/jobs/test_drift_db.py` (PSI вище 0.25, але в межах нуля — не порушення) |
+| T5.18 | `[x]` | механічний артефакт `rule_only` для Demo/Testnet: `create_mechanical_model`, `mechanical.py`, міграція 0021 (рішення 0065). Тести: `tests/ml/test_mechanical.py`, `tests/trading/test_mechanical_bot_db.py` |

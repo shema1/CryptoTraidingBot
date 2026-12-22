@@ -15,6 +15,7 @@ import { FieldHelp } from "../help/FieldHelp";
 import { botStatusHelp, modelStatusHelp, orderStateHelp, pauseHelp, positionStatusHelp } from "../labels";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
+import { MechanicalChip } from "../ui/MechanicalChip";
 import { ModeChip } from "../ui/ModeChip";
 import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
@@ -418,8 +419,12 @@ export function Bots({ session, onUnauthorized }: Props) {
                           </span>
                         ))}
                   </td>
-                  <td>{formatText(row.model_version)}</td>
-                  <td>{formatText(row.pending_model_version)}</td>
+                  <td>
+                    {formatText(row.model_version)} <MechanicalChip show={row.mechanical} />
+                  </td>
+                  <td>
+                    {formatText(row.pending_model_version)} <MechanicalChip show={row.pending_mechanical} />
+                  </td>
                   <td><Time ms={row.updated_at_ms} /></td>
                 </tr>
               ))}
@@ -440,10 +445,12 @@ export function Bots({ session, onUnauthorized }: Props) {
               {card !== null && card.id === bot.id ? card.account_name : accountName(bot.account_id)}
             </li>
             <li>
-              Модель <FieldHelp id="bot.model" />: {formatText(bot.model_version)}
+              Модель <FieldHelp id="bot.model" />: {formatText(bot.model_version)}{" "}
+              <MechanicalChip show={bot.mechanical} />
             </li>
             <li>
-              Pending <FieldHelp id="column.bot.pending_model" />: {formatText(bot.pending_model_version)}
+              Pending <FieldHelp id="column.bot.pending_model" />: {formatText(bot.pending_model_version)}{" "}
+              <MechanicalChip show={bot.pending_mechanical} />
             </li>
             <li>
               Попередня <FieldHelp id="column.bot.previous_model" />: {formatText(bot.previous_model_version)}
@@ -597,6 +604,7 @@ function modelWord(model: Model): string {
 // Lines for the dialog: values the API already returned, no arithmetic.
 function botFacts(bot: Bot, card: BotCard | null, account: string): string[] {
   const facts = [`Акаунт: ${account} (${bot.mode})`, `Символ: ${bot.symbol} ${bot.timeframe}`, `Модель: ${formatText(bot.model_version)}`];
+  if (bot.mechanical) facts.push("Механічний бот: перевірка механіки, не модель");
   if (card !== null && card.id === bot.id) facts.push(`Позиція: ${positionText(card.open_position)}`);
   return facts;
 }

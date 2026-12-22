@@ -11,6 +11,7 @@ import { FieldHelp } from "../help/FieldHelp";
 import { botStatusHelp, pauseHelp, riskStatusHelp } from "../labels";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
+import { MechanicalChip } from "../ui/MechanicalChip";
 import { ModeChip } from "../ui/ModeChip";
 import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
@@ -242,7 +243,9 @@ export function Dashboard({ session, onUnauthorized }: Props) {
                             </span>
                           ))}
                     </td>
-                    <td>{formatText(bot.model_version)}</td>
+                    <td>
+                      {formatText(bot.model_version)} <MechanicalChip show={bot.mechanical} />
+                    </td>
                     <td>
                       <Time ms={bot.updated_at_ms} />
                     </td>

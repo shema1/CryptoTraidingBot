@@ -21,12 +21,23 @@ from structlog.testing import capture_logs
 from app.ml.models import ModelArtifact
 from app.trading.corridor import (
     MODEL_UNDERPERFORMS,
+    NO_CORRIDOR,
     BotTradeResult,
     evaluate_closed_trades,
     has_unevaluated_trades,
 )
 from app.trading.models import Bot, BotTradeResultRow, DecisionLog, Position
-from tests.db.factories import HOUR_MS, SYMBOL, T0, make_account, make_bot, make_model, make_order, make_signal
+from tests.db.factories import (
+    HOUR_MS,
+    SYMBOL,
+    T0,
+    make_account,
+    make_bot,
+    make_mechanical_model,
+    make_model,
+    make_order,
+    make_signal,
+)
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -416,3 +427,105 @@ async def test_database_keeps_one_result_per_position_and_per_series_step(conn: 
         with pytest.raises(DBAPIError, match="append-only"):
             await conn.execute(delete(BotTradeResultRow).where(BotTradeResultRow.position_id == evaluated))
         await nested.rollback()
+
+
+# --- механічний артефакт: коридору немає (T5.18, рішення 0065) ---
+
+
+async def _mechanical_world(conn: AsyncConnection, mode: str) -> World:
+    account = await make_account(conn, mode)
+    model = await make_mechanical_model(conn)
+    bot = await make_bot(conn, account, mode, model_version=model)
+    sessions = async_sessionmaker(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
+    return World(conn, sessions, account, bot, model, mode)
+
+
+@pytest.mark.parametrize("mode", ["demo", "testnet"])
+async def test_mechanical_trades_are_recorded_without_threshold_or_pause(conn: AsyncConnection, mode: str) -> None:
+    world = await _mechanical_world(conn, mode)
+    for _ in range(12):  # довга серія збитків: для моделі з коридором це пауза
+        await _trade(world, "-1")
+    results = await _evaluate(world)
+    assert {(item.outcome, item.threshold_cum_r, item.max_loss_streak, item.breach) for item in results} == {
+        (NO_CORRIDOR, None, None, False)
+    }
+    assert [(item.n_trades, item.cum_r, item.loss_streak) for item in results][-1] == (12, D("-12"), 12)
+    # Серія триває між викликами, як у моделі з коридором.
+    await _trade(world, "0.5")
+    (last,) = await _evaluate(world)
+    assert (last.n_trades, last.cum_r, last.loss_streak) == (13, D("-11.5"), 0)
+    assert len(await _rows(world)) == 13
+    assert await _bot(world) == ("RUNNING", [])
+    async with world.sessions() as session:
+        assert await has_unevaluated_trades(session, world.bot) is False
+
+
+async def test_unmeasurable_mechanical_trade_still_pauses_a_demo_bot(conn: AsyncConnection) -> None:
+    world = await _mechanical_world(conn, "demo")
+    await _trade(world, "-1")
+    await _trade(world, None)
+    results = await _evaluate(world)
+    assert [(item.outcome, item.paused) for item in results] == [(NO_CORRIDOR, False), ("UNMEASURABLE", True)]
+    assert await _bot(world) == ("PAUSED", [MODEL_UNDERPERFORMS])
+
+
+async def test_trade_closed_after_the_mechanical_model_retired_is_evaluated(conn: AsyncConnection) -> None:
+    world = await _mechanical_world(conn, "demo")
+    await _trade(world, "-1")
+    await conn.execute(update(ModelArtifact).where(ModelArtifact.model_version == world.model).values(status="RETIRED"))
+    (result,) = await _evaluate(world)
+    assert result.outcome == NO_CORRIDOR
+
+
+async def test_model_without_mark_and_corridor_still_blocks_entries(conn: AsyncConnection) -> None:
+    world = await _world(conn)
+    plain = await make_model(conn, label_type="rule_only", artifact_path=None)
+    await _trade(world, "-1", model=plain)
+    with pytest.raises(ValueError, match="live_corridor"):
+        await _evaluate(world)
+    async with world.sessions() as session:
+        assert await has_unevaluated_trades(session, world.bot) is True
+
+
+async def test_live_has_no_exception_for_a_mechanical_model(conn: AsyncConnection) -> None:
+    # БД не дає Live-боту такої моделі; якби вона там опинилась, угода лишається неоціненою, входів немає.
+    world = await _mechanical_world(conn, "demo")
+    await _trade(world, "-1")
+    world.mode = "live"
+    with pytest.raises(ValueError, match="live_corridor"):
+        await _evaluate(world)
+    assert await _rows(world) == []
+
+
+async def test_database_keeps_threshold_rules_of_both_outcomes(conn: AsyncConnection) -> None:
+    world = await _mechanical_world(conn, "demo")
+    position = await _trade(world, "-1")
+    base: dict[str, Any] = {
+        "position_id": position,
+        "bot_id": world.bot,
+        "account_id": world.account,
+        "mode": world.mode,
+        "model_version": world.model,
+        "r_multiple": D("-1"),
+        "n_trades": 1,
+        "cum_r": D("-1"),
+        "loss_streak": 1,
+        "below_corridor": False,
+        "streak_exceeded": False,
+        "paused": False,
+        "evaluated_at_ms": NOW,
+    }
+    for values, constraint in (
+        ({"outcome": "NO_CORRIDOR", "threshold_cum_r": D("-1")}, "no_corridor_has_no_threshold|measured_has_series"),
+        ({"outcome": "NO_CORRIDOR", "max_loss_streak": 2}, "no_corridor_has_no_threshold"),
+        ({"outcome": "NO_CORRIDOR", "paused": True}, "bot_trade_results"),
+        ({"outcome": "NO_CORRIDOR", "r_multiple": None}, "no_corridor_has_no_threshold"),
+        # Live без коридору не буває: помилка коду не запише угоду Live повз поріг.
+        ({"outcome": "NO_CORRIDOR", "mode": "live"}, "no_corridor_has_no_threshold"),
+        # Виміряна угода без порогу серії — як і раніше, помилка.
+        ({"outcome": "MEASURED", "threshold_cum_r": D("-1.5")}, "measured_has_max_loss_streak"),
+    ):
+        async with conn.begin_nested() as nested:
+            with pytest.raises(IntegrityError, match=constraint):
+                await conn.execute(insert(BotTradeResultRow).values({**base, **values}))
+            await nested.rollback()

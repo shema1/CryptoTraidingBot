@@ -16,7 +16,7 @@ import asyncio
 import json
 import math
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Final
@@ -24,7 +24,7 @@ from typing import Any, Final
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.api.bots import _bot_out
+from app.api.bots import bot_payload, mechanical_versions
 from app.api.control import AlertsControl
 from app.api.jobs import job_out as _job_out
 from app.api.orders import OrderOut
@@ -125,7 +125,7 @@ class UiFeed:
         """Один прохід: БД, потім знімок сповіщень. Для тестів і для `run`."""
         async with asyncio.timeout(self._query_timeout_s):
             async with self._sessions() as session:
-                await self._poll_versioned(session, Bot, "bots", self._bots, _bot_data)
+                await self._poll_versioned(session, Bot, "bots", self._bots, _bot_data, prepare=_mechanical)
                 await self._poll_versioned(session, Position, "positions", self._positions, _position_data)
                 await self._poll_versioned(session, Order, "orders", self._orders, _order_data)
                 await self._poll_jobs(session)
@@ -137,13 +137,17 @@ class UiFeed:
         model: Any,
         channel: str,
         cursor: _Cursor,
-        payload: Callable[[Any], Mapping[str, object]],
+        payload: Callable[..., Mapping[str, object]],
+        *,
+        prepare: Callable[[AsyncSession, Sequence[Any]], Awaitable[Mapping[str, Any]]] | None = None,
     ) -> None:
+        """`prepare` дочитує дані для рядків проходу до серіалізації: збій БД тут — збій проходу, а не рядка."""
         rows = (
             await session.scalars(
                 select(model).where(model.updated_at_ms >= cursor.since_ms).order_by(model.updated_at_ms, model.id)
             )
         ).all()
+        extra = {} if prepare is None else await prepare(session, rows)
         for row in rows:
             version = row.version
             updated_ms = row.updated_at_ms
@@ -152,7 +156,7 @@ class UiFeed:
             if updated_ms == cursor.since_ms and cursor.seen.get(row.id) == version:
                 continue
             try:
-                data = payload(row)
+                data = payload(row, **extra)
             except Exception as exc:  # noqa: BLE001 — зіпсований рядок не зупиняє решту каналів
                 _log.error("ui_row_unreadable", channel=channel, error_type=type(exc).__name__)
                 _remember(cursor, row.id, version, updated_ms)
@@ -249,8 +253,12 @@ def _remember(cursor: _Cursor, row_id: uuid.UUID, version: int, updated_ms: int)
     cursor.seen[row_id] = version
 
 
-def _bot_data(bot: Bot) -> dict[str, object]:
-    return _bot_out(bot).model_dump(mode="json")
+async def _mechanical(session: AsyncSession, bots: Sequence[Bot]) -> dict[str, Any]:
+    return {"mechanical": await mechanical_versions(session, bots)}
+
+
+def _bot_data(bot: Bot, *, mechanical: frozenset[str]) -> dict[str, object]:
+    return bot_payload(bot, mechanical).model_dump(mode="json")
 
 
 def _position_data(position: Position) -> dict[str, object]:

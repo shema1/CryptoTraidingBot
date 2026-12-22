@@ -567,7 +567,8 @@ class DecisionLog(Base):
 
 
 # --- Коридор результатів (ТЗ §5.7, T5.8, рішення 0049) ---
-TRADE_RESULT_OUTCOMES: tuple[str, ...] = ("MEASURED", "UNMEASURABLE")
+# `NO_CORRIDOR` — угода механічного артефакту: R і серія без порогу й паузи (T5.18, рішення 0065).
+TRADE_RESULT_OUTCOMES: tuple[str, ...] = ("MEASURED", "UNMEASURABLE", "NO_CORRIDOR")
 
 
 class BotTradeResultRow(Base):
@@ -588,10 +589,17 @@ class BotTradeResultRow(Base):
             name="measured_has_series",
         ),
         CheckConstraint(
-            "outcome = 'MEASURED' OR (r_multiple IS NULL AND n_trades IS NULL AND cum_r IS NULL"
+            "outcome <> 'UNMEASURABLE' OR (r_multiple IS NULL AND n_trades IS NULL AND cum_r IS NULL"
             " AND loss_streak IS NULL AND threshold_cum_r IS NULL)",
             name="unmeasurable_has_no_series",
         ),
+        CheckConstraint(
+            "outcome <> 'NO_CORRIDOR' OR (r_multiple IS NOT NULL AND n_trades IS NOT NULL AND cum_r IS NOT NULL"
+            " AND loss_streak IS NOT NULL AND threshold_cum_r IS NULL AND max_loss_streak IS NULL"
+            " AND NOT below_corridor AND NOT streak_exceeded AND NOT paused AND mode IN ('demo', 'testnet'))",
+            name="no_corridor_has_no_threshold",
+        ),
+        CheckConstraint("outcome <> 'MEASURED' OR max_loss_streak IS NOT NULL", name="measured_has_max_loss_streak"),
         CheckConstraint("n_trades IS NULL OR n_trades > 0", name="n_trades_positive"),
         CheckConstraint("loss_streak IS NULL OR loss_streak >= 0", name="loss_streak_non_negative"),
         CheckConstraint("max_loss_streak >= 0", name="max_loss_streak_non_negative"),
@@ -607,7 +615,7 @@ class BotTradeResultRow(Base):
             "model_version",
             "n_trades",
             unique=True,
-            postgresql_where=text("outcome = 'MEASURED'"),
+            postgresql_where=text("outcome <> 'UNMEASURABLE'"),
         ),
     )
 
@@ -627,7 +635,8 @@ class BotTradeResultRow(Base):
     loss_streak: Mapped[int | None]
     # Поріг кроку: `p5_cum_r[N]`, після кінця коридору — останній.
     threshold_cum_r: Mapped[Decimal | None]
-    max_loss_streak: Mapped[int]
+    # Порожнє — коридору немає (механічний артефакт, міграція 0021).
+    max_loss_streak: Mapped[int | None]
     below_corridor: Mapped[bool]
     streak_exceeded: Mapped[bool]
     # Оцінка вимагала паузи `MODEL_UNDERPERFORMS` (порушення в Demo чи Live); причина могла вже стояти —

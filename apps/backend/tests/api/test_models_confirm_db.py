@@ -145,8 +145,12 @@ async def test_confirmed_approve_sets_approved_once_and_hides_the_token(api_fact
 
 @pytest.mark.parametrize(
     ("status", "label_type", "reason"),
-    [("TRAINED", "meta", "model_not_candidate"), ("CANDIDATE", "direct", "direct_not_approvable")],
-    ids=["trained", "direct"],
+    [
+        ("TRAINED", "meta", "model_not_candidate"),
+        ("CANDIDATE", "direct", "direct_not_approvable"),
+        ("MECHANICAL", "rule_only", "model_not_candidate"),
+    ],
+    ids=["trained", "direct", "mechanical"],
 )
 async def test_model_that_cannot_be_approved_refuses_before_confirmation(
     api_factory: Any, status: str, label_type: str, reason: str

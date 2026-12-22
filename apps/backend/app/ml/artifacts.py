@@ -22,6 +22,10 @@ seed — артефакту. Звітів від викликача він не 
 Інференс читає модель через `load_registered_model`: файли мають збігтися з рядком БД і своїми хешами.
 Інференс блокується, якщо `feature_schema_hash`, `preprocessing_version` або версія `lightgbm`
 (і `xgboost`, якщо вона записана) не збігаються з поточним кодом. Live стартує лише з `APPROVED`.
+
+Механічний артефакт (`create_mechanical_model`, T5.18, рішення 0065) — `rule_only` зі статусом `MECHANICAL` і незмінною
+позначкою `mechanical: true`: перевірка механіки бота без допущеної моделі. Експерименту, допуску й коридору не має, у
+журнал спроб не пише. Торгує лише в Demo/Testnet; Live відмовляє за будь-якого статусу. Далі — тільки `RETIRED`.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -49,7 +54,8 @@ from typing import Any
 import lightgbm as lgb
 import numpy as np
 from pydantic import BaseModel
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, null, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.models import AUDIT_ACTION_MODEL_APPROVE, AuditLog
@@ -72,6 +78,7 @@ from app.ml.features import (
     PREPROCESSING_VERSION,
     ResearchOnlyFeatures,
     SymbolData,
+    feature_columns,
     feature_schema_hash,
     require_tradable_columns,
 )
@@ -84,7 +91,16 @@ from app.ml.meta_model import (
     _holdout_rule_signals,
     fit_frozen_meta,
 )
-from app.ml.models import LABEL_TYPES, Experiment, ExperimentTrial, HoldoutOpening, ModelArtifact
+from app.ml.models import (
+    LABEL_TYPES,
+    MECHANICAL_KEY,
+    MODEL_MECHANICAL,
+    Experiment,
+    ExperimentTrial,
+    HoldoutOpening,
+    ModelArtifact,
+    is_mechanical,
+)
 from app.ml.statistics import (
     DEFAULT_BOOTSTRAP_REPLICATES,
     DSR_MIN,
@@ -152,10 +168,11 @@ _TRANSITIONS: dict[str, frozenset[str]] = {
     "CANDIDATE": frozenset({"APPROVED", "RETIRED"}),
     "APPROVED": frozenset({"RETIRED"}),
     "RETIRED": frozenset(),
+    MODEL_MECHANICAL: frozenset({"RETIRED"}),
 }
 _TRADABLE: dict[str, frozenset[str]] = {
-    "demo": frozenset({"CANDIDATE", "APPROVED"}),
-    "testnet": frozenset({"CANDIDATE", "APPROVED"}),
+    "demo": frozenset({"CANDIDATE", "APPROVED", MODEL_MECHANICAL}),
+    "testnet": frozenset({"CANDIDATE", "APPROVED", MODEL_MECHANICAL}),
     "live": frozenset({"APPROVED"}),
 }
 _LGBM_DECIMAL = frozenset(
@@ -187,7 +204,7 @@ class InferenceBlocked(RuntimeError):
 
 
 class ModelNotTradable(ArtifactError):
-    """Цей статус моделі не торгує в заданому режимі. Live приймає лише APPROVED."""
+    """Ця модель не торгує в заданому режимі. Live приймає лише APPROVED і ніколи — механічний артефакт."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,10 +430,18 @@ def allocate_version(root: Path, label_type: str, *, at_ms: int | None = None) -
     """`lgbm-meta-YYYY-MM-DD-001`. День — з годинника проєкту, не з локальної півночі."""
     if label_type not in LABEL_TYPES:
         raise ArtifactError("невідомий label_type")
-    stamp = datetime.fromtimestamp(_millis(at_ms if at_ms is not None else now_ms()) / 1000, tz=UTC)
     prefix = {"meta": "lgbm-meta", "direct": "lgbm-direct", "rule_only": "rule-only"}[label_type]
-    head = f"{prefix}-{stamp.strftime('%Y-%m-%d')}-"
-    taken = {path.name for path in root.iterdir()} if root.exists() else set()
+    return _free_version(root, _version_head(prefix, at_ms), taken=frozenset())
+
+
+def _version_head(prefix: str, at_ms: int | None) -> str:
+    stamp = datetime.fromtimestamp(_millis(at_ms if at_ms is not None else now_ms()) / 1000, tz=UTC)
+    return f"{prefix}-{stamp.strftime('%Y-%m-%d')}-"
+
+
+def _free_version(root: Path, head: str, *, taken: frozenset[str]) -> str:
+    """Перший вільний номер дня: немає ні каталогу в `root`, ні версії в `taken`."""
+    taken = taken | ({path.name for path in root.iterdir()} if root.exists() else set())
     for number in range(1, 1000):
         version = f"{head}{number:03d}"
         if version not in taken:
@@ -580,6 +605,68 @@ def build_metadata(
     }
 
 
+def build_mechanical_metadata(
+    *,
+    model_version: str,
+    spec: StrategySpec,
+    trade_symbol: str,
+    git: GitState,
+    library_versions: Mapping[str, str],
+) -> dict[str, Any]:
+    """`model_metadata.json` механічного артефакту (рішення 0065): правило каталогу з параметрами проєкту за
+    замовчуванням. Підбору немає, тож експерименту, даних навчання, допуску й коридору теж немає — `null`.
+    """
+    if type(spec) is not StrategySpec or spec not in PRIMARY_CANDIDATES:
+        raise ArtifactError("артефакт лише для зафіксованого кандидата")
+    if type(git) is not GitState or not git.commit:
+        raise ArtifactError("git-стан зіпсований")
+    if git.dirty:
+        raise ArtifactError("механічний артефакт — лише з закоміченого коду (git_dirty)")
+    _symbol(trade_symbol)
+    columns = feature_columns(())
+    return {
+        "model_version": model_version,
+        "algorithm": "rule",
+        "label_type": "rule_only",
+        MECHANICAL_KEY: True,
+        "primary_strategy": spec.metadata(),
+        "trade_symbol": trade_symbol,
+        "train_symbols": [trade_symbol],
+        "timeframe": "1h",
+        "feature_schema_hash": feature_schema_hash(columns),
+        "preprocessing_version": PREPROCESSING_VERSION,
+        "train_range_ms": None,
+        "target_params": _target_payload(TargetParams()),
+        "cost_model": _cost_payload(CostModel()),
+        "decision_rule": DecisionRule().metadata(),
+        "metrics": {},
+        "experiment_id": None,
+        "n_trials_total": None,
+        "validated_by": None,
+        "validated_opening_id": None,
+        "live_corridor": None,
+        "reproducibility": {
+            "git_commit": git.commit,
+            "git_dirty": git.dirty,
+            "data_hash": None,
+            "seed": None,
+            "library_versions": _library_versions(library_versions),
+            "model_sha256": None,
+            "calibrator_sha256": None,
+            "corridor_replicates": None,
+        },
+        "status": MODEL_MECHANICAL,
+        "recipe": {
+            "lgbm": None,
+            "feature_columns": list(columns),
+            "feature_coverage_ms": None,
+            "train_rows": None,
+            "include_holdout": False,
+            "calibrator": None,
+        },
+    }
+
+
 def write_artifact(
     directory: Path,
     metadata: Mapping[str, Any],
@@ -600,7 +687,9 @@ def write_artifact(
             raise ArtifactError(f"{label} потребує бустер і калібратор")
     else:
         raise ArtifactError("невідомий label_type")
-    if metadata.get("model_version") != directory.name or metadata.get("status") != "TRAINED":
+    _require_mark_matches(metadata)
+    fresh_status = MODEL_MECHANICAL if is_mechanical(metadata) else "TRAINED"
+    if metadata.get("model_version") != directory.name or metadata.get("status") != fresh_status:
         raise ArtifactError("версія каталогу або статус не збігаються з метаданими")
     try:
         directory.mkdir(parents=True)
@@ -752,7 +841,8 @@ def infer_entry(
 ) -> EntryDecision:
     """Live-вхід meta: калібрована ймовірність і `decide_entry`, не `keep`.
 
-    Статус має торгувати в `mode`: Live — лише `APPROVED`, Demo/Testnet — ще `CANDIDATE`.
+    Статус має торгувати в `mode`: Live — лише `APPROVED`, Demo/Testnet — ще `CANDIDATE`
+    (механічний артефакт — `rule_only`, його вхід — `accept_primary`).
     `loaded` — з `load_registered_model` (статус звірено з БД). Витрати і таргет — ті, що в артефакті.
     `columns` — колонки `values` з поточного коду фіч (`FeatureRows.columns`).
     """
@@ -965,6 +1055,8 @@ async def register_model(session: AsyncSession, directory: Path) -> str:
     """
     loaded = load_model(directory)
     meta = loaded.metadata
+    if is_mechanical(meta):
+        raise ArtifactError("механічний артефакт реєструє лише create_mechanical_model")
     if meta["recipe"]["include_holdout"] is not False or meta["validated_by"] is not None:
         raise ArtifactError("перенавчену модель реєструє лише retrain_registered_recipe")
     if meta.get("validated_opening_id") is not None:
@@ -1105,6 +1197,7 @@ async def promote_to_candidate(
     входу і R кожної звіряються з журналом.
     """
     row = await _model(session, model_version)
+    _refuse_mechanical(row, "не стає CANDIDATE")
     if row.git_dirty:
         raise ArtifactError("модель з git_dirty не стає CANDIDATE")
     if row.status != "TRAINED":
@@ -1166,6 +1259,7 @@ async def approve_model(session: AsyncSession, *, model_version: str, confirmed_
     Умова 5 ТЗ §5.3 (7 днів Testnet без аномалій) — на людині, що підтверджує.
     """
     row = await _model(session, model_version)
+    _refuse_mechanical(row, "не стає APPROVED")
     if row.label_type == "direct":
         raise ArtifactError("direct не стає APPROVED до T5.x (рішення 0022)")
     if row.status != "CANDIDATE":
@@ -1196,28 +1290,114 @@ async def approve_model(session: AsyncSession, *, model_version: str, confirmed_
 
 
 async def retire_model(session: AsyncSession, *, model_version: str) -> None:
-    """`CANDIDATE` або `APPROVED` → `RETIRED`. Коридор не перераховується."""
+    """`CANDIDATE`, `APPROVED` або `MECHANICAL` → `RETIRED`. Коридор не перераховується, позначка лишається."""
     row = await _model(session, model_version)
-    if row.status not in ("CANDIDATE", "APPROVED"):
-        raise ArtifactError("RETIRED ставиться з CANDIDATE або APPROVED")
+    if row.status not in ("CANDIDATE", "APPROVED", MODEL_MECHANICAL):
+        raise ArtifactError("RETIRED ставиться з CANDIDATE, APPROVED або MECHANICAL")
     meta = dict(row.metadata_json)
     meta["status"] = "RETIRED"
     await _transition(session, row, status="RETIRED", metadata=meta, live_corridor=row.live_corridor)
 
 
 async def require_model_for_start(session: AsyncSession, *, model_version: str, mode: str) -> ModelArtifact:
-    """Чи можна підняти бота з цією моделлю. Live — лише APPROVED. Demo і Testnet — ще й CANDIDATE.
+    """Чи можна підняти бота з цією моделлю. Live — лише APPROVED. Demo і Testnet — ще й CANDIDATE та механічний
+    артефакт (`MECHANICAL`, рішення 0065).
 
     `direct` до T5.x не торгує в жодному режимі (рішення 0022): інференсу для нього немає.
     """
     if mode not in MODES:
         raise ArtifactError("режим — demo, testnet або live")
     row = await _model(session, model_version)
-    if row.label_type == "direct":
-        raise ModelNotTradable(f"{mode}: direct не торгує до T5.x (рішення 0022)")
-    if row.status not in _TRADABLE[mode]:
-        raise ModelNotTradable(f"{mode} не стартує з моделлю у статусі {row.status}")
+    _require_mode_accepts(mode, status=row.status, label_type=row.label_type, metadata=row.metadata_json)
     return row
+
+
+def _require_mode_accepts(mode: str, *, status: str, label_type: object, metadata: Mapping[str, Any]) -> None:
+    """Єдине правило «яка модель у якому режимі торгує»: старт, призначення, `RiskGate`, прогрів і вхід.
+
+    Механічний артефакт упізнається за двома ознаками — статусом і позначкою. Live відмовляє, якщо є хоч одна з них;
+    Demo/Testnet — якщо вони не збігаються.
+    """
+    if status == MODEL_MECHANICAL or is_mechanical(metadata):
+        if mode not in ("demo", "testnet"):
+            raise ModelNotTradable(f"{mode}: механічний артефакт торгує лише в Demo/Testnet (рішення 0065)")
+        if status != MODEL_MECHANICAL or metadata.get(MECHANICAL_KEY) is not True or label_type != "rule_only":
+            raise ModelNotTradable(f"{mode}: механічний артефакт у статусі {status} не торгує (рішення 0065)")
+    if label_type == "direct":
+        raise ModelNotTradable(f"{mode}: direct не торгує до T5.x (рішення 0022)")
+    if status not in _TRADABLE[mode]:
+        raise ModelNotTradable(f"{mode} не торгує моделлю у статусі {status}")
+
+
+def _refuse_mechanical(row: ModelArtifact, action: str) -> None:
+    if row.status == MODEL_MECHANICAL or is_mechanical(row.metadata_json):
+        raise ArtifactError(f"механічний артефакт {action} (рішення 0065)")
+
+
+def _require_mark_matches(metadata: Mapping[str, Any]) -> None:
+    """Позначка — лише `true`, лише в `rule_only` і лише разом зі статусом `MECHANICAL` чи `RETIRED`."""
+    if not is_mechanical(metadata):
+        if metadata.get("status") == MODEL_MECHANICAL:
+            raise ArtifactError("статус MECHANICAL без позначки механічного артефакту")
+        return
+    if (
+        metadata[MECHANICAL_KEY] is not True
+        or metadata.get("label_type") != "rule_only"
+        or metadata.get("status") not in (MODEL_MECHANICAL, "RETIRED")
+    ):
+        raise ArtifactError("позначка механічного артефакту не збігається з типом чи статусом")
+
+
+async def create_mechanical_model(
+    sessions: SessionFactory,
+    *,
+    spec: StrategySpec,
+    trade_symbol: str,
+    root: Path,
+    at_ms: int | None = None,
+) -> str:
+    """Створити й зареєструвати механічний артефакт (рішення 0065): лише Demo/Testnet, без експерименту й журналу спроб.
+
+    Один виклик — один каталог і один рядок `models`. Якщо рядок не записано, каталог прибирається: інакше лишилась би
+    версія, якої немає в БД. Незакомічений код — відмова.
+    """
+    git = await asyncio.to_thread(read_git_state, repo_models_dir().parent)
+    if type(spec) is not StrategySpec or spec not in PRIMARY_CANDIDATES:
+        raise ArtifactError("артефакт лише для зафіксованого кандидата")
+    head = _version_head(f"mechanical-{spec.name}", at_ms)
+    async with sessions() as session, session.begin():
+        # Номер вільний і на диску, і в БД: у кожного worktree свій `models/`, а БД може бути спільна.
+        known = await session.scalars(
+            select(ModelArtifact.model_version).where(ModelArtifact.model_version.startswith(head, autoescape=True))
+        )
+        version = _free_version(root, head, taken=frozenset(known.all()))
+    metadata = build_mechanical_metadata(
+        model_version=version,
+        spec=spec,
+        trade_symbol=trade_symbol,
+        git=git,
+        library_versions=current_library_versions(),
+    )
+    directory = root / version
+    try:
+        await asyncio.to_thread(write_artifact, directory, metadata, booster=None, calibrator=None)
+    except ArtifactError:
+        # Відмова до створення каталогу. Якщо він уже є, його щойно створив інший процес: чужого не прибираємо.
+        raise
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    try:
+        loaded = await asyncio.to_thread(load_model, directory)
+        async with sessions() as session, session.begin():
+            registered = await _insert_model(session, loaded)
+    except IntegrityError as exc:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise ArtifactError("версія вже є в БД або БД відхилила механічний артефакт") from exc
+    except BaseException:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    return registered
 
 
 async def retrain_registered_recipe(
@@ -1240,6 +1420,7 @@ async def retrain_registered_recipe(
     Навчання і git — у `asyncio.to_thread`, event loop не блокується.
     """
     evidence = await _model(session, validation_version)
+    _refuse_mechanical(evidence, "не перенавчається")
     meta = evidence.metadata_json
     if meta.get("recipe", {}).get("include_holdout") is not False:
         raise ArtifactError("перенавчання стартує з моделі, що не бачила hold-out")
@@ -1398,8 +1579,9 @@ async def _register_retrained(session: AsyncSession, directory: Path, *, grant: 
 
 async def _insert_model(session: AsyncSession, loaded: LoadedModel) -> str:
     meta = loaded.metadata
-    if meta["status"] != "TRAINED" or meta["live_corridor"] is not None:
-        raise ArtifactError("реєструється лише свіжий TRAINED без коридора")
+    fresh_status = MODEL_MECHANICAL if is_mechanical(meta) else "TRAINED"
+    if meta["status"] != fresh_status or meta["live_corridor"] is not None:
+        raise ArtifactError(f"реєструється лише свіжий {fresh_status} без коридора")
     reproducibility = meta["reproducibility"]
     stamp = now_ms()
     await session.execute(
@@ -1411,11 +1593,12 @@ async def _insert_model(session: AsyncSession, loaded: LoadedModel) -> str:
             timeframe=meta["timeframe"],
             feature_schema_hash=meta["feature_schema_hash"],
             preprocessing_version=meta["preprocessing_version"],
-            status="TRAINED",
+            status=fresh_status,
             git_commit=reproducibility["git_commit"],
             git_dirty=bool(reproducibility["git_dirty"]),
             library_versions=dict(reproducibility["library_versions"]),
-            live_corridor=None,
+            # `None` у JSONB пишеться як JSON `null`, а CHECK-и моделі перевіряють SQL NULL.
+            live_corridor=null(),
             validated_by=meta["validated_by"],
             experiment_id=meta["experiment_id"],
             artifact_path=None if meta["label_type"] == "rule_only" else str(loaded.directory / MODEL_FILE),
@@ -1437,12 +1620,11 @@ def _require_tradable(loaded: LoadedModel, mode: str) -> None:
         raise ArtifactError("режим — demo, testnet або live")
     if type(loaded) is not LoadedModel or loaded.db_status is None:
         raise ModelNotTradable(f"{mode}: модель не прочитана з БД (load_registered_model)")
-    if loaded.metadata.get("label_type") == "direct":
-        # Запас міцності (рішення 0022): live-інференсу direct немає до T5.x, тож вхід не пропускає його ніколи.
-        raise ModelNotTradable(f"{mode}: direct не торгує до T5.x (рішення 0022)")
     status = loaded.db_status
-    if status not in _TRADABLE[mode] or loaded.metadata.get("status") != status:
-        raise ModelNotTradable(f"{mode}: вхід не читає модель у статусі {status}")
+    # Запас міцності (рішення 0022): live-інференсу direct немає до T5.x, тож вхід не пропускає його ніколи.
+    _require_mode_accepts(mode, status=status, label_type=loaded.metadata.get("label_type"), metadata=loaded.metadata)
+    if loaded.metadata.get("status") != status:
+        raise ModelNotTradable(f"{mode}: статус моделі {status} не збігається з її метаданими")
 
 
 def _require_validation_model(
@@ -2054,7 +2236,7 @@ async def _transition(
     values: dict[str, Any] = {
         "status": status,
         "metadata_json": metadata,
-        "live_corridor": live_corridor,
+        "live_corridor": null() if live_corridor is None else live_corridor,
         "status_changed_at_ms": now_ms(),
     }
     if confirmed_audit_id is not None:
@@ -2116,6 +2298,7 @@ def _load_directory(directory: Path) -> LoadedModel:
     payload = json.loads((directory / METADATA_FILE).read_text(encoding="utf-8"))
     if not isinstance(payload, dict) or payload.get("model_version") != directory.name:
         raise ArtifactError("model_metadata.json не цієї версії")
+    _require_mark_matches(payload)
     label = payload.get("label_type")
     reproducibility = payload.get("reproducibility")
     if not isinstance(reproducibility, dict):

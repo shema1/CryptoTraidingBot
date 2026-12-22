@@ -124,6 +124,22 @@ async def test_card_without_metrics_has_null(api_factory: Any) -> None:
     assert card["n_trials_total"] is None
 
 
+async def test_mechanical_artifact_is_marked_also_after_it_retired(api_factory: Any) -> None:
+    api: Api = await api_factory()
+    version = await _model(api, status="MECHANICAL")
+    card = (await api.get(f"/models/{version}")).json()
+    assert (card["status"], card["mechanical"], card["label_type"]) == ("MECHANICAL", True, "rule_only")
+    assert (card["live_corridor"], card["n_trials_total"], card["experiment_id"]) == (None, None, None)
+    listed = (await api.get("/models", params={"status": "MECHANICAL", "limit": 500})).json()["items"]
+    assert version in {item["model_version"] for item in listed}
+    async with api.engine.begin() as conn:
+        await conn.execute(update(ModelArtifact).where(ModelArtifact.model_version == version).values(status="RETIRED"))
+    retired = (await api.get(f"/models/{version}")).json()
+    assert (retired["status"], retired["mechanical"]) == ("RETIRED", True)
+    ordinary = await _model(api, status="CANDIDATE")
+    assert (await api.get(f"/models/{ordinary}")).json()["mechanical"] is False
+
+
 async def test_unknown_model_is_404(api_factory: Any) -> None:
     api: Api = await api_factory()
     response = await api.get(f"/models/no-such-{uuid.uuid4().hex}")

@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest_asyncio
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
@@ -29,13 +29,13 @@ from app.exchange.models import Instrument as InstrumentRow
 from app.exchange.types import Instrument
 from app.ml.artifacts import current_library_versions
 from app.ml.features import PREPROCESSING_VERSION, feature_schema_hash
-from app.ml.models import ModelArtifact
+from app.ml.models import MECHANICAL_KEY, MODEL_MECHANICAL, ModelArtifact
 from app.risk.config import save_risk_limits
 from app.risk.costs import CostModel
 from app.risk.gate import EntryRequest, RiskGate
 from app.risk.limits import RiskLimits
 from app.risk.models import EmergencyRun, EquitySnapshot, SystemState
-from app.trading.models import Signal
+from app.trading.models import Bot, Signal
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_account, make_audit, make_bot, model_values, signal_values
 from tests.exchange.factories import FAKE_NOW_MS, INSTRUMENT, OTHER_INSTRUMENT, SYMBOL, make_fake
@@ -68,6 +68,8 @@ def model_metadata(
         "target_params": {"tp_atr_mult": "2", "sl_atr_mult": "1", "horizon_bars": 24},
         "cost_model": {key: None if value is None else str(value) for key, value in CostModel().model_dump().items()},
     }
+    if status == MODEL_MECHANICAL:
+        metadata[MECHANICAL_KEY] = True
     metadata.update(overrides)
     return metadata
 
@@ -116,7 +118,10 @@ async def insert_model(
     label_type: str = "meta",
     columns: Sequence[str] = COLUMNS,
 ) -> str:
+    """Рядок моделі. `MECHANICAL` — механічний артефакт (T5.18): завжди `rule_only`, з позначкою, без коридору."""
     version = f"m-{uuid.uuid4().hex[:8]}"
+    if status == MODEL_MECHANICAL:
+        label_type = "rule_only"
     overrides: dict[str, Any] = {
         "status": status,
         "label_type": label_type,
@@ -125,12 +130,21 @@ async def insert_model(
         "metadata_json": model_metadata(status=status, label_type=label_type, columns=columns),
         "live_corridor": WIDE_CORRIDOR,
     }
+    if status == MODEL_MECHANICAL:
+        del overrides["live_corridor"]
     if label_type == "rule_only":
         overrides["artifact_path"] = None
     if status == "APPROVED":
         overrides["confirmed_audit_id"] = await make_audit(conn, AUDIT_ACTION_MODEL_APPROVE, target=version)
     await conn.execute(insert(ModelArtifact).values(model_values(version, **overrides)))
     return version
+
+
+async def force_bot(engine: AsyncEngine, bot: uuid.UUID, **values: Any) -> None:
+    """Записати бота повз тригери БД: стан, якого гарди не допускають, — щоб перевірити рубежі коду окремо."""
+    async with engine.begin() as conn:
+        await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
+        await conn.execute(update(Bot).where(Bot.id == bot).values(**values))
 
 
 class StubStream:

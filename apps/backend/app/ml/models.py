@@ -5,6 +5,9 @@
 - `CANDIDATE`/`APPROVED` мають `live_corridor` (рахується при `CANDIDATE`, ТЗ §5.7);
 - `APPROVED` ставить лише людина: потрібен підтверджений запис `audit_log` з дією `model.approve`
   (`confirmed_audit_id`, перевіряє тригер `ctb_require_confirmed_audit()` у міграції);
+- механічний артефакт (`MECHANICAL`, позначка `metadata_json.mechanical`) — лише `rule_only` без експерименту, допуску й
+  коридору; далі — тільки `RETIRED`, позначка не змінюється (тригер `ctb_models_mechanical_guard`), Live-бот його не
+  отримує (тригер `ctb_bot_mechanical_guard`; міграція 0021, рішення 0065);
 - символ торгівлі та дослідницька лінія — у канонічному форматі (`SYMBOL_RE`);
 - `experiment_trials` — append-only (тригер у міграції): спроби не видаляються й не перезаписуються (DSR/PBO);
 - не більше двох відкриттів одного hold-out (`holdout_openings.opening_no ∈ {1, 2}` + `UNIQUE` на відрізок для всіх
@@ -13,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any, Final
 
@@ -35,12 +39,21 @@ from app.core.db import SYMBOL_RE, Base, CreatedMs, TimeMs, enum_check, sql_list
 _SYMBOL_BODY = SYMBOL_RE.removeprefix("^").removesuffix("$")
 _SYMBOLS_LIST_RE = f"^{_SYMBOL_BODY}(,{_SYMBOL_BODY})*$"
 
-MODEL_STATUSES: tuple[str, ...] = ("TRAINED", "CANDIDATE", "APPROVED", "RETIRED")
+# `MECHANICAL` — механічний артефакт `rule_only` лише для Demo/Testnet (T5.18, рішення 0065, ТЗ §13).
+MODEL_MECHANICAL: Final = "MECHANICAL"
+MODEL_STATUSES: tuple[str, ...] = ("TRAINED", "CANDIDATE", "APPROVED", "RETIRED", MODEL_MECHANICAL)
+# Незмінна позначка механічного артефакту в `model_metadata.json` / `metadata_json`. Лишається й після `RETIRED`.
+MECHANICAL_KEY: Final = "mechanical"
 LABEL_TYPES: tuple[str, ...] = ("meta", "direct", "rule_only")
 # Стан спроби Optuna/ітерації. Невдалі й обрізані спроби теж рахуються в загальну кількість (DSR).
 TRIAL_STATES: tuple[str, ...] = ("COMPLETE", "PRUNED", "FAILED")
 # Стеля відкриттів одного відрізка hold-out усіма лініями разом: CHECK `opening_no_max_2` (ТЗ §5А.10, рішення 0026).
 HOLDOUT_OPENING_LIMIT: Final = 2
+
+
+def is_mechanical(metadata: Mapping[str, Any]) -> bool:
+    """Чи несе артефакт позначку механічного. Будь-яке значення ключа — позначка: зіпсована теж не дає торгувати."""
+    return MECHANICAL_KEY in metadata
 
 
 class ModelArtifact(Base):
@@ -56,6 +69,18 @@ class ModelArtifact(Base):
             "status NOT IN ('CANDIDATE', 'APPROVED') OR live_corridor IS NOT NULL", name="promoted_has_corridor"
         ),
         CheckConstraint("status <> 'APPROVED' OR confirmed_audit_id IS NOT NULL", name="approved_by_human"),
+        CheckConstraint(
+            "(status <> 'MECHANICAL' AND metadata_json -> 'mechanical' IS NULL)"
+            " OR (label_type = 'rule_only' AND NOT git_dirty AND experiment_id IS NULL"
+            " AND validated_by IS NULL AND live_corridor IS NULL AND confirmed_audit_id IS NULL"
+            " AND metadata_json -> 'mechanical' IS NOT DISTINCT FROM 'true'::jsonb)",
+            name="mechanical_contents",
+        ),
+        CheckConstraint(
+            "metadata_json -> 'mechanical' IS NULL"
+            " OR (metadata_json -> 'mechanical' = 'true'::jsonb AND status IN ('MECHANICAL', 'RETIRED'))",
+            name="mechanical_mark",
+        ),
         # Одне підтвердження — одна дія (запис audit_log не можна використати повторно).
         Index(
             "uq_models_confirmed_audit_id",
