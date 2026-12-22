@@ -71,6 +71,7 @@ from app.ml.meta_model import (
     entry_rule_failure,
     lgbm_journal_params,
 )
+from app.ml.score_quality import fold_quality
 from app.ml.strategy import SymbolHistory
 from app.ml.trade_sim import (
     DirectClass,
@@ -757,6 +758,10 @@ def _fold_record(
         train_labels=fold.train_labels,
         test_labels=fold.test_labels,
         direct=DirectFoldRuns(stress=stress),
+        quality=fold_quality(
+            ((row.symbol, row.raw_probability, row.true_label) for row in fold.observations),
+            trading_symbol=run.trading_symbol,
+        ),
     )
 
 

@@ -297,6 +297,12 @@ def test_real_labels_separate_and_beat_the_unfiltered_rule() -> None:
     gap = probability_gap(fold.scored)
     assert gap is not None
     assert gap > Decimal("0.5")
+    # Якість моделі йде в журнал разом із фолдом (рішення 0066); символ один, тож обидва зрізи однакові.
+    quality = fold.record.quality
+    assert quality is not None
+    assert quality.trading == quality.all_symbols
+    assert quality.trading.probability_gap == gap
+    assert quality.trading.auc == Decimal(1)
     assert run.beats_unfiltered
     assert run.filtered_total_net > run.unfiltered_total_net
     assert run.filtered_total_net > run.scored_unfiltered_total_net

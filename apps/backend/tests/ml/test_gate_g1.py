@@ -14,7 +14,9 @@ from app.exchange.types import PositionSide
 from app.ml.backtest import BacktestDecision, BacktestMetrics, BacktestReport, BacktestTrade
 from app.ml.decision import ENTRY_EVALUATION_PAST_FOLDS, ENTRY_RULE_WARMUP_FOLDS
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
+from app.ml.score_quality import fold_quality
 from app.ml.statistics import (
+    DSR_METHOD,
     G1_ENTRY_RULE,
     FoldOutcome,
     GateRejected,
@@ -471,10 +473,11 @@ async def test_n_counts_every_trial_of_the_journal_across_lines(conn: AsyncConne
         assert Decimal(result["dsr"]) == min(Decimal(scopes["line"]["dsr"]), Decimal(scopes["journal"]["dsr"]))
         assert Decimal(result["pbo"]) == max(Decimal(scopes["line"]["pbo"]), Decimal(scopes["journal"]["pbo"]))
         assert result["dsr_scope"] in ("line", "journal")
-        # Розкид DSR — з рядів ≥ 30 угод з визначеним Sharpe: кандидат (90), junk і сусідня спроба (по 94). Обрізана (6)
-        # — ні; дві спроби ETH — ряд ETH з однакових R (Sharpe не визначений), у розкид не входять, хоч і в N.
-        assert result["dsr_spread_trials"] == 3
-        assert result["dsr_spread_floor"] is False
+        # Розкид DSR — з рядів ≥ 30 угод з визначеним Sharpe: junk і сусідня спроба (по 94). Кандидат власного
+        # розкиду не задає (рішення 0066). Обрізана (6) — ні; дві спроби ETH — ряд ETH з однакових R (Sharpe не
+        # визначений), у розкид не входять, хоч і в N. Обидва ряди розкиду однакові, тож діє нижня межа.
+        assert result["dsr_spread_trials"] == 2
+        assert result["dsr_spread_floor"] is True
         assert Decimal(result["dsr_benchmark_sharpe"]) > 0
         # PBO журналу: кандидат, junk, спроба сусіднього експерименту і дві спроби ETH (5); лінії — без ETH (3).
         # Спроби ETH з постійним R тягнуть медіану OOS і знижують PBO журналу — у G1 іде вищий, лінійний (рішення 0026).
@@ -486,6 +489,88 @@ async def test_n_counts_every_trial_of_the_journal_across_lines(conn: AsyncConne
         assert result["pbo_splits"] == 12870
         start = split.folds[ENTRY_RULE_WARMUP_FOLDS].test_start_ms
         assert (result["pbo_span_from_ms"], result["pbo_span_to_ms"]) == (start, start + 32 * 24 * HOUR)
+
+
+async def test_spread_comes_from_the_candidate_timeframe_and_n_from_the_whole_journal(conn: AsyncConnection) -> None:
+    """Рішення 0066: збиткові спроби 4h лишаються в N і не роздувають розкид кандидата 1h; запис каже, як рахували."""
+    split = _split()
+    async with AsyncSession(bind=conn) as session:
+        experiment_id, strong_id, _junk_id = await _strong_and_junk(session, split)
+        rng = np.random.default_rng(11)
+        for index in range(4):
+            series = tuple(Decimal(f"{value:.4f}") for value in rng.normal(0, 1, size=len(split.folds) * 2))
+            await record_trial(
+                session,
+                experiment_id=experiment_id,
+                split=split,
+                state="COMPLETE",
+                params={"name": f"own-{index}"},
+                folds=_records(split, series),
+            )
+        other = await _line(session, split)
+        for index in range(3):
+            series = tuple(Decimal(f"{value:.4f}") for value in rng.normal(-5, 1, size=len(split.folds) * 2))
+            await record_trial(
+                session,
+                experiment_id=other,
+                split=split,
+                state="COMPLETE",
+                params={"name": f"loser-{index}"},
+                folds=_records(split, series),
+            )
+        thresholds = GateThresholds(min_trades_per_fold=1, min_oos_trades=1)
+        same = await preview_gate_g1(session, experiment_id=experiment_id, trial_id=strong_id, thresholds=thresholds)
+        # Геометрія та сама; різниться лише таймфрейм експерименту — саме за ним G1 ділить спроби.
+        losers = await session.get(Experiment, other)
+        assert losers is not None
+        losers.timeframe = "4h"
+        await session.flush()
+        opened = await open_holdout_after_gate(
+            session,
+            experiment_id=experiment_id,
+            trial_id=strong_id,
+            model_version=await _model(conn, experiment_id),
+            stress=_stress(split),
+            thresholds=thresholds,
+        )
+        row = (await session.execute(select(HoldoutOpening).where(HoldoutOpening.id == opened.opening_id))).scalar_one()
+        result = row.result
+    assert result is not None
+    assert same.n_trials == result["n_trials_line"] == 9
+    assert same.dsr is not None
+    assert same.dsr < Decimal("0.95") <= Decimal(result["dsr"])
+    assert result["scopes"]["journal"]["dsr_spread_trials"] == 5
+    assert result["dsr_method"] == DSR_METHOD
+    assert result["dsr_timeframe"] == "1h"
+    assert result["dsr_days"] == len(split.folds) - ENTRY_RULE_WARMUP_FOLDS
+    assert result["dsr_spread_widened"] is False
+
+
+async def test_model_quality_never_reaches_the_decision(conn: AsyncConnection) -> None:
+    """AUC — лише діагностика (рішення 0066): та сама спроба з ідеальним, жахливим і без AUC дає те саме рішення."""
+    split = _split()
+    strong_r, _junk_r = _paths(len(split.folds) * 2)
+    records = _records(split, strong_r, meta=True, warmup=ENTRY_RULE_WARMUP_FOLDS)
+    good = fold_quality([(BTC, Decimal("0.9"), 1), (BTC, Decimal("0.1"), 0)], trading_symbol=BTC)
+    bad = fold_quality([(BTC, Decimal("0.1"), 1), (BTC, Decimal("0.9"), 0)], trading_symbol=BTC)
+    async with AsyncSession(bind=conn) as session:
+        experiment_id, _strong_id, _junk_id = await _strong_and_junk(session, split)
+        trials = [
+            await record_trial(
+                session,
+                experiment_id=experiment_id,
+                split=split,
+                state="COMPLETE",
+                params=_candidate("strong", split),
+                folds=[record.model_copy(update={"quality": quality}) for record in records],
+            )
+            for quality in (good, bad, None)
+        ]
+        previews = [
+            await preview_gate_g1(session, experiment_id=experiment_id, trial_id=trial.trial_id) for trial in trials
+        ]
+    assert [preview.quality[0] for preview in previews] == [good, bad, None]
+    assert previews[0].decision == previews[1].decision == previews[2].decision
 
 
 async def test_shifted_geometry_does_not_shed_rivals(conn: AsyncConnection) -> None:
@@ -950,9 +1035,9 @@ async def test_invalidated_trial_counts_in_n_but_not_in_spread_or_pbo(conn: Asyn
         row = (await session.execute(select(HoldoutOpening).where(HoldoutOpening.id == opened.opening_id))).scalar_one()
         result = row.result
         assert result is not None
-        # У N — так; у розкиді DSR і PBO — ні; запис відкриття її називає.
+        # У N — так; у розкиді DSR і PBO — ні; запис відкриття її називає. Розкид — лише junk.
         assert result["n_trials_line"] == 3
-        assert result["dsr_spread_trials"] == 2
+        assert result["dsr_spread_trials"] == 1
         assert result["pbo_strategies"] == 2
         assert result["invalidated_trials"] == [
             {"trial_id": leak.trial_id, "audit_id": audit, "reason": "витік у фічах"}

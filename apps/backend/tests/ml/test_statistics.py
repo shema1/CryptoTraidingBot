@@ -33,9 +33,12 @@ from app.ml.statistics import (
     _PathPf,
     _pf_percentile,
     _psr,
+    _ScopedEstimates,
     _selection_benchmark,
+    _worse_scope,
     block_bootstrap_pf,
     corridor_payload,
+    daily_returns,
     deflated_sharpe,
     deflated_sharpe_ratio,
     evaluate_gate,
@@ -938,17 +941,12 @@ def _exact_sharpe(rng: object, sharpe: float, n: int) -> tuple[Decimal, ...]:
 def test_a_tight_cluster_of_other_line_trials_cannot_raise_the_dsr() -> None:
     """Рев'ю T2.21 / рішення 0026: щільна група схожих Sharpe іншої лінії стискає розкид і знижує SR* — DSR за журналом
     вищий, ніж за лінією. G1 бере гіршу оцінку (лінія), а не оптимістичнішу."""
-    import numpy as np
-
-    from app.ml.statistics import _worse_scope
-
     rng = np.random.default_rng(3)
-    candidate = _exact_sharpe(rng, 0.40, 300)
-    eth = [candidate] + [_exact_sharpe(rng, value, 300) for value in (-0.35, -0.1, 0.3, 0.45)]
-    btc = [_exact_sharpe(rng, float(value), 400) for value in rng.normal(-0.03, 0.01, 25)]
-    returns = eth + btc
-    competing = [_no_span(item) for item in returns]
-    scoped = _worse_scope(returns, competing, candidate_index=0, in_line=[True] * len(eth) + [False] * len(btc))
+    candidate = _daily_trial(_exact_sharpe(rng, 0.40, 300))
+    eth = [candidate] + [_daily_trial(_exact_sharpe(rng, value, 300)) for value in (-0.35, -0.1, 0.3, 0.45)]
+    btc = [_daily_trial(_exact_sharpe(rng, float(value), 400)) for value in rng.normal(-0.03, 0.01, 25)]
+    trials = eth + btc
+    scoped = _scope(trials, in_line=[True] * len(eth) + [False] * len(btc))
     assert scoped.journal_dsr.dsr is not None
     assert scoped.line_dsr.dsr is not None
     assert scoped.journal_dsr.dsr > scoped.line_dsr.dsr, "сценарій не відтворює ефект — тест порожній"
@@ -961,10 +959,6 @@ def test_a_tight_cluster_of_other_line_trials_cannot_raise_the_dsr() -> None:
 def test_losing_other_line_trials_cannot_lower_the_pbo() -> None:
     """Систематично збиткові суперники іншої лінії тягнуть медіану OOS донизу (як бейзлайни в рішенні 0016) і знижують
     PBO за журналом. G1 бере максимум."""
-    import numpy as np
-
-    from app.ml.statistics import TrialSeries, _worse_scope
-
     day = 86_400_000
 
     def series(rng: object, mu: float) -> TrialSeries:
@@ -984,10 +978,11 @@ def test_losing_other_line_trials_cannot_lower_the_pbo() -> None:
         btc = [series(rng, -0.15) for _ in range(25)]
         trials = eth + btc
         scoped = _worse_scope(
-            [item.returns for item in trials],
+            trials,
             trials,
             candidate_index=0,
             in_line=[True] * len(eth) + [False] * len(btc),
+            same_timeframe=[True] * len(trials),
         )
         assert scoped.line_pbo.pbo is not None
         assert scoped.journal_pbo.pbo is not None
@@ -999,19 +994,212 @@ def test_losing_other_line_trials_cannot_lower_the_pbo() -> None:
 
 
 def test_one_line_journal_gives_the_same_estimate_in_both_scopes() -> None:
-    import numpy as np
-
-    from app.ml.statistics import _worse_scope
-
     rng = np.random.default_rng(5)
-    returns = [_exact_sharpe(rng, value, 120) for value in (0.2, -0.1, 0.05)]
-    scoped = _worse_scope(returns, [_no_span(item) for item in returns], candidate_index=0, in_line=[True] * 3)
+    trials = [_daily_trial(_exact_sharpe(rng, value, 120)) for value in (0.2, -0.1, 0.05)]
+    scoped = _scope(trials, in_line=[True] * 3)
     assert scoped.line_dsr == scoped.journal_dsr
+    # PBO тут — та сама оцінка в обох межах: нічия — журнал.
     assert (scoped.dsr_scope, scoped.pbo_scope) == ("journal", "journal")
     with pytest.raises(ValueError, match="лінії"):
-        _worse_scope(returns, [_no_span(item) for item in returns], candidate_index=0, in_line=[False, True, True])
+        _scope(trials, in_line=[False, True, True])
+    with pytest.raises(ValueError, match="таймфрейм"):
+        _scope(trials, same_timeframe=[False, True, True])
 
 
-def _no_span(_returns: tuple[Decimal, ...]) -> TrialSeries:
-    """Спроба без відрізка: у PBO не змагається (тест DSR), ряд для DSR передається окремо."""
-    return TrialSeries(returns=(), entry_ms=(), covered_from_ms=None, covered_to_ms=None)
+# --- DSR за добу і розкид таймфрейму кандидата (рішення 0066) ---
+
+
+def test_daily_returns_keep_every_trade_and_count_empty_days() -> None:
+    hour = 3_600_000
+    # Відрізок починається о 16:00 і має неповну останню добу: угода в ній не губиться.
+    start = 16 * hour
+    series = TrialSeries(
+        returns=(Decimal("1.5"), Decimal("-1"), Decimal("2"), Decimal("-0.5")),
+        entry_ms=(start, start + 23 * hour, start + 24 * hour, start + 77 * hour),
+        covered_from_ms=start,
+        covered_to_ms=start + 78 * hour,
+    )
+    daily = daily_returns(series)
+    assert daily == (Decimal("0.5"), Decimal("2"), Decimal("0"), Decimal("-0.5"))
+    assert sum(daily) == sum(series.returns)
+    empty = TrialSeries(returns=(), entry_ms=(), covered_from_ms=None, covered_to_ms=None)
+    assert daily_returns(empty) == ()
+    idle = TrialSeries(returns=(), entry_ms=(), covered_from_ms=0, covered_to_ms=3 * _DAY)
+    assert daily_returns(idle) == (Decimal(0),) * 3
+
+
+def test_trading_more_often_does_not_raise_the_bar() -> None:
+    """Той самий результат за добу, розкладений на вчетверо більше угод: DSR і SR* ті самі (на угоду планка росла)."""
+    rng = np.random.default_rng(11)
+    days = [Decimal(f"{value:.4f}") for value in rng.normal(0.12, 1, size=400)]
+    rivals = [_daily_trial(_exact_sharpe(rng, float(value), 400)) for value in rng.normal(0, 0.05, 8)]
+    once = _daily_trial(tuple(days))
+    often = TrialSeries(
+        returns=tuple(value / 4 for value in days for _ in range(4)),
+        entry_ms=tuple(day * _DAY + part * 3_600_000 for day in range(400) for part in range(4)),
+        covered_from_ms=0,
+        covered_to_ms=400 * _DAY,
+    )
+    first = _scope([once, *rivals]).dsr_detail
+    second = _scope([often, *rivals]).dsr_detail
+    assert first.dsr is not None
+    assert first == second
+    assert first.n_obs == 400
+
+
+def test_losing_trials_of_another_timeframe_count_in_n_but_do_not_set_the_spread() -> None:
+    rng = np.random.default_rng(21)
+    same = [_daily_trial(_exact_sharpe(rng, value, 700)) for value in (0.16, 0.02, -0.03, 0.01, -0.02, 0.0)]
+    other = [_daily_trial(_exact_sharpe(rng, value, 700)) for value in (-0.30, -0.25, -0.35, -0.28)]
+    alone = _scope(same).dsr_detail
+    mixed = _scope([*same, *other], same_timeframe=[True] * 6 + [False] * 4).dsr_detail
+    pooled = _scope([*same, *other]).dsr_detail
+    assert alone.dsr is not None
+    assert mixed.dsr is not None
+    assert pooled.dsr is not None
+    # Розкид — той самий, зі свого таймфрейму; N зріс, тож DSR нижчий, але не обвалений.
+    assert (mixed.n_trials, mixed.n_spread) == (10, 5)
+    assert mixed.spread_widened is False
+    assert pooled.dsr < mixed.dsr < alone.dsr
+
+
+def test_a_young_timeframe_takes_the_wider_spread() -> None:
+    """Менше п'яти рядів свого таймфрейму: береться більший з розкидів, інакше новий таймфрейм мав би м'якшу оцінку."""
+    rng = np.random.default_rng(22)
+    same = [_daily_trial(_exact_sharpe(rng, value, 700)) for value in (0.16, 0.02, -0.03, 0.01)]
+    other = [_daily_trial(_exact_sharpe(rng, value, 700)) for value in (-0.30, -0.25, -0.35, -0.28)]
+    flags = [True] * 4 + [False] * 4
+    young = _scope([*same, *other], same_timeframe=flags).dsr_detail
+    pooled = _scope([*same, *other]).dsr_detail
+    assert young.spread_widened is True
+    assert young.dsr == pooled.dsr
+    assert young.n_spread == 7
+    # П'ять інших рядів — уже досить; кандидат і ряд до 30 угод до п'яти не рахуються.
+    more = [_daily_trial(_exact_sharpe(rng, 0.0, 700)) for _ in range(2)]
+    flags = [True] * 6 + [False] * 4
+    assert _scope([*same, *more, *other], same_timeframe=flags).dsr_detail.spread_widened is False
+    short = _daily_trial(_exact_sharpe(rng, 0.0, 29))
+    assert _scope([*same, more[0], short, *other], same_timeframe=flags).dsr_detail.spread_widened is True
+    # Вужчий розкид інших не пом'якшує: діє свій, більший.
+    wide = [_daily_trial(_exact_sharpe(rng, value, 700)) for value in (0.16, -0.30, 0.25)]
+    tight = [_daily_trial(_exact_sharpe(rng, 0.0, 700)) for _ in range(10)]
+    guarded = _scope([*wide, *tight], same_timeframe=[True] * 3 + [False] * 10).dsr_detail
+    assert guarded.n_spread == 2
+    pooled_soft = _scope([*wide, *tight]).dsr_detail
+    assert guarded.dsr is not None
+    assert pooled_soft.dsr is not None
+    assert guarded.dsr < pooled_soft.dsr
+
+
+def test_thirty_trades_not_thirty_days_admit_a_trial_to_the_spread() -> None:
+    rng = np.random.default_rng(23)
+    trials = [_daily_trial(_exact_sharpe(rng, value, 700)) for value in (0.1, 0.02, -0.03, 0.01, -0.02)]
+    # 29 угод на 700 добах: добовий ряд довгий, але угод мало — лише в N.
+    sparse = TrialSeries(
+        returns=(Decimal(2),) * 28 + (Decimal(-1),),
+        entry_ms=tuple(day * 20 * _DAY for day in range(29)),
+        covered_from_ms=0,
+        covered_to_ms=700 * _DAY,
+    )
+    detail = _scope([*trials, sparse]).dsr_detail
+    assert (detail.n_trials, detail.n_spread) == (6, 4)
+
+
+def test_the_candidate_does_not_raise_its_own_bar() -> None:
+    """Рішення 0066: SR* задають інші спроби; сам кандидат — лише в N, скільки б сильним він не був."""
+    rng = np.random.default_rng(27)
+    rivals = [_daily_trial(_exact_sharpe(rng, value, 700)) for value in (0.08, -0.08, 0.05, -0.05, 0.0)]
+    weak = _scope([_daily_trial(_exact_sharpe(rng, 0.05, 700)), *rivals]).dsr_detail
+    strong = _scope([_daily_trial(_exact_sharpe(rng, 0.4, 700)), *rivals]).dsr_detail
+    assert weak.benchmark_sharpe == strong.benchmark_sharpe
+    assert (strong.n_trials, strong.n_spread, strong.spread_floor) == (6, 5, False)
+    # Копія кандидата — окрема спроба: вона в розкиді лишається.
+    twin = _daily_trial(_exact_sharpe(rng, 0.4, 700))
+    assert _scope([twin, twin, *rivals]).dsr_detail.n_spread == 6
+    with pytest.raises(ValueError, match="кандидата"):
+        deflated_sharpe(twin.returns, trial_returns=[twin.returns], n_trials=1, candidate_index=1)
+
+
+def test_each_scope_says_whether_the_guard_acted() -> None:
+    """У журналі рядів таймфрейму досить, у лінії — ні: запис відкриття показує це для кожної оцінки."""
+    rng = np.random.default_rng(28)
+    trials = [_daily_trial(_exact_sharpe(rng, value, 700)) for value in (0.2, 0.02, -0.03, 0.01, -0.02, 0.0, -0.3)]
+    payload = _scope(trials, in_line=[True] * 3 + [False] * 4, same_timeframe=[True] * 6 + [False]).payload()
+    assert payload["line"]["dsr_spread_widened"] is True
+    assert payload["journal"]["dsr_spread_widened"] is False
+
+
+def test_copies_do_not_switch_off_n_on_the_daily_scale() -> None:
+    rng = np.random.default_rng(24)
+    candidate = _daily_trial(_exact_sharpe(rng, 0.12, 700))
+    failed = TrialSeries(returns=(), entry_ms=(), covered_from_ms=None, covered_to_ms=None)
+    alone = _scope([candidate]).dsr_detail
+    copied = _scope([candidate] * 6 + [failed] * 94).dsr_detail
+    assert alone.dsr is not None
+    assert copied.dsr is not None
+    assert copied.spread_floor is True
+    assert alone.dsr > Decimal("0.99")
+    assert copied.dsr < Decimal("0.95")
+
+
+def test_too_few_or_identical_trades_leave_no_daily_dsr() -> None:
+    """Доби без угод роблять ряд довгим і непостійним, але трьох угод чи однакових R для оцінки мало (fail-closed)."""
+    rng = np.random.default_rng(25)
+    rival = _daily_trial(_exact_sharpe(rng, 0.0, 700))
+    for values in ((Decimal(1), Decimal(2), Decimal(1)), (Decimal(1),) * 50):
+        candidate = TrialSeries(
+            returns=values,
+            entry_ms=tuple(day * 10 * _DAY for day in range(len(values))),
+            covered_from_ms=0,
+            covered_to_ms=700 * _DAY,
+        )
+        scoped = _scope([candidate, rival])
+        assert scoped.dsr_detail.dsr is None
+        assert scoped.line_dsr.dsr is None
+
+
+def test_the_best_of_many_trials_without_an_edge_does_not_pass() -> None:
+    """Найкраща з 38 спроб без переваги за добовим DSR проходить поріг не частіше, ніж обіцяє рівень 5%."""
+    rng = np.random.default_rng(26)
+    passed = 0
+    rounds = 60
+    for _ in range(rounds):
+        trials = [
+            _daily_trial(tuple(Decimal(f"{value:.4f}") for value in rng.normal(0, 1, size=365))) for _ in range(38)
+        ]
+        best = max(range(38), key=lambda index: _plain_sharpe(trials[index].returns))
+        order = [trials[best], *trials[:best], *trials[best + 1 :]]
+        dsr = _scope(order).dsr_detail.dsr
+        assert dsr is not None
+        passed += dsr >= Decimal("0.95")
+    assert passed <= rounds * 0.05
+
+
+_DAY = 86_400_000
+
+
+def _daily_trial(returns: tuple[Decimal, ...]) -> TrialSeries:
+    """Одна угода на добу: добовий ряд збігається з рядом угод."""
+    return TrialSeries(
+        returns=returns,
+        entry_ms=tuple(day * _DAY for day in range(len(returns))),
+        covered_from_ms=0,
+        covered_to_ms=len(returns) * _DAY,
+    )
+
+
+def _scope(
+    trials: list[TrialSeries],
+    *,
+    in_line: list[bool] | None = None,
+    same_timeframe: list[bool] | None = None,
+) -> _ScopedEstimates:
+    """Кандидат — перша спроба. PBO тут не перевіряється: у матриці лише кандидат без суперників."""
+    everyone = [True] * len(trials)
+    return _worse_scope(
+        trials,
+        [pbo_competitor(item, compete=index == 0) for index, item in enumerate(trials)],
+        candidate_index=0,
+        in_line=in_line if in_line is not None else everyone,
+        same_timeframe=same_timeframe if same_timeframe is not None else everyone,
+    )

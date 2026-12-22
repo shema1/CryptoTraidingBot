@@ -38,6 +38,7 @@ from app.exchange.types import PositionSide
 from app.ml.backtest import BACKTEST_SEMANTICS, BacktestMetrics, BacktestReport, BacktestTrade
 from app.ml.features import HOUR_MS, SOURCE_ORDER_FLOW, SymbolData, feature_columns, sources_covering
 from app.ml.models import LABEL_TYPES, TRIAL_STATES, Experiment, ExperimentTrial, HoldoutOpening, TrialInvalidation
+from app.ml.score_quality import FoldQuality
 from app.ml.trade_sim import DirectSample, ExitReason, MetaSample, StopPriceSource, TargetParams
 from app.risk.costs import CostModel
 from app.risk.limits import RiskLimits
@@ -229,6 +230,8 @@ class FoldRecord(FrozenModel):
 
     `meta` — лише для експерименту `label_type=meta`: правило без фільтра і стрес того самого фолду.
     `direct` — лише для експерименту `label_type=direct`: стрес сигналів того самого фолду.
+    `quality` — AUC і різниця ймовірностей моделі фолду на OOS (рішення 0066); `None` — правило без моделі.
+    Лише для людини: G1 і вибір спроб його не читають.
     """
 
     reports: tuple[BacktestReport, ...]
@@ -236,6 +239,7 @@ class FoldRecord(FrozenModel):
     test_labels: LabelStats
     meta: MetaFoldRuns | None = None
     direct: DirectFoldRuns | None = None
+    quality: FoldQuality | None = None
 
 
 class RecordedTrial(FrozenModel):
@@ -1342,6 +1346,8 @@ def _fold_block(
             seed=seed,
             research_line=research_line,
         )
+    if record.quality is not None:
+        block["model_quality"] = record.quality.model_dump()
     if record.direct is not None:
         if label_type != "direct":
             raise ValueError("стрес прямого прогнозу пишеться лише в експеримент direct")

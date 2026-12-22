@@ -31,6 +31,7 @@ from app.ml.research import (
     run,
 )
 from app.ml.research_cycle import ITERATION_TWO, IterationOneReport, RuleResult
+from app.ml.score_quality import FoldQuality, fold_quality
 from app.ml.statistics import G1_DSR, G1_EVALUATED_FOLDS, G1Preview, GateDecision
 from app.ml.strategy import BREAKOUT, EMA_CROSS, PRIMARY_CANDIDATES, PrimarySelection, StrategySpec
 from app.ml.trade_sim import SimCandle, TargetParams
@@ -169,7 +170,7 @@ async def test_run_without_candles_says_the_data_is_missing(test_settings: Setti
     assert not (tmp_path / "report.md").exists()
 
 
-def _rule(spec: StrategySpec, reasons: Sequence[str]) -> RuleResult:
+def _rule(spec: StrategySpec, reasons: Sequence[str], *, quality: tuple[FoldQuality | None, ...] = ()) -> RuleResult:
     decision = GateDecision(
         passed=not reasons,
         reasons=tuple(reasons),
@@ -182,7 +183,7 @@ def _rule(spec: StrategySpec, reasons: Sequence[str]) -> RuleResult:
         profitable_fold_share=Decimal("0.5"),
         warmup_folds=2,
     )
-    preview = G1Preview(trial_id=7, decision=decision, dsr=decision.dsr, pbo=decision.pbo, n_trials=9)
+    preview = G1Preview(trial_id=7, decision=decision, dsr=decision.dsr, pbo=decision.pbo, n_trials=9, quality=quality)
     return RuleResult(spec_name=spec.name, experiment_id="exp-2", trial_id=7, decision_error=None, preview=preview)
 
 
@@ -206,10 +207,18 @@ def test_report_shows_the_gate_numbers_reasons_and_that_the_holdout_stayed_seale
             SimpleNamespace(symbol=ETH, candles=_flat_bars(split.holdout_from_ms // HOUR)),
         ),
     )
+    # Прогрівний фолд 0 теж має AUC; у фолді 1 торговий символ — лише один клас; спроба EMA — без цих чисел.
+    seen = fold_quality([(BTC, Decimal("0.7"), 1), (BTC, Decimal("0.2"), 0)], trading_symbol=BTC)
+    lone = fold_quality(
+        [(BTC, Decimal("0.4"), 0), (ETH, Decimal("0.3"), 1), (ETH, Decimal("0.4"), 0)], trading_symbol=BTC
+    )
     report = IterationOneReport(
         selection=PrimarySelection(chosen=(BREAKOUT, EMA_CROSS), beats_flat=(True, False)),
         comparison_trials=(),
-        rules=(_rule(BREAKOUT, (G1_DSR, G1_EVALUATED_FOLDS)), _rule(EMA_CROSS, (G1_DSR,))),
+        rules=(
+            _rule(BREAKOUT, (G1_DSR, G1_EVALUATED_FOLDS), quality=(seen, lone, None)),
+            _rule(EMA_CROSS, (G1_DSR,)),
+        ),
         next_step=ITERATION_TWO,
     )
     markdown = render_iteration_one(
@@ -235,6 +244,10 @@ def test_report_shows_the_gate_numbers_reasons_and_that_the_holdout_stayed_seale
         in markdown
     )
     assert "`iteration_two`" in markdown
+    assert "| `breakout` | 0 (прогрів) | 1 / 1 | 1.00 | +0.500 | 1 / 1 | 1.00 | +0.500 |" in markdown
+    assert "| `breakout` | 1 (прогрів) | 0 / 1 | — | — | 1 / 2 | 0.00 | -0.100 |" in markdown
+    assert "| `breakout` | 2 |" not in markdown
+    assert "| `ema_cross` | 0" not in markdown
 
 
 @pytest.mark.integration

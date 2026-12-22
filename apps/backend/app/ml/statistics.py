@@ -1,8 +1,9 @@
 """Блочний bootstrap, DSR, PBO, коридор і Gate G1 (ТЗ §5.2.5, §5.3, §5.7, §5А.10).
 
-DSR (Bailey & López de Prado, 2014) рахується з ряду R торгового символу, не з річного Sharpe
-барів бектесту. Кількість спроб — увесь журнал, усі лінії (рішення 0026), включно з `FAILED` і `PRUNED`;
-розкид Sharpe між спробами — з рядів ≥ `DSR_SPREAD_MIN_TRADES` угод і не менший за `1/(T−1)` кандидата. PBO — CSCV
+DSR (Bailey & López de Prado, 2014) у G1 рахується з добового ряду торгового символу: сума R угод за добу
+входу, доба без угод — 0 (`daily_returns`, рішення 0066), не з річного Sharpe барів бектесту. Кількість спроб —
+увесь журнал, усі лінії (рішення 0026), включно з `FAILED` і `PRUNED`; розкид Sharpe між спробами — з рядів
+таймфрейму кандидата, де угод ≥ `DSR_SPREAD_MIN_TRADES`, і не менший за `1/(T−1)` кандидата, T — доби. PBO — CSCV
 на 16 блоках за часом (Bailey, Borwein, López de Prado & Zhu, 2015) з пропусками: рядок матриці —
 доба walk-forward кандидата; кожна спроба журналу змагається на добах, які покрила (рішення 0014, 0026),
 крім опорних бейзлайнів T2.7: вони в N, але не в матриці (рішення 0016). Частка розбиттів, де
@@ -34,6 +35,7 @@ from app.ml.backtest import BacktestReport, BacktestTrade
 from app.ml.decision import ENTRY_EVALUATION_PAST_FOLDS, ENTRY_RULE_WARMUP_FOLDS
 from app.ml.features import HOUR_MS
 from app.ml.models import LABEL_TYPES, Experiment, ExperimentTrial, ModelArtifact, TrialInvalidation
+from app.ml.score_quality import FoldQuality, fold_quality_from_metrics
 from app.ml.strategy import DERIVATIVE_CANDIDATES, is_reference_baseline
 from app.ml.validation import (
     DERIVATIVES_STAGES,
@@ -65,6 +67,11 @@ MIN_EVALUATED_FOLDS: int = 4
 # суворіший поріг G1 лишав би менше рядів, менший розкид і вищий DSR. Ряд із 2–3 угод дає Sharpe
 # у десятки і назавжди роздув би розкид лінії; короткі ряди лишаються в N.
 DSR_SPREAD_MIN_TRADES: int = 30
+# Менше рядів таймфрейму кандидата — береться більший із розкидів «свій таймфрейм» і «всі» (рішення 0066): інакше
+# перші спроби на новому таймфреймі мали б лише нижню межу розкиду, тобто найм'якшу оцінку.
+DSR_SPREAD_MIN_TIMEFRAME_TRIALS: int = 5
+# Як порахований DSR у записі відкриття. Записи без цього ключа — Sharpe на угоду з розкидом усіх спроб.
+DSR_METHOD: str = "daily_sharpe_timeframe_spread"
 STRESS_MEDIAN_PF_MIN: Decimal = Decimal("1")
 STRESS_COST_FACTOR: Decimal = Decimal("2")
 BASE_COST_FACTOR: Decimal = Decimal("1")
@@ -139,7 +146,7 @@ class GateRejected(Exception):
 
 
 class ReturnMoments(FrozenModel):
-    """Sharpe на угоду, асиметрія і сирий ексцес (у нормального розподілу 3, не 0)."""
+    """Sharpe на одне спостереження ряду (угоду чи добу), асиметрія і сирий ексцес (у нормального розподілу 3, не 0)."""
 
     sharpe: Decimal
     skewness: Decimal
@@ -313,8 +320,11 @@ class GateDecision(FrozenModel):
 class DsrEstimate(FrozenModel):
     """DSR і з чого він порахований.
 
-    `n_spread` — рядів у розкиді Sharpe; `spread_floor` — розкид підняли до `1/(T−1)` кандидата
-    (рядів менше двох або вони надто схожі); `benchmark_sharpe` — SR*, очікуваний максимум з N спроб.
+    `n_spread` — рядів у розкиді Sharpe (у G1 — без самого кандидата); `spread_floor` — розкид підняли до
+    `1/(T−1)` кандидата (рядів менше двох або вони надто схожі); `benchmark_sharpe` — SR*, очікуваний максимум
+    з N спроб.
+    `n_obs` — довжина ряду кандидата (T; у G1 — доби); `spread_widened` — рядів таймфрейму кандидата замало,
+    тож порівняно й розкид усіх спроб (рішення 0066). Sharpe і SR* — на одне спостереження ряду, не річні.
     """
 
     dsr: Decimal | None
@@ -322,11 +332,15 @@ class DsrEstimate(FrozenModel):
     n_spread: int
     spread_floor: bool
     benchmark_sharpe: Decimal | None
+    n_obs: int = 0
+    spread_widened: bool = False
 
     @model_validator(mode="after")
     def _counts(self) -> DsrEstimate:
         if self.n_trials < 1 or self.n_spread < 0 or self.n_spread > self.n_trials:
             raise ValueError("лічильники DSR")
+        if self.n_obs < 0:
+            raise ValueError("довжина ряду DSR від'ємна")
         return self
 
 
@@ -356,7 +370,7 @@ class PboEstimate(FrozenModel):
 
 
 class TrialSeries(FrozenModel):
-    """Ряд спроби для PBO: R, час входу кожної угоди і відрізок walk-forward, який спроба покрила.
+    """Ряд спроби для DSR і PBO: R, час входу кожної угоди і відрізок walk-forward, який спроба покрила.
 
     Відрізок — від початку першого тесту до кінця останнього записаного фолду. Спроба без фолдів
     (`FAILED`/`PRUNED` з порожнім префіксом) відрізка не має: у PBO не змагається, у N для DSR — так.
@@ -593,20 +607,48 @@ def return_moments(returns: Sequence[Decimal]) -> ReturnMoments | None:
     )
 
 
+def daily_returns(series: TrialSeries) -> tuple[Decimal, ...]:
+    """Сума R угод за добою входу на відрізку спроби; доба без угод — 0 (рішення 0066).
+
+    Сітка — від початку відрізка, як у матриці PBO. Остання неповна доба теж рахується: жодна угода не
+    губиться. Без відрізка (спроба без фолдів, недійсна) ряд порожній.
+    """
+    if type(series) is not TrialSeries:
+        raise TypeError("очікувався TrialSeries")
+    if series.covered_from_ms is None or series.covered_to_ms is None:
+        return ()
+    start = series.covered_from_ms
+    sums = [Decimal(0)] * -(-(series.covered_to_ms - start) // DAY_MS)
+    with localcontext(_CONTEXT):
+        for value, entry in zip(series.returns, series.entry_ms, strict=True):
+            sums[(entry - start) // DAY_MS] += value
+    return tuple(sums)
+
+
 def deflated_sharpe(
     returns: Sequence[Decimal],
     *,
     trial_returns: Sequence[Sequence[Decimal]],
     n_trials: int,
     variance_min_trades: int = DSR_SPREAD_MIN_TRADES,
+    trade_counts: Sequence[int] | None = None,
+    same_timeframe: Sequence[bool] | None = None,
+    candidate_index: int | None = None,
 ) -> DsrEstimate:
     """Імовірність, що Sharpe спроби вищий за очікуваний максимум з `n_trials` спроб, і з чого вона.
 
+    Усі ряди мають бути в одних одиницях: Sharpe, розкид і T — на одне спостереження (Bailey & López de Prado,
+    2014). G1 передає добові ряди (`daily_returns`, рішення 0066) через `_worse_scope`.
     `trial_returns` — ряди всіх спроб журналу (усіх ліній, рішення 0026), включно з порожніми; їх рівно `n_trials`.
     Розкид Sharpe між спробами береться лише з рядів, де угод не менше за `variance_min_trades`:
     ряд із 2–3 угод дає Sharpe у десятки і назавжди обвалив би DSR лінії. Коротші ряди лишаються
-    в N. Розкид не менший за `1/(T−1)` кандидата — розкид однієї оцінки за нульової істинної
+    в N. `trade_counts` — скільки угод у кожному ряді, коли спостереження — не угода; без нього — довжина ряду.
+    Розкид не менший за `1/(T−1)` кандидата — розкид однієї оцінки за нульової істинної
     Sharpe: інакше копія кандидата чи кластер майже однакових спроб робили б N зайвим.
+    `same_timeframe` лишає в розкиді ряди таймфрейму кандидата («клас стратегій» статті); N — усі. Якщо таких
+    рядів менше за `DSR_SPREAD_MIN_TIMEFRAME_TRIALS`, береться більший із розкидів — свого таймфрейму чи всіх.
+    `candidate_index` — місце кандидата серед спроб: у розкид він не йде (рішення 0066), бо за десятка рядів сильний
+    кандидат сам піднімав би собі SR*. У N він лишається, а його копії — і в розкиді.
     """
     if type(n_trials) is not int or isinstance(n_trials, bool) or n_trials < 1:
         raise ValueError("n_trials має бути ціле ≥ 1")
@@ -616,12 +658,29 @@ def deflated_sharpe(
         raise TypeError("ряди спроб мають бути послідовністю")
     if n_trials != len(trial_returns):
         raise ValueError("n_trials має дорівнювати кількості рядів")
+    if trade_counts is not None and len(trade_counts) != n_trials:
+        raise ValueError("trade_counts має бути для кожного ряду")
+    if same_timeframe is not None and len(same_timeframe) != n_trials:
+        raise ValueError("таймфрейм має бути для кожного ряду")
+    if candidate_index is not None and not 0 <= candidate_index < n_trials:
+        raise ValueError("кандидата немає серед рядів")
     candidate = _float_returns(returns)
-    spread = [
-        value
-        for values in (_float_returns(series) for series in trial_returns)
-        if values.size >= variance_min_trades and (value := _sharpe(values)) is not None
-    ]
+    pooled: list[float] = []
+    own: list[float] = []
+    for index, series in enumerate(trial_returns):
+        values = _float_returns(series)
+        if index == candidate_index:
+            continue
+        count = int(values.size) if trade_counts is None else trade_counts[index]
+        if count < variance_min_trades or (value := _sharpe(values)) is None:
+            continue
+        pooled.append(value)
+        if same_timeframe is None or same_timeframe[index]:
+            own.append(value)
+    spread, observed = own, _sample_variance(own)
+    widened = same_timeframe is not None and len(own) < DSR_SPREAD_MIN_TIMEFRAME_TRIALS
+    if widened and _sample_variance(pooled) >= observed:
+        spread, observed = pooled, _sample_variance(pooled)
     moments = _moments(candidate)
     if moments is None:
         return DsrEstimate(
@@ -630,13 +689,11 @@ def deflated_sharpe(
             n_spread=len(spread),
             spread_floor=False,
             benchmark_sharpe=None,
+            n_obs=len(candidate),
+            spread_widened=widened,
         )
     sharpe, skew, kurt = moments
     floor = 1.0 / (len(candidate) - 1)
-    observed = 0.0
-    if len(spread) >= 2:
-        mean_sr = sum(spread) / len(spread)
-        observed = sum((item - mean_sr) ** 2 for item in spread) / (len(spread) - 1)
     # Одна спроба — вибору немає: SR* = 0 за будь-якого розкиду.
     floored = n_trials > 1 and observed < floor
     variance = floor if floored else observed
@@ -648,6 +705,8 @@ def deflated_sharpe(
         n_spread=len(spread),
         spread_floor=floored,
         benchmark_sharpe=_moment_decimal(benchmark),
+        n_obs=len(candidate),
+        spread_widened=widened,
     )
 
 
@@ -909,12 +968,16 @@ class _ScopedEstimates:
             "line": {
                 "n_trials": self.line_dsr.n_trials,
                 "dsr": self.line_dsr.dsr,
+                "dsr_spread_trials": self.line_dsr.n_spread,
+                "dsr_spread_widened": self.line_dsr.spread_widened,
                 "pbo": self.line_pbo.pbo,
                 "pbo_strategies": self.line_pbo.n_strategies,
             },
             "journal": {
                 "n_trials": self.journal_dsr.n_trials,
                 "dsr": self.journal_dsr.dsr,
+                "dsr_spread_trials": self.journal_dsr.n_spread,
+                "dsr_spread_widened": self.journal_dsr.spread_widened,
                 "pbo": self.journal_pbo.pbo,
                 "pbo_strategies": self.journal_pbo.n_strategies,
             },
@@ -922,21 +985,43 @@ class _ScopedEstimates:
 
 
 def _worse_scope(
-    returns: Sequence[Sequence[Decimal]],
+    trials: Sequence[TrialSeries],
     competing: Sequence[TrialSeries],
     *,
     candidate_index: int,
     in_line: Sequence[bool],
+    same_timeframe: Sequence[bool],
 ) -> _ScopedEstimates:
-    """Гірша з двох оцінок DSR і PBO: лише спроби лінії кандидата чи всі спроби журналу (рішення 0026)."""
-    if len(returns) != len(competing) or len(in_line) != len(returns) or not in_line[candidate_index]:
+    """Гірша з двох оцінок DSR і PBO: лише спроби лінії кандидата чи всі спроби журналу (рішення 0026).
+
+    `trials` — ряди для DSR (недійсна спроба — порожній), `competing` — для PBO. DSR — за добу, розкид — з інших
+    спроб таймфрейму кандидата (рішення 0066). Мінімум для розкиду — в угодах, не в добах.
+    """
+    if len(trials) != len(competing) or len(in_line) != len(trials) or not in_line[candidate_index]:
         raise ValueError("лінії спроб не узгоджені з кандидатом")
-    candidate = returns[candidate_index]
-    journal_dsr = deflated_sharpe(candidate, trial_returns=returns, n_trials=len(returns))
+    if len(same_timeframe) != len(trials) or not same_timeframe[candidate_index]:
+        raise ValueError("таймфрейм спроб не узгоджений з кандидатом")
+    daily = [daily_returns(item) for item in trials]
+    counts = [len(item.returns) for item in trials]
+    # Доби без угод роблять добовий ряд довгим і непостійним, але менше чотирьох угод або однакові R оцінки не
+    # дають, як і на угоду: DSR — `None`, G1 відмовляє.
+    candidate = () if return_moments(trials[candidate_index].returns) is None else daily[candidate_index]
+
+    def dsr(indexes: Sequence[int], position: int) -> DsrEstimate:
+        return deflated_sharpe(
+            candidate,
+            trial_returns=[daily[index] for index in indexes],
+            n_trials=len(indexes),
+            trade_counts=[counts[index] for index in indexes],
+            same_timeframe=[same_timeframe[index] for index in indexes],
+            candidate_index=position,
+        )
+
+    journal_dsr = dsr(range(len(trials)), candidate_index)
     journal_pbo = pbo_estimate(competing, candidate_index=candidate_index)
     indexes = [index for index, flag in enumerate(in_line) if flag]
     local = indexes.index(candidate_index)
-    line_dsr = deflated_sharpe(candidate, trial_returns=[returns[index] for index in indexes], n_trials=len(indexes))
+    line_dsr = dsr(indexes, local)
     line_pbo = pbo_estimate([competing[index] for index in indexes], candidate_index=local)
     # Нічия — журнал (той самий результат, повніший опис N).
     dsr_scope = "journal"
@@ -992,7 +1077,7 @@ async def _evaluate_g1(
     if type(trial_id) is not int or isinstance(trial_id, bool):
         raise ValueError("trial_id має бути int")
     limits = thresholds if thresholds is not None else GateThresholds()
-    experiment, trial, rows, lines = await _load_candidate(session, experiment_id, trial_id)
+    experiment, trial, rows, lines, timeframes = await _load_candidate(session, experiment_id, trial_id)
     if model_version is not None:
         await _check_model(session, model_version, experiment)
     invalid = await _invalidations(session, [row.id for row in rows])
@@ -1027,17 +1112,18 @@ async def _evaluate_g1(
     # Недійсна спроба лишається в N, але без Sharpe і без відрізка. Бейзлайн — у N і в розкиді,
     # якщо угод достатньо, але без відрізка PBO: інакше він завжди програє і занижує оцінку.
     baseline = {row.id for row in rows if is_reference_baseline(row.params)}
-    returns = [() if row.id in invalid else item.returns for row, item in zip(rows, series, strict=True)]
+    counted = [_NO_SERIES if row.id in invalid else item for row, item in zip(rows, series, strict=True)]
     competing = [
         pbo_competitor(item, compete=row.id not in invalid and row.id not in baseline)
         for row, item in zip(rows, series, strict=True)
     ]
     candidate_index = next(index for index, row in enumerate(rows) if row.id == trial.id)
     scoped = _worse_scope(
-        returns,
+        counted,
         competing,
         candidate_index=candidate_index,
         in_line=[lines.get(row.experiment_id) == experiment.research_line for row in rows],
+        same_timeframe=[timeframes.get(row.experiment_id) == experiment.timeframe for row in rows],
     )
     dsr_detail, pbo_detail = scoped.dsr_detail, scoped.pbo_detail
     dsr = dsr_detail.dsr
@@ -1107,6 +1193,9 @@ class G1Preview:
     `thresholds`, `folds`, `stress` і обидва правила без фільтра — ті самі об'єкти, з яких `evaluate_gate` склав
     рішення (оцінені фолди без прогріву, мінімум угод фолду піднятий до розбивки). Їх показує ML Studio (T6.13),
     щоб числа поруч із порогом не рахувались удруге іншим кодом.
+
+    `quality` — AUC і різниця ймовірностей кожного фолду, і прогрівного (рішення 0066): для звіту людині, у
+    рішення G1 не входить.
     """
 
     trial_id: int
@@ -1120,6 +1209,7 @@ class G1Preview:
     stress: tuple[FoldOutcome, ...] = ()
     unfiltered_total_net: Decimal | None = None
     scored_unfiltered_total_net: Decimal | None = None
+    quality: tuple[FoldQuality | None, ...] = ()
 
 
 async def preview_gate_g1(
@@ -1155,6 +1245,7 @@ async def preview_gate_g1(
         stress=ev.checked_stress,
         unfiltered_total_net=ev.unfiltered_total_net,
         scored_unfiltered_total_net=ev.scored_unfiltered_total_net,
+        quality=fold_quality_from_metrics(ev.trial.metrics),
     )
 
 
@@ -1194,8 +1285,9 @@ async def open_holdout_after_gate(
 ) -> RecordedOpening:
     """Відкрити hold-out експерименту, лише якщо ця COMPLETE-спроба пройшла Gate G1.
 
-    DSR і PBO перераховуються з поточного журналу лінії. Розкид Sharpe для DSR — з рядів, де угод
-    не менше за `DSR_SPREAD_MIN_TRADES` (не поріг G1), і не менший за `1/(T−1)`. PBO — за часом на
+    DSR і PBO перераховуються з поточного журналу. Sharpe для DSR — за добу, розкид — з інших рядів таймфрейму
+    кандидата (рішення 0066), де угод не менше за `DSR_SPREAD_MIN_TRADES` (не поріг G1), і не менший за
+    `1/(T−1)`, T — доби кандидата. PBO — за часом на
     walk-forward кандидата, з пропусками; рядок журналу без часу угод — відмова. Запис відкриття
     показує, з чого вони: рядів у розкиді, нижню межу, SR*, стратегій, розбиттів і відрізок PBO.
     Позначені недійсними спроби (рішення 0015) лишаються в N, але не входять у розкид DSR і в PBO;
@@ -1264,6 +1356,11 @@ async def open_holdout_after_gate(
             "trial_no": trial.trial_no,
             "n_trials_line": len(series),
             "dsr": dsr,
+            # Рішення 0066: Sharpe і SR* — за добу, розкид — з інших спроб таймфрейму кандидата.
+            "dsr_method": DSR_METHOD,
+            "dsr_timeframe": experiment.timeframe,
+            "dsr_days": dsr_detail.n_obs,
+            "dsr_spread_widened": dsr_detail.spread_widened,
             "dsr_spread_trials": dsr_detail.n_spread,
             "dsr_spread_floor": dsr_detail.spread_floor,
             "dsr_benchmark_sharpe": dsr_detail.benchmark_sharpe,
@@ -1525,8 +1622,8 @@ async def _load_candidate(
     session: AsyncSession,
     experiment_id: str,
     trial_id: int,
-) -> tuple[Experiment, ExperimentTrial, list[ExperimentTrial], dict[str, str]]:
-    """Кандидат, усі спроби журналу і лінія кожного експерименту (рішення 0026).
+) -> tuple[Experiment, ExperimentTrial, list[ExperimentTrial], dict[str, str], dict[str, str]]:
+    """Кандидат, усі спроби журналу, лінія (рішення 0026) і таймфрейм (рішення 0066) кожного експерименту.
 
     Lock журналу, потім лінії: спроба іншої лінії не допишеться між читанням N і записом відкриття.
     """
@@ -1542,10 +1639,10 @@ async def _load_candidate(
         raise ValueError("спроба не належить експерименту")
     if trial.state != "COMPLETE":
         raise ValueError("Gate G1 оцінює лише COMPLETE")
-    lines = {
-        str(row[0]): str(row[1]) for row in (await session.execute(select(Experiment.id, Experiment.research_line)))
-    }
-    return experiment, trial, rows, lines
+    known = (await session.execute(select(Experiment.id, Experiment.research_line, Experiment.timeframe))).all()
+    lines = {str(row[0]): str(row[1]) for row in known}
+    timeframes = {str(row[0]): str(row[2]) for row in known}
+    return experiment, trial, rows, lines, timeframes
 
 
 def _binned(series: TrialSeries, start: int, bin_ms: int, n_bins: int) -> tuple[np.ndarray, np.ndarray]:
@@ -1813,6 +1910,14 @@ def _sharpe(values: np.ndarray) -> float | None:
     if variance <= 0.0:
         return None
     return mean / math.sqrt(variance)
+
+
+def _sample_variance(values: Sequence[float]) -> float:
+    """Вибіркова дисперсія; менше двох значень — 0 (далі діє нижня межа розкиду)."""
+    if len(values) < 2:
+        return 0.0
+    mean = sum(values) / len(values)
+    return sum((item - mean) ** 2 for item in values) / (len(values) - 1)
 
 
 def _selection_benchmark(n_trials: int, variance: float) -> float:

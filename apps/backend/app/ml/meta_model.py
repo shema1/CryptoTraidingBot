@@ -61,6 +61,7 @@ from app.ml.features import (
     sources_covering,
 )
 from app.ml.lgbm_space import EARLY_STOP_FRACTION, EARLY_STOPPING_ROUNDS, lgbm_search_record, search_point
+from app.ml.score_quality import fold_quality
 from app.ml.statistics import FoldOutcome, fold_outcome_from_report, total_net
 from app.ml.strategy import (
     DERIVATIVE_RUN_SPECS,
@@ -1009,6 +1010,8 @@ def past_fold_entry(run: MetaRun, histories: Sequence[SymbolHistory]) -> MetaRun
             reports=reports,
             train_labels=fold.record.train_labels,
             test_labels=fold.record.test_labels,
+            # Імовірності й мітки від правила входу не залежать: якість моделі та сама.
+            quality=fold.record.quality,
         ).model_copy(update={"meta": runs})
         evaluated.append(
             replace(
@@ -1228,7 +1231,12 @@ def _train_fold(
         scored_unfiltered=_window(trading, seen, split, fold, common),
         stress=_window(trading, taken, split, fold, common, cost_factor=_STRESS_COST),
     )
-    record = _filtered_record(books, spec, split, fold, scored, samples, common).model_copy(update={"meta": runs})
+    quality = fold_quality(
+        ((row.symbol, row.probability, row.true_label) for row in scored), trading_symbol=trading_symbol
+    )
+    record = _filtered_record(books, spec, split, fold, scored, samples, common).model_copy(
+        update={"meta": runs, "quality": quality}
+    )
     return MetaFold(
         fold_index=fold.index,
         model=model,

@@ -753,6 +753,16 @@ def test_probability_gap_is_positive_when_the_probabilities_track_the_labels() -
     gap = direct_probability_gap(_scripted_run(books, split))
     assert gap is not None
     assert gap > Decimal("0.1"), gap
+    # Ті самі рядки йдуть у журнал фолду (рішення 0066): модель розрізняє TP і решту, кожен фолд — лише свої рядки.
+    run = _scripted_run(books, split)
+    for fold, record in zip(run.folds, evaluate_direct(run, books).records, strict=True):
+        assert record.quality is not None
+        quality = record.quality.trading
+        assert quality.n_positive + quality.n_negative == sum(
+            row.symbol == run.trading_symbol and row.true_label is not None for row in fold.observations
+        )
+        assert quality.auc is not None
+        assert quality.auc > Decimal("0.5")
 
 
 def test_two_symbols_share_the_folds_and_the_journal_keeps_both_reports() -> None:

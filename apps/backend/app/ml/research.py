@@ -119,6 +119,7 @@ from app.ml.research_cycle import (
     run_order_flow_research,
     run_order_flow_search,
 )
+from app.ml.score_quality import ScoreQuality
 from app.ml.statistics import (
     DSR_MIN,
     G1_COST_FACTOR,
@@ -1183,7 +1184,44 @@ def _rules_section(rules: Sequence[RuleResult], split: ResearchSplit) -> list[st
     lines.append("")
     if explained:
         lines.extend(["Причини відмови:", "", *explained, ""])
+    lines.extend(_quality_section(rules, split))
     return lines
+
+
+def _quality_section(rules: Sequence[RuleResult], split: ResearchSplit) -> list[str]:
+    """AUC моделі по фолдах (рішення 0066). Спроба без моделі чи без цих чисел у журналі таблиці не має."""
+    rows: list[str] = []
+    for rule in rules:
+        warmup = rule.preview.decision.warmup_folds
+        for fold, quality in zip(split.folds, rule.preview.quality, strict=False):
+            if quality is None:
+                continue
+            label = f"{fold.index}" + (" (прогрів)" if fold.index < warmup else "")
+            rows.append(
+                f"| `{rule.spec_name}` | {label} | {_quality_cells(quality.trading)} "
+                f"| {_quality_cells(quality.all_symbols)} |"
+            )
+    if not rows:
+        return []
+    return [
+        "### Чи розрізняє модель виграші й програші (out-of-sample)",
+        "",
+        "| Правило | Фолд | TP / решта (торговий) | AUC | Різниця p | TP / решта (усі символи) | AUC | Різниця p |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        *rows,
+        "",
+        "AUC 0.50 — модель не краща за випадковий порядок; «різниця p» — середня ймовірність рядків, що дійшли до "
+        "TP, мінус решти. AUC близько 0.50 і 0 угод — сигналу немає; AUC стабільно вище і 0 угод — сигнал є, але "
+        "правило входу його не бере. Лише діагностика: Gate G1 цих чисел не читає, і обирати за ними спробу не можна.",
+        "",
+    ]
+
+
+def _quality_cells(quality: ScoreQuality) -> str:
+    return (
+        f"{quality.n_positive} / {quality.n_negative} | {_fmt(quality.auc)} "
+        f"| {'—' if quality.probability_gap is None else f'{quality.probability_gap:+.3f}'}"
+    )
 
 
 @dataclass(frozen=True, slots=True)
