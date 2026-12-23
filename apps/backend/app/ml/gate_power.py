@@ -52,8 +52,7 @@ def pass_share(
 ) -> float:
     """Частка повторів, у яких DSR ≥ `DSR_MIN`.
 
-    Розкид Sharpe журналу — на нижній межі `1/(T−1)` (решта спроб без рядів), тобто найнижча планка за такого N:
-    більший розкид спроб і решта умов G1 шанс лише зменшують. Угоди — у випадкові доби, незалежні.
+    Решта умов G1 (PBO, фолди, стрес) шанс лише зменшує. Угоди — у випадкові доби, незалежні.
     """
     if years < 1 or n_trials < 1 or repeats < 1:
         raise ValueError("роки, спроби й повтори — ціле ≥ 1")
@@ -62,8 +61,6 @@ def pass_share(
     probability = win_probability(annual_sharpe, trades_per_year)
     # Seed клітинки не залежить від того, які ще клітинки рахуються.
     rng = np.random.default_rng([seed, round(annual_sharpe * 100), trades_per_year, years, n_trials])
-    others: list[tuple[Decimal, ...]] = [()] * (n_trials - 1)
-    counts = [n_trades, *([0] * (n_trials - 1))]
     passed = 0
     for _ in range(repeats):
         entry_days = rng.integers(0, days, size=n_trades)
@@ -73,9 +70,7 @@ def pass_share(
         daily = tuple(
             int(win) * WIN_R + int(loss) * LOSS_R for win, loss in zip(wins.tolist(), losses.tolist(), strict=True)
         )
-        dsr = deflated_sharpe(
-            daily, trial_returns=[daily, *others], n_trials=n_trials, trade_counts=counts, candidate_index=0
-        ).dsr
+        dsr = deflated_sharpe(daily, n_trials=n_trials).dsr
         passed += dsr is not None and dsr >= DSR_MIN
     return passed / repeats
 

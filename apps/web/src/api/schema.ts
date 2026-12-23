@@ -674,7 +674,7 @@ export interface paths {
         put?: never;
         /**
          * Позначити спробу журналу недійсною
-         * @description Назавжди виключає спробу з розкиду DSR і з PBO (у N вона лишається). Лише з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `INVALIDATE TRIAL <id> <причина>` — причина та сама, що в тілі. Лише для витоку чи помилки конвеєра (рішення 0015).
+         * @description Назавжди виключає спробу з PBO і з кандидатів (у N для DSR вона лишається). Лише з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `INVALIDATE TRIAL <id> <причина>` — причина та сама, що в тілі. Лише для витоку чи помилки конвеєра (рішення 0015).
          */
         post: operations["invalidate_models_trials__trial_id__invalidate_post"];
         delete?: never;

@@ -218,7 +218,7 @@ async def test_cancel_during_run_keeps_the_trial_and_resume_adds_another(
     assert finished.status == "DONE"
     series = [trial_series_from_journal(row.oos_results, row.oos_entry_ms, row.metrics).returns for row in rows]
     assert all(item == () for item in series)
-    estimate = deflated_sharpe(series[0], trial_returns=series, n_trials=counted)
+    estimate = deflated_sharpe(series[0], n_trials=counted)
     assert estimate.n_trials == 2
 
 

@@ -228,7 +228,7 @@ async def test_trial_ignores_holdout_and_resume_does_not_duplicate(conn: AsyncCo
     assert counted == 2
     assert rows[0].oos_results == rows[1].oos_results
     series = [trial_series_from_journal(row.oos_results, row.oos_entry_ms, row.metrics).returns for row in rows]
-    estimate = deflated_sharpe(series[0], trial_returns=series, n_trials=counted)
+    estimate = deflated_sharpe(series[0], n_trials=counted)
     assert estimate.n_trials == 2
 
 
@@ -430,7 +430,7 @@ async def test_pruned_prefix_still_counts_in_the_line(conn: AsyncConnection) -> 
     assert experiment.primary_strategy == BREAKOUT.metadata()
     assert counted == 1
     series = [trial_series_from_journal(trial.oos_results, trial.oos_entry_ms, trial.metrics).returns]
-    estimate = deflated_sharpe(series[0], trial_returns=series, n_trials=counted)
+    estimate = deflated_sharpe(series[0], n_trials=counted)
     assert estimate.n_trials == 1
 
 

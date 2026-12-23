@@ -35,7 +35,7 @@ AUDIT_ACTION_EMERGENCY_RELEASE = "emergency.release"
 AUDIT_ACTION_EMERGENCY_STOP = "emergency.stop"
 AUDIT_ACTION_EMERGENCY_STOP_ALL = "emergency.stop_all"
 AUDIT_ACTION_MODEL_APPROVE = "model.approve"
-# Позначка спроби лінії недійсною (T2.6, рішення 0015): лишається в N для DSR, не входить у розкид Sharpe і PBO.
+# Позначка спроби лінії недійсною (T2.6, рішення 0015): лишається в N для DSR, не входить у PBO.
 AUDIT_ACTION_TRIAL_INVALIDATE = "trial.invalidate"
 # Ручне перехоплення single-instance lock (`python -m app` з прапорцем перехоплення, ТЗ §6.4, T0.6). Пишеться
 # до завершення сесії-власника; ні на що не посилається (не підтверджує зміну стану в інших таблицях).
