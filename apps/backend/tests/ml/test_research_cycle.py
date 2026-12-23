@@ -58,6 +58,8 @@ from app.ml.research_cycle import (
 )
 from app.ml.statistics import (
     G1_ENTRY_RULE,
+    HOLDOUT_BLOCK_COSTS,
+    HOLDOUT_BLOCK_LIMITS,
     G1Preview,
     GateDecision,
     GateRejected,
@@ -93,6 +95,7 @@ from tests.ml.test_meta import (
     _train,
     _wide_limits,
     _zero_costs,
+    admit_settings,
 )
 
 
@@ -425,6 +428,13 @@ async def test_preview_matches_the_refusal_and_writes_nothing(conn: AsyncConnect
         # Перегляд називає послаблені пороги так само, як запис відкриття (`loosened_thresholds`).
         assert loosened.loosened == ("dsr_min", "pbo_max")
         model = await make_model(conn, experiment_id=recorded.experiment_id)
+        await admit_settings(
+            session,
+            experiment_id=recorded.experiment_id,
+            trial_id=recorded.trial.trial_id,
+            model_version=model,
+            blockers=(HOLDOUT_BLOCK_LIMITS, HOLDOUT_BLOCK_COSTS),
+        )
         with pytest.raises(GateRejected) as caught:
             await open_holdout_after_gate(
                 session,

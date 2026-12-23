@@ -22,7 +22,6 @@ from app.exchange.types import PositionSide
 from app.ml.artifacts import (
     _DIRECT_CLASSES,
     CALIBRATOR_FILE,
-    HOLDOUT_MAX_DRAWDOWN_PCT,
     AdmissionDecision,
     ArtifactError,
     GitState,
@@ -64,10 +63,11 @@ from app.ml.direct_model import (
 from app.ml.features import HOUR_MS, feature_columns, feature_schema_hash
 from app.ml.meta_model import _grant_holdout, lgbm_journal_params
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening, ModelArtifact
-from app.ml.statistics import GateRejected, open_holdout_after_gate
+from app.ml.statistics import HOLDOUT_BLOCK_COSTS, GateRejected, open_holdout_after_gate
 from app.ml.strategy import BREAKOUT
 from app.ml.trade_sim import TargetParams
 from app.ml.validation import (
+    HOLDOUT_MAX_DRAWDOWN_PCT,
     ResearchSplit,
     SplitLeakError,
     _open_holdout,
@@ -87,6 +87,7 @@ from tests.ml.test_artifacts import (
     zero_costs,
 )
 from tests.ml.test_direct_model import _scripted_run, _three_folds
+from tests.ml.test_meta import admit_settings
 
 BTC = "BTC/USDT:USDT"
 HOUR = HOUR_MS
@@ -441,6 +442,13 @@ async def test_direct_holdout_opens_only_through_g1_and_a_refusal_writes_nothing
         model_version = await register_model(session, tmp_path / version)
         with pytest.raises(ValueError, match="model_version"):
             await open_holdout_after_gate(session, experiment_id=experiment_id, trial_id=trial_id, model_version="")
+        await admit_settings(
+            session,
+            experiment_id=experiment_id,
+            trial_id=trial_id,
+            model_version=model_version,
+            blockers=(HOLDOUT_BLOCK_COSTS,),
+        )
         with pytest.raises(GateRejected) as refused:
             await open_holdout_after_gate(
                 session, experiment_id=experiment_id, trial_id=trial_id, model_version=model_version

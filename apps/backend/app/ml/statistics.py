@@ -47,7 +47,11 @@ from app.ml.validation import (
     _lock_journal,
     _lock_line,
     _open_holdout,
+    backtest_from_payload,
+    cheaper_costs,
+    costs_from_payload,
     is_current_backtest,
+    live_limit_problem,
 )
 from app.risk.limits import next_consecutive_losses
 from app.risk.numbers import FrozenModel, require_decimal
@@ -1149,10 +1153,12 @@ async def preview_gate_g1(
 
 
 # Чому hold-out експерименту не відкриється навіть після G1: ті самі перевірки, що на початку
-# `open_holdout_after_gate` (рішення 0025, 0056, 0057). Коди — для перегляду в ML Studio (T6.13).
+# `open_holdout_after_gate` (рішення 0025, 0056, 0057, 0067). Коди — для перегляду в ML Studio (T6.13).
 HOLDOUT_BLOCK_DERIVATIVES = "HOLDOUT_BLOCK_DERIVATIVES"
 HOLDOUT_BLOCK_TIMEFRAME = "HOLDOUT_BLOCK_TIMEFRAME"
 HOLDOUT_BLOCK_BACKTEST = "HOLDOUT_BLOCK_BACKTEST"
+HOLDOUT_BLOCK_LIMITS = "HOLDOUT_BLOCK_LIMITS"
+HOLDOUT_BLOCK_COSTS = "HOLDOUT_BLOCK_COSTS"
 
 
 async def holdout_blockers(session: AsyncSession, experiment_id: str) -> tuple[str, ...]:
@@ -1165,6 +1171,8 @@ async def holdout_blockers(session: AsyncSession, experiment_id: str) -> tuple[s
         (HOLDOUT_BLOCK_DERIVATIVES, _require_not_derivatives_research),
         (HOLDOUT_BLOCK_TIMEFRAME, _require_one_hour_line_experiment),
         (HOLDOUT_BLOCK_BACKTEST, _require_current_backtest),
+        (HOLDOUT_BLOCK_LIMITS, _require_live_limits),
+        (HOLDOUT_BLOCK_COSTS, _require_base_costs),
     ):
         try:
             await check(session, experiment_id)
@@ -1213,6 +1221,9 @@ async def open_holdout_after_gate(
     `DERIVATIVE_CANDIDATES`) відмовляє (`ValueError`) до розрахунку: допуск, артефакт і live для цих правил не
     підтримуються, і до hold-out потрібна окрема задача.
     Так само — експеримент дослідження потоку ордерів (рішення 0060: стадія `ORDER_FLOW_STAGES`).
+    Ліміти бектесту (`params.backtest`) чи витрати (`params.costs`), з якими допуск гарантовано відмовить, — теж
+    `ValueError` до розрахунку, з кодом `HOLDOUT_BLOCK_LIMITS` / `HOLDOUT_BLOCK_COSTS` у тексті (рішення 0067):
+    ставка нижча за `CostModel()`, ліміти не live за замовчуванням, запису немає або він зіпсований.
     """
     if type(model_version) is not str or not model_version:
         raise ValueError("відкриття hold-out потребує model_version моделі допуску")
@@ -1220,6 +1231,8 @@ async def open_holdout_after_gate(
     await _require_not_order_flow_research(session, experiment_id)
     await _require_one_hour_line_experiment(session, experiment_id)
     await _require_current_backtest(session, experiment_id)
+    await _require_live_limits(session, experiment_id)
+    await _require_base_costs(session, experiment_id)
     ev = await _evaluate_g1(
         session,
         experiment_id=experiment_id,
@@ -1619,6 +1632,46 @@ async def _require_current_backtest(session: AsyncSession, experiment_id: str) -
     if not is_current_backtest(experiment.params.get("backtest")):
         raise ValueError(
             "hold-out не відкривається: бектест експерименту іншої семантики або не записаний (рішення 0056)"
+        )
+
+
+async def _require_live_limits(session: AsyncSession, experiment_id: str) -> None:
+    """Hold-out не відкривається з лімітами бектесту, які допуск відхилить (рішення 0067; `live_limit_problem`).
+
+    Бектест іншої семантики сюди не доходить: його відхиляє `_require_current_backtest`, що стоїть раніше, а перегляд
+    (`holdout_blockers`) не має показувати поруч хибної причини про ліміти.
+    """
+    experiment = await session.get(Experiment, experiment_id)
+    if experiment is None:
+        return  # Відсутній експеримент відхиляє `_evaluate_g1` своєю помилкою.
+    payload = experiment.params.get("backtest")
+    if not is_current_backtest(payload):
+        return
+    try:
+        problem = live_limit_problem(backtest_from_payload(payload))
+    except ValueError as exc:
+        problem = str(exc)
+    if problem is not None:
+        raise ValueError(f"{HOLDOUT_BLOCK_LIMITS}: hold-out не відкривається, допуск відмовить: {problem}")
+
+
+async def _require_base_costs(session: AsyncSession, experiment_id: str) -> None:
+    """Hold-out не відкривається з витратами, дешевшими за `CostModel()` (рішення 0067; `cheaper_costs`).
+
+    Допуск їх відхилить гарантовано, а відкриття вже витратило б одне з двох відкриттів запечатаного відрізка. Витрат
+    у журналі немає або запис зіпсований — теж відмова: невідомо, з чим пораховані спроби.
+    """
+    experiment = await session.get(Experiment, experiment_id)
+    if experiment is None:
+        return  # Відсутній експеримент відхиляє `_evaluate_g1` своєю помилкою.
+    try:
+        cheaper = cheaper_costs(costs_from_payload(experiment.params.get("costs")))
+    except ValueError as exc:
+        raise ValueError(f"{HOLDOUT_BLOCK_COSTS}: hold-out не відкривається: {exc}") from exc
+    if cheaper:
+        raise ValueError(
+            f"{HOLDOUT_BLOCK_COSTS}: hold-out не відкривається, витрати експерименту дешевші за базову модель: "
+            f"{', '.join(cheaper)}"
         )
 
 

@@ -115,6 +115,7 @@ from app.ml.strategy import PRIMARY_CANDIDATES, StrategySpec, SymbolHistory, _ba
 from app.ml.trade_sim import NoAtr, TargetParams
 from app.ml.validation import (
     DIRECT_STAGE,
+    HOLDOUT_MAX_DRAWDOWN_PCT,
     BacktestSettings,
     ResearchSplit,
     SampleRow,
@@ -124,13 +125,14 @@ from app.ml.validation import (
     _report_matches_trades,
     _signal_keys,
     backtest_from_payload,
+    cheaper_costs,
     costs_payload,
     is_holdout_row,
+    live_limit_problem,
     split_from_payload,
     target_payload,
 )
 from app.risk.costs import CostModel
-from app.risk.limits import RiskLimits
 from app.risk.numbers import fixed_context, require_decimal
 
 SessionFactory = async_sessionmaker[AsyncSession]
@@ -151,8 +153,6 @@ CANDIDATE_MIN_DSR = DSR_MIN
 CANDIDATE_MAX_PBO = PBO_MAX
 # Коридор — правило зупинки live (ТЗ §5.7): число реплік не задає викликач.
 CORRIDOR_REPLICATES = DEFAULT_BOOTSTRAP_REPLICATES
-# Ліміт просадки допуску — значення за замовчуванням Risk Engine (ТЗ §5.3 п. 3), не аргумент викликача.
-HOLDOUT_MAX_DRAWDOWN_PCT: Decimal = RiskLimits.model_fields["max_drawdown_pct"].default
 
 REASON_MIN_TRADES = "HOLDOUT_MIN_TRADES"
 REASON_NET_PF = "HOLDOUT_NET_PF"
@@ -2015,33 +2015,13 @@ def _require_holdout_covered(histories: Sequence[SymbolHistory], trade_symbol: s
 def _require_live_settings(settings: BacktestSettings, costs: CostModel) -> None:
     """Бектест допуску — з лімітами live за замовчуванням і витратами не дешевшими за базову модель (ТЗ §5.3 п. 3).
 
-    Суворіші ліміти теж відмова: менший ризик на угоду чи раніший HALT штучно зменшують просадку hold-out. Два поля,
-    які ТЗ лишає задавати (`min_equity_usd`, `max_notional_per_symbol_usd`), не мають обмежувати торгівлю раніше за
-    ліміт просадки й розмір угоди.
+    Правила — `live_limit_problem` і `cheaper_costs`: ті самі, з якими `open_holdout_after_gate` відмовляє ще до
+    незворотного відкриття (рішення 0067). Тут — другий рубіж: витрати беруться з моделі допуску, а не з журналу.
     """
-    limits = settings.limits
-    defaults = RiskLimits(
-        min_equity_usd=limits.min_equity_usd, max_notional_per_symbol_usd=limits.max_notional_per_symbol_usd
-    )
-    changed = sorted(key for key in RiskLimits.model_fields if getattr(limits, key) != getattr(defaults, key))
-    if changed:
-        raise ArtifactError(f"ліміти бектесту допуску не ті, що в live за замовчуванням: {', '.join(changed)}")
-    if limits.max_notional_per_symbol_usd < settings.initial_equity * limits.max_leverage:
-        raise ArtifactError("max_notional_per_symbol_usd обмежує розмір угод допуску (менший за капітал × плече)")
-    if limits.min_equity_usd > settings.initial_equity * (1 - HOLDOUT_MAX_DRAWDOWN_PCT):
-        raise ArtifactError("min_equity_usd зупиняє торгівлю допуску раніше за ліміт просадки")
-    base = CostModel()
-    floors = (
-        ("taker_fee_rate", costs.taker_fee_rate, base.taker_fee_rate),
-        ("maker_fee_rate", costs.maker_fee_rate, base.maker_fee_rate),
-        ("slippage_entry_bps", costs.slippage_entry_bps, base.slippage_entry_bps),
-        ("slippage_entry_atr", costs.slippage_entry_atr, base.slippage_entry_atr),
-        ("slippage_sl_bps", costs.stop_slippage_bps, base.stop_slippage_bps),
-        ("slippage_sl_atr", costs.stop_slippage_atr, base.stop_slippage_atr),
-        ("slippage_tp_bps", costs.slippage_tp_bps, base.slippage_tp_bps),
-        ("slippage_tp_atr", costs.slippage_tp_atr, base.slippage_tp_atr),
-    )
-    cheaper = [name for name, value, floor in floors if value < floor]
+    problem = live_limit_problem(settings)
+    if problem is not None:
+        raise ArtifactError(problem)
+    cheaper = cheaper_costs(costs)
     if cheaper:
         raise ArtifactError(f"витрати допуску дешевші за базову модель: {', '.join(cheaper)}")
 

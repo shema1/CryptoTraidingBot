@@ -55,6 +55,7 @@ from app.ml.validation import (
     rows_for,
     train_coverage_ms,
 )
+from app.risk.costs import CostModel
 from app.risk.limits import RiskLimits
 
 BTC = "BTC/USDT:USDT"
@@ -558,3 +559,72 @@ def test_only_the_current_backtest_semantics_is_current() -> None:
     assert is_current_backtest({**payload, "semantics": True}) is False
     assert is_current_backtest(None) is False
     assert is_current_backtest("2") is False
+
+
+def test_costs_roundtrip_through_the_journal() -> None:
+    from app.ml.validation import costs_from_payload, costs_payload
+
+    for costs in (
+        CostModel(),
+        CostModel(slippage_sl_atr=Decimal("0.2"), slippage_sl_bps=Decimal("3"), taker_fee_rate=Decimal("0.0007")),
+    ):
+        assert costs_from_payload(costs_payload(costs)) == costs
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda p: p.pop("taker_fee_rate"),
+        lambda p: p.update(extra="1"),
+        lambda p: p.update(taker_fee_rate=0.000605),
+        lambda p: p.update(taker_fee_rate=1),
+        lambda p: p.update(taker_fee_rate=None),
+        lambda p: p.update(slippage_entry_atr=None),
+        lambda p: p.update(taker_fee_rate="NaN"),
+        lambda p: p.update(slippage_tp_atr="Infinity"),
+        lambda p: p.update(maker_fee_rate="abc"),
+        lambda p: p.update(slippage_sl_atr="-0.1"),
+    ],
+)
+def test_costs_refuse_a_broken_payload(mutate: Any) -> None:
+    from app.ml.validation import costs_from_payload, costs_payload
+
+    payload = costs_payload(CostModel())
+    mutate(payload)
+    with pytest.raises(ValueError, match="журнал"):
+        costs_from_payload(payload)
+    broken: tuple[object, ...] = (None, "costs", [])
+    for missing in broken:
+        with pytest.raises(ValueError, match="журнал"):
+            costs_from_payload(missing)
+
+
+def test_cheaper_costs_names_every_rate_below_the_base_model() -> None:
+    from app.ml.validation import cheaper_costs
+
+    assert cheaper_costs(CostModel()) == ()
+    assert cheaper_costs(CostModel().scaled(Decimal(2))) == ()
+    # Явний SL, рівний 2× входу, — та сама база; трохи нижчий — дешевший.
+    assert cheaper_costs(CostModel(slippage_sl_atr=Decimal("0.10"))) == ()
+    assert cheaper_costs(CostModel(slippage_sl_atr=Decimal("0.0999"))) == ("slippage_sl_atr",)
+    # Дешевший вхід тягне за собою SL, який рахується як 2× входу.
+    assert cheaper_costs(CostModel(slippage_entry_atr=Decimal("0.04"))) == ("slippage_entry_atr", "slippage_sl_atr")
+    # Дорожча одна ставка не перекриває дешевшої іншої.
+    mixed = CostModel(taker_fee_rate=Decimal("0.01"), maker_fee_rate=Decimal("0.0006"))
+    assert cheaper_costs(mixed) == ("maker_fee_rate",)
+
+
+def test_default_research_settings_can_open_the_holdout() -> None:
+    """Дослідження зі стандартними аргументами команди має лишати hold-out доступним (рішення 0067)."""
+    from app.ml import research
+    from app.ml.validation import BacktestSettings, live_limit_problem
+
+    settings = BacktestSettings(
+        limits=research.research_limits(
+            min_equity_usd=research.DEFAULT_MIN_EQUITY_USD,
+            max_notional_per_symbol_usd=research.DEFAULT_MAX_NOTIONAL_PER_SYMBOL_USD,
+        ),
+        initial_equity=research.DEFAULT_INITIAL_EQUITY,
+        maintenance_margin_rate=research.DEFAULT_MAINTENANCE_MARGIN_RATE,
+    )
+    assert live_limit_problem(settings) is None

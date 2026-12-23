@@ -33,7 +33,6 @@ from sqlalchemy.orm import defer
 from app.core.logging import get_logger
 from app.ml.artifacts import (
     FOLD_SHARE_MIN,
-    HOLDOUT_MAX_DRAWDOWN_PCT,
     HOLDOUT_MIN_NET_PF,
     HOLDOUT_MIN_TRADES,
     OOS_MIN_TRADES,
@@ -79,7 +78,7 @@ from app.ml.statistics import (
     warmup_folds,
 )
 from app.ml.strategy import is_reference_baseline
-from app.ml.validation import DERIVATIVES_CATALOG_STAGE, SplitLeakError
+from app.ml.validation import DERIVATIVES_CATALOG_STAGE, HOLDOUT_MAX_DRAWDOWN_PCT, SplitLeakError
 
 SessionFactory = async_sessionmaker[AsyncSession]
 _LOG = get_logger("app.ml.research_summary")

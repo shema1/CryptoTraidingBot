@@ -75,6 +75,9 @@ ORDER_FLOW_META_STAGE: str = "order_flow_meta"
 ORDER_FLOW_OPTUNA_STAGE: str = "order_flow_optuna"
 ORDER_FLOW_STAGES: frozenset[str] = frozenset({ORDER_FLOW_DIRECT_STAGE, ORDER_FLOW_META_STAGE, ORDER_FLOW_OPTUNA_STAGE})
 
+# Ліміт просадки допуску — значення за замовчуванням Risk Engine (ТЗ §5.3 п. 3), не аргумент викликача.
+HOLDOUT_MAX_DRAWDOWN_PCT: Decimal = RiskLimits.model_fields["max_drawdown_pct"].default
+
 # Назва таймфрейму в журналі (`experiments.timeframe`) — з `bar_ms` розбивки, не константа (рішення 0025).
 TIMEFRAME_NAMES: dict[int, str] = {HOUR_MS: "1h", H4_MS: "4h"}
 _SYMBOL = re.compile(SYMBOL_RE)
@@ -540,6 +543,41 @@ def costs_payload(costs: CostModel) -> dict[str, Any]:
     return payload
 
 
+def costs_from_payload(payload: object) -> CostModel:
+    """Розібрати `params.costs`, записані `costs_payload`. Бракує ключа, зайвий ключ чи не рядок Decimal — `ValueError`.
+
+    `null` допустимий лише там, де його приймає `CostModel` (SL — 2× входу).
+    """
+    if not isinstance(payload, Mapping) or set(payload) != set(CostModel.model_fields):
+        raise ValueError("витрат у журналі немає, або вони неповні чи із зайвими ключами")
+    values = {key: None if value is None else _stored_decimal(key, value) for key, value in payload.items()}
+    try:
+        return CostModel.model_validate(values)
+    except ValidationError as exc:
+        fields = ", ".join(sorted({str(item["loc"][0]) for item in exc.errors() if item["loc"]}))
+        raise ValueError(f"витрати в журналі не проходять перевірку: {fields}") from exc
+
+
+def cheaper_costs(costs: CostModel) -> tuple[str, ...]:
+    """Ставки, нижчі за базову модель `CostModel()` (рівна — не дешевша). Порожньо — витрати придатні для допуску.
+
+    SL порівнюється за ефективним значенням: `null` означає 2× входу. Одна перевірка для відкриття hold-out
+    (`statistics.open_holdout_after_gate`, рішення 0067) і для допуску (`artifacts.record_holdout_admission`).
+    """
+    base = CostModel()
+    floors = (
+        ("taker_fee_rate", costs.taker_fee_rate, base.taker_fee_rate),
+        ("maker_fee_rate", costs.maker_fee_rate, base.maker_fee_rate),
+        ("slippage_entry_bps", costs.slippage_entry_bps, base.slippage_entry_bps),
+        ("slippage_entry_atr", costs.slippage_entry_atr, base.slippage_entry_atr),
+        ("slippage_sl_bps", costs.stop_slippage_bps, base.stop_slippage_bps),
+        ("slippage_sl_atr", costs.stop_slippage_atr, base.stop_slippage_atr),
+        ("slippage_tp_bps", costs.slippage_tp_bps, base.slippage_tp_bps),
+        ("slippage_tp_atr", costs.slippage_tp_atr, base.slippage_tp_atr),
+    )
+    return tuple(name for name, value, floor in floors if value < floor)
+
+
 @dataclass(frozen=True, slots=True)
 class BacktestSettings:
     """Налаштування бектесту експерименту: ліміти Risk Engine, стартовий капітал і ставка маржі (T2.18)."""
@@ -631,6 +669,27 @@ def backtest_from_payload(payload: object) -> BacktestSettings:
     if equity <= 0 or margin <= 0:
         raise ValueError("капітал і ставка маржі в журналі мають бути > 0")
     return BacktestSettings(limits=limits, initial_equity=equity, maintenance_margin_rate=margin)
+
+
+def live_limit_problem(settings: BacktestSettings) -> str | None:
+    """Чому з цими налаштуваннями бектесту допуск hold-out відмовить; `None` — ліміти live за замовчуванням.
+
+    Суворіші ліміти теж відмова: менший ризик на угоду чи раніший HALT штучно зменшують просадку hold-out. Два поля,
+    які ТЗ лишає задавати (`min_equity_usd`, `max_notional_per_symbol_usd`), не мають обмежувати торгівлю раніше за
+    ліміт просадки й розмір угоди. Одна перевірка для відкриття hold-out і для допуску (рішення 0067).
+    """
+    limits = settings.limits
+    defaults = RiskLimits(
+        min_equity_usd=limits.min_equity_usd, max_notional_per_symbol_usd=limits.max_notional_per_symbol_usd
+    )
+    changed = sorted(key for key in RiskLimits.model_fields if getattr(limits, key) != getattr(defaults, key))
+    if changed:
+        return f"ліміти бектесту допуску не ті, що в live за замовчуванням: {', '.join(changed)}"
+    if limits.max_notional_per_symbol_usd < settings.initial_equity * limits.max_leverage:
+        return "max_notional_per_symbol_usd обмежує розмір угод допуску (менший за капітал × плече)"
+    if limits.min_equity_usd > settings.initial_equity * (1 - HOLDOUT_MAX_DRAWDOWN_PCT):
+        return "min_equity_usd зупиняє торгівлю допуску раніше за ліміт просадки"
+    return None
 
 
 def _stored_decimal(name: str, value: object) -> Decimal:

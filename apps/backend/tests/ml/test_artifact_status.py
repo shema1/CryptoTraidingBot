@@ -16,7 +16,6 @@ from app.api.models import AuditLog
 from app.exchange.types import PositionSide
 from app.ml.artifacts import (
     CALIBRATOR_FILE,
-    HOLDOUT_MAX_DRAWDOWN_PCT,
     METADATA_FILE,
     MODEL_FILE,
     AdmissionDecision,
@@ -52,6 +51,7 @@ from app.ml.statistics import DEFAULT_BOOTSTRAP_REPLICATES
 from app.ml.strategy import BREAKOUT, EMA_CROSS, StrategySpec, SymbolHistory
 from app.ml.trade_sim import TargetParams
 from app.ml.validation import (
+    HOLDOUT_MAX_DRAWDOWN_PCT,
     ResearchSplit,
     SampleRow,
     SplitLeakError,

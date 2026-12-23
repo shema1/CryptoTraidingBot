@@ -19,7 +19,6 @@ from sklearn.linear_model import LogisticRegression
 from app.exchange.types import PositionSide
 from app.ml.artifacts import (
     CALIBRATOR_FILE,
-    HOLDOUT_MAX_DRAWDOWN_PCT,
     HOLDOUT_MIN_NET_PF,
     METADATA_FILE,
     MODEL_FILE,
@@ -53,7 +52,7 @@ from app.ml.features import HOUR_MS, feature_columns, feature_schema_hash
 from app.ml.meta_model import _grant_holdout, fit_frozen_meta, lgbm_journal_params
 from app.ml.strategy import BREAKOUT, EMA_CROSS, SymbolHistory
 from app.ml.trade_sim import ExitReason, SimCandle, StopPriceSource, TargetParams
-from app.ml.validation import ResearchSplit, SplitLeakError, build_split
+from app.ml.validation import HOLDOUT_MAX_DRAWDOWN_PCT, ResearchSplit, SplitLeakError, build_split
 from app.risk.costs import CostModel, FundingEvent
 from tests.risk.conftest import instrument
 

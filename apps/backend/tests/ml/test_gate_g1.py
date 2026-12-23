@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from decimal import ROUND_HALF_UP, Decimal, localcontext
+from typing import Any
 
 import numpy as np
 import pytest
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.api.models import AUDIT_ACTION_TRIAL_INVALIDATE
 from app.exchange.types import PositionSide
+from app.ml.artifacts import ArtifactError, _require_live_settings
 from app.ml.backtest import BacktestDecision, BacktestMetrics, BacktestReport, BacktestTrade
 from app.ml.decision import ENTRY_EVALUATION_PAST_FOLDS, ENTRY_RULE_WARMUP_FOLDS
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
@@ -18,12 +20,16 @@ from app.ml.score_quality import fold_quality
 from app.ml.statistics import (
     DSR_METHOD,
     G1_ENTRY_RULE,
+    HOLDOUT_BLOCK_BACKTEST,
+    HOLDOUT_BLOCK_COSTS,
+    HOLDOUT_BLOCK_LIMITS,
     FoldOutcome,
     G1Preview,
     GateRejected,
     GateThresholds,
     daily_returns,
     deflated_sharpe,
+    holdout_blockers,
     open_holdout_after_gate,
     preview_gate_g1,
     trial_series_from_journal,
@@ -37,14 +43,18 @@ from app.ml.validation import (
     LabelStats,
     MetaFoldRuns,
     ResearchSplit,
+    backtest_from_payload,
     backtest_payload,
     build_split,
+    costs_from_payload,
+    costs_payload,
     create_experiment,
     invalidate_trial,
     journal_trial_count,
     line_trial_count,
     record_trial,
 )
+from app.risk.costs import CostModel
 from app.risk.limits import RiskLimits
 from tests.db.factories import make_audit, make_model
 
@@ -60,6 +70,8 @@ _BACKTEST = backtest_payload(
     initial_equity=Decimal("10000"),
     maintenance_margin_rate=Decimal("0.005"),
 )
+# Витрати не дешевші за базову модель: з дешевшими hold-out не відкривається (рішення 0067).
+_COSTS = costs_payload(CostModel())
 
 
 def _split(*, min_train_ms: int = 48 * HOUR) -> ResearchSplit:
@@ -289,7 +301,7 @@ async def _line(session: AsyncSession, split: ResearchSplit, *, research_line: s
         symbols=(BTC, ETH),
         label_type="meta",
         primary_strategy={"name": "ema_cross"},
-        params={"backtest": _BACKTEST},
+        params={"backtest": _BACKTEST, "costs": _COSTS},
         seed=7,
     )
 
@@ -697,6 +709,135 @@ async def test_an_experiment_of_another_backtest_semantics_does_not_open_the_hol
         assert opened.opening_no == 1
 
 
+def _costs_with(**changes: str | None) -> dict[str, Any]:
+    return {**_COSTS, **changes}
+
+
+def _limits_with(*, initial_equity: str = "10000", **changes: object) -> dict[str, Any]:
+    base: dict[str, Any] = {"min_equity_usd": Decimal("100"), "max_notional_per_symbol_usd": Decimal("1000000")}
+    return backtest_payload(
+        limits=RiskLimits(**{**base, **changes}),
+        initial_equity=Decimal(initial_equity),
+        maintenance_margin_rate=Decimal("0.005"),
+    )
+
+
+_OLD_FEE = {"taker_fee_rate": "0.00055", "maker_fee_rate": "0.00055"}
+_UNADMISSIBLE: list[tuple[dict[str, Any], str, str]] = [
+    # Ставка на останній знак нижча за `CostModel()`: відмовляє кожна з восьми.
+    ({"costs": _costs_with(taker_fee_rate="0.000604999")}, HOLDOUT_BLOCK_COSTS, "taker_fee_rate"),
+    ({"costs": _costs_with(maker_fee_rate="0.000604999")}, HOLDOUT_BLOCK_COSTS, "maker_fee_rate"),
+    ({"costs": _costs_with(slippage_entry_atr="0.049999")}, HOLDOUT_BLOCK_COSTS, "slippage_entry_atr"),
+    ({"costs": _costs_with(slippage_sl_atr="0.099999")}, HOLDOUT_BLOCK_COSTS, "slippage_sl_atr"),
+    ({"costs": _costs_with(slippage_tp_atr="0.049999")}, HOLDOUT_BLOCK_COSTS, "slippage_tp_atr"),
+    # База bps — 0, нижчої невід'ємної немає: від'ємна — зіпсований запис.
+    ({"costs": _costs_with(slippage_entry_bps="-1")}, HOLDOUT_BLOCK_COSTS, "slippage_entry_bps"),
+    ({"costs": _costs_with(slippage_sl_bps="-1")}, HOLDOUT_BLOCK_COSTS, "slippage_sl_bps"),
+    ({"costs": _costs_with(slippage_tp_bps="-1")}, HOLDOUT_BLOCK_COSTS, "slippage_tp_bps"),
+    # Колишня комісія за замовчуванням (`exp-0001…0012`, рішення 0056).
+    ({"costs": _costs_with(**_OLD_FEE)}, HOLDOUT_BLOCK_COSTS, "taker_fee_rate, maker_fee_rate"),
+    # Витрат немає або запис зіпсований: невідомо, з чим рахували, — відмова, а не пропуск.
+    ({"costs": None}, HOLDOUT_BLOCK_COSTS, "журнал"),
+    ({"costs": {}}, HOLDOUT_BLOCK_COSTS, "журнал"),
+    ({"costs": _costs_with(taker_fee_rate="NaN")}, HOLDOUT_BLOCK_COSTS, "taker_fee_rate"),
+    # Ліміти бектесту, з якими допуск відмовить (рішення 0030, ТЗ §5.3 п. 3).
+    ({"backtest": _limits_with(risk_per_trade_pct=Decimal("0.0005"))}, HOLDOUT_BLOCK_LIMITS, "risk_per_trade_pct"),
+    ({"backtest": _limits_with(max_drawdown_pct=Decimal("0.05"))}, HOLDOUT_BLOCK_LIMITS, "max_drawdown_pct"),
+    (
+        {"backtest": _limits_with(max_notional_per_symbol_usd=Decimal("29999.99"))},
+        HOLDOUT_BLOCK_LIMITS,
+        "max_notional_per_symbol_usd",
+    ),
+    ({"backtest": _limits_with(min_equity_usd=Decimal("9000.01"))}, HOLDOUT_BLOCK_LIMITS, "min_equity_usd"),
+    ({"backtest": {**_BACKTEST, "initial_equity": 10000}}, HOLDOUT_BLOCK_LIMITS, "initial_equity"),
+]
+
+
+async def test_the_admission_refuses_the_same_settings() -> None:
+    """Відкриття не суворіше й не м'якше за допуск: кожен читабельний запис таблиці допуск теж відхиляє."""
+    checked = 0
+    for changes, _code, reason in _UNADMISSIBLE:
+        params = {"backtest": _BACKTEST, "costs": _COSTS, **changes}
+        try:
+            settings, costs = backtest_from_payload(params["backtest"]), costs_from_payload(params["costs"])
+        except ValueError:
+            continue  # Зіпсований запис: допуск відмовляє ще на розборі.
+        with pytest.raises(ArtifactError, match=reason):
+            _require_live_settings(settings, costs)
+        checked += 1
+    assert checked == 10
+    _require_live_settings(backtest_from_payload(_BACKTEST), costs_from_payload(_COSTS))
+
+
+async def test_settings_the_admission_would_refuse_do_not_open_the_holdout(conn: AsyncConnection) -> None:
+    """Рішення 0067: допуск відхилив би ці витрати чи ліміти вже після незворотного відкриття, тож відмова — до G1
+    і без запису. Та сама спроба з базовими витратами й лімітами live hold-out відкриває."""
+    loose = GateThresholds(min_trades_per_fold=1, min_oos_trades=1)
+    async with AsyncSession(bind=conn) as session:
+        experiment_id, strong_id, _junk_id = await _strong_and_junk(session, _split())
+        model = await _model(conn, experiment_id)
+        experiment = await session.get(Experiment, experiment_id)
+        assert experiment is not None
+        current = dict(experiment.params)
+        openings = select(func.count()).select_from(HoldoutOpening).where(HoldoutOpening.research_line == BTC)
+        assert await holdout_blockers(session, experiment_id) == ()
+        without = {key: value for key, value in current.items() if key != "costs"}
+        cases = [({**current, **changes}, code, reason) for changes, code, reason in _UNADMISSIBLE]
+        for params, code, reason in [*cases, (without, HOLDOUT_BLOCK_COSTS, "журнал")]:
+            experiment.params = params
+            await session.flush()
+            with pytest.raises(ValueError, match=f"{code}.*{reason}"):
+                await open_holdout_after_gate(
+                    session, experiment_id=experiment_id, trial_id=strong_id, model_version=model, thresholds=loose
+                )
+            assert await holdout_blockers(session, experiment_id) == (code,)
+            assert (await session.execute(openings)).scalar_one() == 0
+            assert (experiment.dsr, experiment.pbo, experiment.n_trials_line) == (None, None, None)
+        # Обидві причини одразу видно в перегляді; стара семантика не видає себе за чужі ліміти.
+        experiment.params = {**current, "costs": _costs_with(**_OLD_FEE), "backtest": _limits_with(cooldown_bars=1)}
+        await session.flush()
+        assert await holdout_blockers(session, experiment_id) == (HOLDOUT_BLOCK_LIMITS, HOLDOUT_BLOCK_COSTS)
+        experiment.params = {**current, "backtest": {**_BACKTEST, "semantics": 1}}
+        await session.flush()
+        assert await holdout_blockers(session, experiment_id) == (HOLDOUT_BLOCK_BACKTEST,)
+        experiment.params = current
+        await session.flush()
+        opened = await open_holdout_after_gate(
+            session, experiment_id=experiment_id, trial_id=strong_id, model_version=model, thresholds=loose
+        )
+        assert opened.opening_no == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        # Рівно база, записана явним SL замість `null`.
+        {"costs": _costs_with(slippage_sl_atr="0.10", slippage_sl_bps="0")},
+        {"costs": _costs_with(taker_fee_rate="0.0007", slippage_entry_atr="0.10")},
+        # Рівно межі: капітал × плече і капітал × (1 − ліміт просадки).
+        {"backtest": _limits_with(max_notional_per_symbol_usd=Decimal("30000"), min_equity_usd=Decimal("9000"))},
+    ],
+)
+async def test_settings_on_the_boundary_or_more_pessimistic_open_the_holdout(
+    conn: AsyncConnection, changes: dict[str, Any]
+) -> None:
+    async with AsyncSession(bind=conn) as session:
+        experiment_id, strong_id, _junk_id = await _strong_and_junk(session, _split())
+        model = await _model(conn, experiment_id)
+        experiment = await session.get(Experiment, experiment_id)
+        assert experiment is not None
+        experiment.params = {**experiment.params, **changes}
+        await session.flush()
+        opened = await open_holdout_after_gate(
+            session,
+            experiment_id=experiment_id,
+            trial_id=strong_id,
+            model_version=model,
+            thresholds=GateThresholds(min_trades_per_fold=1, min_oos_trades=1),
+        )
+        assert opened.opening_no == 1
+
+
 async def test_passed_gate_opens_only_this_holdout(conn: AsyncConnection) -> None:
     split = _split()
     async with AsyncSession(bind=conn) as session:
@@ -908,7 +1049,7 @@ async def test_meta_runs_are_checked_when_written(conn: AsyncConnection) -> None
             symbols=(BTC, ETH),
             label_type="direct",
             primary_strategy={"name": "ema_cross"},
-            params={"backtest": _BACKTEST},
+            params={"backtest": _BACKTEST, "costs": _COSTS},
             seed=7,
         )
         with pytest.raises(ValueError, match="meta"):
@@ -955,7 +1096,7 @@ async def test_meta_trial_in_another_experiment_type_is_not_a_candidate(conn: As
                 symbols=(BTC, ETH),
                 label_type=label_type,
                 primary_strategy={"name": "ema_cross"},
-                params={"backtest": _BACKTEST},
+                params={"backtest": _BACKTEST, "costs": _COSTS},
                 seed=7,
             )
             artifact = {"artifact_path": None} if label_type == "rule_only" else {}

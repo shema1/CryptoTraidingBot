@@ -30,10 +30,13 @@ from app.ml.meta_model import (
 from app.ml.models import Experiment, ExperimentTrial
 from app.ml.statistics import (
     G1_ENTRY_RULE,
+    HOLDOUT_BLOCK_COSTS,
+    HOLDOUT_BLOCK_LIMITS,
     GateRejected,
     entry_rule_evaluated,
     evaluate_gate,
     fold_outcomes_from_metrics,
+    holdout_blockers,
     open_holdout_after_gate,
 )
 from app.ml.strategy import (
@@ -48,7 +51,7 @@ from app.ml.strategy import (
     primary_candidates,
 )
 from app.ml.trade_sim import LabelSpan, SimCandle, SkipReason, TargetParams, label_meta, sample_weights
-from app.ml.validation import ResearchSplit, build_split
+from app.ml.validation import ResearchSplit, backtest_payload, build_split, costs_payload
 from app.risk.costs import CostModel, FundingEvent
 from app.risk.limits import RiskLimits
 from tests.db.factories import make_model
@@ -116,6 +119,31 @@ def _wide_limits() -> RiskLimits:
         cooldown_bars=1,
         max_trades_per_day=100,
     )
+
+
+async def admit_settings(
+    session: AsyncSession, *, experiment_id: str, trial_id: int, model_version: str, blockers: tuple[str, ...]
+) -> None:
+    """Прогін з витратами чи лімітами, зручними для синтетики, hold-out не відкриває (рішення 0067).
+
+    Спершу перевірити цю відмову, потім записати в журнал базові витрати й ліміти live, щоб решта тесту дійшла до
+    самого Gate G1. Спроби й звіти не змінюються: G1 читає їх, а не ці поля.
+    """
+    assert await holdout_blockers(session, experiment_id) == blockers
+    with pytest.raises(ValueError, match=blockers[0]):
+        await open_holdout_after_gate(
+            session, experiment_id=experiment_id, trial_id=trial_id, model_version=model_version
+        )
+    experiment = await session.get(Experiment, experiment_id)
+    assert experiment is not None
+    live = RiskLimits(min_equity_usd=Decimal("100"), max_notional_per_symbol_usd=Decimal("1000000"))
+    experiment.params = {
+        **experiment.params,
+        "costs": costs_payload(CostModel()),
+        "backtest": backtest_payload(limits=live, initial_equity=_EQUITY, maintenance_margin_rate=_MARGIN),
+    }
+    await session.flush()
+    assert await holdout_blockers(session, experiment_id) == ()
 
 
 def _history(symbol: str, candles: list[SimCandle]) -> SymbolHistory:
@@ -534,6 +562,13 @@ async def test_experiment_records_one_trial_and_not_the_stress_run(conn: AsyncCo
         )
         # G1 читає з цієї спроби ті самі числа правила і стрес, що порахував прогін (рішення 0017).
         model = await make_model(conn, experiment_id=recorded.experiment_id)
+        await admit_settings(
+            session,
+            experiment_id=recorded.experiment_id,
+            trial_id=recorded.trial.trial_id,
+            model_version=model,
+            blockers=(HOLDOUT_BLOCK_LIMITS, HOLDOUT_BLOCK_COSTS),
+        )
         with pytest.raises(GateRejected) as caught:
             await open_holdout_after_gate(
                 session,
@@ -605,6 +640,13 @@ async def test_gate_accepts_what_a_real_run_wrote_and_nothing_else(conn: AsyncCo
         )
         assert recorded.run.beats_unfiltered
         model = await make_model(conn, experiment_id=recorded.experiment_id)
+        await admit_settings(
+            session,
+            experiment_id=recorded.experiment_id,
+            trial_id=recorded.trial.trial_id,
+            model_version=model,
+            blockers=(HOLDOUT_BLOCK_LIMITS, HOLDOUT_BLOCK_COSTS),
+        )
         with pytest.raises(GateRejected) as caught:
             await open_holdout_after_gate(
                 session,

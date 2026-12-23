@@ -34,7 +34,9 @@ from app.ml.statistics import (
     G1_MIN_TRADES_TOTAL,
     G1_PBO,
     G1_STRESS,
+    HOLDOUT_BLOCK_COSTS,
     HOLDOUT_BLOCK_DERIVATIVES,
+    HOLDOUT_BLOCK_LIMITS,
     HOLDOUT_BLOCK_TIMEFRAME,
     MEDIAN_PF_MIN,
     MIN_OOS_TRADES,
@@ -46,7 +48,8 @@ from app.ml.statistics import (
     GateThresholds,
     preview_gate_g1,
 )
-from app.ml.validation import HOUR_MS, backtest_payload
+from app.ml.validation import HOUR_MS, backtest_payload, costs_payload
+from app.risk.costs import CostModel
 from app.risk.limits import RiskLimits
 from tests.db.factories import make_audit, model_values
 from tests.ml.test_gate_g1 import _split, _strong_and_junk
@@ -71,6 +74,7 @@ def _params(*, bar_ms: int = HOUR_MS, stage: str = "meta_model", **extra: Any) -
         "stage": stage,
         "validation": {"bar_ms": bar_ms, "holdout_from_ms": HOLDOUT[0], "holdout_to_ms": HOLDOUT[1]},
         "backtest": _BACKTEST,
+        "costs": costs_payload(CostModel()),
         "target": {"tp_atr_mult": "2", "sl_atr_mult": "1", "horizon_bars": 24},
         **extra,
     }
@@ -380,6 +384,25 @@ async def test_holdout_is_blocked_for_4h_and_derivatives_research(conn: AsyncCon
     assert (first.verdict, [r.code for r in first.reasons]) == (rs.VERDICT_BLOCKED, [HOLDOUT_BLOCK_TIMEFRAME])
     assert (second.verdict, [r.code for r in second.reasons]) == (rs.VERDICT_BLOCKED, [HOLDOUT_BLOCK_DERIVATIVES])
     assert _states(first)[rs.STAGE_HOLDOUT] == rs.STATUS_BLOCKED
+
+
+async def test_holdout_is_blocked_by_settings_the_admission_would_refuse(conn: AsyncConnection) -> None:
+    # Рішення 0067: G1 пройдено, але допуск відмовив би вже після незворотного відкриття.
+    cheap = costs_payload(CostModel(taker_fee_rate=Decimal("0.00055"), maker_fee_rate=Decimal("0.00055")))
+    small = backtest_payload(
+        limits=RiskLimits(min_equity_usd=Decimal("100"), max_notional_per_symbol_usd=Decimal("1000")),
+        initial_equity=Decimal("10000"),
+        maintenance_margin_rate=Decimal("0.005"),
+    )
+    for exp_id, changes, code in (
+        ("exp-9130", {"costs": cheap}, HOLDOUT_BLOCK_COSTS),
+        ("exp-9131", {"backtest": small}, HOLDOUT_BLOCK_LIMITS),
+    ):
+        exp = await _experiment(conn, exp_id, params={**_params(), **changes})
+        await _trial(conn, exp, 1)
+        summary = await _summary(conn, exp, _gate())
+        assert (summary.verdict, [r.code for r in summary.reasons]) == (rs.VERDICT_BLOCKED, [code])
+        assert _states(summary)[rs.STAGE_HOLDOUT] == rs.STATUS_BLOCKED
 
 
 async def test_exhausted_segment_blocks_the_holdout(conn: AsyncConnection) -> None:
