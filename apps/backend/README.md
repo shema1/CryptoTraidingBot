@@ -166,10 +166,10 @@ uv run python -m app.data.collector               # публічний WS лік
   запас 1 с на межах години, довіра до годинника і стрибок, відхилений символ, таймаут підписки, stale, реконект з
   backoff, БД недоступна чи зависла, зупинка за `stop` у тихому потоці й під час з'єднання, прогалини на тестовій БД).
 
-## Команди `python -m app.jobs.enqueue`, `python -m app.ml.research` і `python -m app.ml.slippage_calibration`
+## Команди `python -m app.jobs.enqueue`, `python -m app.ml.research`, `python -m app.ml.mechanical` і `python -m app.ml.slippage_calibration`
 
-Короткі команди без lock процесу; логи — `logs/enqueue/`, `logs/research/` і `logs/slippage_calibration/` (окремі
-`process`, бо ротація не для кількох процесів).
+Короткі команди без lock процесу; логи — `logs/enqueue/`, `logs/research/`, `logs/mechanical/` і
+`logs/slippage_calibration/` (окремі `process`, бо ротація не для кількох процесів).
 
 - `python -m app.jobs.enqueue market-data` (T1.11, рішення 0023) — лише БД: ставить `refresh_instruments`,
   `backfill_candles` і `backfill_derivatives` (повтор повертає активні задачі або докачує нове). Коди: 0 — у черзі;
@@ -211,6 +211,11 @@ uv run python -m app.data.collector               # публічний WS лік
   необроблений виняток; 2 — аргументи; 11 — БД недоступна; 13 — хоча б одну модель не відкалібрувати (немає моделі
   чи `cost_model` не читається; звіти решти надруковано, причина — у лозі `slippage_calibration_model_refused`);
   15 — немає `POSTGRES_PASSWORD`.
+- `python -m app.ml.mechanical create --strategy ema_cross|breakout --symbol <символ>` (T5.18, рішення 0065) — механічний
+  артефакт для Demo/Testnet: каталог у `models/` і рядок `models` зі статусом `MECHANICAL`. Лише БД, без мережі й
+  ключів. Друкує версію. Символ — лише `TRADING_SYMBOL` чи з `RESEARCH_SYMBOLS`. Коди: 0 — створено; 1 — необроблений
+  виняток; 2 — аргументи чи символ; 11 — БД недоступна; 15 — конфіг / немає `POSTGRES_PASSWORD`; 19 — відмова
+  (незакомічений код, запис артефакту не вдався).
 - Автозапуск служб (T1.12, T5.10, ТЗ §12.1, §12.1.1, рішення 0051; інструкція —
   [`docs/runbooks/autostart.md`](../../docs/runbooks/autostart.md)): перезапуск лише після ненульового коду (раз на
   30 с, зокрема код 15), без перехоплення lock, торговий процес — окремою командою.

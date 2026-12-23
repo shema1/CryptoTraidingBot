@@ -74,6 +74,7 @@ from typing import Any, Final, Protocol
 from sqlalchemy import and_, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.stdlib import BoundLogger
 
 from app.core.clock import monotonic_ms, now_ms
 from app.core.logging import get_logger
@@ -98,6 +99,7 @@ from app.ml.artifacts import (
 )
 from app.ml.decision import ENTER
 from app.ml.features import FeatureBuffer, FeatureRows
+from app.ml.models import is_mechanical
 from app.ml.strategy import primary_side
 from app.ml.trade_sim import SimCandle, atr_before_entry
 from app.risk.costs import DEFAULT_MAX_SIGNAL_AGE_MS, entry_is_stale
@@ -168,6 +170,9 @@ class TradingModel(Protocol):
     @property
     def horizon_bars(self) -> int: ...
 
+    @property
+    def mechanical(self) -> bool: ...
+
     def primary(self, series: Sequence[SimCandle]) -> PositionSide | None: ...
 
     def decide(self, row: FeatureRows, side: PositionSide, *, entry: Decimal, atr: Decimal) -> Verdict: ...
@@ -209,6 +214,11 @@ class LoadedBotModel:
     @property
     def label_type(self) -> str:
         return self._label_type
+
+    @property
+    def mechanical(self) -> bool:
+        """Механічний артефакт (рішення 0065): бот перевіряє механіку, а не торгує моделлю."""
+        return is_mechanical(self._loaded.metadata)
 
     @property
     def horizon_bars(self) -> int:
@@ -386,7 +396,14 @@ class BotLoop:
         self._slippage_watch = SlippageWatch()
         self._corridor_failed = False
         self._cost_models = CostModels()
-        self._log = _LOG.bind(bot_id=str(bot_id), account_id=str(account_id), symbol=symbol, mode=mode)
+        self._log = self._bound_log()
+
+    def _bound_log(self) -> BoundLogger:
+        """Логер циклу. Для механічного артефакту — ще поле `mechanical`: його видно і в сповіщеннях Telegram."""
+        log: BoundLogger = _LOG.bind(
+            bot_id=str(self._bot_id), account_id=str(self._account_id), symbol=self._symbol, mode=self._mode
+        )
+        return log.bind(mechanical=True) if self._model.mechanical else log
 
     @property
     def model_version(self) -> str:
@@ -621,6 +638,7 @@ class BotLoop:
             return check
         previous = self._model.version
         self._model = result.model
+        self._log = self._bound_log()
         self._log.info("bot_model_swapped", previous_model_version=previous, model_version=self._model.version)
         if result.data is None:
             return check

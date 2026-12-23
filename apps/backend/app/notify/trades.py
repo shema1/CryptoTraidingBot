@@ -12,19 +12,23 @@ from collections.abc import Awaitable, Callable
 from decimal import Decimal
 from typing import Any, Final, Protocol
 
-from sqlalchemy import or_, select
+from sqlalchemy import false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
+from app.ml.models import MECHANICAL_KEY, ModelArtifact
 from app.notify.center import Alert, Severity
 from app.notify.display import local_time
-from app.trading.models import Position
+from app.trading.models import Bot, Position
 
 TRADES_POLL_MS: Final = 5000
 # Запас на транзакцію, що закомітилась пізніше за свій `updated_at_ms`.
 _OVERLAP_MS: Final = 60_000
+
+# Угода механічного артефакту (рішення 0065): результат нічого не каже про модель.
+MECHANICAL_LINE: Final = "Механічний бот: перевірка механіки, не модель"
 
 _log = get_logger("app.notify")
 
@@ -91,8 +95,15 @@ class TradeNotifier:
                 Position.close_reason,
                 Position.opened_at_ms,
                 Position.closed_at_ms,
+                func.coalesce(ModelArtifact.metadata_json.has_key(MECHANICAL_KEY), false()).label("mechanical"),
             )
             .join(ExchangeAccount, ExchangeAccount.id == Position.account_id)
+            .outerjoin(Bot, Bot.id == Position.bot_id)
+            # Ручний тестовий ордер моделі не має: тоді — модель бота.
+            .outerjoin(
+                ModelArtifact,
+                ModelArtifact.model_version == func.coalesce(Position.model_version, Bot.model_version),
+            )
             .where(
                 ExchangeAccount.allowed_host_id == self._host_id,
                 or_(
@@ -131,6 +142,8 @@ class TradeNotifier:
             f"{row.symbol} {row.side} ({row.mode})",
             f"Кількість: {_number(row.qty)}",
         ]
+        if row.mechanical:
+            lines.insert(1, MECHANICAL_LINE)
         if row.entry_price is not None:
             lines.append(f"Ціна входу: {_number(row.entry_price)}")
         if kind == "closed":

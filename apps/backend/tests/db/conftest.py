@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from app.core.config import TEST_DB_SUFFIX, Settings
 from tests.db.dbutil import (
     CREATED_WORKER_DBS,
+    clear_mechanical_rows,
     current_worker,
     ensure_test_database,
     is_test_database_name,
@@ -132,6 +133,7 @@ def test_db_lock(test_db_url: URL) -> IO[str] | None:
 @pytest.fixture(scope="session")
 def migrated_db(test_db_url: URL, test_db_lock: IO[str] | None) -> URL:
     """Тестова БД на `head`, починаючи з порожньої схеми. Лише під блокуванням `test_db_lock`."""
+    asyncio.run(clear_mechanical_rows(test_db_url))
     asyncio.run(run_alembic(test_db_url, "downgrade", "base"))
     asyncio.run(run_alembic(test_db_url, "upgrade", "head"))
     return test_db_url

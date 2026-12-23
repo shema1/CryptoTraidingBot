@@ -12,6 +12,7 @@ import { FieldHelp } from "../help/FieldHelp";
 import { codeHelp, jobStatusHelp, modelStatusHelp, trialStateHelp } from "../labels";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
+import { MechanicalChip } from "../ui/MechanicalChip";
 import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
 import { Word, wordFor } from "../ui/Word";
@@ -606,7 +607,8 @@ export function Studio({ session, onUnauthorized }: Props) {
                         </button>
                       </td>
                       <td>
-                        <Word id={modelStatusHelp(row.status)} code={row.status} />
+                        <Word id={modelStatusHelp(row.status)} code={row.status} />{" "}
+                        <MechanicalChip show={row.mechanical && row.status !== "MECHANICAL"} />
                       </td>
                       <td>{row.trade_symbol}</td>
                       <td>{formatDecimal(num(row.metrics?.dsr), 4)}</td>
@@ -623,7 +625,7 @@ export function Studio({ session, onUnauthorized }: Props) {
                 <p>
                   <Word id={modelStatusHelp(shownCard.status)} code={shownCard.status} /> ·{" "}
                   {wordFor(codeHelp("label_type", shownCard.label_type), shownCard.label_type)}
-                  {shownCard.git_dirty ? " · код був незакомічений" : ""}
+                  {shownCard.git_dirty ? " · код був незакомічений" : ""} <MechanicalChip show={shownCard.mechanical && shownCard.status !== "MECHANICAL"} />
                 </p>
                 <p>
                   Вигода {show(shownCard.decision_rule?.min_edge_atr)} ATR <FieldHelp id="ml.min_edge" /> · імовірність{" "}
@@ -636,7 +638,11 @@ export function Studio({ session, onUnauthorized }: Props) {
                 <h3>
                   Коридор <FieldHelp id="ml.corridor" />
                 </h3>
-                {shownCard.live_corridor === null ? (
+                {shownCard.mechanical ? (
+                  <p className="muted">
+                    Для механічного артефакту коридору немає: результати угод записуються без порогу. Ліміти ризику діють.
+                  </p>
+                ) : shownCard.live_corridor === null ? (
                   <p className="muted">Коридору ще немає: він з'являється, коли модель стає кандидатом.</p>
                 ) : (
                   <CorridorView value={shownCard.live_corridor} />

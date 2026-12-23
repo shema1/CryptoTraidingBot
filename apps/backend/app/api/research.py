@@ -242,7 +242,7 @@ class ModelRowOut(ApiModel):
     model_version: str
     """Версія моделі."""
     status: str
-    """`TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED`."""
+    """`TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED` (механічний артефакт експерименту не має)."""
     validated_by: str | None
     """Модель допуску, за рецептом якої перенавчено цю. `null` — сама модель допуску."""
     created_at_ms: int

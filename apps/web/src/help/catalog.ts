@@ -30,7 +30,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
   },
   {
     title: "Налаштування бота",
-    ids: ["bot.account", "bot.symbol", "bot.timeframe", "bot.mode", "bot.model", "bot.max_hold_bars"],
+    ids: ["bot.account", "bot.symbol", "bot.timeframe", "bot.mode", "bot.model", "bot.mechanical", "bot.max_hold_bars"],
   },
   {
     title: "ML Studio",
@@ -279,6 +279,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "status.model.CANDIDATE",
       "status.model.APPROVED",
       "status.model.RETIRED",
+      "status.model.MECHANICAL",
     ],
   },
   {

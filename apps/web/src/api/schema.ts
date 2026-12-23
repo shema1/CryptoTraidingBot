@@ -19,7 +19,7 @@ export interface paths {
         put?: never;
         /**
          * Створити бота
-         * @description Бот створюється `STOPPED`; режим береться з акаунта. Символ і таймфрейм мають збігатися з моделлю, модель — `CANDIDATE` чи `APPROVED`. Запуск — окремою дією (`/start`).
+         * @description Бот створюється `STOPPED`; режим береться з акаунта. Символ і таймфрейм мають збігатися з моделлю, модель — `CANDIDATE` чи `APPROVED`, а на акаунті Demo/Testnet — ще механічний артефакт `MECHANICAL` (Live — 422 `mechanical_model_live`). Запуск — окремою дією (`/start`).
          */
         post: operations["create_bot_bots_post"];
         delete?: never;
@@ -95,7 +95,7 @@ export interface paths {
         get?: never;
         /**
          * Призначити pending-модель
-         * @description Бот перейде на модель на межі свічки без позиції (`MODEL_SWAP`, ТЗ §5.4.1); поточну модель не змінює. Попередній pending замінюється. Зупиненому боту не призначається. Live — з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `SWAP LIVE <symbol> <model_version>`.
+         * @description Бот перейде на модель на межі свічки без позиції (`MODEL_SWAP`, ТЗ §5.4.1); поточну модель не змінює. Попередній pending замінюється. Зупиненому боту не призначається. Модель іншого символу чи таймфрейму — 409 (`model_market_differs`). Live — з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `SWAP LIVE <symbol> <model_version>`.
          */
         put: operations["set_pending_bots__bot_id__pending_model_put"];
         post?: never;
@@ -120,7 +120,7 @@ export interface paths {
         put?: never;
         /**
          * Відкотити модель бота
-         * @description Pending ← попередня модель бота (`previous_model_version`); перемикає та сама процедура `MODEL_SWAP`. Попередньої моделі немає — 409 (`no_previous_model`). Live — з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `ROLLBACK LIVE <symbol> <previous_model_version>`.
+         * @description Pending ← попередня модель бота (`previous_model_version`); перемикає та сама процедура `MODEL_SWAP`. Попередньої моделі немає — 409 (`no_previous_model`), вона для іншого символу чи таймфрейму — 409 (`model_market_differs`). Live — з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `ROLLBACK LIVE <symbol> <previous_model_version>`.
          */
         post: operations["rollback_bots__bot_id__pending_model_rollback_post"];
         delete?: never;
@@ -160,7 +160,7 @@ export interface paths {
         put?: never;
         /**
          * Запустити бота
-         * @description `STOPPED → STARTING`: далі в `RUNNING`/`PAUSED` бота виводить звірка. Умови — `app/trading/bot_control.py` (допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель, модель не на паузі дрейфу, вільний символ, дані моделі на ринку режиму). Live — з підтвердженням людини в тому самому запиті: `X-Confirm-Token` і `X-Confirm-Phrase` = `START LIVE <symbol> <model_version>`.
+         * @description `STOPPED → STARTING`: далі в `RUNNING`/`PAUSED` бота виводить звірка. Умови — `app/trading/bot_control.py` (допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель для символу й таймфрейму бота (`model_market_differs`), модель не на паузі дрейфу, вільний символ, дані моделі на ринку режиму). Live — з підтвердженням людини в тому самому запиті: `X-Confirm-Token` і `X-Confirm-Phrase` = `START LIVE <symbol> <model_version>`.
          */
         post: operations["start_bots__bot_id__start_post"];
         delete?: never;
@@ -1478,6 +1478,11 @@ export interface components {
              */
             max_hold_bars: number | null;
             /**
+             * Mechanical
+             * @description `true` — модель бота є механічним артефактом: бот перевіряє механіку, а не торгує моделлю (лише Demo/Testnet).
+             */
+            mechanical: boolean;
+            /**
              * Mode
              * @description Режим бота = режиму акаунта: `demo` / `testnet` / `live` (ТЗ §13).
              */
@@ -1494,6 +1499,11 @@ export interface components {
              * @description Причини паузи (ТЗ §6.1); бот виходить з паузи, коли знято всі.
              */
             pause_reasons: string[];
+            /**
+             * Pending Mechanical
+             * @description `true` — механічним артефактом є модель, на яку бот перейде.
+             */
+            pending_mechanical: boolean;
             /**
              * Pending Model Version
              * @description Модель, на яку бот перейде на межі свічки без позиції (процедура `MODEL_SWAP`, ТЗ §5.4.1).
@@ -1545,7 +1555,7 @@ export interface components {
             max_hold_bars?: number | null;
             /**
              * Model Version
-             * @description Модель бота (CANDIDATE чи APPROVED)
+             * @description Модель бота (CANDIDATE, APPROVED чи MECHANICAL)
              */
             model_version: string;
             /**
@@ -1587,6 +1597,11 @@ export interface components {
              */
             max_hold_bars: number | null;
             /**
+             * Mechanical
+             * @description `true` — модель бота є механічним артефактом: бот перевіряє механіку, а не торгує моделлю (лише Demo/Testnet).
+             */
+            mechanical: boolean;
+            /**
              * Mode
              * @description Режим бота = режиму акаунта: `demo` / `testnet` / `live` (ТЗ §13).
              */
@@ -1601,6 +1616,11 @@ export interface components {
              * @description Причини паузи (ТЗ §6.1); бот виходить з паузи, коли знято всі.
              */
             pause_reasons: string[];
+            /**
+             * Pending Mechanical
+             * @description `true` — механічним артефактом є модель, на яку бот перейде.
+             */
+            pending_mechanical: boolean;
             /**
              * Pending Model Version
              * @description Модель, на яку бот перейде на межі свічки без позиції (процедура `MODEL_SWAP`, ТЗ §5.4.1).
@@ -2941,11 +2961,16 @@ export interface components {
             label_type: string;
             /**
              * Live Corridor
-             * @description Коридор очікуваних результатів live (ТЗ §5.7); `null` до `CANDIDATE`.
+             * @description Коридор очікуваних результатів live (ТЗ §5.7); `null` до `CANDIDATE` і завжди для механічного артефакту.
              */
             live_corridor: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Mechanical
+             * @description `true` — механічний артефакт для перевірки механіки бота: лише Demo/Testnet, без допуску й коридору (ТЗ §13).
+             */
+            mechanical: boolean;
             /**
              * Metrics
              * @description `metrics` з метаданих: `holdout_net_pf`, `trades`, `dsr`, `pbo` тощо; `null` — метрик немає.
@@ -2972,7 +2997,7 @@ export interface components {
             } | null;
             /**
              * Status
-             * @description `TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED` (ТЗ §5А.10). Live — лише `APPROVED`.
+             * @description `TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED` (ТЗ §5А.10) або `MECHANICAL`. Live — лише `APPROVED`.
              */
             status: string;
             /**
@@ -3036,6 +3061,11 @@ export interface components {
              */
             label_type: string;
             /**
+             * Mechanical
+             * @description `true` — механічний артефакт для перевірки механіки бота: лише Demo/Testnet, без допуску й коридору (ТЗ §13).
+             */
+            mechanical: boolean;
+            /**
              * Metrics
              * @description `metrics` з метаданих: `holdout_net_pf`, `trades`, `dsr`, `pbo` тощо; `null` — метрик немає.
              */
@@ -3049,7 +3079,7 @@ export interface components {
             model_version: string;
             /**
              * Status
-             * @description `TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED` (ТЗ §5А.10). Live — лише `APPROVED`.
+             * @description `TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED` (ТЗ §5А.10) або `MECHANICAL`. Live — лише `APPROVED`.
              */
             status: string;
             /**
@@ -3100,7 +3130,7 @@ export interface components {
             model_version: string;
             /**
              * Status
-             * @description `TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED`.
+             * @description `TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED` (механічний артефакт експерименту не має).
              */
             status: string;
             /**

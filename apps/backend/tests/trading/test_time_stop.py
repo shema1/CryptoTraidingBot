@@ -36,7 +36,7 @@ from app.trading.time_stop import (
     TIME_STOP_TICK_MS,
     TimeStopExecutor,
 )
-from tests.db.factories import HOUR_MS, make_bot, position_values
+from tests.db.factories import HOUR_MS, make_bot, make_model, position_values
 from tests.exchange.factories import OTHER_SYMBOL, SYMBOL
 from tests.reconcile.test_periodic import (
     World,
@@ -231,6 +231,18 @@ async def test_time_stop_closes_whatever_the_bot_status(world: World) -> None:
     await _set_bot(world, "ERROR")
     await _pass(_executor(world))
     assert len(_closes(world)) == 1
+    assert await _exchange_qty(world) == D("0")
+
+
+async def test_time_stop_closes_a_position_of_a_bot_with_a_pending_model_of_another_market(world: World) -> None:
+    """T5.19: відмова `model_market_differs` стосується лише нової моделі, а не виходів."""
+    await _aged_position(world, age_bars=2)
+    async with world.engine.begin() as conn:
+        foreign = await make_model(conn, trade_symbol=OTHER_SYMBOL)
+        await conn.execute(update(Bot).where(Bot.id == world.bot).values(pending_model_version=foreign))
+    await _pass(_executor(world))
+    [(request, priority)] = _closes(world)
+    assert (request.reduce_only, priority) == (True, RequestPriority.PROTECTION)
     assert await _exchange_qty(world) == D("0")
 
 

@@ -27,6 +27,11 @@
 
 **Fail-closed:** угода, яку не виміряти (немає `loss_per_unit`, виконаної кількості чи PnL), — рядок
 `UNMEASURABLE` без зміни серії, CRITICAL `corridor_trade_unmeasurable` і в Demo/Live — пауза (людина розбирається).
+
+**Механічний артефакт** (позначка `metadata_json.mechanical`, T5.18, рішення 0065) коридору не має: у Demo/Testnet його
+угода — рядок `NO_CORRIDOR` з R і серією, без порогу й без паузи. Невимірна угода — як у всіх. Ознака — позначка, а не
+статус: угода, закрита після `RETIRED`, теж оцінюється. У Live винятку немає: модель без коридору — `ValueError`.
+
 Зламаний коридор моделі — `ValueError`, рядка немає: `has_unevaluated_trades` лишається `True`, і цикл бота не
 входить (`CORRIDOR_PENDING`), доки оцінка не пройде.
 """
@@ -44,7 +49,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.logging import get_logger
-from app.ml.models import ModelArtifact
+from app.ml.models import MECHANICAL_KEY, ModelArtifact
 from app.risk.limits import next_consecutive_losses
 from app.risk.numbers import fixed_context, require_decimal
 from app.trading.bot_status import add_pause_reason
@@ -66,6 +71,9 @@ _FULL_LOSS_R: Final = Decimal(-1)
 
 MEASURED: Final = "MEASURED"
 UNMEASURABLE: Final = "UNMEASURABLE"
+# Угода механічного артефакту: R і серія є, порогу й паузи немає (ТЗ §5.7, рішення 0065).
+NO_CORRIDOR: Final = "NO_CORRIDOR"
+_MECHANICAL_MODES: Final[frozenset[str]] = frozenset({"demo", "testnet"})
 
 
 # --- чисті функції ---
@@ -186,7 +194,7 @@ class BotTradeResult:
     cum_r: Decimal | None
     loss_streak: int | None
     threshold_cum_r: Decimal | None
-    max_loss_streak: int
+    max_loss_streak: int | None  # `None` — коридору немає (механічний артефакт)
     below_corridor: bool
     streak_exceeded: bool
     paused: bool
@@ -276,13 +284,18 @@ async def _evaluate_one(
             )
         ).one()
         model_version: str = row.model_version
-        payload = await session.scalar(
-            select(ModelArtifact.live_corridor).where(ModelArtifact.model_version == model_version)
-        )
-        corridor = parse_corridor(payload)
+        model = (
+            await session.execute(
+                select(ModelArtifact.live_corridor, ModelArtifact.metadata_json).where(
+                    ModelArtifact.model_version == model_version
+                )
+            )
+        ).one()
+        mechanical = mode in _MECHANICAL_MODES and model.metadata_json.get(MECHANICAL_KEY) is True
+        corridor = None if mechanical else parse_corridor(model.live_corridor)
         measure = await _measure(session, row.signal_id, row.realized_pnl)
         measure.details["position_status"] = row.status
-        measure.details["corridor_n_trades"] = len(corridor.p5_cum_r)
+        measure.details["corridor_n_trades"] = None if corridor is None else len(corridor.p5_cum_r)
         stops = mode in CORRIDOR_STOP_MODES
         if measure.r_multiple is None:
             result = BotTradeResult(
@@ -294,7 +307,7 @@ async def _evaluate_one(
                 cum_r=None,
                 loss_streak=None,
                 threshold_cum_r=None,
-                max_loss_streak=corridor.max_loss_streak,
+                max_loss_streak=None if corridor is None else corridor.max_loss_streak,
                 below_corridor=False,
                 streak_exceeded=False,
                 paused=stops,
@@ -306,22 +319,22 @@ async def _evaluate_one(
             state = next_series(
                 await _series(session, bot_id, model_version), measure.r_multiple, closed_externally=externally
             )
-            verdict = check_corridor(corridor, state)
+            verdict = None if corridor is None else check_corridor(corridor, state)
             measure.details["r_from_pnl"] = format(measure.r_multiple, "f")
             result = BotTradeResult(
                 position_id=position_id,
                 model_version=model_version,
-                outcome=MEASURED,
+                outcome=NO_CORRIDOR if verdict is None else MEASURED,
                 r_multiple=counted_r(measure.r_multiple, closed_externally=externally),
                 n_trades=state.n_trades,
                 cum_r=state.cum_r,
                 loss_streak=state.loss_streak,
-                threshold_cum_r=verdict.threshold_cum_r,
-                max_loss_streak=corridor.max_loss_streak,
-                below_corridor=verdict.below_corridor,
-                streak_exceeded=verdict.streak_exceeded,
-                paused=stops and verdict.breach,
-                first_beyond=verdict.first_beyond,
+                threshold_cum_r=None if verdict is None else verdict.threshold_cum_r,
+                max_loss_streak=None if corridor is None else corridor.max_loss_streak,
+                below_corridor=verdict is not None and verdict.below_corridor,
+                streak_exceeded=verdict is not None and verdict.streak_exceeded,
+                paused=verdict is not None and stops and verdict.breach,
+                first_beyond=verdict is not None and verdict.first_beyond,
             )
         inserted = await session.scalar(
             pg_insert(BotTradeResultRow)
@@ -408,7 +421,7 @@ async def _series(session: AsyncSession, bot_id: uuid.UUID, model_version: str) 
             .where(
                 BotTradeResultRow.bot_id == bot_id,
                 BotTradeResultRow.model_version == model_version,
-                BotTradeResultRow.outcome == MEASURED,
+                BotTradeResultRow.outcome.in_((MEASURED, NO_CORRIDOR)),
             )
             .order_by(BotTradeResultRow.n_trades.desc())
             .limit(1)
@@ -450,7 +463,14 @@ def _log_result(result: BotTradeResult, *, bot_id: uuid.UUID, account_id: uuid.U
         "loss_streak": result.loss_streak,
         "max_loss_streak": result.max_loss_streak,
     }
-    _LOG.info("corridor_trade_evaluated", **fields, **series, breach=result.breach, paused=result.paused)
+    _LOG.info(
+        "corridor_trade_evaluated",
+        **fields,
+        **series,
+        outcome=result.outcome,
+        breach=result.breach,
+        paused=result.paused,
+    )
     if result.first_beyond:
         _LOG.warning(
             "live_corridor_exhausted",
@@ -485,6 +505,7 @@ __all__: Sequence[str] = (
     "CORRIDOR_STOP_MODES",
     "MEASURED",
     "MODEL_UNDERPERFORMS",
+    "NO_CORRIDOR",
     "UNMEASURABLE",
     "BotTradeResult",
     "Corridor",

@@ -39,7 +39,14 @@ from app.api.errors import ApiError, ErrorCode, ErrorResponse
 from app.api.models import AUDIT_ACTION_MODEL_APPROVE, AUDIT_ACTION_TRIAL_INVALIDATE
 from app.core.logging import get_logger
 from app.ml.artifacts import ArtifactError, approve_model
-from app.ml.models import LABEL_TYPES, MODEL_STATUSES, ExperimentTrial, ModelArtifact, TrialInvalidation
+from app.ml.models import (
+    LABEL_TYPES,
+    MODEL_STATUSES,
+    ExperimentTrial,
+    ModelArtifact,
+    TrialInvalidation,
+    is_mechanical,
+)
 from app.ml.validation import invalidate_trial
 
 _log = get_logger("app.api")
@@ -88,7 +95,9 @@ class ModelOut(ApiModel):
     timeframe: str
     """Таймфрейм сигналів моделі."""
     status: str
-    """`TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED` (ТЗ §5А.10). Live — лише `APPROVED`."""
+    """`TRAINED` / `CANDIDATE` / `APPROVED` / `RETIRED` (ТЗ §5А.10) або `MECHANICAL`. Live — лише `APPROVED`."""
+    mechanical: bool
+    """`true` — механічний артефакт для перевірки механіки бота: лише Demo/Testnet, без допуску й коридору (ТЗ §13)."""
     experiment_id: str | None
     """Експеримент дослідницького циклу, з якого модель; `null` — поза ним."""
     validated_by: str | None
@@ -107,7 +116,7 @@ class ModelOut(ApiModel):
 
 class ModelCard(ModelOut):
     live_corridor: dict[str, Any] | None
-    """Коридор очікуваних результатів live (ТЗ §5.7); `null` до `CANDIDATE`."""
+    """Коридор очікуваних результатів live (ТЗ §5.7); `null` до `CANDIDATE` і завжди для механічного артефакту."""
     decision_rule: dict[str, Any] | None
     """Пороги входу, таргет, витрати, правило — з метаданих; `null`, якщо поля немає."""
     target_params: dict[str, Any] | None
@@ -141,6 +150,7 @@ def _out(row: ModelArtifact) -> dict[str, Any]:
         "trade_symbol": row.trade_symbol,
         "timeframe": row.timeframe,
         "status": row.status,
+        "mechanical": is_mechanical(metadata),
         "experiment_id": row.experiment_id,
         "validated_by": row.validated_by,
         "git_commit": row.git_commit,

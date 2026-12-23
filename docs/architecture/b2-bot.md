@@ -69,7 +69,7 @@
 
 | Операція | Перехід | Хто кличе |
 | --- | --- | --- |
-| Старт бота | `STOPPED → STARTING` | людина (операція — T5.1; HTTP — T6.1, Live із підтвердженням — T6.2, рішення 0054). Модель на паузі дрейфу (останній `drift_checks` моделі `paused`) — відмова `drift_paused` (T6.2, рішення 0049 п. 12; лок дрейфу моделі — першим у транзакції старту). Далі в `RUNNING`/`PAUSED` бота виводить **звірка**, не старт |
+| Старт бота | `STOPPED → STARTING` | людина (операція — T5.1; HTTP — T6.1, Live із підтвердженням — T6.2, рішення 0054). Модель на паузі дрейфу (останній `drift_checks` моделі `paused`) — відмова `drift_paused` (T6.2, рішення 0049 п. 12; лок дрейфу моделі — першим у транзакції старту). Модель іншого символу чи таймфрейму — відмова `model_market_differs` (T5.19). Далі в `RUNNING`/`PAUSED` бота виводить **звірка**, не старт |
 | Ручна пауза | `RUNNING → PAUSED` + `MANUAL`; у `STARTING`/`PAUSED`/`RECONCILING` причина лише дописується | T5.1. `STOPPED`/`ERROR`/`EMERGENCY_STOP` — відмова (`not_active`) |
 | Зняти лише `MANUAL` | `PAUSED → RUNNING`, якщо причин не лишилось і допуск акаунта порожній; зі `STARTING`/`RECONCILING` статус не змінюється | T5.1. `remove_pause_reason` лишається тільки для `AUTO_EXIT_REASONS` |
 | Зняти причину «лише вручну» | без однієї з `DRIFT`/`MODEL_UNDERPERFORMS`/`UNKNOWN_POSITION`/`FOREIGN_HOST_ORDERS`; `PAUSED → RUNNING`, якщо причин не лишилось і допуск акаунта порожній; інші статуси не змінюються | людина (T6.2 1/4: `release_pause_reason`, HTTP `DELETE /bots/{id}/pause-reasons/{reason}`, Live — з підтвердженням). `DRIFT` — не поки остання перевірка дрейфу моделі `paused` (`drift_paused`) |
@@ -273,8 +273,10 @@ Demo не скасовує захист Live (інваріант 13). Реакц
 - немає не-`RELEASED` запуску Emergency Stop (`load_active_run`) — бот у `STARTING` не дав би кроку 6 завершитись;
 - `risk_status` не `HALTED`;
 - `require_model_for_start(session, model_version, mode)` і `load_registered_model` (файли = БД). Live — лише
-  `APPROVED`, Demo/Testnet — ще `CANDIDATE`. `TRAINED` і `RETIRED` не стартують. `ModelNotTradable` / `ArtifactError`
+  `APPROVED`, Demo/Testnet — ще `CANDIDATE` і механічний артефакт `MECHANICAL` (рішення 0065; у Live його не пускає і
+  тригер `ctb_bot_mechanical_guard`). `TRAINED` і `RETIRED` не стартують. `ModelNotTradable` / `ArtifactError`
   — цей бот не стартує. Захист, звірка й закриття інших ботів акаунта від цього не зупиняються;
+- `require_model_market`: символ і таймфрейм моделі — ті самі, що в бота, інакше `model_market_differs` (T5.19);
 - на символі немає іншого не-`STOPPED` бота;
 - у самого бота немає власної `OPEN`-позиції чи живого ордера (пізній fill після зупинки розбирає людина після
   `ERROR` стартової звірки).
@@ -507,6 +509,7 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
   `SIGNAL_STALE`, `BOT_NOT_RUNNING`, `CORRIDOR_PENDING` (закрита угода бота без оцінки коридору, T5.8, рішення 0049),
   `CLOCK_BLOCKED`, `INSTRUMENT_BLOCKED`. Оцінка закритих угод за коридором (`evaluate_closed_trades`) — на кожній
   свічці після `MODEL_SWAP`, до кандидата; збій — CRITICAL `corridor_evaluation_failed`, вхід блокує `CORRIDOR_PENDING`.
+  Механічний артефакт коридору не має: оцінка — `NO_CORRIDOR`, лише R без порогу й паузи (рішення 0065).
 - **Крок 14.** Коди відмов після допуску, `stage = ORDER`: `LEVERAGE_FAILED` (мережа, 5xx, відмова біржі або межа
   `EntryPermit.remaining_ms`), `ENTRIES_NOT_CONFIRMED` (повторна перевірка потоку під локом входів), `ENTRY_BLOCKED`
   (`check_entry_allowed`), `PERMIT_EXPIRED` (`create_order`). `NEW → EXECUTING` і `create_order` — одна транзакція.
@@ -820,8 +823,8 @@ time-stop-виходу — `IntegrityError`; time-stop у дорозі не за
 Як зроблено (T5.4 1/3, рішення 0047) — операції людини в `app/trading/bot_control.py`:
 
 - **`set_pending_model`** — pending ← нова модель, модель бота не змінюється. Умови — ті самі, що для моделі на
-  старті (`require_model_for_start` для режиму бота, файли = БД, дані на ринку режиму), плюс бот не `STOPPED`
-  (`stopped`), не `ERROR` / `EMERGENCY_STOP` (`not_active`) і модель інша. Попередній pending замінюється.
+  старті (`require_model_for_start` для режиму бота, символ і таймфрейм бота — `require_model_market`, інакше
+  `model_market_differs`, T5.19; файли = БД, дані на ринку режиму), плюс бот не `STOPPED` (`stopped`), не `ERROR` / `EMERGENCY_STOP` (`not_active`) і модель інша. Попередній pending замінюється.
 - **`rollback_model`** — pending ← `previous_model_version` з тими самими умовами; немає попередньої —
   `no_previous_model`.
 - **Пауза дрейфу** (рев'ю T6.2, рішення 0049 п. 12): цільова модель, чий останній рядок `drift_checks` має `paused`,
@@ -885,7 +888,8 @@ time-stop-виходу — `IntegrityError`; time-stop у дорозі не за
   перемикання — на наступній межі.
 - **Крок 3** — `fetch_open_orders(symbol)` порожній (будь-які ордери, включно з умовними й ручними) і позиції на символі
   немає, пріоритет `RECONCILE`; у БД — жодного нетермінального ордера й позиції бота.
-- **Крок 4** — `require_model_for_start` з БД, пауза дрейфу нової моделі (`model_drift_paused`, T6.2), завантаження,
+- **Крок 4** — `require_model_for_start` з БД, символ і таймфрейм моделі = бота (`model_market_differs`, T5.19; у записі
+  ще раз), пауза дрейфу нової моделі (`model_drift_paused`, T6.2), завантаження,
   `mode_data_refusal`; інші джерела — новий буфер; прогрів нової моделі на рядку буфера (`assert_runtime` з його
   колонками). Запис — одна транзакція з явним `commit()`: advisory lock дрейфу нової моделі першим і пауза дрейфу ще
   раз, рядок бота `FOR NO KEY UPDATE`, потім модель `FOR SHARE` (порядок як у запиту pending: лок дрейфу → бот → модель)
@@ -897,7 +901,7 @@ time-stop-виходу — `IntegrityError`; time-stop у дорозі не за
 - **Підміна в пам'яті** — у циклі, лише після коміту. Новий буфер: вікно свічки перевіряється на ньому заново
   (`BotMarketData.check`), старий закривається. Та сама свічка йде далі новою моделлю (крок 5 ТЗ повертає `RUNNING`).
   У нового буфера немає свічки, що випала з вікна (розділ 5, крок 7), тож на цій межі правило може не дати кандидата.
-- **Відмови.** Несумісне (статус для режиму, файли ≠ БД чи зіпсований артефакт, `InferenceBlocked`, дані ринку
+- **Відмови.** Несумісне (статус для режиму, інший символ чи таймфрейм, файли ≠ БД чи зіпсований артефакт, `InferenceBlocked`, дані ринку
   режиму, пауза дрейфу) — pending очищається (ТЗ §5.4.1, доповнення 0047), але лише той, що перевірено (людина могла призначити
   новий), CRITICAL
   `model_swap_rejected`. Тимчасове (біржа, мережа, БД, буфер не зібрався) — pending лишається, CRITICAL

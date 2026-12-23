@@ -23,21 +23,21 @@ Pending призначає людина (`app/trading/bot_control.set_pending_mo
    Невизначений результат — тригер звірки (`reconcile`), як у тайм-ауту входу.
 3. REST (пріоритет `RECONCILE`): на символі немає відкритих ордерів (будь-яких, включно з умовними й ручними) і
    позиції. Те саме в БД: немає `OPEN`-позиції бота і жодного його нетермінального ордера. Інакше — відкласти.
-4. Нова модель: `require_model_for_start` для режиму бота, не на паузі drift (останній рядок `drift_checks` моделі не
-   `paused`, рішення 0049 п. 12, T6.2), завантаження (`load_model`: у процесі —
-   `load_bot_model`, файли = БД), дані на ринку режиму (`mode_data_refusal`). Інші `sources` — новий буфер
-   (`build_data`: новий `BotMarketData` з `restore()`). Прогрів (`warm_up`: статус, `assert_runtime` з колонками буфера,
-   для meta — бустер). Потім одна транзакція: advisory lock drift нової моделі першим (`drift_guard.lock_model_drift`,
-   як щоденна перевірка) і пауза drift ще раз, статус моделі ще раз під `FOR SHARE`, БД досі без позиції й ордерів
-   бота, `bot_status.write_model_swap` (OCC: модель і pending ті самі, пауза `MODEL_SWAP` стоїть). Підміна моделі й
-   буфера в пам'яті — у циклі, лише після коміту.
+4. Нова модель: `require_model_for_start` для режиму бота, `require_model_market` для його символу й таймфрейму
+   (T5.19), не на паузі drift (останній рядок `drift_checks` моделі не `paused`, рішення 0049 п. 12, T6.2),
+   завантаження (`load_model`: у процесі — `load_bot_model`, файли = БД), дані на ринку режиму (`mode_data_refusal`).
+   Інші `sources` — новий буфер (`build_data`: новий `BotMarketData` з `restore()`). Прогрів (`warm_up`: статус,
+   `assert_runtime` з колонками буфера, для meta — бустер). Потім одна транзакція: advisory lock drift нової моделі
+   першим (`drift_guard.lock_model_drift`, як щоденна перевірка) і пауза drift ще раз, статус і ринок моделі ще раз
+   під `FOR SHARE`, БД досі без позиції й ордерів бота, `bot_status.write_model_swap` (OCC: модель і pending ті самі,
+   пауза `MODEL_SWAP` стоїть). Підміна моделі й буфера в пам'яті — у циклі, лише після коміту.
 5. Зняти `MODEL_SWAP` (`finally`, за будь-якого результату). Інші причини тримають `PAUSED`.
 
 **Результат** (`SwapOutcome`): `NONE` — pending немає; `DEFERRED` — передумова чи крок 3 не виконані, або бота
 змінили між перевіркою й записом (стара модель лишається, наступна межа); `DONE`; `REJECTED` — модель не може
-торгувати цим ботом: статус для режиму, файли ≠ БД, зіпсований артефакт, `InferenceBlocked` (схема фіч,
-препроцесинг, бібліотека), даних моделі немає на ринку режиму, модель на паузі drift (`model_drift_paused`). Pending
-очищається (лише той, що перевірено), CRITICAL
+торгувати цим ботом: статус для режиму, інший символ чи таймфрейм (`model_market_differs`), файли ≠ БД, зіпсований
+артефакт, `InferenceBlocked` (схема фіч, препроцесинг, бібліотека), даних моделі немає на ринку режиму, модель на паузі
+drift (`model_drift_paused`). Pending очищається (лише той, що перевірено), CRITICAL
 `model_swap_rejected`: повторити може лише людина. `FAILED` — тимчасовий збій (біржа, мережа, БД, буфер не зібрався):
 pending лишається, повтор на наступній межі, CRITICAL `model_swap_failed` раз на серію (той самий pending і крок),
 далі warning. В усіх випадках, крім `DONE`, цикл торгує старою моделлю зі старим буфером.
@@ -69,7 +69,13 @@ from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import ExchangeMode
 from app.exchange.rate_limit import RequestPriority
-from app.ml.artifacts import ArtifactError, InferenceBlocked, require_model_for_start
+from app.ml.artifacts import (
+    ArtifactError,
+    InferenceBlocked,
+    ModelMarketDiffers,
+    require_model_for_start,
+    require_model_market,
+)
 from app.ml.features import FeatureBuffer, FeatureRows
 from app.ml.models import ModelArtifact
 from app.protection.emergency import cancel_recorded_order
@@ -447,6 +453,7 @@ class ModelSwap(Generic[M, D]):
         try:
             async with self._sessions() as session:
                 await require_model_for_start(session, model_version=target, mode=self._mode.value)
+                await self._require_market(session, target)
                 drift = await latest_drift_pause(session, target)
         except ArtifactError as exc:  # `ModelNotTradable` — підклас
             raise _Rejected("model_not_tradable", exc) from exc
@@ -478,6 +485,16 @@ class ModelSwap(Generic[M, D]):
             raise
         return model, fresh
 
+    async def _require_market(self, session: AsyncSession, target: str) -> None:
+        """Нова модель — для символу й таймфрейму бота (з його рядка в БД), інакше `_Rejected` (T5.19)."""
+        bot = (await session.execute(select(Bot.symbol, Bot.timeframe).where(Bot.id == self._bot_id))).one()
+        try:
+            await require_model_market(session, model_version=target, symbol=bot.symbol, timeframe=bot.timeframe)
+        except ModelMarketDiffers as exc:
+            raise _Rejected(
+                "model_market_differs", exc, field=exc.field, model_value=exc.model_value, bot_value=exc.bot_value
+            ) from exc
+
     async def _write(self, from_model: str, target: str, log: Any) -> None:
         """Крок 4, запис однією транзакцією з явним `commit()`. Збій до коміту — запису немає (виняток далі,
         `FAILED`); збій коміту — статус транзакції за її id (див. docstring модуля, «Невизначений коміт»)."""
@@ -503,6 +520,7 @@ class ModelSwap(Generic[M, D]):
                 )
                 try:
                     await require_model_for_start(session, model_version=target, mode=self._mode.value)
+                    await self._require_market(session, target)
                 except ArtifactError as exc:
                     raise _Rejected("model_not_tradable", exc) from exc
                 blocker = await self._db_blocker(session, allow_cancellable=False)

@@ -14,10 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.core.clock import FakeClock
 from app.notify.center import Alert, Severity
-from app.notify.trades import TradeNotifier
+from app.notify.trades import MECHANICAL_LINE, TradeNotifier
 from app.trading.models import Position
 from tests.db.dbutil import make_engine
-from tests.db.factories import SYMBOL, make_account, make_bot, position_values
+from tests.db.factories import SYMBOL, make_account, make_bot, make_mechanical_model, make_model, position_values
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -108,6 +108,26 @@ async def test_new_position_is_announced_once_and_then_its_close(world: World, f
     assert all(part in closed for part in ("-1.25", "EXIT"))
     assert "Час: 2026-01-01 02:00:05 EET (UTC+02:00)" in closed.splitlines()  # час закриття
     assert {alert.severity for alert in world.center.alerts} == {Severity.INFO}
+
+
+@pytest.mark.parametrize("own_model", [True, False], ids=["signal-trade", "manual-test"])
+async def test_trades_of_a_mechanical_bot_say_so(world: World, own_model: bool) -> None:
+    async with world.engine.begin() as conn:
+        model = await make_mechanical_model(conn)
+        ordinary = await make_model(conn)
+        account = await make_account(conn, host_id=world.host)
+        bot = await make_bot(conn, account, model_version=model)
+        plain_account = await make_account(conn, host_id=world.host)
+        plain = await make_bot(conn, plain_account, model_version=ordinary)
+    position = await world.position(account, bot, model_version=model if own_model else None)
+    other = await world.position(plain_account, plain, model_version=ordinary)
+    await world.close(position, at_ms=START + 1_500)
+    await world.notifier.poll_once()
+    opened, closed = world.texts(position)
+    assert MECHANICAL_LINE in opened.splitlines()
+    assert MECHANICAL_LINE in closed.splitlines()
+    [text] = world.texts(other)
+    assert MECHANICAL_LINE not in text
 
 
 async def test_position_from_before_the_start_is_not_announced_as_new(world: World) -> None:

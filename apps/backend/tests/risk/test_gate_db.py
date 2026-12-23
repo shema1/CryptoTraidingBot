@@ -437,6 +437,20 @@ async def test_2_model_retired_after_bot_start_blocks(world: World) -> None:
     assert await rejected(world, signal) is RiskReason.RISK_MODEL_STATUS
 
 
+@pytest.mark.parametrize("market", [{"trade_symbol": OTHER_SYMBOL}, {"timeframe": "4h"}], ids=["symbol", "timeframe"])
+@pytest.mark.asyncio
+async def test_2_model_of_another_market_blocks(world: World, market: dict[str, str]) -> None:
+    """Останній рубіж після відмов старту, pending і `MODEL_SWAP` (T5.19): не прибирається."""
+    signal = await world.signal()
+    async with world.engine.begin() as conn:
+        await conn.execute(update(ModelArtifact).where(ModelArtifact.model_version == world.model).values(**market))
+    assert await rejected(world, signal) is RiskReason.RISK_SIGNAL_INVALID
+    async with world.sessions() as session:
+        details = await session.scalar(select(RiskEvent.details).where(RiskEvent.signal_id == signal))
+    assert details is not None
+    assert details["problem"] == "model_market_differs"
+
+
 @pytest.mark.asyncio
 async def test_2_live_trades_only_an_approved_model(gate_engine: AsyncEngine) -> None:
     candidate = await build_world(gate_engine, mode="live")

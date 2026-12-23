@@ -73,6 +73,7 @@ from app.ml.artifacts import (
     InferenceBlocked,
     assert_runtime,
     cost_model_of,
+    model_market_mismatch,
     require_model_for_start,
     target_params_of,
 )
@@ -771,7 +772,7 @@ class RiskGate:
             row = await require_model_for_start(session, model_version=bot.model_version, mode=bot.mode)
         except ArtifactError as exc:
             raise _Reject(RiskReason.RISK_MODEL_STATUS, {"error": str(exc)[:200]}, signal_ok=True) from None
-        if row.trade_symbol != bot.symbol or row.timeframe != bot.timeframe:
+        if model_market_mismatch(row, symbol=bot.symbol, timeframe=bot.timeframe) is not None:
             raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "model_market_differs"}, signal_ok=True)
         if signal.feature_schema_hash != row.feature_schema_hash:
             raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "feature_schema_differs"}, signal_ok=True)

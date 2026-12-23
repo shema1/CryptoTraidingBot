@@ -31,7 +31,7 @@ pending-моделі, ручне зняття причини паузи Live-б�
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Annotated, Any, Final, Literal
 
 from fastapi import APIRouter, Depends, Path, Query, Request
@@ -78,7 +78,8 @@ from app.core.db import MODES, SYMBOL_RE
 from app.core.logging import get_logger
 from app.exchange.models import ExchangeAccount
 from app.exchange.types import PositionSide
-from app.ml.models import ModelArtifact
+from app.ml.artifacts import model_market_mismatch
+from app.ml.models import MECHANICAL_KEY, MODEL_MECHANICAL, ModelArtifact, is_mechanical
 from app.trading.bot_control import (
     NO_PENDING_STATUSES,
     BotControlRefused,
@@ -113,8 +114,9 @@ AUDIT_ACTION_BOT_MODEL_CLEAR: Final = "bot.model.clear"
 AUDIT_ACTION_BOT_PAUSE_REASON_RELEASE: Final = "bot.pause_reason.release"
 
 # Моделі, до яких можна прив'язати нового бота: придатні торгувати (ТЗ §5.4). Чи торгує вона в режимі бота, перевіряє
-# старт (Live — лише `APPROVED`).
-_BINDABLE_MODEL_STATUSES: Final = ("CANDIDATE", "APPROVED")
+# старт (Live — лише `APPROVED`). Механічний артефакт — лише для акаунтів Demo/Testnet (рішення 0065).
+_BINDABLE_MODEL_STATUSES: Final = ("CANDIDATE", "APPROVED", MODEL_MECHANICAL)
+_MECHANICAL_MODES: Final = ("demo", "testnet")
 # Верхня межа налаштування `max_hold_bars` бота (реальну межу — горизонт моделі — застосовує цикл бота, ТЗ §6.6).
 MAX_HOLD_BARS_LIMIT: Final = 10_000
 
@@ -174,6 +176,10 @@ class BotOut(ApiModel):
     """Модель, на яку бот перейде на межі свічки без позиції (процедура `MODEL_SWAP`, ТЗ §5.4.1)."""
     previous_model_version: str | None
     """Модель до останнього перемикання (для відкату однією дією)."""
+    mechanical: bool
+    """`true` — модель бота є механічним артефактом: бот перевіряє механіку, а не торгує моделлю (лише Demo/Testnet)."""
+    pending_mechanical: bool
+    """`true` — механічним артефактом є модель, на яку бот перейде."""
     max_hold_bars: int | None
     """Скорочення time-stop бота, барів (`null` — горизонт моделі)."""
     version: int
@@ -206,7 +212,9 @@ class BotCreate(ApiModel):
     account_id: uuid.UUID = Field(description="Акаунт біржі; режим бота береться з нього")
     symbol: str = Field(pattern=SYMBOL_RE, examples=["BTC/USDT:USDT"], description="Символ USDT-perpetual")
     timeframe: Literal["1h"] = Field(default=BOT_TIMEFRAME.value, description="Таймфрейм: бот торгує лише 1h")
-    model_version: str = Field(min_length=1, max_length=200, description="Модель бота (CANDIDATE чи APPROVED)")
+    model_version: str = Field(
+        min_length=1, max_length=200, description="Модель бота (CANDIDATE, APPROVED чи MECHANICAL)"
+    )
     max_hold_bars: int | None = Field(
         default=None,
         ge=1,
@@ -226,7 +234,24 @@ def _max_hold_bars(config: Mapping[str, Any] | None) -> int | None:
     return value if type(value) is int else None
 
 
-def _bot_out(bot: Bot) -> BotOut:
+async def mechanical_versions(session: AsyncSession, bots: Sequence[Bot]) -> frozenset[str]:
+    """Які з моделей цих ботів (чинних і pending) — механічні артефакти. Один запит на всі рядки."""
+    versions = {v for bot in bots for v in (bot.model_version, bot.pending_model_version) if v is not None}
+    if not versions:
+        return frozenset()
+    found = await session.scalars(
+        select(ModelArtifact.model_version).where(
+            ModelArtifact.model_version.in_(versions), ModelArtifact.metadata_json.has_key(MECHANICAL_KEY)
+        )
+    )
+    return frozenset(found.all())
+
+
+async def _bot_out(session: AsyncSession, bot: Bot) -> BotOut:
+    return bot_payload(bot, await mechanical_versions(session, [bot]))
+
+
+def bot_payload(bot: Bot, mechanical: frozenset[str]) -> BotOut:
     return BotOut(
         id=bot.id,
         account_id=bot.account_id,
@@ -238,6 +263,8 @@ def _bot_out(bot: Bot) -> BotOut:
         model_version=bot.model_version,
         pending_model_version=bot.pending_model_version,
         previous_model_version=bot.previous_model_version,
+        mechanical=bot.model_version in mechanical,
+        pending_mechanical=bot.pending_model_version in mechanical,
         max_hold_bars=_max_hold_bars(bot.config),
         version=bot.version,
         created_at_ms=bot.created_at_ms,
@@ -248,9 +275,9 @@ def _bot_out(bot: Bot) -> BotOut:
 async def _read_bot(sessions: async_sessionmaker[AsyncSession], bot_id: uuid.UUID) -> BotOut:
     async with sessions() as session:
         bot = await session.get(Bot, bot_id)
-    if bot is None:
-        raise ApiError(404, ErrorCode.BOT_NOT_FOUND, "Бота немає")
-    return _bot_out(bot)
+        if bot is None:
+            raise ApiError(404, ErrorCode.BOT_NOT_FOUND, "Бота немає")
+        return await _bot_out(session, bot)
 
 
 def _trading_of(ctx: ApiContext) -> Any:
@@ -317,7 +344,8 @@ async def _confirm_hint(
     },
     description=(
         "Бот створюється `STOPPED`; режим береться з акаунта. Символ і таймфрейм мають збігатися з моделлю, "
-        "модель — `CANDIDATE` чи `APPROVED`. Запуск — окремою дією (`/start`)."
+        "модель — `CANDIDATE` чи `APPROVED`, а на акаунті Demo/Testnet — ще механічний артефакт `MECHANICAL` "
+        "(Live — 422 `mechanical_model_live`). Запуск — окремою дією (`/start`)."
     ),
 )
 async def create_bot(body: BotCreate, request: Request) -> BotOut:
@@ -330,7 +358,7 @@ async def create_bot(body: BotCreate, request: Request) -> BotOut:
         model = await session.get(ModelArtifact, body.model_version)
         if model is None:
             raise ApiError(404, ErrorCode.MODEL_NOT_FOUND, "Моделі немає")
-        _check_model_fits(model, body)
+        _check_model_fits(model, body, mode=account.mode)
         bot = await insert_stopped_bot(
             session,
             account_id=account.id,
@@ -350,7 +378,7 @@ async def create_bot(body: BotCreate, request: Request) -> BotOut:
             request=body.model_dump(mode="json"),
             result={"bot_id": str(bot.id), "mode": account.mode},
         )
-        created = _bot_out(bot)
+        created = await _bot_out(session, bot)
     _log.info(
         "api_bot_created",
         bot_id=str(created.id),
@@ -362,14 +390,17 @@ async def create_bot(body: BotCreate, request: Request) -> BotOut:
     return created
 
 
-def _check_model_fits(model: ModelArtifact, body: BotCreate) -> None:
+def _check_model_fits(model: ModelArtifact, body: BotCreate, *, mode: str) -> None:
     problems: dict[str, Any] = {}
-    if model.trade_symbol != body.symbol:
+    market = model_market_mismatch(model, symbol=body.symbol, timeframe=body.timeframe)
+    if market == "symbol":
         problems = {"field": "symbol", "reason": "model_symbol_mismatch", "model_symbol": model.trade_symbol}
-    elif model.timeframe != body.timeframe:
+    elif market == "timeframe":
         problems = {"field": "timeframe", "reason": "model_timeframe_mismatch", "model_timeframe": model.timeframe}
     elif model.status not in _BINDABLE_MODEL_STATUSES:
         problems = {"field": "model_version", "reason": "model_not_bindable", "model_status": model.status}
+    elif mode not in _MECHANICAL_MODES and (model.status == MODEL_MECHANICAL or is_mechanical(model.metadata_json)):
+        problems = {"field": "model_version", "reason": "mechanical_model_live", "mode": mode}
     if problems:
         raise ApiError(422, ErrorCode.VALIDATION_ERROR, "Модель не підходить для цього бота", details=problems)
 
@@ -404,7 +435,8 @@ async def list_bots(
         rows, next_cursor = await fetch_page(
             session, stmt, time_col=Bot.created_at_ms, id_col=Bot.id, limit=limit, cursor=cursor
         )
-    return BotPage(items=[_bot_out(row) for row in rows], next_cursor=next_cursor)
+        mechanical = await mechanical_versions(session, rows)
+    return BotPage(items=[bot_payload(row, mechanical) for row in rows], next_cursor=next_cursor)
 
 
 @router.get(
@@ -429,7 +461,7 @@ async def get_bot(bot_id: BotIdPath, request: Request) -> BotCard:
             .select_from(Order)
             .where(Order.bot_id == bot_id, Order.state.not_in(ORDER_TERMINAL_STATES))
         )
-        base = _bot_out(bot)
+        base = await _bot_out(session, bot)
     return BotCard(
         **base.model_dump(),
         account_name=account_name or "",
@@ -449,8 +481,9 @@ async def get_bot(bot_id: BotIdPath, request: Request) -> BotCard:
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "`STOPPED → STARTING`: далі в `RUNNING`/`PAUSED` бота виводить звірка. Умови — `app/trading/bot_control.py` "
-        "(допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель, модель не на паузі дрейфу, вільний "
-        "символ, дані моделі на ринку режиму). Live — з підтвердженням людини в тому самому запиті: "
+        "(допуск акаунта, `HOST_ID`, Emergency Stop/`HALTED`, придатна модель для символу й таймфрейму бота "
+        "(`model_market_differs`), модель не на паузі дрейфу, вільний символ, дані моделі на ринку режиму). "
+        "Live — з підтвердженням людини в тому самому запиті: "
         "`X-Confirm-Token` і `X-Confirm-Phrase` = `START LIVE <symbol> <model_version>`."
     ),
 )
@@ -573,7 +606,8 @@ async def stop(bot_id: BotIdPath, request: Request) -> BotOut:
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "Бот перейде на модель на межі свічки без позиції (`MODEL_SWAP`, ТЗ §5.4.1); поточну модель не змінює. "
-        "Попередній pending замінюється. Зупиненому боту не призначається. Live — з підтвердженням людини: "
+        "Попередній pending замінюється. Зупиненому боту не призначається. Модель іншого символу чи таймфрейму "
+        "— 409 (`model_market_differs`). Live — з підтвердженням людини: "
         "`X-Confirm-Token` і `X-Confirm-Phrase` = `SWAP LIVE <symbol> <model_version>`."
     ),
 )
@@ -628,7 +662,8 @@ async def set_pending(
     responses={**_BOT_ERRORS, **_LIVE_ERRORS},
     description=(
         "Pending ← попередня модель бота (`previous_model_version`); перемикає та сама процедура `MODEL_SWAP`. "
-        "Попередньої моделі немає — 409 (`no_previous_model`). Live — з підтвердженням людини: `X-Confirm-Token` і "
+        "Попередньої моделі немає — 409 (`no_previous_model`), вона для іншого символу чи таймфрейму — 409 "
+        "(`model_market_differs`). Live — з підтвердженням людини: `X-Confirm-Token` і "
         "`X-Confirm-Phrase` = `ROLLBACK LIVE <symbol> <previous_model_version>`."
     ),
 )

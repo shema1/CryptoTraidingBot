@@ -22,7 +22,7 @@ from app.jobs.models import Job
 from app.trading.models import Bot, Order, Position
 from tests.conftest import FAKE_NOW_MS
 from tests.db.dbutil import make_engine
-from tests.db.factories import make_account, make_bot, make_order, position_values
+from tests.db.factories import make_account, make_bot, make_mechanical_model, make_order, position_values
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -125,6 +125,28 @@ async def test_bot_change_is_published_once(live: tuple[AsyncEngine, UiFeed, _Si
     await feed.poll_once()
     await _flush()
     assert _mine(sink, "bots", bot) == []
+
+
+async def test_bot_event_marks_a_mechanical_bot(live: tuple[AsyncEngine, UiFeed, _Sink]) -> None:
+    engine, feed, sink = live
+    async with engine.begin() as conn:
+        account = await make_account(conn)
+        bot = await make_bot(conn, account, model_version=await make_mechanical_model(conn))
+        plain = await make_bot(conn, await make_account(conn))
+        await conn.execute(update(Bot).where(Bot.id.in_((bot, plain))).values(updated_at_ms=_PAST))
+    await feed.poll_once()
+    stamp = feed._bots.since_ms + 1
+    async with engine.begin() as conn:
+        await conn.execute(update(Bot).where(Bot.id.in_((bot, plain))).values(version=2, updated_at_ms=stamp))
+    await _flush()
+    sink.frames.clear()
+    await feed.poll_once()
+    await _flush()
+    for row, mechanical in ((bot, True), (plain, False)):
+        [frame] = _mine(sink, "bots", row)
+        data = frame["data"]
+        assert isinstance(data, dict)
+        assert (data["mechanical"], data["pending_mechanical"]) == (mechanical, False)
 
 
 async def test_position_change_is_published_once(live: tuple[AsyncEngine, UiFeed, _Sink]) -> None:

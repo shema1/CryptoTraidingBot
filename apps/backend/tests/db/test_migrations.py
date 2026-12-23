@@ -9,9 +9,11 @@ from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import text
 from sqlalchemy.engine import URL, Connection
+from sqlalchemy.exc import DBAPIError
 
 from app.core.db import load_models
-from tests.db.dbutil import make_engine, run_alembic
+from tests.db.dbutil import clear_mechanical_rows, make_engine, run_alembic
+from tests.db.factories import make_mechanical_model
 
 pytestmark = pytest.mark.integration
 
@@ -50,7 +52,21 @@ FUNCTIONS = {
     "ctb_bot_start_guard",
     "ctb_bot_model_guard",
     "ctb_order_confirmed_audit",
+    "ctb_models_mechanical_guard",
+    "ctb_bot_mechanical_guard",
 }
+# CHECK-и механічного артефакту й угод без коридору (0021, T5.18).
+MECHANICAL_CHECKS_0021_SQL = (
+    "SELECT conname FROM pg_constraint WHERE contype = 'c' AND (conname LIKE 'ck_models_mechanical_%'"
+    " OR conname IN ('ck_bot_trade_results_no_corridor_has_no_threshold',"
+    " 'ck_bot_trade_results_measured_has_max_loss_streak')) ORDER BY conname"
+)
+MECHANICAL_CHECKS_0021 = [
+    "ck_bot_trade_results_measured_has_max_loss_streak",
+    "ck_bot_trade_results_no_corridor_has_no_threshold",
+    "ck_models_mechanical_contents",
+    "ck_models_mechanical_mark",
+]
 # CHECK `premium_index` про діапазон години. 0001: open теж у [low, high]; 0004 (T1.9): open — close попередньої
 # години (так рахує Bybit), обмежені лише high, low і close.
 PREMIUM_CHECKS_0001 = {
@@ -213,6 +229,14 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0021 (T5.18): відкат прибирає статус `MECHANICAL`, його гарди й результат `NO_CORRIDOR`.
+    assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
+    await clear_mechanical_rows(migrated_db)  # рядки тестів цього воркера; відмову перевіряє окремий тест нижче
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0020"]
+    assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == []
+    assert not {"ctb_models_mechanical_guard", "ctb_bot_mechanical_guard"} & await _functions(migrated_db)
 
     # 0020 (T6.18 2/3): відкат прибирає `process_status`.
     assert "process_status" in await _public_tables(migrated_db)
@@ -416,7 +440,9 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
         "order_flow_hourly",
         "process_status",
     }
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0020"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0021"]
+    assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
+    assert {"ctb_models_mechanical_guard", "ctb_bot_mechanical_guard"} <= await _functions(migrated_db)
     assert "'order_flow'" in await _gap_source_check(migrated_db)
     assert "ctb_order_confirmed_audit" in await _functions(migrated_db)
     assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
@@ -447,6 +473,28 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     ]
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["MECHANICAL", "RETIRED"])
+async def test_downgrade_0021_refuses_to_lose_mechanical_rows(migrated_db: URL, status: str) -> None:
+    """Стара схема не вміщає механічного артефакту: відкат відмовляє й нічого не змінює, а не видаляє рядок."""
+    engine = make_engine(migrated_db)
+    try:
+        async with engine.begin() as conn:
+            version = await make_mechanical_model(conn)
+            await conn.execute(
+                text("UPDATE models SET status = :status WHERE model_version = :version"),
+                {"status": status, "version": version},
+            )
+    finally:
+        await engine.dispose()
+    with pytest.raises(DBAPIError, match="mechanical models or their trade results exist"):
+        await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0021"]
+    assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
+    kept = await _rows(migrated_db, "SELECT model_version, status FROM models")
+    assert (version, status) in kept
 
 
 @pytest.mark.asyncio

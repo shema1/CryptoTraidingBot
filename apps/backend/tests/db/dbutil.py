@@ -41,6 +41,26 @@ async def run_alembic(url: URL, action: str, revision: str) -> None:
         await engine.dispose()
 
 
+async def clear_mechanical_rows(url: URL) -> None:
+    """Прибрати з тестової БД моделі, ботів і результати їхніх угод перед відкатом міграцій.
+
+    `downgrade()` міграції 0021 відмовляє, поки є механічні рядки (стара схема їх не вмістить), а тести цього чи
+    попереднього прогону їх лишають. У тестовій БД це не дані, тож відмову міграції не послаблюємо, а чистимо тут.
+    """
+    assert url.database is not None
+    if not is_test_database_name(url.database):
+        raise ValueError(f"не тестова БД: {url.database}")
+    engine = make_engine(url)
+    try:
+        async with engine.begin() as conn:
+            if await conn.scalar(text("SELECT to_regclass('public.bot_trade_results')")) is None:
+                return
+            await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))  # append-only тригери TRUNCATE
+            await conn.execute(text("TRUNCATE models, bot_trade_results CASCADE"))
+    finally:
+        await engine.dispose()
+
+
 # ---------------------------------------------------------------- БД на воркер pytest-xdist (T0.11)
 # Advisory lock-и (журнал, лінія, single-instance) і журнал спроб живуть у межах БД, тому два воркери на одній БД
 # блокували б один одного й псували стан. Кожен воркер xdist працює зі своєю БД `<POSTGRES_DB>_test_<воркер>`.

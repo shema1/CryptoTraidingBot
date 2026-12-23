@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.api.models import AuditLog
 from app.exchange.models import ExchangeAccount
-from app.ml.models import ModelArtifact
+from app.ml.models import MECHANICAL_KEY, MODEL_MECHANICAL, ModelArtifact
 from app.trading.models import Bot, BotStart, Order, Signal
 
 HOUR_MS = 3_600_000
@@ -83,6 +83,18 @@ async def make_model(conn: AsyncConnection, **overrides: Any) -> str:
     version = f"m-{uuid.uuid4().hex[:8]}"
     await conn.execute(insert(ModelArtifact).values(model_values(version, **overrides)))
     return version
+
+
+async def make_mechanical_model(conn: AsyncConnection, **overrides: Any) -> str:
+    """Рядок механічного артефакту (T5.18): `rule_only`, позначка, без експерименту й коридору."""
+    values: dict[str, Any] = {
+        "status": MODEL_MECHANICAL,
+        "label_type": "rule_only",
+        "algorithm": "rule",
+        "artifact_path": None,
+        "metadata_json": {MECHANICAL_KEY: True},
+    }
+    return await make_model(conn, **{**values, **overrides})
 
 
 async def make_bot(

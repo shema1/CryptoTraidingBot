@@ -121,6 +121,7 @@ class StubModel:
         self.horizon = 24
         self.source_set: frozenset[str] = frozenset()
         self.warm_error: Exception | None = None
+        self.mechanical = False
         self.warm_rows: list[FeatureRows] = []
 
     @property
