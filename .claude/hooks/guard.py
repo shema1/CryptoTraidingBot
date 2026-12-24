@@ -50,7 +50,7 @@ SHELL_RULES: list[tuple[str, str, str]] = [
      "Рекурсивне видалення кореня, домашньої теки, models/ або migrations/ заборонене."),
     (r"git\s+push\b.*(?:--force\b|\s-f\b|--force-with-lease\b)", "deny",
      "Force-push заборонений."),
-    (r"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE)\b", "ask",
+    (r"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE(?=\s|/\*|--|\\?\"\w)(?!\s+ON\b))", "ask",
      "Руйнівна SQL-команда. Підтвердіть, що це локальна dev/test БД."),
     (r"alembic\s+downgrade\b", "ask",
      "alembic downgrade змінює схему БД. Підтвердіть, що це dev/test БД."),

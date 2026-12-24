@@ -58,6 +58,57 @@ def test_other_commands_are_not_blocked_by_the_key_rule(command: str) -> None:
     assert _guard().check_shell(command)[0] == "allow"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        'psql -c "TRUNCATE orders"',
+        "psql -c 'TRUNCATE \"orders\"'",
+        'psql -c "truncate table public.orders"',
+        'psql -c "TRUNCATE/**/orders"',
+        "psql -c 'TRUNCATE\"orders\"'",
+        'psql -c "TRUNCATE\\"orders\\""',
+        "psql <<E\nTRUNCATE--коментар\norders;\nE",
+        'psql -c "TRUNCATE on_call"',
+        'psql -c "GRANT TRUNCATE ON orders TO ctb_app; TRUNCATE orders"',
+        "psql <<E\nTRUNCATE\n  orders;\nE",
+        'psql -c "DROP TABLE orders"',
+        'psql -c "drop database ctb"',
+        'psql -c "DROP SCHEMA public CASCADE"',
+    ],
+)
+def test_destructive_sql_asks_for_confirmation(command: str) -> None:
+    assert _guard().check_shell(command)[0] == "ask"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "grep -rnE 'DISABLE TRIGGER|TRUNCATE|DROP |ALTER ' app",
+        "grep -rln 'DISABLE TRIGGER\\|TRUNCATE\\|CREATE ROLE' tests",
+        "grep -rniE 'superuser|TRUNCATE' docs",
+        'grep -rniE "superuser|TRUNCATE" docs',
+        "cat > card.md <<'EOF'\nПрава без `TRUNCATE`.\nEOF",
+    ],
+    ids=["alternation", "basic-regex", "last-word", "last-word-double-quotes", "document"],
+)
+def test_searching_for_truncate_does_not_ask(command: str) -> None:
+    # Рішення 0068: хибні запити на звичайний пошук зупиняли автономну роботу.
+    assert _guard().check_shell(command)[0] == "allow"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'psql -c "GRANT DELETE, TRUNCATE ON orders TO ctb_app"',
+        'psql -c "REVOKE TRUNCATE\n  ON orders FROM ctb_app"',
+    ],
+    ids=["grant", "revoke"],
+)
+def test_truncate_privilege_does_not_ask(command: str) -> None:
+    # Право на TRUNCATE даних не видаляє.
+    assert _guard().check_shell(command)[0] == "allow"
+
+
 def test_only_the_cli_writes_the_confirmation_action() -> None:
     # `actor = cli` — мітка, а не автентифікація: запис дії підтвердження має бути лише в CLI (рев'ю T3.6, раунд 2).
     app_dir = REPO_ROOT / "apps/backend/app"
