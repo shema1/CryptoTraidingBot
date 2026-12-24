@@ -1,8 +1,8 @@
 {
-  "version": "0.9.1",
+  "version": "0.10.0",
   "files": {
-    "AGENTS.md#ai-kit": "1101603327c6d404c7a5469420297572b0e9903785a40ad003943b74d957a0c0",
-    ".claude/hooks/ai_kit_guard.py": "e051c20edde8e5e2dcbcfc2044e153f07566dcce8e7407020ccfdd7902fbf01b",
+    "AGENTS.md#ai-kit": "b2bcce9a8dc1556434c788fedb80b4c21c058fd5503a937ab3385262a0dac6bb",
+    ".claude/hooks/ai_kit_guard.py": "c08066bf66d123f386e0431d4c4310bb39a84fd32b513b1e41e6c77c5fd86a7e",
     ".claude/skills/archive/SKILL.md": "103b40f239190317ef1db3b582723ae5648184c395eaa9a55d095c3d0718e732",
     "scripts/linear-archive.mjs": "da5789db927ed2c2dc9ce83ab03d480da98e90374b5891bdaa3d1cede10b4dfb",
     ".claude/skills/clarify-task/SKILL.md": "565ed4b4d870d64030f664d39de855e9fad8381af5176c860f7a1fe4ba1df5e8",
@@ -21,7 +21,7 @@
     ".claude/skills/code-map/agents/openai.yaml": "9197e9ad18d6dabedcc869d31e89127267718cf49593e491ac0d71e2c3b2bae0",
     ".claude/skills/second-opinion/SKILL.md": "4a65b9a438d1863ba7598074c0b2a13aae4dbe171ce04f8cc0ba78d2a89f9bc0",
     ".claude/skills/second-opinion/agents/openai.yaml": "9197e9ad18d6dabedcc869d31e89127267718cf49593e491ac0d71e2c3b2bae0",
-    ".claude/skills/work/SKILL.md": "0c25b7ec78ae6d77c85bd037ffcbe79c7a1116057f7436a769a4cdc781df7eb3",
+    ".claude/skills/work/SKILL.md": "d8a88138b16413452a314ebcf0173c27ed0a7de7416a5025d897a99f986a0f7d",
     ".claude/skills/work/agents/openai.yaml": "9197e9ad18d6dabedcc869d31e89127267718cf49593e491ac0d71e2c3b2bae0"
   },
   "links": {

@@ -36,7 +36,8 @@ Verdict = tuple[str, str]
 ALLOW: Verdict = ("allow", "")
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
-SCRIPTS = {"python", "python3", "node", "deno", "bun", "perl", "ruby", "php"}
+JS = {"node", "deno", "bun"}
+SCRIPTS = JS | {"python", "python3", "perl", "ruby", "php"}
 SQL_CLIENTS = {"psql", "mysql", "mariadb", "sqlite3", "duckdb", "clickhouse-client", "sqlcmd", "cockroach"}
 PREFIXES = {"sudo", "doas", "command", "builtin", "env", "exec", "time", "nohup", "nice", "xargs", "then", "do", "else",
             "if", "elif", "while", "until", "!", "{"}
@@ -51,10 +52,14 @@ SECRET_NAME = (r"(?:\.env(?!\.(?:example|sample|template)$)(?:[.*?\[{][^/]*)?|[^
                r"|GoogleService-Info\.plist|google-services\.json|id_(?:rsa|dsa|ecdsa|ed25519))$")
 SECRET_WORD_RE = re.compile(r"(?:^|[/=:@])" + SECRET_NAME)
 SECRET_FILE_RE = re.compile(r"(?:^|/)" + SECRET_NAME, re.IGNORECASE)
-# У коді після -c чи в heredoc шукаємо лише рядок, що цілком є шляхом: open(".env").
+# У коді після -c чи в heredoc шукаємо лише рядок, що цілком є шляхом: open(".env"). `…` — рядок лише в JavaScript.
 SECRET_LITERAL_RE = re.compile(r"""(['"`])(?:[^'"`\s]*/)?(?:\.env(?!\.(?:example|sample|template)\b)(?:\.[\w-]+)*|[\w.*-]+\.(?:pem|key|p12|pfx|p8|jks|keystore))\1""")
-SQL_RE = re.compile(r"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+(?:TABLE\s+)?\w)", re.IGNORECASE)
+SQL_GAP = r"(?:\s|/\*(?:[^*]|\*(?!/))*\*/)+"  # між словами SQL може стояти й коментар
+# GRANT … TRUNCATE ON лише дає право і даних не видаляє.
+SQL_RE = re.compile(rf"\bDROP{SQL_GAP}(?:TABLE|DATABASE|SCHEMA)\b|\bTRUNCATE{SQL_GAP}(?!ON\b)(?:TABLE{SQL_GAP})?[\w\"`\[$]", re.IGNORECASE)
 ROOT_TARGET_RE = re.compile(r"(?:/|~/?|\$HOME/?|\$\{HOME\}/?|\.\.?/?|(?:\.\.?/)*)\*?")
+# Тека всередині тимчасової. У /tmp/claude-<n> лежать дані всіх сесій, тому там — лише всередині scratchpad.
+TEMP_RE = re.compile(r"(?:(?:/private)?/tmp|/private/var/folders/[^/]+/[^/]+/T)/(?!claude-\d+(?:/|$)(?!.*/scratchpad/.))[^/*?\[]+(?:/.*)?")
 READ_SECRET = "Доступ до файлів із секретами (.env, ключі, сховища ключів) заборонено. Використовуйте .env.example або попросіть власника."
 FETCHED = "Виконання скрипта з інтернету або закодованого коду."
 # Лише формати, які майже не дають хибних збігів. Значення в повідомлення не потрапляє.
@@ -119,6 +124,9 @@ class Command:
     stdin: str = ""                                  # heredoc або <<<
     inner: list[str] = field(default_factory=list)   # $(…), `…`, <(…)
     piped: bool = False                              # отримує вивід попередньої
+    before: str = ""                                 # розділювачі перед командою
+    after: str = ""                                  # розділювач після неї
+    temp: bool = False                               # rm лише в тимчасових теках
 
 
 def closing(text: str, start: int) -> int:
@@ -158,12 +166,15 @@ def parse(text: str) -> list[Command]:
             current.words.append(word)
         word, target = None, ""
 
-    def end_command(piped: bool = False) -> None:
+    def end_command(piped: bool = False, mark: str = "") -> None:
         nonlocal current
         end_word()
         if current.words or current.reads or current.writes or current.inner:
+            current.after = mark
             commands.append(current)
-        current = Command(piped=piped)
+            current = Command(piped=piped, before=mark)
+        else:
+            current = Command(piped=piped, before=current.before + mark)
 
     def substitution(at: int) -> int:
         """$(…), <(…) або `…` на позиції at; повертає позицію після неї."""
@@ -215,7 +226,7 @@ def parse(text: str) -> list[Command]:
             else:
                 target = "<<" if operator in ("<<", "<<-") else operator if operator in ("<", "<<<") else ">"
         elif char == "\n":
-            end_command()
+            end_command(mark="\n")
             i += 1
             for owner, mark in heredocs:
                 body = re.match(rf"(?s)(.*?)^[ \t]*{re.escape(mark)}[ \t]*(?:\n|\Z)", text[i:], re.MULTILINE)
@@ -224,8 +235,9 @@ def parse(text: str) -> list[Command]:
             heredocs.clear()
         elif char in ";&|()":
             pipe = char == "|" and pair != "||"
-            i += 2 if pair in ("&&", "||", ";;", "|&") else 1
-            end_command(piped=pipe)
+            mark = pair if pair in ("&&", "||", ";;", "|&") else char
+            i += len(mark)
+            end_command(piped=pipe, mark=mark)
         elif char.isspace():
             end_word()
             i += 1
@@ -259,6 +271,49 @@ def has_flag(args: list[str], letters: str, *names: str) -> bool:
                else a.partition("=")[0] in names for a in args)
 
 
+# ---------- rm у тимчасових теках ----------
+
+CONTROL = {"if", "for", "while", "until", "case", "select", "function", "{", "!"}
+
+
+def mark_temp_rm(text: str, commands: list[Command]) -> None:
+    """Позначає rm, усі цілі якого точно в тимчасових теках. Найменший сумнів — не позначаємо, і hook запитає.
+
+    Змінну розкриваємо, лише якщо її один раз і безумовно присвоєно вище в цій самій команді: S=/tmp/x; rm -rf $S/a.
+    """
+    known: dict[str, str] = {}
+    straight = True  # ще не було дужок, умов і циклів, де присвоєння може не відбутися
+    for item in commands:
+        first = item.words[0] if item.words else ""
+        straight = straight and "(" not in item.before and first not in CONTROL
+        if first in ("source", ".", "eval"):
+            known.clear()
+        elif first == "rm":
+            targets = [w for w in item.words[1:] if not w.startswith("-")]
+            item.temp = bool(targets) and all(in_temp(t, known) for t in targets)
+        elif straight and set(item.before) <= {";", "\n"} and item.after in ("", ";", "\n", "&&"):
+            pairs = [re.fullmatch(r"([A-Za-z_]\w*)=(/[^\s$`*?\[{]*)", w) for w in item.words]
+            for name, value in (p.groups() for p in pairs if p and all(pairs)):
+                if len(re.findall(rf"(?<![\w$])(?<!\$\{{){name}(?!\w)", text)) == 1:
+                    known[name] = value
+
+
+def in_temp(target: str, known: dict[str, str]) -> bool:
+    path = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: known.get(m[1] or m[2], "$"), target)
+    parent, _, last = path.rstrip("/").rpartition("/")
+    # Шаблон — лише в кінці й без «/» після нього: інакше він може пройти крізь посилання назовні.
+    if not path.startswith("/") or re.search(r"[$`{]", path) or re.search(r"[*?\[]", parent) or last in (".", "..") \
+            or re.search(r"[*?\[]", last) and path.endswith("/"):
+        return False
+    folder, root = os.path.realpath(parent or "/"), os.path.realpath(ROOT)
+    pattern = bool(re.search(r"[*?\[]", last))
+    real = f"{folder}/{last}" if pattern else os.path.realpath(f"{folder}/{last}")
+    wiped = folder if pattern else real
+    if (real + "/").startswith(root + "/") or (root + "/").startswith(wiped + "/"):
+        return False  # сам проєкт теж може лежати в /tmp
+    return bool(TEMP_RE.fullmatch(real))
+
+
 # ---------- правила для команд ----------
 
 def check_shell(command: str, data: dict | None = None) -> Verdict:
@@ -273,8 +328,10 @@ def check_shell(command: str, data: dict | None = None) -> Verdict:
 def check_text(text: str, data: dict, depth: int = 0) -> Verdict:
     if depth > 6:
         return "ask", "Команда надто глибоко вкладена, щоб її перевірити."
-    found, pipeline = [], []
-    for item in parse(text):
+    found, pipeline, commands = [], [], parse(text)
+    if not data.get("remote"):
+        mark_temp_rm(text, commands)
+    for item in commands:
         pipeline = [*pipeline, item] if item.piped else [item]
         found += [check_text(body, data, depth + 1) for body in item.inner]
         found += [check_redirect(item), check_words(item.words, item, data, depth), check_pipeline(pipeline)]
@@ -332,7 +389,7 @@ def check_words(words: list[str], item: Command, data: dict, depth: int) -> Verd
         nested(" ".join(args))
     elif name in SCRIPTS or re.fullmatch(r"python3?\.\d+", name):
         code = [args[i + 1] for i, a in enumerate(args[:-1]) if re.fullmatch(r"-[a-zA-Z]*[cerp]|--eval|--print", a)]
-        if SECRET_LITERAL_RE.search("\n".join([*code, item.stdin])):
+        if any(m[1] != "`" or name in JS for m in SECRET_LITERAL_RE.finditer("\n".join([*code, item.stdin]))):
             found.append(("deny", READ_SECRET))
     elif name == "find":
         for i, arg in enumerate(args):
@@ -341,7 +398,8 @@ def check_words(words: list[str], item: Command, data: dict, depth: int) -> Verd
                 stop = next((k for k, a in enumerate(rest) if a in (";", "+")), len(rest))
                 found.append(check_words(rest[:stop], Command(), data, depth))
     elif name in WRAPPERS:
-        # docker exec app rm -rf …, ssh host "…", uv run bash -c …
+        # docker exec app rm -rf …, ssh host "…", uv run bash -c … Там /tmp може бути чужим.
+        data = {**data, "remote": True}
         for i, arg in enumerate(args):
             if program(arg) in SHELLS | {"rm", "git"}:
                 found.append(check_words(args[i:], Command(stdin=item.stdin), data, depth + 1))
@@ -376,7 +434,7 @@ def check_program(name: str, args: list[str], item: Command, data: dict) -> Verd
     if name == "rm" and has_flag(args, "rR", "--recursive"):
         if any(ROOT_TARGET_RE.fullmatch(a) and a for a in plain):
             return "deny", "Рекурсивне видалення кореня, домашньої чи поточної теки заборонене."
-        return "ask", "Рекурсивне видалення файлів."
+        return ALLOW if item.temp else ("ask", "Рекурсивне видалення файлів.")
     if name in ("docker", "docker-compose", "podman"):
         if "down" in plain and has_flag(args, "v", "--volumes") or first == "volume" and {"rm", "prune", "remove"} & set(plain) \
                 or plain[:2] == ["system", "prune"] and "--volumes" in args:
