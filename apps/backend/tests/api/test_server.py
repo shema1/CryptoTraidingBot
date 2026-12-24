@@ -44,7 +44,7 @@ def _closed_port() -> int:
 def _settings_for(sock: socket.socket) -> Settings:
     return make_settings(
         api_port=sock.getsockname()[1],
-        postgres_password=SecretStr("unit-test-only"),
+        postgres_app_password=SecretStr("unit-test-only"),
         postgres_port=_closed_port(),
     )
 

@@ -19,10 +19,9 @@ from collections.abc import Sequence
 from typing import Final
 
 from pydantic import ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import Settings
-from app.core.db import create_engine, session_factory
+from app.core.db import DB_ERRORS, create_engine, session_factory
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.data.backfill import backfill_symbols
 from app.ml.artifacts import ArtifactError, create_mechanical_model, repo_models_dir
@@ -50,7 +49,7 @@ async def run(settings: Settings, *, strategy: str, symbol: str) -> int:
     try:
         url = settings.database_url()
     except ValueError:
-        _LOG.error("mechanical_config_invalid", reason="POSTGRES_PASSWORD")
+        _LOG.error("mechanical_config_invalid", reason="POSTGRES_APP_PASSWORD")
         return EXIT_CONFIG_INVALID
     engine = create_engine(url)
     try:
@@ -60,7 +59,7 @@ async def run(settings: Settings, *, strategy: str, symbol: str) -> int:
     except ArtifactError as exc:
         _LOG.error("mechanical_refused", reason=str(exc))
         return EXIT_REFUSED
-    except (OSError, SQLAlchemyError) as exc:
+    except DB_ERRORS as exc:
         _LOG.error("mechanical_failed", error_type=type(exc).__name__, hint="БД недоступна або models/ не пишеться")
         return EXIT_DB_UNAVAILABLE
     finally:

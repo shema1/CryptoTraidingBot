@@ -24,7 +24,7 @@ Backfill — від `BACKFILL_START_MS`. Задачі інкрементальн
 спосіб отримати історію для етапу 2 раніше.
 
 Коди виходу: 0 — задачі в черзі; 1 — необроблений виняток; 2 — аргументи (argparse); 11 — БД недоступна;
-15 — конфіг невалідний (немає `POSTGRES_PASSWORD`).
+15 — конфіг невалідний (немає `POSTGRES_APP_PASSWORD`).
 """
 
 from __future__ import annotations
@@ -38,12 +38,11 @@ from datetime import UTC, datetime
 from typing import Final
 
 from pydantic import ValidationError
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import now_ms
 from app.core.config import Settings
-from app.core.db import create_engine, session_factory
+from app.core.db import DB_ERRORS, create_engine, session_factory
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.data.backfill import backfill_symbols, enqueue_backfill_job
 from app.data.derivatives import derivative_symbols, enqueue_derivatives_job
@@ -134,14 +133,14 @@ async def run(settings: Settings, args: argparse.Namespace | None = None) -> int
     try:
         url = settings.database_url()
     except ValueError:
-        _LOG.error("enqueue_config_invalid", reason="POSTGRES_PASSWORD")
+        _LOG.error("enqueue_config_invalid", reason="POSTGRES_APP_PASSWORD")
         return EXIT_CONFIG_INVALID
     engine = create_engine(url)
     try:
         sessions = session_factory(engine)
         async with sessions() as session, session.begin():
             jobs = await enqueue_market_data(session, settings)
-    except (OSError, SQLAlchemyError) as exc:
+    except DB_ERRORS as exc:
         _LOG.error("enqueue_db_unavailable", error_type=type(exc).__name__)
         return EXIT_DB_UNAVAILABLE
     finally:
@@ -168,7 +167,7 @@ async def _run_order_flow(settings: Settings, args: argparse.Namespace) -> int:
     try:
         url = settings.database_url()
     except ValueError:
-        _LOG.error("enqueue_config_invalid", reason="POSTGRES_PASSWORD")
+        _LOG.error("enqueue_config_invalid", reason="POSTGRES_APP_PASSWORD")
         return EXIT_CONFIG_INVALID
     engine = create_engine(url)
     try:
@@ -181,7 +180,7 @@ async def _run_order_flow(settings: Settings, args: argparse.Namespace) -> int:
                 end_ms=request.end_ms,
                 parallel_days=settings.order_flow_parallel_days,
             )
-    except (OSError, SQLAlchemyError) as exc:
+    except DB_ERRORS as exc:
         _LOG.error("enqueue_db_unavailable", error_type=type(exc).__name__)
         return EXIT_DB_UNAVAILABLE
     finally:

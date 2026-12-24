@@ -16,7 +16,11 @@ alwaysApply: false
   - `candles` PK `(exchange, symbol, timeframe, open_time_ms)`.
 - Час — `BIGINT` мілісекунди UTC (єдиний формат у проєкті). Не змішувати з `timestamptz`.
 - Гроші/ціни/кількості — `NUMERIC`, не `double precision`.
-- `order_events`, `audit_log`, `ledger` — append-only (без UPDATE/DELETE у коді; бажано тригер або REVOKE).
+- `order_events`, `audit_log`, `ledger` — append-only: тригер `ctb_forbid_mutation` і без `UPDATE` у ролі застосунку.
+- Застосунок працює від ролі `ctb_app`, не власника (T0.14, рішення 0069); власник — лише міграції й копії. Нова таблиця
+  сама дістає `SELECT, INSERT, UPDATE` (default privileges), `DELETE` немає ніде. Нова append-only таблиця: у тій самій
+  міграції `REVOKE UPDATE ON <таблиця> FROM ctb_app`. `CREATE OR REPLACE FUNCTION ctb_…()` скидає закріплений
+  `search_path`: повтори `SET search_path = pg_catalog, public, pg_temp`. Обидва пропуски ловить `tests/db/test_app_role.py`.
 - Статуси — `TEXT` + `CHECK` або PostgreSQL enum; набір значень — як у ТЗ.
 - Вставка свічок — `ON CONFLICT DO NOTHING`; зберігаються лише закриті свічки. Compression після 7 днів, retention не застосовується.
 - Поля `mode` (demo/testnet/live) у таблицях ордерів/позицій/fills обов'язкові.

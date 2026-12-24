@@ -21,6 +21,7 @@ import pytest
 from app import __main__ as backend
 from app.api.server import ApiBindError
 from app.core.config import Settings
+from app.core.db_role import DbRoleCheckUnavailable, DbRoleUnsafe
 from app.core.instance_lock import (
     InstanceLockHeld,
     InstanceLockLost,
@@ -64,7 +65,7 @@ _REAL_START_HEARTBEAT = backend._start_heartbeat
 def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("LOG_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("LOG_CONSOLE", "false")
-    monkeypatch.setenv("POSTGRES_PASSWORD", "unit-test-only")
+    monkeypatch.setenv("POSTGRES_APP_PASSWORD", "unit-test-only")
     monkeypatch.setenv("LOCK_WAIT_S", "7")
     monkeypatch.setenv("API_TOKEN", secrets.token_urlsafe(32))
     monkeypatch.setenv("HOST_ID", "zq")
@@ -77,6 +78,12 @@ def _env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HEARTBEAT_URL", HEARTBEAT_PLACEHOLDER)
     # Як справжня функція без HEARTBEAT_URL: пара `(task, view)` порожня (з T6.7 `_work` розпаковує пару).
     monkeypatch.setattr(backend, "_start_heartbeat", lambda settings, runtime: (None, None))
+
+    # БД тут немає: права ролі перевіряє `tests/db/test_app_role.py`, а реакцію процесу — тести T0.14 нижче.
+    async def role_ok(engine: object) -> None:
+        return None
+
+    monkeypatch.setattr(backend, "ensure_app_role", role_ok)
 
 
 class FakeLock:
@@ -209,6 +216,44 @@ def test_missing_host_id_refuses_start_before_lock(fake_lock: type[FakeLock], mo
     monkeypatch.setattr(backend, "Settings", lambda: Settings(_env_file=None))
     assert backend.main([]) == backend.EXIT_CONFIG_INVALID
     assert fake_lock.instances == []
+
+
+def test_missing_app_password_refuses_start_before_lock(
+    fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T0.14: пароль власника запасним варіантом не є — журнали лишилися б без захисту."""
+    monkeypatch.delenv("POSTGRES_APP_PASSWORD")
+    monkeypatch.setenv("POSTGRES_PASSWORD", "owner-password-is-set")
+    monkeypatch.setattr(backend, "Settings", lambda: Settings(_env_file=None))
+    assert backend.main([]) == backend.EXIT_CONFIG_INVALID
+    assert fake_lock.instances == []
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (DbRoleUnsafe([("superuser", "ctb")]), backend.EXIT_CONFIG_INVALID),
+        (DbRoleCheckUnavailable("TimeoutError"), backend.EXIT_DB_UNAVAILABLE),
+    ],
+    ids=["unsafe-role", "check-failed"],
+)
+def test_role_check_stops_the_start_before_any_work(
+    fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch, error: Exception, code: int
+) -> None:
+    """T0.14: під lock, але до API, runtime та ордерів."""
+
+    async def failing(engine: object) -> None:
+        raise error
+
+    def no_work(*args: object, **kwargs: object) -> None:
+        raise AssertionError("робота не має початися")
+
+    monkeypatch.setattr(backend, "ensure_app_role", failing)
+    monkeypatch.setattr(backend, "TradingRuntime", no_work)
+    monkeypatch.setattr(backend, "serve_api", no_work)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
+    assert backend.main([]) == code
+    assert fake_lock.instances[0].released is True
 
 
 class FakeRuntime:
@@ -621,7 +666,7 @@ def test_uncaught_exception_is_logged_masked_not_printed_raw(
     fake_lock: type[FakeLock], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("LOG_CONSOLE", "true")
-    db_password = os.environ["POSTGRES_PASSWORD"]
+    db_password = os.environ["POSTGRES_APP_PASSWORD"]
     fake_lock.next_error = RuntimeError(f"boom postgresql://ctb:{db_password}@127.0.0.1/ctb and plain {db_password}")
 
     assert backend.main([]) == backend.EXIT_UNCAUGHT

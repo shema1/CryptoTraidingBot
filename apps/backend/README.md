@@ -129,7 +129,7 @@ uv run python -m app.jobs.worker                  # черга jobs до SIGTERM
 | 11 | `EXIT_DB_UNAVAILABLE` | БД недоступна весь `LOCK_WAIT_S` або на першому проході черги |
 | 12 | `EXIT_LOCK_LOST` | lock втрачено під час роботи (рестарт БД, обрив); задача лишається `RUNNING` до прострочення heartbeat |
 | 14 | `EXIT_STOP_TIMEOUT` | цикл не зупинився за 5 с після зовнішнього скасування — аварійний вихід |
-| 15 | `EXIT_CONFIG_INVALID` | не задано `POSTGRES_PASSWORD` |
+| 15 | `EXIT_CONFIG_INVALID` | не задано `POSTGRES_APP_PASSWORD` або права ролі `ctb_app` не ті (`db_role_unsafe`) |
 
 - Тести процесу: `tests/jobs/test_worker_process.py` (маркери `integration` + `slow`: другий воркер не стартує —
   код 10; SIGTERM під час очікування lock — код 0; втрата lock — код 12; `kill -9` лишає `RUNNING` до наступного
@@ -161,7 +161,7 @@ uv run python -m app.data.collector               # публічний WS лік
 | 11 | `EXIT_DB_UNAVAILABLE` | БД недоступна весь `LOCK_WAIT_S` |
 | 12 | `EXIT_LOCK_LOST` | lock втрачено під час роботи |
 | 14 | `EXIT_STOP_TIMEOUT` | цикл не зупинився за 5 с після зовнішнього скасування — аварійний вихід (втрата lock — код 12) |
-| 15 | `EXIT_CONFIG_INVALID` | не задано `POSTGRES_PASSWORD` (`collector_db_not_configured`) |
+| 15 | `EXIT_CONFIG_INVALID` | не задано `POSTGRES_APP_PASSWORD` (`collector_db_not_configured`) або права ролі `ctb_app` не ті (`db_role_unsafe`) |
 
 - Тести: `tests/exchange/test_liquidation_messages.py`, `tests/data/test_collector_derivatives.py` (розклад
   деривативів, годинник, збій, зупинка, запис хвоста в тестову БД), `tests/data/test_liquidations.py` (агрегація записаного кадру,
@@ -175,7 +175,7 @@ uv run python -m app.data.collector               # публічний WS лік
 
 - `python -m app.jobs.enqueue market-data` (T1.11, рішення 0023) — лише БД: ставить `refresh_instruments`,
   `backfill_candles` і `backfill_derivatives` (повтор повертає активні задачі або докачує нове). Коди: 0 — у черзі;
-  1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 15 — немає `POSTGRES_PASSWORD`.
+  1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 15 — немає `POSTGRES_APP_PASSWORD`.
 - `python -m app.jobs.enqueue order-flow [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--symbol S ...]` (T2.26, рішення
   0060) — лише БД: ставить одну задачу `backfill_order_flow` (архів угод Bybit → `order_flow_hourly`, лише
   дослідження); без аргументів — `RESEARCH_SYMBOLS` від `ORDER_FLOW_START_MS` до вчора. Повний прохід — ≈ 12–17 годин
@@ -212,11 +212,11 @@ uv run python -m app.data.collector               # публічний WS лік
   змінюється. Без `--model-version` — усі моделі з рядками. Коди: 0 — звіти надруковано (або рядків немає); 1 —
   необроблений виняток; 2 — аргументи; 11 — БД недоступна; 13 — хоча б одну модель не відкалібрувати (немає моделі
   чи `cost_model` не читається; звіти решти надруковано, причина — у лозі `slippage_calibration_model_refused`);
-  15 — немає `POSTGRES_PASSWORD`.
+  15 — немає `POSTGRES_APP_PASSWORD`.
 - `python -m app.ml.mechanical create --strategy ema_cross|breakout --symbol <символ>` (T5.18, рішення 0065) — механічний
   артефакт для Demo/Testnet: каталог у `models/` і рядок `models` зі статусом `MECHANICAL`. Лише БД, без мережі й
   ключів. Друкує версію. Символ — лише `TRADING_SYMBOL` чи з `RESEARCH_SYMBOLS`. Коди: 0 — створено; 1 — необроблений
-  виняток; 2 — аргументи чи символ; 11 — БД недоступна; 15 — конфіг / немає `POSTGRES_PASSWORD`; 19 — відмова
+  виняток; 2 — аргументи чи символ; 11 — БД недоступна; 15 — конфіг / немає `POSTGRES_APP_PASSWORD`; 19 — відмова
   (незакомічений код, запис артефакту не вдався).
 - Автозапуск служб (T1.12, T5.10, ТЗ §12.1, §12.1.1, рішення 0051; інструкція —
   [`docs/runbooks/autostart.md`](../../docs/runbooks/autostart.md)): перезапуск лише після ненульового коду (раз на
@@ -236,7 +236,7 @@ T5.9, ТЗ §12.2; модуль — `app/jobs/backup.py` (опис — [`app/job
   `pg_export_snapshot()`; маніфест з точними кількостями рядків того самого знімка; ротація 7 щоденних + 4 тижневі.
 - `verify [--file ШЛЯХ]` — sha256, версія TimescaleDB, відновлення в `<POSTGRES_DB>_restore_check`
   (`timescaledb_pre_restore` → `pg_restore --exit-on-error` → `timescaledb_post_restore`), звірка кількостей рядків
-  кожної таблиці; тимчасова БД видаляється завжди.
+  кожної таблиці й прав ролі `ctb_app`; тимчасова БД видаляється завжди.
 - `status` — копії, вік найновішої, місце на диску.
 - Невдалі `dump`/`verify`, зменшення свічок чи ордерів і вдалий `verify` — одне повідомлення в Telegram (якщо
   `TELEGRAM_*` задані), без повторів.
@@ -261,13 +261,17 @@ T5.9, ТЗ §12.2; модуль — `app/jobs/backup.py` (опис — [`app/job
   Offline-режим (`--sql`) не підтримується.
 - Тригери міграції 0001: append-only журнали, незмінність ордерів і ботів (`ctb_orders_guard`, `ctb_bots_guard`),
   підтвердження небезпечних дій записом `audit_log` (`ctb_require_confirmed_audit`) — деталі в README модулів.
+- Дві ролі (T0.14, рішення 0069): процеси й CLI входять як `ctb_app` (`Settings.database_url()`), міграції й резервні
+  копії — як власник `POSTGRES_USER` (`owner_database_url()`). `ctb_app` не має `DELETE`, не змінює журналів і не
+  вимикає тригерів; процес на старті перевіряє це сам (`app/core/db_role.py`).
 - Single-instance lock: `tests/db/test_instance_lock_db.py` (реальні сесії, перехоплення з `audit_log`) і
   `tests/db/test_instance_lock_process.py` (маркери `integration` + `slow`: реальні процеси `python -m app` — другий
   не стартує, `kill -9` звільняє lock, SIGTERM — код 0, зокрема під час очікування зайнятого lock).
 - Integration-тести (`tests/db/`, маркер `integration`) працюють лише з `<POSTGRES_DB>_test`: на старті сесії
   `downgrade base` → `upgrade head` під міжпроцесним блокуванням файла `ctb-test-db-<БД>.lock` у тимчасовій теці ОС
   (другий одночасний прогін pytest чекає, а не зносить схему першому, T0.8; під xdist — на БД свого воркера, T0.11), кожен тест — у транзакції з rollback;
-  фабрики рядків — `tests/db/factories.py`. Без БД — skip з причиною,
+  фабрики рядків — `tests/db/factories.py`. Фікстури `migrated_db` і `conn` — роль `ctb_app`, як у роботі; `owner_db`,
+  `owner_conn` і `owner_begin` — власник: міграції, прибирання, тести самих тригерів. Без БД — skip з причиною,
   `CTB_REQUIRE_DB=1` перетворює skip на помилку. Async-тести — `pytest-asyncio` (strict, `@pytest.mark.asyncio`).
 
 ## Логи і час

@@ -21,7 +21,10 @@
 | `Settings` | `config.py` | налаштування процесу з `.env` у корені репозиторію; ім'я змінної = назва поля у верхньому регістрі; порожнє значення = default; незмінний (`frozen`) |
 | `Settings.secret_values()` | `config.py` | відкриті значення всіх заданих `SecretStr`/`SecretBytes`, включно з вкладеними моделями й колекціями — лише для реєстрації в маскері логів |
 | `REPO_ROOT`, `ENV_FILE` | `config.py` | корінь репозиторію і шлях до `.env` |
-| `Settings.database_url(*, test=False)` | `config.py` | `sqlalchemy.engine.URL` (`postgresql+asyncpg`) основної або тестової (`<POSTGRES_DB>_test`) БД; у `repr`/`str` пароль `***`; без `POSTGRES_PASSWORD` — `ValueError` |
+| `Settings.database_url(*, test=False)` | `config.py` | `sqlalchemy.engine.URL` (`postgresql+asyncpg`) основної або тестової (`<POSTGRES_DB>_test`) БД **від ролі застосунку** `ctb_app` (`APP_DB_ROLE`); у `repr`/`str` пароль `***`; без `POSTGRES_APP_PASSWORD` — `ValueError`, запасного варіанта «від власника» немає (T0.14, рішення 0069) |
+| `Settings.owner_database_url(*, test=False)` | `config.py` | те саме від власника БД (`POSTGRES_USER`/`POSTGRES_PASSWORD`); лише `migrations/env.py` і `jobs/backup.py` — це перевіряє `tests/test_config.py` |
+| `ensure_app_role(engine)`, `role_problems(conn, role)`, `ROLE_PROBLEMS_SQL` | `db_role.py` | права ролі сесії за каталогом БД. Торговий процес, воркер і колектор викликають `ensure_app_role` після lock і до роботи: superuser, власник, член ролі власника, зміна журналів чи брак потрібних прав → `DbRoleUnsafe` (код 15); запит не виконався → `DbRoleCheckUnavailable` (код 11). Працюючий процес не зупиняє |
+| `DB_ERRORS` | `db.py` | що CLI вважає «БД недоступна» (код 11), зокрема відмову у вході (`InvalidPasswordError` у лозі) |
 | `Settings.postgres_test_db`, `TEST_DB_SUFFIX`, `LOOPBACK_HOSTS` | `config.py` | ім'я тестової БД; суфікс `_test`; дозволені значення `POSTGRES_HOST` |
 | `API_BIND_HOST`, `API_TOKEN_MIN_LEN`, `API_TOKEN_MIN_DISTINCT` | `config.py` | адреса локального API — лише `127.0.0.1` (не налаштовується); мінімальна довжина `API_TOKEN` (32) і кількість різних символів у ньому (10) |
 | `H1_MS`, `DEFAULT_TRADING_SYMBOL`, `DEFAULT_RESEARCH_SYMBOLS` | `config.py` | година в мс; торговий символ і список 8 символів навчання (ТЗ §5А.6) |
@@ -71,8 +74,9 @@
 | `postgres_host` | `POSTGRES_HOST` | `127.0.0.1` | хост БД; лише loopback (`127.0.0.1`, `localhost`, `::1`), інше → помилка валідації |
 | `postgres_port` | `POSTGRES_PORT` | `5432` | порт БД; 1 … 65535 |
 | `postgres_db` | `POSTGRES_DB` | `ctb` | ім'я основної БД (docker-compose.yml); тестова БД — `<ім'я>_test` |
-| `postgres_user` | `POSTGRES_USER` | `ctb` | власник БД (superuser контейнера, лише локально) |
-| `postgres_password` | `POSTGRES_PASSWORD` | — (обов'язково для compose) | `SecretStr` |
+| `postgres_user` | `POSTGRES_USER` | `ctb` | власник БД (superuser контейнера, лише локально): міграції й резервні копії; `ctb_app` відхиляється |
+| `postgres_password` | `POSTGRES_PASSWORD` | — (обов'язково для compose) | `SecretStr`; пароль власника |
+| `postgres_app_password` | `POSTGRES_APP_PASSWORD` | — (обов'язково для процесів і CLI) | `SecretStr`; пароль ролі `ctb_app`, у БД його ставить `infra/db/init/02-app-role.sh` |
 | `postgres_readonly_password` | `POSTGRES_READONLY_PASSWORD` | — (обов'язково для compose) | `SecretStr`; пароль ролі `ctb_readonly`, застосовується лише при першій ініціалізації volume |
 | `lock_wait_s` | `LOCK_WAIT_S` | `60` | скільки секунд при старті торгового процесу і воркера повторювати спроби взяти свій lock; 0 … 600 (0 — одна спроба) |
 | `api_port` | `API_PORT` | `8000` | порт локального API; 1024 … 65535. Адреса не налаштовується: `API_BIND_HOST` = `127.0.0.1` |
@@ -190,7 +194,7 @@
 - Домовленості: час — лише `BIGINT` мс (`*_ms`), default часу ставить код через `now_ms()` (у тестах — `FakeClock`),
   а не `server_default`; гроші/ціни/кількості — `NUMERIC` без обмеження точності; статуси — `TEXT` + `CHECK`;
   інваріанти — обмеженнями БД (`UNIQUE`, `CHECK`, FK, часткові індекси), а не лише в коді.
-- Міграції — `apps/backend/migrations/` (Alembic, async). DSN береться з `Settings.database_url()`, не з `alembic.ini`.
+- Міграції — `apps/backend/migrations/` (Alembic, async). DSN береться з `Settings.owner_database_url()` (власник БД), не з `alembic.ini`.
 
 ## Single-instance lock (`instance_lock.py`)
 

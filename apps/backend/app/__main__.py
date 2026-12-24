@@ -38,6 +38,7 @@ from app.api.sources import UiFeed
 from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
+from app.core.db_role import DbRoleCheckUnavailable, DbRoleUnsafe, ensure_app_role
 from app.core.healthchecks import HeartbeatClient
 from app.core.heartbeat import Heartbeat
 from app.core.instance_lock import (
@@ -65,7 +66,9 @@ EXIT_DB_UNAVAILABLE: Final = 11  # БД недоступна весь `LOCK_WAIT
 EXIT_LOCK_LOST: Final = 12  # lock втрачено під час роботи (fail-closed: новий старт = звірка, ТЗ §11.1)
 EXIT_TAKEOVER_REFUSED: Final = 13  # перехоплення не підтверджено/змінився власник, немає TTY або не записано аудит
 EXIT_STOP_TIMEOUT: Final = 14  # після сигналу робота не зупинилась за BODY_STOP_TIMEOUT_MS — аварійне завершення
-EXIT_CONFIG_INVALID: Final = 15  # конфіг не дозволяє безпечний старт (немає API_TOKEN/HOST_ID) — до підключення до БД
+# Конфіг не дозволяє безпечний старт (немає API_TOKEN/HOST_ID/POSTGRES_APP_PASSWORD — до підключення до БД) або права
+# ролі БД не ті, що задумано (`app/core/db_role.py`).
+EXIT_CONFIG_INVALID: Final = 15
 EXIT_API_BIND_FAILED: Final = 16  # 127.0.0.1:API_PORT зайнятий або недоступний — API (і процес) не стартує
 EXIT_UNCAUGHT: Final = 1  # необроблений виняток (записується маскованим `uncaught_exception`)
 
@@ -91,6 +94,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             # HOST_ID входить у кожен clientOrderId і звіряється з `allowed_host_id` акаунта (ТЗ §6.4): без нього
             # не можна ні торгувати, ні навіть закрити позицію — процес не стартує.
             _log.error("host_id_missing", hint="задайте HOST_ID (2 символи [a-z0-9]) — див. .env.example")
+            return EXIT_CONFIG_INVALID
+        if settings.postgres_app_password is None:
+            # Запасного варіанта «від власника БД» немає: журнали мовчки лишилися б без захисту (рішення 0069).
+            _log.error(
+                "database_password_missing",
+                reason="POSTGRES_APP_PASSWORD",
+                hint="задайте пароль ролі ctb_app і виконайте 02-app-role.sh — docs/runbooks/getting-started.md",
+            )
             return EXIT_CONFIG_INVALID
         if args.force_takeover and not _interactive_terminal():
             _log.error("force_takeover_requires_tty")
@@ -166,7 +177,9 @@ async def _run(settings: Settings, *, force_takeover: bool, router: LogRouter) -
         return EXIT_OK
     except InstanceLockHeld:
         return EXIT_LOCK_HELD
-    except InstanceLockUnavailable:
+    except DbRoleUnsafe:
+        return EXIT_CONFIG_INVALID
+    except (InstanceLockUnavailable, DbRoleCheckUnavailable):
         return EXIT_DB_UNAVAILABLE
     except InstanceLockLost:
         return EXIT_LOCK_LOST
@@ -208,6 +221,8 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
     notifications = None
     try:
         engine = create_engine(settings.database_url())
+        # До першого ордера й запису: роль із зайвими чи забраними правами — старту немає (T0.14).
+        await ensure_app_role(engine)
         sessions = session_factory(engine)
         # Хаб створюється до API і до потоків: обидва тримають той самий об'єкт (T6.3).
         hub = ChannelHub()

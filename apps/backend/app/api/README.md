@@ -578,7 +578,8 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 
 - `audit_log` — дії користувача: `actor`, `action` (`^[a-z][a-z0-9_.]*$`), `account_id`/`bot_id` (як дані, без FK —
   журнал не залежить від інших таблиць), `target` (інша ціль дії, напр. `model_version`), `reason`, `confirmed`, `idempotency_key`, `request`/`result` (JSONB, без
-  секретів), `ts_ms`. **Append-only**: UPDATE/DELETE/TRUNCATE відхиляє тригер `ctb_forbid_mutation()`.
+  секретів), `ts_ms`. **Append-only**: UPDATE/DELETE/TRUNCATE відхиляє тригер `ctb_forbid_mutation()`, а роль
+  застосунку `ctb_app` не має ні цих прав, ні права вимкнути тригер (міграція `0023`, рішення 0069).
 - На записи `audit_log` посилаються небезпечні дії через `confirmed_audit_id`: `risk_config` (послаблення
   лімітів, дія `risk.config.loosen`), `emergency_runs` (вихід з Emergency Stop, `emergency.release`), `models`
   (`APPROVED`, `model.approve`), `trial_invalidations` (позначка спроби ML недійсною, `trial.invalidate`, міграція

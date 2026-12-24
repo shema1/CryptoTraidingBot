@@ -26,12 +26,12 @@ from app.risk.config import (
 )
 from app.risk.limits import RiskLimits
 from app.risk.models import RiskConfig
-from tests.db.conftest import migrated_db, test_db_lock, test_db_url
+from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_account, make_audit
 from tests.risk.conftest import limits
 
-__all__ = ["migrated_db", "test_db_lock", "test_db_url"]
+__all__ = ["migrated_db", "owner_db", "test_db_lock", "test_db_url"]
 
 D = Decimal
 

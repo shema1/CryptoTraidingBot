@@ -53,11 +53,10 @@ from typing import Any, Final
 
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.db import MODES, create_engine, session_factory
+from app.core.db import DB_ERRORS, MODES, create_engine, session_factory
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.ml.artifacts import ArtifactError, cost_model_of
 from app.ml.models import ModelArtifact
@@ -518,14 +517,14 @@ async def run(settings: Settings, *, model_versions: Sequence[str], as_json: boo
     try:
         url = settings.database_url()
     except ValueError:
-        _LOG.error("slippage_calibration_config_invalid", reason="POSTGRES_PASSWORD")
+        _LOG.error("slippage_calibration_config_invalid", reason="POSTGRES_APP_PASSWORD")
         return EXIT_CONFIG_INVALID
     engine = create_engine(url)
     try:
         sessions = session_factory(engine)
         async with sessions() as session:
             reports, failures = await calibrate_models(session, model_versions)
-    except (OSError, SQLAlchemyError) as exc:
+    except DB_ERRORS as exc:
         _LOG.error("slippage_calibration_db_unavailable", error_type=type(exc).__name__)
         return EXIT_DB_UNAVAILABLE
     finally:

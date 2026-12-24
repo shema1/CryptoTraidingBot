@@ -21,11 +21,12 @@ REASON = "перевірено в кабінеті Bybit: Withdraw вимкне�
 CHECKED_AT = 1_767_225_600_000
 
 
-def _settings(host: str | None = "mc") -> Settings:
+def _settings(host: str | None = "mc", *, app_password: str | None = SECRET) -> Settings:
     values: dict[str, Any] = {
         "bybit_demo_api_key": SecretStr(KEY),
         "bybit_demo_api_secret": SecretStr(SECRET),
         "postgres_password": SecretStr(SECRET),
+        "postgres_app_password": app_password,
     }
     if host is not None:
         values["host_id"] = host
@@ -117,6 +118,18 @@ def test_main_requires_host_id(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(keys_cli, "interactive_terminal", lambda: True)
     monkeypatch.setattr(keys_cli, "configure_logging", lambda *a, **k: None)
     assert keys_cli.main(["confirm", "--account", "demo-main", "--reason", REASON]) == keys_cli.EXIT_CONFIG_INVALID
+
+
+def test_main_requires_the_app_role_password(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """T0.14: код 15 і назва змінної, а не `uncaught_exception` з кодом 1."""
+    monkeypatch.setattr(keys_cli, "Settings", lambda: _settings(app_password=None))
+    monkeypatch.setattr(keys_cli, "interactive_terminal", lambda: True)
+    monkeypatch.setattr(keys_cli, "configure_logging", lambda *a, **k: None)
+    monkeypatch.setattr(keys_cli, "run", lambda *a, **k: pytest.fail("без пароля до БД не звертаємось"))
+    assert keys_cli.main(["confirm", "--account", "demo-main", "--reason", REASON]) == keys_cli.EXIT_CONFIG_INVALID
+    assert "POSTGRES_APP_PASSWORD" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

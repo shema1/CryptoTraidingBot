@@ -492,7 +492,8 @@ APPEND_ONLY_UPDATE_COLUMN = {
 
 
 @pytest.mark.parametrize("table", sorted(APPEND_ONLY_UPDATE_COLUMN))
-async def test_append_only_tables_reject_update_delete_truncate(conn: AsyncConnection, table: str) -> None:
+async def test_append_only_tables_reject_update_delete_truncate(owner_conn: AsyncConnection, table: str) -> None:
+    conn = owner_conn  # тригер діє і на власника; відмову ролі застосунку перевіряє `test_app_role.py`
     rows = await _append_only_rows(conn)
     model, row_id = rows[table]
     # Колонку id (IDENTITY ALWAYS) оновити не можна взагалі, тому змінюємо звичайну колонку.
@@ -817,8 +818,9 @@ async def test_data_gap_is_recorded_once(conn: AsyncConnection) -> None:
     )
 
 
-async def test_backfill_into_compressed_chunk_is_idempotent(conn: AsyncConnection) -> None:
+async def test_backfill_into_compressed_chunk_is_idempotent(owner_conn: AsyncConnection) -> None:
     """Backfill старої історії потрапляє в уже стиснуті chunk-и: дубль не вставляється, нова свічка — так."""
+    conn = owner_conn  # стискає chunk лише власник; запис у стиснутий chunk від `ctb_app` — `test_app_role.py`
     old = T0 - 400 * 24 * HOUR_MS  # далеко за межею compression (7 днів)
     await conn.execute(insert(Candle).values(candle_values(open_time_ms=old)))
     chunks = await conn.execute(text("SELECT compress_chunk(c) FROM show_chunks('candles') c"))

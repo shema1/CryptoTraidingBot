@@ -36,7 +36,7 @@ from app.risk.gate import EntryRequest, RiskGate
 from app.risk.limits import RiskLimits
 from app.risk.models import EmergencyRun, EquitySnapshot, SystemState
 from app.trading.models import Bot, Signal
-from tests.db.dbutil import make_engine
+from tests.db.dbutil import make_engine, owner_begin
 from tests.db.factories import make_account, make_audit, make_bot, model_values, signal_values
 from tests.exchange.factories import FAKE_NOW_MS, INSTRUMENT, OTHER_INSTRUMENT, SYMBOL, make_fake
 
@@ -144,7 +144,7 @@ async def insert_model(
 
 async def force_bot(engine: AsyncEngine, bot: uuid.UUID, **values: Any) -> None:
     """Записати бота повз тригери БД: стан, якого гарди не допускають, — щоб перевірити рубежі коду окремо."""
-    async with engine.begin() as conn:
+    async with owner_begin(engine) as conn:
         await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
         await conn.execute(update(Bot).where(Bot.id == bot).values(**values))
 
@@ -326,8 +326,10 @@ class World:
 
     async def snapshot_after_wallet_move(self) -> None:
         """Гаманець Fake змінився (ручна угода, комісія): останній знімок бере новий гаманець — як наступний
-        узгоджений знімок `EquityRecorder`, без якого gate не пустить вхід (`wallet_moved_since_snapshot`)."""
-        async with self.engine.begin() as conn:
+        узгоджений знімок `EquityRecorder`, без якого gate не пустить вхід (`wallet_moved_since_snapshot`).
+
+        Рядок переписує власник: застосунок знімки лише додає, `UPDATE` на них у `ctb_app` немає."""
+        async with owner_begin(self.engine) as conn:
             latest = (
                 await conn.execute(
                     select(EquitySnapshot.id)

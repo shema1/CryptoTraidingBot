@@ -32,6 +32,10 @@
 тим самим знімком, і робить це до старту `pg_dump`. Тому рядки, записані під час копії, не потрапляють ні в дамп, ні в
 маніфест. `verify` відновлює дамп і порівнює кількості з маніфестом без допуску: будь-яка різниця означає збій.
 
+`verify` перевіряє і права ролі застосунку `ctb_app` у відновленій копії (рішення 0069): вона має писати ордери й
+свічки, але не змінювати журнали. Копія, зроблена до міграції `0023`, цих прав ще не має, тож замість перевірки буде
+попередження `restore_app_role_not_in_backup`: після відновлення такої копії потрібен `alembic upgrade head`.
+
 З'єднання копії не тримають блокувань таблиць, поки йде дамп. Інакше фонове стиснення TimescaleDB (`candles` старші
 за 7 днів), що стало в чергу за ними, заблокувало б `LOCK TABLE` самого `pg_dump`, і дамп висів би до тайм-ауту.
 `pg_dump` чекає блокування таблиці не довше 5 хв (`--lock-wait-timeout`). Поки триває дамп (секунди–хвилини),
@@ -65,6 +69,7 @@
 | `backup_checksum_mismatch` | дамп змінився після запису (диск, ручне редагування) | копія непридатна; перевірити диск, зробити нову |
 | `timescaledb_version_mismatch` | копія з іншої версії TimescaleDB | відновлювати на сервері тієї самої версії (поле `timescaledb_version` маніфесту) |
 | `pg_restore_failed` | `pg_restore` відмовив (у `detail` — stderr) | копія непридатна для відновлення: зробити нову копію й перевірити її |
+| `app_role_rights_wrong` | у відновленій копії права `ctb_app` не ті, що задумано (`detail` — які) | подивитися, чи стартує бот на робочій БД (`db_role_unsafe`, getting-started, розділ 8.1); виправити права й зробити нову копію |
 | `row_count_mismatch` | кількість рядків після відновлення інша, ніж у маніфесті (`detail` — які таблиці) | копія недостовірна: зробити нову й перевірити; якщо повторюється — розбиратися до наступного Demo/Live |
 
 `pg_dump` у полі `stderr` пише `warning: there are circular foreign-key constraints on this table` для `hypertable` і
@@ -90,10 +95,16 @@
    docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "ALTER DATABASE ctb RENAME TO ctb_broken_20261204"'
    ```
 
-4. Створіть порожню БД і підготуйте її до відновлення:
+4. Створіть порожню БД, роль застосунку `ctb_app` і підготуйте БД до відновлення. Роль має існувати **до**
+   `pg_restore`: дамп видає їй права, і без ролі відновлення зупиниться з `role "ctb_app" does not exist`. Пароль
+   (`POSTGRES_APP_PASSWORD`) має бути в `.env` до запуску контейнера:
 
    ```bash
    docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d postgres -c "CREATE DATABASE ctb"'
+   ```
+
+   ```bash
+   docker compose exec -T timescaledb sh /docker-entrypoint-initdb.d/02-app-role.sh
    ```
 
    ```bash
@@ -110,8 +121,10 @@
    docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d ctb -c "SELECT timescaledb_post_restore()"'
    ```
 
-6. Звірте кількості рядків `public.candles` і `public.orders` з маніфестом (`SELECT count(*) FROM candles`). Якщо копія
-   старша за код, застосуйте міграції: `cd apps/backend && uv run alembic upgrade head`.
+6. Звірте кількості рядків `public.candles` і `public.orders` з маніфестом (`SELECT count(*) FROM candles`). Потім
+   **обов'язково** застосуйте міграції: `cd apps/backend && uv run alembic upgrade head`. Копія, старша за `0023`, прав
+   `ctb_app` не містить, і без міграції процеси не стартують (код 15, `db_role_unsafe`). Перевірка входу й прав —
+   `scripts/check_db.sh` (getting-started, розділ 4).
 7. Запустіть торговий процес. Звірка при старті зведе позиції й ордери з біржею, а розбіжності опише в
    `docs/runbooks/startup-reconcile.md`. Потім запустіть воркер і колектор. Прогалини в історії ринку (з часу копії)
    докачає backfill: `uv run python -m app.jobs.enqueue market-data`.

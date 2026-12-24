@@ -133,7 +133,7 @@ def test_units_carry_no_secrets_or_env_file() -> None:
     for path in TEMPLATES.iterdir():
         text = path.read_text(encoding="utf-8")
         assert "EnvironmentFile" not in text, path
-        for marker in ("API_TOKEN", "BYBIT_", "TELEGRAM_", "HEARTBEAT_URL", "POSTGRES_PASSWORD"):
+        for marker in ("API_TOKEN", "BYBIT_", "TELEGRAM_", "HEARTBEAT_URL", "POSTGRES_"):
             assert marker not in text, (path, marker)
 
 

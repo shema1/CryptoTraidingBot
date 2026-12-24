@@ -30,7 +30,7 @@ from app.exchange.models import Instrument as StoredInstrument
 from app.exchange.types import Instrument
 from app.trading.instrument_status import INSTRUMENT_NOT_TRADING, InstrumentPauseConflict
 from app.trading.models import Bot
-from tests.db.dbutil import make_engine
+from tests.db.dbutil import make_engine, owner_begin
 from tests.db.factories import make_account, make_bot
 from tests.exchange.factories import LAUNCH_MS, SYMBOL
 
@@ -374,7 +374,7 @@ async def test_stale_snapshot_cannot_overwrite_a_newer_one(migrated_db: URL) -> 
         pending = [task for task in (first, second) if task is not None and not task.done()]
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
-        async with engine.begin() as cleanup:
+        async with owner_begin(engine) as cleanup:
             await cleanup.execute(delete(Bot).where(Bot.symbol == _RACE_SYMBOL))
             if account_id is not None:
                 await cleanup.execute(delete(ExchangeAccount).where(ExchangeAccount.id == account_id))

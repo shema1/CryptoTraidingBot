@@ -27,7 +27,7 @@ class _NoStream:
 
 
 def _settings(**overrides: Any) -> Settings:
-    values: dict[str, Any] = {"postgres_password": "x" * 12, "lock_wait_s": 0}
+    values: dict[str, Any] = {"postgres_app_password": "x" * 12, "lock_wait_s": 0}
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg]
 
@@ -55,5 +55,5 @@ async def test_unreachable_db_exits_with_a_restartable_code() -> None:
 
 @pytest.mark.asyncio
 async def test_missing_db_password_is_a_config_error() -> None:
-    code = await collector.serve(_settings(postgres_password=None), connector=_NoStream())
+    code = await collector.serve(_settings(postgres_app_password=None), connector=_NoStream())
     assert code == collector.EXIT_CONFIG_INVALID

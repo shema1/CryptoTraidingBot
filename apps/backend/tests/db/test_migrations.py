@@ -88,6 +88,13 @@ TRIAL_ENTRY_SQL = (
 )
 TRIAL_ENTRY_CHECKS = ["ck_experiment_trials_oos_entry_ms_len", "ck_experiment_trials_oos_entry_ms_non_negative"]
 
+# 0023 (T0.14): чи має `ctb_app` хоч якесь право на таблиці `orders` і чи закріплено `search_path` тригерних функцій.
+APP_ROLE_0023_SQL = "SELECT has_table_privilege('ctb_app', 'orders', 'SELECT, INSERT, UPDATE')"
+PINNED_0023_SQL = (
+    "SELECT bool_or(proconfig IS NOT NULL) FROM pg_proc WHERE pronamespace = 'public'::regnamespace"
+    " AND prorettype = 'trigger'::regtype AND proname LIKE 'ctb%'"
+)
+
 
 async def _scalars(url: URL, sql: str) -> list[object]:
     engine = make_engine(url)
@@ -236,222 +243,234 @@ async def _diff(url: URL) -> Sequence[object]:
 
 
 @pytest.mark.asyncio
-async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
+async def test_upgrade_downgrade_upgrade(owner_db: URL) -> None:
     expected = set(load_models().tables)
-    assert await _public_tables(migrated_db) == expected
-    assert await _functions(migrated_db) >= FUNCTIONS
-    assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
-    assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+    assert await _public_tables(owner_db) == expected
+    assert await _functions(owner_db) >= FUNCTIONS
+    assert await _premium_range_checks(owner_db) == PREMIUM_CHECKS_0004
+    assert await _scalars(owner_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0023 (T0.14): права ролі застосунку й закріплений `search_path`. Відкат забирає обидва, а роль лишає: вона
+    # спільна для всіх БД кластера.
+    assert await _scalars(owner_db, APP_ROLE_0023_SQL) == [True]
+    assert await _scalars(owner_db, PINNED_0023_SQL) == [True]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0022"]
+    assert await _scalars(owner_db, APP_ROLE_0023_SQL) == [False]
+    assert await _scalars(owner_db, PINNED_0023_SQL) == [False]
+    assert await _scalars(owner_db, "SELECT count(*) FROM pg_roles WHERE rolname = 'ctb_app'") == [1]
+    default_acl = "SELECT count(*) FROM pg_default_acl WHERE defaclacl::text LIKE '%ctb_app=%'"
+    assert await _scalars(owner_db, default_acl) == [0]
 
     # 0022 (T3.12): результат `TRADE_PERMISSION_MISSING`. Відкат повертає перелік 0009.
-    assert "TRADE_PERMISSION_MISSING" in await _key_check_definition(migrated_db)
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0021"]
-    definition = await _key_check_definition(migrated_db)
+    assert "TRADE_PERMISSION_MISSING" in await _key_check_definition(owner_db)
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0021"]
+    definition = await _key_check_definition(owner_db)
     assert "TRADE_PERMISSION_MISSING" not in definition
     for value in ("WITHDRAW_ENABLED", "KEY_INVALID", "READ_ONLY", "CHECK_FAILED"):
         assert value in definition
 
     # 0021 (T5.18): відкат прибирає статус `MECHANICAL`, його гарди й результат `NO_CORRIDOR`.
-    assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
-    await clear_mechanical_rows(migrated_db)  # рядки тестів цього воркера; відмову перевіряє окремий тест нижче
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0020"]
-    assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == []
-    assert not {"ctb_models_mechanical_guard", "ctb_bot_mechanical_guard"} & await _functions(migrated_db)
+    assert await _scalars(owner_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
+    await clear_mechanical_rows(owner_db)  # рядки тестів цього воркера; відмову перевіряє окремий тест нижче
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0020"]
+    assert await _scalars(owner_db, MECHANICAL_CHECKS_0021_SQL) == []
+    assert not {"ctb_models_mechanical_guard", "ctb_bot_mechanical_guard"} & await _functions(owner_db)
 
     # 0020 (T6.18 2/3): відкат прибирає `process_status`.
-    assert "process_status" in await _public_tables(migrated_db)
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0019"]
-    assert "process_status" not in await _public_tables(migrated_db)
+    assert "process_status" in await _public_tables(owner_db)
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0019"]
+    assert "process_status" not in await _public_tables(owner_db)
     expected -= {"process_status"}
 
     # 0019 (T2.26): відкат прибирає `order_flow_hourly` і джерело `order_flow` з CHECK `data_gaps.source`.
-    assert "order_flow_hourly" in await _public_tables(migrated_db)
-    assert "'order_flow'" in await _gap_source_check(migrated_db)
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0018"]
-    assert "order_flow_hourly" not in await _public_tables(migrated_db)
-    assert "'order_flow'" not in await _gap_source_check(migrated_db)
-    assert "'liquidations'" in await _gap_source_check(migrated_db)
+    assert "order_flow_hourly" in await _public_tables(owner_db)
+    assert "'order_flow'" in await _gap_source_check(owner_db)
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0018"]
+    assert "order_flow_hourly" not in await _public_tables(owner_db)
+    assert "'order_flow'" not in await _gap_source_check(owner_db)
+    assert "'liquidations'" in await _gap_source_check(owner_db)
     expected -= {"order_flow_hourly"}
 
     # 0018 (T6.2 4/4): відкат прибирає підтвердження ручного ордера і повертає CHECK лише на TIME_STOP.
-    assert "ctb_order_confirmed_audit" in await _functions(migrated_db)
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0017"]
-    assert "ctb_order_confirmed_audit" not in await _functions(migrated_db)
+    assert "ctb_order_confirmed_audit" in await _functions(owner_db)
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0017"]
+    assert "ctb_order_confirmed_audit" not in await _functions(owner_db)
 
     # 0017 (T5.8 2/3): відкат прибирає журнал перевірок drift разом із тригерами append-only.
-    assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0016"]
-    assert await _scalars(migrated_db, DRIFT_CHECKS_TABLE_SQL) == [None]
+    assert await _scalars(owner_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0016"]
+    assert await _scalars(owner_db, DRIFT_CHECKS_TABLE_SQL) == [None]
     expected -= {"drift_checks"}
 
     # 0016 (T5.8 1/3): відкат прибирає журнал оцінок угод за коридором разом із тригерами append-only та індекси.
-    assert await _scalars(migrated_db, TRADE_RESULTS_0016_SQL) == [
+    assert await _scalars(owner_db, TRADE_RESULTS_0016_SQL) == [
         "trg_bot_trade_results_append_only",
         "trg_bot_trade_results_no_truncate",
     ]
-    assert await _scalars(migrated_db, CORRIDOR_INDEXES_0016_SQL) == CORRIDOR_INDEXES_0016
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0015"]
-    assert await _scalars(migrated_db, TRADE_RESULTS_TABLE_SQL) == [None]
-    assert await _scalars(migrated_db, CORRIDOR_INDEXES_0016_SQL) == []
+    assert await _scalars(owner_db, CORRIDOR_INDEXES_0016_SQL) == CORRIDOR_INDEXES_0016
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0015"]
+    assert await _scalars(owner_db, TRADE_RESULTS_TABLE_SQL) == [None]
+    assert await _scalars(owner_db, CORRIDOR_INDEXES_0016_SQL) == []
     expected -= {"bot_trade_results"}
 
     # 0015 (T5.4 3/3): відкат прибирає лише CHECK «у зупиненого бота немає pending».
-    assert await _scalars(migrated_db, STOPPED_PENDING_0015_SQL) == ["ck_bots_stopped_has_no_pending"]
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0014"]
-    assert await _scalars(migrated_db, STOPPED_PENDING_0015_SQL) == []
+    assert await _scalars(owner_db, STOPPED_PENDING_0015_SQL) == ["ck_bots_stopped_has_no_pending"]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0014"]
+    assert await _scalars(owner_db, STOPPED_PENDING_0015_SQL) == []
 
     # 0014 (T5.4): відкат прибирає гард моделі бота, журнал запитів і колонку попередньої моделі.
-    assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0013"]
-    assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == []
-    assert "ctb_bot_model_guard" not in await _functions(migrated_db)
+    assert await _scalars(owner_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0013"]
+    assert await _scalars(owner_db, MODEL_SWAP_0014_SQL) == []
+    assert "ctb_bot_model_guard" not in await _functions(owner_db)
     expected -= {"bot_model_swaps"}
-    assert await _public_tables(migrated_db) == expected
+    assert await _public_tables(owner_db) == expected
 
     # 0013 (T5.3): відкат прибирає колонки, індекси і тригер незмінності ознаки виходу.
-    assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS
-    assert await _scalars(migrated_db, TIME_STOP_0013_INDEXES_SQL) == [
+    assert await _scalars(owner_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS
+    assert await _scalars(owner_db, TIME_STOP_0013_INDEXES_SQL) == [
         "uq_decision_log_order_id_slippage",
         "uq_orders_time_stop_position_active",
     ]
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0012"]
-    assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == []
-    assert await _scalars(migrated_db, TIME_STOP_0013_INDEXES_SQL) == []
-    assert "ctb_orders_exit_reason_guard" not in await _functions(migrated_db)
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0012"]
+    assert await _scalars(owner_db, TIME_STOP_0013_SQL) == []
+    assert await _scalars(owner_db, TIME_STOP_0013_INDEXES_SQL) == []
+    assert "ctb_orders_exit_reason_guard" not in await _functions(owner_db)
 
     # 0012 (T5.1): старти ботів. Відкат прибирає таблицю і ціль 'bot_start' у перевірці підтвердження.
-    assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [True]
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0011"]
-    assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [False]
-    assert "ctb_bot_start_guard" not in await _functions(migrated_db)
+    assert await _scalars(owner_db, BOT_START_SCOPE_SQL) == [True]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0011"]
+    assert await _scalars(owner_db, BOT_START_SCOPE_SQL) == [False]
+    assert "ctb_bot_start_guard" not in await _functions(owner_db)
     expected -= {"bot_starts"}
-    assert await _public_tables(migrated_db) == expected
+    assert await _public_tables(owner_db) == expected
 
     # 0011 (T4.2, рев'ю): посилені тригери статусу Risk Engine. Відкат повертає функції 0010.
-    assert await _scalars(migrated_db, GUARD_0011_SQL) == [True]
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0010"]
-    assert await _scalars(migrated_db, GUARD_0011_SQL) == [False]
+    assert await _scalars(owner_db, GUARD_0011_SQL) == [True]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0010"]
+    assert await _scalars(owner_db, GUARD_0011_SQL) == [False]
 
     # 0010 (T4.2): тригери статусу Risk Engine і перезакріплення якорів. Відкат прибирає їх і колонки.
-    assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0009"]
-    assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == []
-    assert await _scalars(migrated_db, RISK_STATUS_0010_COLUMNS_SQL) == []
+    assert await _scalars(owner_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0009"]
+    assert await _scalars(owner_db, RISK_STATUS_0010_SQL) == []
+    assert await _scalars(owner_db, RISK_STATUS_0010_COLUMNS_SQL) == []
 
     # 0009 (T3.6): нові результати перевірки ключа. Відкат повертає старий перелік.
-    definition = await _key_check_definition(migrated_db)
+    definition = await _key_check_definition(owner_db)
     for value in ("KEY_INVALID", "READ_ONLY", "CHECK_FAILED"):
         assert value in definition
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0008"]
-    definition = await _key_check_definition(migrated_db)
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0008"]
+    definition = await _key_check_definition(owner_db)
     assert "UNVERIFIABLE" in definition
     assert "CHECK_FAILED" not in definition
 
     # 0008 (T2.18): ліміт відкриттів hold-out — на відрізок для всіх ліній. Відкат повертає `UNIQUE` на лінію.
-    assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0007"]
-    assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_window_opening_no"]
-    assert await _public_tables(migrated_db) == expected
+    assert await _scalars(owner_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0007"]
+    assert await _scalars(owner_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_window_opening_no"]
+    assert await _public_tables(owner_db) == expected
 
     # 0007 (T3.4): курсор журналу в знімку капіталу. Відкат прибирає колонку, складений FK і `UNIQUE (id, account_id)`.
-    assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == [
+    assert await _scalars(owner_db, LEDGER_CURSOR_SQL) == [
         "fk_equity_snapshots_ledger_cursor",
         "uq_ledger_id_account_id",
     ]
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0006"]
-    assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == []
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0006"]
+    assert await _scalars(owner_db, LEDGER_CURSOR_SQL) == []
     cursor_columns = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT column_name FROM information_schema.columns WHERE (table_name, column_name) IN"
         " (('equity_snapshots', 'ledger_cursor_id'), ('ledger', 'cash_balance'))",
     )
     assert cursor_columns == []
-    assert await _public_tables(migrated_db) == expected
+    assert await _public_tables(owner_db) == expected
 
     # 0006 (T2.6): позначки недійсних спроб. Відкат прибирає таблицю і ціль 'trial' у перевірці підтвердження.
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0005"]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0005"]
     before_0006 = expected - {"trial_invalidations"}
-    assert await _public_tables(migrated_db) == before_0006
+    assert await _public_tables(owner_db) == before_0006
 
     # 0005 (T2.6): відкат прибирає `experiment_trials.oos_entry_ms` разом з її CHECK.
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0004"]
-    assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == []
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0004"]
+    assert await _scalars(owner_db, TRIAL_ENTRY_SQL) == []
     entry_column = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT column_name FROM information_schema.columns"
         " WHERE table_name = 'experiment_trials' AND column_name = 'oos_entry_ms'",
     )
     assert entry_column == []
     # Спроба з угодами до 0005 часу не має: CHECK довжини лишається NOT VALID, рядок — як був.
     await _execute(
-        migrated_db,
+        owner_db,
         "INSERT INTO experiments (id, research_line, symbols, timeframe, label_type, primary_strategy, params,"
         " seed, data_from_ms, data_to_ms, created_at_ms) VALUES ('exp-old', 'BTC/USDT:USDT', ARRAY['BTC/USDT:USDT'],"
         " '1h', 'meta', '{}', '{}', 1, 0, 3600000, 0)",
     )
     await _execute(
-        migrated_db,
+        owner_db,
         "INSERT INTO experiment_trials (experiment_id, trial_no, state, params, oos_results, metrics, created_at_ms)"
         " VALUES ('exp-old', 1, 'COMPLETE', '{}', '[\"1\"]', '{}', 0)",
     )
-    await run_alembic(migrated_db, "upgrade", "+1")
+    await run_alembic(owner_db, "upgrade", "+1")
     validated = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT convalidated FROM pg_constraint WHERE conname = 'ck_experiment_trials_oos_entry_ms_len'",
     )
     assert validated == [False]
-    assert await _scalars(migrated_db, "SELECT cardinality(oos_entry_ms) FROM experiment_trials") == [0]
-    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT cardinality(oos_entry_ms) FROM experiment_trials") == [0]
+    await run_alembic(owner_db, "downgrade", "-1")
 
     # 0004 (T1.9): open premium не обмежений [low, high]. Відкат повертає старі CHECK і прибирає рядки,
     # які під ними не могли б існувати; узгоджений рядок лишається.
     await _execute(
-        migrated_db,
+        owner_db,
         "INSERT INTO premium_index (exchange, symbol, interval, ts_ms, open, high, low, close) VALUES"
         " ('bybit', 'BTC/USDT:USDT', '1h', 0, 0.0006, 0.0005, 0.0004, 0.0004),"
         " ('bybit', 'BTC/USDT:USDT', '1h', 3600000, 0.00045, 0.0005, 0.0004, 0.0004)",
     )
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0003"]
-    assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0001
-    assert await _scalars(migrated_db, "SELECT ts_ms FROM premium_index") == [3600000]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0003"]
+    assert await _premium_range_checks(owner_db) == PREMIUM_CHECKS_0001
+    assert await _scalars(owner_db, "SELECT ts_ms FROM premium_index") == [3600000]
 
     # 0003 (T1.7): колонка `instruments.launch_time_ms`. Таблиці ті самі, що до 0006.
-    await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _public_tables(migrated_db) == before_0006
-    assert "ctb_api_idempotency_guard" in await _functions(migrated_db)
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0002"]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _public_tables(owner_db) == before_0006
+    assert "ctb_api_idempotency_guard" in await _functions(owner_db)
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0002"]
     launch = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT column_name FROM information_schema.columns"
         " WHERE table_name = 'instruments' AND column_name = 'launch_time_ms'",
     )
     assert launch == []
 
-    await run_alembic(migrated_db, "downgrade", "base")
-    assert await _public_tables(migrated_db) == set()
-    assert FUNCTIONS.isdisjoint(await _functions(migrated_db))
+    await run_alembic(owner_db, "downgrade", "base")
+    assert await _public_tables(owner_db) == set()
+    assert FUNCTIONS.isdisjoint(await _functions(owner_db))
 
-    await run_alembic(migrated_db, "upgrade", "head")
-    assert await _public_tables(migrated_db) == expected | {
+    await run_alembic(owner_db, "upgrade", "head")
+    assert await _public_tables(owner_db) == expected | {
         "bot_starts",
         "bot_model_swaps",
         "bot_trade_results",
@@ -459,46 +478,48 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
         "order_flow_hourly",
         "process_status",
     }
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0022"]
-    assert "TRADE_PERMISSION_MISSING" in await _key_check_definition(migrated_db)
-    assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
-    assert {"ctb_models_mechanical_guard", "ctb_bot_mechanical_guard"} <= await _functions(migrated_db)
-    assert "'order_flow'" in await _gap_source_check(migrated_db)
-    assert "ctb_order_confirmed_audit" in await _functions(migrated_db)
-    assert await _scalars(migrated_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
-    assert await _scalars(migrated_db, TRADE_RESULTS_0016_SQL) == [
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0023"]
+    assert await _scalars(owner_db, APP_ROLE_0023_SQL) == [True]
+    assert await _scalars(owner_db, PINNED_0023_SQL) == [True]
+    assert "TRADE_PERMISSION_MISSING" in await _key_check_definition(owner_db)
+    assert await _scalars(owner_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
+    assert {"ctb_models_mechanical_guard", "ctb_bot_mechanical_guard"} <= await _functions(owner_db)
+    assert "'order_flow'" in await _gap_source_check(owner_db)
+    assert "ctb_order_confirmed_audit" in await _functions(owner_db)
+    assert await _scalars(owner_db, DRIFT_CHECKS_0017_SQL) == DRIFT_CHECKS_0017
+    assert await _scalars(owner_db, TRADE_RESULTS_0016_SQL) == [
         "trg_bot_trade_results_append_only",
         "trg_bot_trade_results_no_truncate",
     ]
-    assert await _scalars(migrated_db, CORRIDOR_INDEXES_0016_SQL) == CORRIDOR_INDEXES_0016
-    assert await _scalars(migrated_db, STOPPED_PENDING_0015_SQL) == ["ck_bots_stopped_has_no_pending"]
-    assert await _scalars(migrated_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
-    assert "ctb_bot_model_guard" in await _functions(migrated_db)
-    assert await _scalars(migrated_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS
-    assert "ctb_orders_exit_reason_guard" in await _functions(migrated_db)
-    assert await _scalars(migrated_db, BOT_START_SCOPE_SQL) == [True]
-    assert await _scalars(migrated_db, GUARD_0011_SQL) == [True]
-    assert await _scalars(migrated_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
-    assert await _scalars(migrated_db, RISK_STATUS_0010_COLUMNS_SQL) == [
+    assert await _scalars(owner_db, CORRIDOR_INDEXES_0016_SQL) == CORRIDOR_INDEXES_0016
+    assert await _scalars(owner_db, STOPPED_PENDING_0015_SQL) == ["ck_bots_stopped_has_no_pending"]
+    assert await _scalars(owner_db, MODEL_SWAP_0014_SQL) == ["bots.previous_model_version"]
+    assert "ctb_bot_model_guard" in await _functions(owner_db)
+    assert await _scalars(owner_db, TIME_STOP_0013_SQL) == TIME_STOP_0013_COLUMNS
+    assert "ctb_orders_exit_reason_guard" in await _functions(owner_db)
+    assert await _scalars(owner_db, BOT_START_SCOPE_SQL) == [True]
+    assert await _scalars(owner_db, GUARD_0011_SQL) == [True]
+    assert await _scalars(owner_db, RISK_STATUS_0010_SQL) == RISK_STATUS_0010_TRIGGERS
+    assert await _scalars(owner_db, RISK_STATUS_0010_COLUMNS_SQL) == [
         "equity_snapshots.confirmed_audit_id",
         "system_state.halt_release_audit_id",
         "system_state.risk_status_changed_at_ms",
     ]
-    assert "CHECK_FAILED" in await _key_check_definition(migrated_db)
-    assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
-    assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == [
+    assert "CHECK_FAILED" in await _key_check_definition(owner_db)
+    assert await _scalars(owner_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
+    assert await _scalars(owner_db, LEDGER_CURSOR_SQL) == [
         "fk_equity_snapshots_ledger_cursor",
         "uq_ledger_id_account_id",
     ]
-    assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
-    assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+    assert await _premium_range_checks(owner_db) == PREMIUM_CHECKS_0004
+    assert await _scalars(owner_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["MECHANICAL", "RETIRED"])
-async def test_downgrade_0021_refuses_to_lose_mechanical_rows(migrated_db: URL, status: str) -> None:
+async def test_downgrade_0021_refuses_to_lose_mechanical_rows(owner_db: URL, status: str) -> None:
     """Стара схема не вміщає механічного артефакту: відкат відмовляє й нічого не змінює, а не видаляє рядок."""
-    engine = make_engine(migrated_db)
+    engine = make_engine(owner_db)
     try:
         async with engine.begin() as conn:
             version = await make_mechanical_model(conn)
@@ -509,28 +530,28 @@ async def test_downgrade_0021_refuses_to_lose_mechanical_rows(migrated_db: URL, 
     finally:
         await engine.dispose()
     # Спершу до 0021: `downgrade -1` з head відкотив би 0022 і відмови 0021 не побачив.
-    await run_alembic(migrated_db, "downgrade", "0021")
+    await run_alembic(owner_db, "downgrade", "0021")
     try:
         with pytest.raises(DBAPIError, match="mechanical models or their trade results exist"):
-            await run_alembic(migrated_db, "downgrade", "-1")
-        assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0021"]
-        assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
-        kept = await _rows(migrated_db, "SELECT model_version, status FROM models")
+            await run_alembic(owner_db, "downgrade", "-1")
+        assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0021"]
+        assert await _scalars(owner_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
+        kept = await _rows(owner_db, "SELECT model_version, status FROM models")
         assert (version, status) in kept
     finally:
-        await run_alembic(migrated_db, "upgrade", "head")  # БД спільна для тестів воркера
+        await run_alembic(owner_db, "upgrade", "head")  # БД спільна для тестів воркера
 
 
 @pytest.mark.asyncio
-async def test_downgrade_0022_resets_the_new_result_and_keeps_the_others(migrated_db: URL) -> None:
+async def test_downgrade_0022_resets_the_new_result_and_keeps_the_others(owner_db: URL) -> None:
     """Стара схема не знає `TRADE_PERMISSION_MISSING`: такий рядок стає «ще не перевірявся» (допуску немає)."""
-    engine = make_engine(migrated_db)
+    engine = make_engine(owner_db)
     try:
         async with engine.begin() as conn:
             ids = {result: await make_account(conn) for result in ("TRADE_PERMISSION_MISSING", "READ_ONLY")}
             for result, account in ids.items():
                 await conn.execute(_key_result(account, result))
-        await run_alembic(migrated_db, "downgrade", "0021")
+        await run_alembic(owner_db, "downgrade", "0021")
         try:
             async with engine.connect() as conn:
                 rows = await conn.execute(
@@ -549,7 +570,7 @@ async def test_downgrade_0022_resets_the_new_result_and_keeps_the_others(migrate
                 async with engine.begin() as conn:
                     await conn.execute(_key_result(ids["READ_ONLY"], "TRADE_PERMISSION_MISSING"))
         finally:
-            await run_alembic(migrated_db, "upgrade", "head")
+            await run_alembic(owner_db, "upgrade", "head")
         async with engine.begin() as conn:
             await conn.execute(_key_result(ids["TRADE_PERMISSION_MISSING"], "TRADE_PERMISSION_MISSING"))
     finally:
@@ -565,61 +586,61 @@ def _key_result(account: uuid.UUID, result: str) -> Update:
 
 
 @pytest.mark.asyncio
-async def test_models_match_migrations(migrated_db: URL) -> None:
+async def test_models_match_migrations(owner_db: URL) -> None:
     """Моделі й міграції не розходяться (те саме, що `uv run alembic check`)."""
-    assert await _diff(migrated_db) == []
+    assert await _diff(owner_db) == []
 
 
 @pytest.mark.asyncio
-async def test_hypertables(migrated_db: URL) -> None:
-    rows = await _scalars(migrated_db, "SELECT hypertable_name FROM timescaledb_information.hypertables")
+async def test_hypertables(owner_db: URL) -> None:
+    rows = await _scalars(owner_db, "SELECT hypertable_name FROM timescaledb_information.hypertables")
     assert {str(r) for r in rows} == HYPERTABLES
 
 
 @pytest.mark.asyncio
-async def test_candles_compression_after_7_days_and_no_retention(migrated_db: URL) -> None:
+async def test_candles_compression_after_7_days_and_no_retention(owner_db: URL) -> None:
     compressed = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT hypertable_name FROM timescaledb_information.hypertables WHERE compression_enabled",
     )
     assert compressed == ["candles"]
     compress_after = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT config->>'compress_after' FROM timescaledb_information.jobs"
         " WHERE proc_name = 'policy_compression' AND hypertable_name = 'candles'",
     )
     assert compress_after == [str(7 * DAY_MS)]
     retention = await _scalars(
-        migrated_db, "SELECT count(*) FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention'"
+        owner_db, "SELECT count(*) FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention'"
     )
     assert retention == [0]
 
 
 @pytest.mark.asyncio
-async def test_integer_now_func_returns_ms(migrated_db: URL) -> None:
-    [value] = await _scalars(migrated_db, "SELECT ctb_unix_now_ms() - (extract(epoch FROM now()) * 1000)::bigint")
+async def test_integer_now_func_returns_ms(owner_db: URL) -> None:
+    [value] = await _scalars(owner_db, "SELECT ctb_unix_now_ms() - (extract(epoch FROM now()) * 1000)::bigint")
     assert value == 0
 
 
 @pytest.mark.asyncio
-async def test_append_only_triggers_installed(migrated_db: URL) -> None:
+async def test_append_only_triggers_installed(owner_db: URL) -> None:
     rows = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT event_object_table || ':' || event_manipulation FROM information_schema.triggers"
         " WHERE trigger_name LIKE 'trg_%_append_only'",
     )
     assert {str(r) for r in rows} == {f"{t}:{op}" for t in APPEND_ONLY for op in ("UPDATE", "DELETE")}
     truncate = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT tgrelid::regclass::text FROM pg_trigger WHERE tgname LIKE 'trg_%_no_truncate'",
     )
     assert {str(r) for r in truncate} == APPEND_ONLY | {"orders", "system_state"}
 
 
 @pytest.mark.asyncio
-async def test_guard_triggers_installed(migrated_db: URL) -> None:
+async def test_guard_triggers_installed(owner_db: URL) -> None:
     rows = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT tgrelid::regclass::text || ':' || tgname FROM pg_trigger"
         " WHERE NOT tgisinternal AND tgname NOT LIKE 'trg_%_append_only' AND tgname NOT LIKE 'trg_%_no_truncate'"
         " AND tgrelid::regclass::text NOT LIKE '_timescaledb%'",
@@ -641,10 +662,10 @@ async def test_guard_triggers_installed(migrated_db: URL) -> None:
 
 
 @pytest.mark.asyncio
-async def test_no_truncated_identifiers(migrated_db: URL) -> None:
+async def test_no_truncated_identifiers(owner_db: URL) -> None:
     """PostgreSQL мовчки обрізає назви до 63 символів — тоді назва в моделі й у БД розходяться."""
     rows = await _scalars(
-        migrated_db,
+        owner_db,
         "SELECT conname FROM pg_constraint WHERE connamespace = 'public'::regnamespace AND length(conname) >= 63"
         " UNION ALL SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND length(indexname) >= 63",
     )

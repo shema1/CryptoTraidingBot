@@ -281,7 +281,8 @@ async def test_request_identity_is_immutable(conn: AsyncConnection, values: dict
     await expect_violation(conn, stmt, "request identity is immutable")
 
 
-async def test_in_progress_can_finish_and_rows_can_be_deleted(conn: AsyncConnection) -> None:
+async def test_in_progress_can_finish_and_rows_can_be_deleted(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # рядки прибирає людина від власника: `ctb_app` не має `DELETE`
     row = _values()
     await conn.execute(insert(ApiIdempotencyKey).values(row))
     key = ApiIdempotencyKey.idempotency_key == row["idempotency_key"]

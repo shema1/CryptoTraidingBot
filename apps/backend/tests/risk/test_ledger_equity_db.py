@@ -47,12 +47,12 @@ from app.risk.ledger import (
 )
 from app.risk.limits import check_daily_loss, check_drawdown
 from app.risk.models import EquitySnapshot, LedgerEntry
-from tests.db.conftest import migrated_db, test_db_lock, test_db_url
+from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_account
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL, make_fake, market
 
-__all__ = ["migrated_db", "test_db_lock", "test_db_url"]
+__all__ = ["migrated_db", "owner_db", "test_db_lock", "test_db_url"]
 
 D = Decimal
 MIN = 60_000

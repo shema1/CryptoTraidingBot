@@ -54,7 +54,7 @@ from app.exchange.models import ExchangeAccount
 
 EXIT_OK: Final = 0  # підтверджено (або вже було підтверджено для цього ключа)
 EXIT_UNCAUGHT: Final = 1  # необроблений виняток (маскований лог `uncaught_exception`)
-EXIT_CONFIG_INVALID: Final = 15  # `Settings` не читаються або немає `HOST_ID`
+EXIT_CONFIG_INVALID: Final = 15  # `Settings` не читаються або немає `HOST_ID` чи `POSTGRES_APP_PASSWORD`
 EXIT_REFUSED: Final = 20  # стан акаунта не дозволяє підтвердження (див. `ConfirmOutcome`)
 EXIT_NOT_CONFIRMED: Final = 21  # людина не ввела назву акаунта (інша відповідь, EOF, тайм-аут)
 EXIT_NO_TTY: Final = 22  # не інтерактивний термінал: підтверджує лише людина
@@ -320,6 +320,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if settings.host_id is None:
             sys.stderr.write("HOST_ID не задано: підтвердження прив'язане до комп'ютера (див. .env.example).\n")
+            return EXIT_CONFIG_INVALID
+        if settings.postgres_app_password is None:
+            _log.error("keys_config_invalid", reason="POSTGRES_APP_PASSWORD")
+            sys.stderr.write("POSTGRES_APP_PASSWORD не задано: пароль ролі БД ctb_app (див. .env.example).\n")
             return EXIT_CONFIG_INVALID
         if not interactive_terminal():
             _log.error("keys_confirm_requires_tty")

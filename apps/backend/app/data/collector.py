@@ -32,6 +32,7 @@ from app.core.clock import monotonic_ms, now_ms
 from app.core.code_version import detect_code_version
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
+from app.core.db_role import DbRoleCheckUnavailable, DbRoleUnsafe, ensure_app_role
 from app.core.instance_lock import (
     COLLECTOR_APPLICATION_NAME_PREFIX,
     COLLECTOR_LOCK_ID,
@@ -482,7 +483,7 @@ async def serve(
     try:
         url = settings.database_url()
     except ValueError:
-        _LOG.error("collector_db_not_configured")
+        _LOG.error("collector_db_not_configured", reason="POSTGRES_APP_PASSWORD")
         return EXIT_CONFIG_INVALID
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -541,6 +542,7 @@ async def serve(
                 return EXIT_OK
 
             async def body() -> None:
+                await ensure_app_role(engine)
                 # Запис `process_status` (b3-ui.md Е2): версія коду для UI. Збій запису збору не зупиняє.
                 session_pid = lock.session_pid
                 if session_pid is not None:
@@ -553,7 +555,9 @@ async def serve(
             return EXIT_OK
     except InstanceLockHeld:
         return EXIT_LOCK_HELD
-    except InstanceLockUnavailable:
+    except DbRoleUnsafe:
+        return EXIT_CONFIG_INVALID
+    except (InstanceLockUnavailable, DbRoleCheckUnavailable):
         return EXIT_DB_UNAVAILABLE
     except InstanceLockLost:
         return EXIT_LOCK_LOST

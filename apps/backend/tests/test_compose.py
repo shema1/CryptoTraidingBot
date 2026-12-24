@@ -58,13 +58,25 @@ def test_passwords_are_required_not_defaulted(service: dict[str, Any]) -> None:
         assert f"${{{name}:?" in env[name], f"{name} має бути обов'язковим (без default)"
 
 
+def test_app_password_may_be_missing_until_the_transition(service: dict[str, Any]) -> None:
+    """`:?` зупинив би compose, а з ним і наявну БД, доки пароль не додано; без нього не стартує лише застосунок."""
+    env = service["environment"]
+    assert env["POSTGRES_APP_PASSWORD"] == "${POSTGRES_APP_PASSWORD:-}"  # noqa: S105 — посилання на змінну, не пароль
+
+
 def test_compose_variables_are_documented_in_env_example() -> None:
     """Усі POSTGRES_* змінні compose є в `Settings` (а отже, і в .env.example — це перевіряє test_env_example)."""
     from app.core.config import Settings
 
     text = COMPOSE.read_text(encoding="utf-8")
     fields = {name.upper() for name in Settings.model_fields}
-    for var in ("POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_READONLY_PASSWORD"):
+    for var in (
+        "POSTGRES_DB",
+        "POSTGRES_USER",
+        "POSTGRES_PASSWORD",
+        "POSTGRES_READONLY_PASSWORD",
+        "POSTGRES_APP_PASSWORD",
+    ):
         assert var in text
         assert var in fields
 
@@ -74,6 +86,20 @@ def test_init_script_defines_readonly_role_and_test_db() -> None:
     assert "ctb_readonly" in script
     assert "default_transaction_read_only" in script
     assert "_test" in script
+
+
+def test_app_role_script_keeps_the_password_out_of_sight() -> None:
+    """Пароль читає сам psql: ні аргументу команди (видно в `ps`), ні запису в журналі сервера."""
+    path = INIT_DIR / "02-app-role.sh"
+    script = path.read_text(encoding="utf-8")
+    assert path.stat().st_mode & 0o111
+    assert "\\getenv app_password POSTGRES_APP_PASSWORD" in script
+    assert "-v app_password" not in script
+    assert "$POSTGRES_APP_PASSWORD" not in script
+    for setting in ("log_statement = 'none'", "log_min_error_statement = 'panic'", "log_min_duration_statement = -1"):
+        assert script.index(setting) < script.index("ALTER ROLE ctb_app")
+    for attribute in ("NOSUPERUSER", "NOCREATEDB", "NOCREATEROLE", "NOREPLICATION", "NOBYPASSRLS"):
+        assert f" {attribute}" in script
 
 
 # ---------------------------------------------------------------- одноразова БД для тестів (docker-compose.test.yml)

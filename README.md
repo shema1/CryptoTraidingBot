@@ -28,7 +28,7 @@ docker-compose.yml  TimescaleDB (лише 127.0.0.1:5432)
 ## Перший запуск
 
 Покроково — **[`docs/runbooks/getting-started.md`](docs/runbooks/getting-started.md)**: що встановити, які змінні
-`.env` заповнити (обов'язкові: `POSTGRES_PASSWORD`, `POSTGRES_READONLY_PASSWORD`, `API_TOKEN`), запуск БД, міграцій,
+`.env` заповнити (обов'язкові: `POSTGRES_PASSWORD`, `POSTGRES_READONLY_PASSWORD`, `POSTGRES_APP_PASSWORD`, `API_TOKEN`), запуск БД, міграцій,
 торгового процесу й перевірка API, типові помилки.
 
 ## Щоденні команди
@@ -64,7 +64,7 @@ uv run --project apps/backend pre-commit run --all-files
 
 ```bash
 docker compose up -d --wait timescaledb          # запуск; чекає стану healthy (потрібні паролі POSTGRES_* у файлі .env)
-PGRO_PASSWORD=<POSTGRES_READONLY_PASSWORD> bash scripts/check_db.sh   # healthy, порт лише 127.0.0.1, ctb_readonly не пише, тестова БД
+PGRO_PASSWORD=<POSTGRES_READONLY_PASSWORD> bash scripts/check_db.sh   # healthy, порт лише 127.0.0.1, ctb_readonly не пише, тестова БД, права ctb_app
 docker compose stop timescaledb                  # зупинка (дані лишаються в іменованому volume timescaledb_data)
 ```
 

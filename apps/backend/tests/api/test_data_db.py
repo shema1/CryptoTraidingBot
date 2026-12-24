@@ -363,7 +363,7 @@ async def test_order_flow_estimate_counts_missing_days_and_uses_the_last_done_jo
         for hour in range(24)
     ]
     window = (OrderFlowHourly.symbol == symbol) & (OrderFlowHourly.open_time_ms >= start)
-    await api.sql(delete(OrderFlowHourly).where(window))
+    await api.owner_sql(delete(OrderFlowHourly).where(window))
     await api.sql(insert(OrderFlowHourly).values(hours))
     finished = now_ms()
     # Остання DONE-задача: 10 діб за 10 год — 1 год на добу.
@@ -397,5 +397,5 @@ async def test_order_flow_estimate_counts_missing_days_and_uses_the_last_done_jo
         assert bad.status_code == 422
         assert error_of(bad)["details"]["reason"] == "symbol_not_configured"
     finally:
-        await api.sql(delete(OrderFlowHourly).where(window))
-        await api.sql(delete(Job).where(Job.id == uuid.UUID(rate_id)))
+        await api.owner_sql(delete(OrderFlowHourly).where(window))
+        await api.owner_sql(delete(Job).where(Job.id == uuid.UUID(rate_id)))

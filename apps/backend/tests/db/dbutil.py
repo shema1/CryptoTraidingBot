@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import pool, text
 from sqlalchemy.engine import URL, Connection
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
+
+from app.core.config import Settings
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
@@ -24,6 +28,23 @@ def alembic_config(connection: Connection) -> Config:
 
 def make_engine(url: URL) -> AsyncEngine:
     return create_async_engine(url, poolclass=pool.NullPool)
+
+
+@asynccontextmanager
+async def owner_begin(source: AsyncEngine | URL) -> AsyncIterator[AsyncConnection]:
+    """Транзакція власника в тій самій тестовій БД: підготовка й прибирання, яких `ctb_app` не може (T0.14).
+
+    `DELETE`, `DISABLE TRIGGER`, `session_replication_role`, DDL. Код застосунку в тестах через неї не запускається.
+    """
+    database = (source if isinstance(source, URL) else source.url).database
+    if database is None or not is_test_database_name(database):
+        raise ValueError(f"не тестова БД: {database}")
+    engine = make_engine(Settings().owner_database_url(test=True).set(database=database))
+    try:
+        async with engine.begin() as conn:
+            yield conn
+    finally:
+        await engine.dispose()
 
 
 async def run_alembic(url: URL, action: str, revision: str) -> None:

@@ -71,13 +71,15 @@ async def test_new_account_gets_a_normal_system_state_row(conn: AsyncConnection)
     assert state.risk_status_changed_at_ms > 0
 
 
-async def test_system_state_row_cannot_be_deleted_or_truncated(conn: AsyncConnection) -> None:
+async def test_system_state_row_cannot_be_deleted_or_truncated(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # перевіряється сам тригер: у `ctb_app` права `DELETE` немає взагалі
     account = await make_account(conn)
     await expect_violation(conn, delete(SystemState).where(SystemState.account_id == account), _GUARD)
     await expect_violation(conn, text("TRUNCATE system_state CASCADE"), "system_state: TRUNCATE is forbidden")
 
 
-async def test_account_without_history_is_deleted_with_its_row(conn: AsyncConnection) -> None:
+async def test_account_without_history_is_deleted_with_its_row(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # акаунт видаляє людина від власника: `ctb_app` не має `DELETE`
     account = await make_account(conn)
     await conn.execute(delete(ExchangeAccount).where(ExchangeAccount.id == account))
     assert (await conn.execute(select(SystemState).where(SystemState.account_id == account))).first() is None

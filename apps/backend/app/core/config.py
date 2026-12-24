@@ -44,6 +44,8 @@ ENV_FILE = REPO_ROOT / ".env"
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 TEST_DB_SUFFIX = "_test"
+# Роль БД, від якої працює застосунок (T0.14, рішення 0069). Не конфігурується: ту саму назву створює міграція 0023.
+APP_DB_ROLE: Final = "ctb_app"
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
@@ -233,8 +235,12 @@ class Settings(BaseSettings):
     # Порт БД (1 … 65535).
     postgres_port: Annotated[int, Field(ge=1, le=65535)] = 5432
     postgres_db: str = "ctb"
+    # Власник БД (superuser контейнера): лише міграції (`migrations/env.py`) і резервні копії (`jobs/backup.py`).
     postgres_user: str = "ctb"
     postgres_password: SecretStr | None = None
+    # Пароль ролі застосунку `ctb_app` (T0.14, рішення 0069): від неї працюють усі процеси й CLI. Порожньо — вони не
+    # стартують (код 15). У БД його ставить `infra/db/init/02-app-role.sh`.
+    postgres_app_password: SecretStr | None = None
     # Пароль read-only ролі ctb_readonly (MCP `postgres-readonly`); застосовується лише при першій ініціалізації volume.
     postgres_readonly_password: SecretStr | None = None
 
@@ -413,6 +419,14 @@ class Settings(BaseSettings):
             raise ValueError(f"POSTGRES_HOST має бути loopback-адресою: {sorted(LOOPBACK_HOSTS)}")
         return value
 
+    @field_validator("postgres_user")
+    @classmethod
+    def _owner_is_not_the_app_role(cls, value: str) -> str:
+        # Роль застосунку в ролі власника повернула б процесам право на `DISABLE TRIGGER`.
+        if value == APP_DB_ROLE:
+            raise ValueError(f"POSTGRES_USER — власник БД, а не роль застосунку {APP_DB_ROLE}")
+        return value
+
     @field_validator("api_token", "confirm_token")
     @classmethod
     def _strong_api_token(cls, value: SecretStr | None, info: ValidationInfo) -> SecretStr | None:
@@ -575,16 +589,29 @@ class Settings(BaseSettings):
         return f"{self.postgres_db}{TEST_DB_SUFFIX}"
 
     def database_url(self, *, test: bool = False) -> URL:
-        """DSN для SQLAlchemy (`postgresql+asyncpg`). У `repr`/`str` пароль прихований (`***`).
+        """DSN ролі застосунку `ctb_app` (`postgresql+asyncpg`). У `repr`/`str` пароль прихований (`***`).
 
-        `test=True` — тестова БД `<POSTGRES_DB>_test`. Без `POSTGRES_PASSWORD` — помилка, а не порожній пароль.
+        `test=True` — тестова БД `<POSTGRES_DB>_test`. Без `POSTGRES_APP_PASSWORD` — помилка: запасного варіанта «від
+        власника» немає, інакше append-only журнали мовчки лишилися б без захисту (рішення 0069).
+        """
+        if self.postgres_app_password is None:
+            raise ValueError("POSTGRES_APP_PASSWORD не задано в .env")
+        return self._url(APP_DB_ROLE, self.postgres_app_password, test=test)
+
+    def owner_database_url(self, *, test: bool = False) -> URL:
+        """DSN власника БД (superuser). Лише `migrations/env.py` і `jobs/backup.py` (перевіряє `tests/test_config.py`).
+
+        Без `POSTGRES_PASSWORD` — помилка, а не порожній пароль.
         """
         if self.postgres_password is None:
             raise ValueError("POSTGRES_PASSWORD не задано в .env")
+        return self._url(self.postgres_user, self.postgres_password, test=test)
+
+    def _url(self, username: str, password: SecretStr, *, test: bool) -> URL:
         return URL.create(
             drivername="postgresql+asyncpg",
-            username=self.postgres_user,
-            password=self.postgres_password.get_secret_value(),
+            username=username,
+            password=password.get_secret_value(),
             host=self.postgres_host,
             port=self.postgres_port,
             database=self.postgres_test_db if test else self.postgres_db,

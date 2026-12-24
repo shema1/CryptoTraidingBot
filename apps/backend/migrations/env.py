@@ -1,5 +1,6 @@
 """Alembic environment (T0.4): async-двигун asyncpg, DSN з `Settings`, метадані — `app.core.db.load_models()`.
 
+- DSN — власник БД (`owner_database_url()`): міграції не може виконати роль застосунку `ctb_app` (T0.14).
 - CLI: `uv run alembic upgrade head` — основна БД; `uv run alembic -x db=test upgrade head` — тестова `<db>_test`.
 - Програмно (тести): передати готове з'єднання в `config.attributes["connection"]` — тоді DSN не потрібен.
 """
@@ -47,7 +48,7 @@ async def _run_async() -> None:
     db = context.get_x_argument(as_dictionary=True).get("db", "main")
     if db not in {"main", "test"}:
         raise ValueError(f"-x db=main|test, отримано {db!r}")
-    url = Settings().database_url(test=db == "test")
+    url = Settings().owner_database_url(test=db == "test")
     engine = create_async_engine(url, poolclass=pool.NullPool)
     try:
         async with engine.connect() as connection:

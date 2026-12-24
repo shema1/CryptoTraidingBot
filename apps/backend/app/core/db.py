@@ -17,9 +17,11 @@ from collections.abc import Iterable
 from decimal import Decimal
 from typing import Annotated, Any
 
+import asyncpg
 from sqlalchemy import BigInteger, CheckConstraint, MetaData, Numeric
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, mapped_column
 
@@ -51,6 +53,11 @@ MODES: tuple[str, ...] = ("demo", "testnet", "live")
 # Символ — лише уніфікований формат CCXT для USDT-perpetual (`BTC/USDT:USDT`, `1000PEPE/USDT:USDT`).
 # Один канонічний запис потрібен, щоб `BTCUSDT` і `BTC/USDT:USDT` не обходили унікальність бота й позиції.
 SYMBOL_RE = "^[A-Z0-9]+/[A-Z0-9]+:[A-Z0-9]+$"
+
+
+# «БД недоступна» для CLI (код 11, у лозі — тип помилки). Відмову на підключенні SQLAlchemy не загортає: хибний пароль
+# ролі `ctb_app` приходить як `asyncpg.InvalidPasswordError`, і в лозі його видно саме за цією назвою (T0.14).
+DB_ERRORS: tuple[type[Exception], ...] = (OSError, SQLAlchemyError, asyncpg.PostgresError)
 
 
 class Base(DeclarativeBase):

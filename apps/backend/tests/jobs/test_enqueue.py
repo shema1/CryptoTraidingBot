@@ -14,7 +14,7 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import delete, select
 from sqlalchemy.engine import URL
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.config import DEFAULT_BACKFILL_START_MS, DEFAULT_ORDER_FLOW_START_MS, Settings
 from app.core.db import create_engine, session_factory
@@ -41,6 +41,7 @@ from app.jobs.worker import (
     instruments_job_params,
 )
 from app.trading.models import Bot
+from tests.db.dbutil import owner_begin
 from tests.db.factories import make_account, make_bot
 from tests.exchange.factories import SYMBOL, make_fake
 
@@ -75,7 +76,7 @@ async def db(migrated_db: URL) -> AsyncIterator[tuple[AsyncEngine, SessionFactor
 
 
 async def _wipe(engine: AsyncEngine) -> None:
-    async with engine.begin() as conn:
+    async with owner_begin(engine) as conn:
         await conn.execute(delete(Job))
         await conn.execute(delete(StoredInstrument))
 
@@ -239,9 +240,9 @@ async def test_instruments_job_writes_nothing_while_a_bot_of_the_mode_exists(
         assert await _instrument_rows(sessions) == []
         assert fake.calls == []
     finally:
-        async with AsyncSession(bind=engine) as session, session.begin():
-            await session.execute(delete(Bot).where(Bot.id == bot))
-            await session.execute(delete(ExchangeAccount).where(ExchangeAccount.id == account))
+        async with owner_begin(engine) as conn:
+            await conn.execute(delete(Bot).where(Bot.id == bot))
+            await conn.execute(delete(ExchangeAccount).where(ExchangeAccount.id == account))
 
 
 def test_instruments_job_params_need_symbols() -> None:
@@ -270,16 +271,16 @@ async def test_instruments_job_runs_when_only_bots_of_other_modes_exist(
             assert stored is not None
             assert (stored.status, list(stored.pause_reasons), stored.version) == ("RUNNING", [], 1)
     finally:
-        async with AsyncSession(bind=engine) as session, session.begin():
-            await session.execute(delete(Bot).where(Bot.id == bot))
-            await session.execute(delete(ExchangeAccount).where(ExchangeAccount.id == account))
+        async with owner_begin(engine) as conn:
+            await conn.execute(delete(Bot).where(Bot.id == bot))
+            await conn.execute(delete(ExchangeAccount).where(ExchangeAccount.id == account))
 
 
 @pytest.mark.asyncio
 async def test_enqueue_without_a_db_password_is_a_config_error() -> None:
     from app.jobs.enqueue import EXIT_CONFIG_INVALID, run
 
-    assert await run(_settings(postgres_password=None)) == EXIT_CONFIG_INVALID
+    assert await run(_settings(postgres_app_password=None)) == EXIT_CONFIG_INVALID
 
 
 @pytest.mark.asyncio
@@ -287,7 +288,7 @@ async def test_enqueue_with_an_unreachable_db_exits_without_a_traceback() -> Non
     from app.jobs.enqueue import EXIT_DB_UNAVAILABLE, run
 
     # Порт 1 на loopback ніхто не слухає: з'єднання відхиляється одразу.
-    assert await run(_settings(postgres_password="x" * 12, postgres_port=1)) == EXIT_DB_UNAVAILABLE
+    assert await run(_settings(postgres_app_password="x" * 12, postgres_port=1)) == EXIT_DB_UNAVAILABLE
 
 
 def _flow(settings: Settings, *argv: str) -> OrderFlowRequest:
@@ -349,8 +350,7 @@ async def test_order_flow_command_queues_one_job_and_repeats_idempotently(
         postgres_host=migrated_db.host,
         postgres_port=migrated_db.port,
         postgres_db=migrated_db.database,
-        postgres_user=migrated_db.username,
-        postgres_password=migrated_db.password,
+        postgres_app_password=migrated_db.password,
         order_flow_parallel_days=2,
     )
     args = _parse_args([COMMAND_ORDER_FLOW, "--from", "2025-12-09", "--to", "2025-12-10", "--symbol", SYMBOL])

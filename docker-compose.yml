@@ -11,6 +11,9 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?задайте POSTGRES_PASSWORD у .env}
       # Лише для init-скрипта (роль ctb_readonly для MCP); застосовується при першій ініціалізації volume.
       POSTGRES_READONLY_PASSWORD: ${POSTGRES_READONLY_PASSWORD:?задайте POSTGRES_READONLY_PASSWORD у .env}
+      # Пароль ролі застосунку ctb_app для 02-app-role.sh. Без `:?`: на наявній БД її ще може не бути, а зупинка
+      # compose прибрала б і саму БД. Порожньо — бекенд не стартує (код 15), і скрипт про це скаже.
+      POSTGRES_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-}
     ports:
       # Лише loopback (AGENTS.md, інваріант 13): з мережі порт недоступний.
       - "127.0.0.1:5432:5432"

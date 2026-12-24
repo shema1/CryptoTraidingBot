@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
-from app.core.config import Settings
+from app.core.config import APP_DB_ROLE, Settings
 from app.exchange.bybit import PRIVATE_HOSTS, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
 from app.exchange.errors import ExchangeUnavailable
@@ -62,7 +62,7 @@ from app.trading.runtime import (
     TradingRuntime,
 )
 from app.trading.time_stop import TIME_STOP_EXIT_REASON
-from tests.db.dbutil import make_engine
+from tests.db.dbutil import make_engine, owner_begin
 from tests.db.factories import HOUR_MS, make_account, make_bot, make_model
 from tests.exchange.factories import SYMBOL, make_fake, market
 from tests.protection.world import World as EntryWorld
@@ -1374,11 +1374,13 @@ async def _isolated_accounts(world: World) -> AsyncIterator[tuple[World, AsyncEn
     (фікстура `world` робить їх лише чужими). Повертає світ, чий процес читає копію, і рушій для вставки рядків у неї.
     """
     schema = f"accounts_{uuid.uuid4().hex[:12]}"
-    async with world.engine.begin() as conn:
+    async with owner_begin(world.engine) as conn:
         await conn.execute(text(f"CREATE SCHEMA {schema}"))
         await conn.execute(
             text(f"CREATE TABLE {schema}.exchange_accounts (LIKE public.exchange_accounts INCLUDING ALL)")
         )
+        await conn.execute(text(f"GRANT USAGE ON SCHEMA {schema} TO {APP_DB_ROLE}"))
+        await conn.execute(text(f"GRANT SELECT, INSERT, UPDATE ON {schema}.exchange_accounts TO {APP_DB_ROLE}"))
     isolated = create_async_engine(
         world.engine.url, poolclass=pool.NullPool, connect_args={"server_settings": {"search_path": f"{schema},public"}}
     )
@@ -1386,7 +1388,7 @@ async def _isolated_accounts(world: World) -> AsyncIterator[tuple[World, AsyncEn
         yield replace(world, sessions=async_sessionmaker(isolated, expire_on_commit=False)), isolated
     finally:
         await isolated.dispose()
-        async with world.engine.begin() as conn:
+        async with owner_begin(world.engine) as conn:
             await conn.execute(text(f"DROP SCHEMA {schema} CASCADE"))
 
 

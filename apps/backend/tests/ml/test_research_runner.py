@@ -37,6 +37,7 @@ from app.ml.strategy import BREAKOUT, EMA_CROSS, PRIMARY_CANDIDATES, PrimarySele
 from app.ml.trade_sim import SimCandle, TargetParams
 from app.ml.validation import build_split
 from app.risk.costs import CostModel
+from tests.db.dbutil import owner_begin
 from tests.risk.conftest import instrument
 
 BTC = "BTC/USDT:USDT"
@@ -137,10 +138,8 @@ def _args(tmp_path: Path) -> argparse.Namespace:
 @pytest_asyncio.fixture
 async def test_settings(migrated_db: URL) -> AsyncIterator[Settings]:
     """Settings, що дивляться в тестову БД (`run` бере `database_url()` без `test=True`). Свічок немає."""
-    engine = create_engine(migrated_db)
-    async with engine.begin() as conn:
+    async with owner_begin(migrated_db) as conn:
         await conn.execute(delete(Candle))
-    await engine.dispose()
     assert migrated_db.database is not None
     yield Settings().model_copy(update={"postgres_db": migrated_db.database})
 

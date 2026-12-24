@@ -415,7 +415,8 @@ async def test_racing_record_of_the_same_day_does_not_pause_twice(conn: AsyncCon
     assert len(await _rows(conn, model)) == 3
 
 
-async def test_failed_pause_leaves_no_row_of_the_day(conn: AsyncConnection) -> None:
+async def test_failed_pause_leaves_no_row_of_the_day(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # тригер-збій у транзакції тесту створює лише власник
     model, bot = await _world(conn)
     for offset in range(2):
         await _check(conn, DAY0 + offset * DAY_MS, Script("0.4"))
@@ -442,7 +443,8 @@ async def test_failed_pause_leaves_no_row_of_the_day(conn: AsyncConnection) -> N
     assert await _bot(conn, bot) == ("RUNNING", [])
 
 
-async def test_database_keeps_one_check_per_model_and_day_and_never_changes_it(conn: AsyncConnection) -> None:
+async def test_database_keeps_one_check_per_model_and_day_and_never_changes_it(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # перевіряється сам тригер append-only: у `ctb_app` прав на зміну немає взагалі
     model, _bot_id = await _world(conn)
     await _check(conn, DAY0, Script("0.1"))
     base: dict[str, Any] = {

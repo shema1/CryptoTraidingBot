@@ -506,7 +506,7 @@ class _StubSettings:
 
     def database_url(self) -> URL:
         if self._url is None:
-            raise ValueError("POSTGRES_PASSWORD")
+            raise ValueError("POSTGRES_APP_PASSWORD")
         return self._url
 
 

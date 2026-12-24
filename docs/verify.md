@@ -35,9 +35,12 @@ npm --prefix apps/web run typecheck && npm --prefix apps/web test
 
 ```bash
 export POSTGRES_PORT=5433 POSTGRES_USER=ctb POSTGRES_PASSWORD=ctb-test-only POSTGRES_DB=ctb_verify_<n>
+export POSTGRES_APP_PASSWORD=ctb-test-only      # пароль ctb_app один на весь тестовий кластер: іншого не став
 export HOST_ID=vf API_PORT=8010 API_TOKEN=verify-only-local-token-not-a-secret-0001
 docker compose -f ../../docker-compose.test.yml up -d --wait --no-recreate
 docker compose -f ../../docker-compose.test.yml exec -T timescaledb psql -h 127.0.0.1 -U ctb -d postgres -c "CREATE DATABASE $POSTGRES_DB"
+docker compose -f ../../docker-compose.test.yml exec -T -e POSTGRES_APP_PASSWORD -e POSTGRES_DB timescaledb \
+    sh -s <../../infra/db/init/02-app-role.sh   # роль застосунку: вхід і CONNECT до цієї БД
 uv run alembic upgrade head
 uv run python -m app          # у фоні
 ```
@@ -80,6 +83,21 @@ uv run python -m app          # у фоні
 | `GET /system/keys` після старту без ключа | `KEY_MISSING`, `reason: key_not_configured`, `trading_block: KEY_CHECK` |
 | Записати результат ключа без `ContractTrade: Position`, `GET /system/keys` | `TRADE_PERMISSION_MISSING`, `reason: missing_trade_permission:ContractTrade.Position`, `trading_block: KEY_CHECK` |
 | `POST /bots/{id}/start` за такого результату | 409 `COMMAND_REFUSED`, `reason: trading_blocked`, `block: KEY_CHECK`; бот лишається `STOPPED` |
+
+### Роль застосунку в БД
+
+Для негативних випадків з правами бери окрему БД: право `ctb_app` діє в межах БД, але атрибути й членство ролі спільні
+для кластера, тож `ALTER ROLE` і `GRANT <роль> TO ctb_app` тут не виконуй. Зайве право після перевірки забери (`REVOKE`).
+
+| Дія | Очікувано |
+|---|---|
+| БД на `0022` з рядками й стисненим чанком `candles` → `02-app-role.sh` → `alembic upgrade head` | `0023`, кількість рядків кожної таблиці та сама, чанк лишився стисненим |
+| Старт `python -m app` і `python -m app.jobs.worker` | `db_role_ok` у лозі, `GET /system/health` — 200; у `pg_stat_activity` сесії цієї БД від `ctb_app` |
+| Старт без `POSTGRES_APP_PASSWORD` | код 15, `reason: POSTGRES_APP_PASSWORD` |
+| Старт із хибним паролем (`LOCK_WAIT_S=3`) | код 11, у лозі `InvalidPasswordError`, самого пароля немає |
+| Від власника `GRANT DELETE ON audit_log TO ctb_app`, старт | код 15, `db_role_unsafe` з назвою таблиці; бот не працює |
+| Новий volume: окремий compose-файл у тимчасовій теці (своя назва проєкту й порт, `tmpfs` замість volume, `infra/db/init` змонтовано), `COMPOSE_FILE=<файл> PGRO_PASSWORD=… bash scripts/check_db.sh` до і після міграцій | усі рядки `ok`; без `POSTGRES_APP_PASSWORD` ініціалізація завершується, а `check_db.sh` каже `ctb_app не входить` |
+| Від `ctb_app`: `ALTER TABLE audit_log DISABLE TRIGGER ALL`, `SET session_replication_role = replica` | `must be owner of table audit_log`, `permission denied to set parameter` |
 
 ### Веб: вхід
 

@@ -28,11 +28,10 @@ from typing import Any, Final
 import numpy as np
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.core.db import create_engine, session_factory
+from app.core.db import DB_ERRORS, create_engine, session_factory
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.data.backfill import EXCHANGE
 from app.data.gaps import CANDLE_SOURCE
@@ -207,7 +206,7 @@ async def run(settings: Settings, *, experiment_ids: Sequence[str], as_json: boo
     try:
         url = settings.database_url()
     except ValueError:
-        _LOG.error("order_flow_columns_config_invalid", reason="POSTGRES_PASSWORD")
+        _LOG.error("order_flow_columns_config_invalid", reason="POSTGRES_APP_PASSWORD")
         return EXIT_CONFIG_INVALID
     engine = create_engine(url)
     try:
@@ -216,7 +215,7 @@ async def run(settings: Settings, *, experiment_ids: Sequence[str], as_json: boo
     except ChoiceDataError as exc:
         _LOG.error("order_flow_columns_data_missing", reason=str(exc)[:200])
         return EXIT_DATA_MISSING
-    except (OSError, SQLAlchemyError) as exc:
+    except DB_ERRORS as exc:
         _LOG.error("order_flow_columns_db_unavailable", error_type=type(exc).__name__)
         return EXIT_DB_UNAVAILABLE
     finally:

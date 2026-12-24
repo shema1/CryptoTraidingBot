@@ -52,12 +52,12 @@ from app.trading.models import DecisionLog, Order, OrderEvent, Position, Signal
 from app.trading.models import Fill as Fill_
 from app.trading.slippage import SLIPPAGE_SERIES, slippage_atr
 from app.trading.submission import SubmissionPolicy
-from tests.db.conftest import migrated_db, test_db_lock, test_db_url
+from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 from tests.db.factories import fill_values, order_values, position_values, signal_values
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL
 from tests.risk.gate_world import COLUMNS, HOST, PRICE, World, build_world, gate_engine, instrument_upsert
 
-__all__ = ["gate_engine", "migrated_db", "test_db_lock", "test_db_url"]
+__all__ = ["gate_engine", "migrated_db", "owner_db", "test_db_lock", "test_db_url"]
 
 pytestmark = [pytest.mark.integration]
 

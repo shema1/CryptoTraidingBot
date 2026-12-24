@@ -26,11 +26,11 @@ from app.risk.permit import RISK_PERMIT_TTL_MS, EntryPermit, PermitError
 from app.trading.models import DecisionLog, Order, Signal
 from app.trading.order_state import NewOrder, OrderRef, SubmissionBlocked, begin_submission, create_order
 from app.trading.submission import NOT_SENT_CODE, SubmissionPolicy, SubmitOutcome, submit_order
-from tests.db.conftest import migrated_db, test_db_lock, test_db_url
+from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL
 from tests.risk.gate_world import HOST, World, build_world, gate_engine
 
-__all__ = ["gate_engine", "migrated_db", "test_db_lock", "test_db_url"]
+__all__ = ["gate_engine", "migrated_db", "owner_db", "test_db_lock", "test_db_url"]
 
 D = Decimal
 POLICY = SubmissionPolicy(checks=3, check_interval_ms=2_500, recv_window_ms=5_000, escalation_ms=60_000)

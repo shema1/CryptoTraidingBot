@@ -47,6 +47,7 @@ from app.core.clock import monotonic_ms, now_ms
 from app.core.code_version import CodeVersion, detect_code_version
 from app.core.config import Settings
 from app.core.db import create_engine, session_factory
+from app.core.db_role import DbRoleCheckUnavailable, DbRoleUnsafe, ensure_app_role
 from app.core.instance_lock import (
     WORKER_APPLICATION_NAME_PREFIX,
     WORKER_LOCK_ID,
@@ -762,7 +763,7 @@ async def serve(
     try:
         url = settings.database_url()
     except ValueError:
-        _LOG.error("worker_db_not_configured")
+        _LOG.error("worker_db_not_configured", reason="POSTGRES_APP_PASSWORD")
         return EXIT_CONFIG_INVALID
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -795,6 +796,7 @@ async def serve(
         jobs_source = source
 
         async def body() -> None:
+            await ensure_app_role(engine)
             await _record_start(lock, sessions, version, registry)
             await run_worker(sessions, jobs_source, handlers=registry, stop=stop, schedule=schedule)
 
@@ -802,7 +804,9 @@ async def serve(
         return EXIT_OK
     except InstanceLockHeld:
         return EXIT_LOCK_HELD
-    except (InstanceLockUnavailable, WorkerDbUnavailable):
+    except DbRoleUnsafe:
+        return EXIT_CONFIG_INVALID
+    except (InstanceLockUnavailable, WorkerDbUnavailable, DbRoleCheckUnavailable):
         return EXIT_DB_UNAVAILABLE
     except InstanceLockLost:
         return EXIT_LOCK_LOST

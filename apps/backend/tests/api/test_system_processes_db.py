@@ -24,6 +24,7 @@ from app.jobs.models import Job, ProcessStatus
 from app.jobs.processes import load_processes, queued_unknown_kinds, record_process_start
 from tests.api.dbapi import Api
 from tests.api.fakes import FakeLockState
+from tests.db.dbutil import owner_begin
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio, pytest.mark.usefixtures("real_clock")]
 
@@ -35,7 +36,7 @@ KINDS = ("backfill_candles", "drift_check")
 @pytest_asyncio.fixture
 async def clean(engine: AsyncEngine) -> AsyncIterator[None]:
     async def wipe() -> None:
-        async with engine.begin() as conn:
+        async with owner_begin(engine) as conn:
             await conn.execute(delete(ProcessStatus))
             await conn.execute(delete(Job))
 

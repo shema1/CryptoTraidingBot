@@ -59,7 +59,7 @@ def settings(tmp_path: Path) -> Settings:
         _env_file=None,
         log_dir=tmp_path,
         log_console=False,
-        postgres_password=SecretStr(DB_PASSWORD),
+        postgres_app_password=SecretStr(DB_PASSWORD),
     )
 
 

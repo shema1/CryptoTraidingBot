@@ -114,7 +114,7 @@ Backfill ідемпотентний, тож повтор безпечний. Opt
 | 11 | `EXIT_DB_UNAVAILABLE` | БД недоступна весь `LOCK_WAIT_S` або на першому проході черги |
 | 12 | `EXIT_LOCK_LOST` | lock втрачено під час роботи; поточна задача лишається `RUNNING` до прострочення heartbeat |
 | 14 | `EXIT_STOP_TIMEOUT` | цикл не зупинився за `BODY_STOP_TIMEOUT_MS` (5 с) після зовнішнього скасування — аварійний вихід |
-| 15 | `EXIT_CONFIG_INVALID` | немає `POSTGRES_PASSWORD` |
+| 15 | `EXIT_CONFIG_INVALID` | немає `POSTGRES_APP_PASSWORD` або права ролі `ctb_app` не ті (`db_role_unsafe`) |
 
 Подія логів: `worker_starting`, `worker_ready` (`stale_failed`), `job_started`, `job_done`, `job_failed`,
 `job_requeued`, `job_stale`, `shutdown_signal`, `worker_stop_timeout`, `worker_exit`, `worker_schedule_failed`;
@@ -126,7 +126,8 @@ drift (`drift.py`) — `drift_check_scheduled`, `drift_check_recorded`, `drift_c
 ## Конфігурація
 
 Резервні копії (`backup.py`) читають `BACKUP_DIR` і `BACKUP_ALLOW_SAME_DISK` (`app/core/README.md`), а також
-`POSTGRES_*` і `TELEGRAM_*`. Сам воркер нових змінних не має. Пароль і адреса БД — ті самі, що в торгового процесу (`POSTGRES_*`). Очікування lock при
+`POSTGRES_*` (вхід — від власника БД, бо `ctb_app` не може створити БД для перевірки) і `TELEGRAM_*`. Сам воркер нових
+змінних не має. Роль, пароль і адреса БД — ті самі, що в торгового процесу (`ctb_app`, `POSTGRES_APP_PASSWORD`). Очікування lock при
 старті — `LOCK_WAIT_S` (спільна з торговим процесом, за замовчуванням 60). Частка IP —
 `RATE_LIMIT_SHARE_WORKER_PCT` (за замовчуванням 30). Роль лімітера задає код (`ProcessRole.WORKER`), не `.env`.
 `API_TOKEN` і ключі Bybit воркер не читає. Інтервали heartbeat, прострочення, опитування і nice — константи
@@ -139,7 +140,7 @@ drift (`drift.py`) — `drift_check_scheduled`, `drift_check_recorded`, `drift_c
 - `tests/ml/test_optuna_job.py` (`integration`) — черга `optuna_meta`, `CANCELED`, продовження і `HANDLER_ERROR` без історії. Навчання і скасування посеред навчання — `tests/ml/test_optuna_study.py` (`slow`, потрібен libomp).
 - `tests/jobs/test_drift_db.py` (`integration`) — warning без паузи; три порушення поспіль ставлять `DRIFT` лише активним ботам моделі; PSI рівно 0.25 обриває серію; PSI вище 0.25, але не вище порогу фічі (p95 нуля), — не порушення; `UNMEASURABLE` серію не змінює; три `UNMEASURABLE` поспіль ставлять `DRIFT` (вимір між ними обнуляє лік) і знову після ручного зняття; `UNMEASURABLE` одразу після серії ≥ 3 тримає паузу; насичений поріг логується; повторна пауза після ручного зняття; `rule_only` пропускається; повтор і гонка запису не дублюють паузу; збій паузи не лишає рядка; обмеження й append-only `drift_checks`; одна задача на добу; завантажувач не читає даних від `day_ms`; хук розкладу переживає збій; наскрізний `measure_registered` на свічках з БД і справжньому артефакті meta.
 - `tests/jobs/test_backup.py` — ротація (приклади й property-тест hypothesis), маніфест і його відмови, тека копій (не задана, немає, у репозиторії, той самий диск без прапорця і з ним), `dump` на фейкових знімку й утилітах (файли й права 0600, ротація лише після успіху, `.partial` прибирається, мало місця, порожній дамп, зменшення рядків, зайнята тека), `verify` (немає копії, зіпсований дамп — відмова до з'єднання з БД), `status` (вік 26 год), Telegram (один раз на збій, збій доставки не змінює код, `status` мовчить).
-- `tests/jobs/test_backup_db.py` (`integration`, потрібен `docker`) — справжні `pg_dump` → `pg_restore` у контейнері на власній БД-джерелі: кількості збігаються точно, рядки після знімка не потрапляють ні в дамп, ні в маніфест, розбіжність кількостей і зіпсований дамп — відмова з видаленою тимчасовою БД, з'єднання копії не тримають блокувань таблиць під час дампу.
+- `tests/jobs/test_backup_db.py` (`integration`, потрібен `docker`) — справжні `pg_dump` → `pg_restore` у контейнері на власній БД-джерелі: кількості збігаються точно, рядки після знімка не потрапляють ні в дамп, ні в маніфест, розбіжність кількостей і зіпсований дамп — відмова з видаленою тимчасовою БД, з'єднання копії не тримають блокувань таблиць під час дампу; у відновленій копії `ctb_app` пише ордери й свічки, але не журнали; зайве право ролі — відмова `app_role_rights_wrong`; копія до міграції 0023 — лише попередження.
 - `tests/jobs/test_worker_process.py` (`integration` + `slow`) — другий воркер не стартує (код 10, задачу не бере); SIGTERM під час очікування lock — код 0; втрата lock — код 12, задача `RUNNING`; `kill -9` лишає `RUNNING`, наступний старт бере lock і ставить `FAILED`; SIGTERM повертає задачу в `QUEUED`.
 
 ## Стан реалізації

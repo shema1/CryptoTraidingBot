@@ -57,7 +57,7 @@ from app.trading.bot_data import (
     stores_candles,
 )
 from app.trading.models import Bot
-from tests.db.dbutil import make_engine
+from tests.db.dbutil import make_engine, owner_begin
 from tests.db.factories import make_account, make_bot
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL, make_fake
 
@@ -206,7 +206,7 @@ async def engine(migrated_db: URL) -> AsyncIterator[AsyncEngine]:
     eng = make_engine(migrated_db)
     try:
         # Дані ринку закомічені попередніми тестами воркера: ряд символу кожен тест починає з нуля.
-        async with eng.begin() as conn:
+        async with owner_begin(eng) as conn:
             for table in (
                 StoredCandle,
                 StoredFunding,

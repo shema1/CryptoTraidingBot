@@ -11,8 +11,9 @@
   ніколи; після невдалої копії ротації немає.
 - `verify` — sha256 і версія TimescaleDB, далі відновлення копії (найновішої або `--file`) у тимчасову БД
   `<POSTGRES_DB>_restore_check` (`timescaledb_pre_restore()` → `pg_restore` → `timescaledb_post_restore()`) і звірка
-  кількості рядків кожної таблиці з маніфестом. Тимчасова БД видаляється завжди, також після помилки: відновлена копія
-  з ботами того самого акаунта не має лишатися поруч із робочою (advisory lock діє в межах БД, T0.6).
+  кількості рядків кожної таблиці з маніфестом і прав ролі застосунку `ctb_app` (рішення 0069). Тимчасова БД
+  видаляється завжди, також після помилки: відновлена копія з ботами того самого акаунта не має лишатися поруч із
+  робочою (advisory lock діє в межах БД, T0.6).
 - `status` — скільки копій, вік найновішої, обсяг і вільне місце на диску копій.
 
 `pg_dump`/`pg_restore` запускаються в контейнері TimescaleDB (`docker compose exec`), тож їхня версія збігається з
@@ -51,7 +52,8 @@ import asyncpg
 from pydantic import ValidationError
 
 from app.core.clock import monotonic_ms, now_ms
-from app.core.config import REPO_ROOT, TEST_DB_SUFFIX, Settings
+from app.core.config import APP_DB_ROLE, REPO_ROOT, TEST_DB_SUFFIX, Settings
+from app.core.db_role import ROLE_PROBLEMS_SQL
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.core.telegram import TelegramClient, TelegramError
 
@@ -84,6 +86,8 @@ CONNECT_TIMEOUT_S: Final = 10
 SNAPSHOT_LOCK_TIMEOUT_MS: Final = 300_000
 DUMP_LOCK_WAIT_TIMEOUT: Final = "300s"
 RESTORE_CHECK_SUFFIX: Final = "_restore_check"
+# З цієї ревізії Alembic (номери рівної довжини) дамп містить права ролі застосунку `ctb_app`.
+APP_ROLE_REVISION: Final = "0023"
 # Ці таблиці не мають зменшуватись між копіями (ТЗ §12.2 звіряє саме їх): зменшення — попередження.
 WATCHED_TABLES: Final = ("public.candles", "public.orders")
 MANIFEST_FORMAT: Final = 1
@@ -414,15 +418,17 @@ ORDER BY 1
 
 async def connect(settings: Settings, database: str, *, lock_timeout_ms: int = 0) -> asyncpg.Connection:
     """Окреме з'єднання asyncpg. Пароль — з `Settings` і не логується. `lock_timeout_ms` 0 — без обмеження."""
-    password = settings.postgres_password
-    if password is None:
-        raise BackupError("postgres_password_missing", EXIT_CONFIG_INVALID)
+    # Від власника: `pg_dump` має прочитати все, а `verify` — створити БД (`ctb_app` ні того, ні іншого не може).
+    try:
+        url = settings.owner_database_url()
+    except ValueError:
+        raise BackupError("postgres_password_missing", EXIT_CONFIG_INVALID) from None
     try:
         return await asyncpg.connect(
-            host=settings.postgres_host,
-            port=settings.postgres_port,
-            user=settings.postgres_user,
-            password=password.get_secret_value(),
+            host=url.host,
+            port=url.port,
+            user=url.username,
+            password=url.password,
             database=database,
             timeout=CONNECT_TIMEOUT_S,
             server_settings={"application_name": "ctb-backup", "lock_timeout": str(lock_timeout_ms)},
@@ -807,9 +813,24 @@ async def _restore_into(settings: Settings, tools: PgTools, entry: BackupEntry, 
         await conn.execute(
             "SELECT alter_job(job_id, scheduled => false) FROM timescaledb_information.jobs WHERE job_id >= 1000"
         )
+        await _check_app_role(conn, entry)
         return await row_counts(conn)
     finally:
         await conn.close()
+
+
+async def _check_app_role(conn: asyncpg.Connection, entry: BackupEntry) -> None:
+    """Права `ctb_app` відновлюються з дампу: після аварії бот має писати ордери, але не журнали (рішення 0069).
+
+    Копія, старша за міграцію 0023, цих прав ще не містить — їх дасть `alembic upgrade head` після відновлення.
+    """
+    revision = entry.manifest.alembic_revision
+    if revision is None or revision < APP_ROLE_REVISION:
+        _LOG.warning("restore_app_role_not_in_backup", file=entry.dump_path.name, alembic_revision=revision)
+        return
+    problems = [f"{row[0]}:{row[1]}" for row in await conn.fetch(ROLE_PROBLEMS_SQL, APP_DB_ROLE)]
+    if problems:
+        raise BackupError("app_role_rights_wrong", EXIT_VERIFY_FAILED, ", ".join(problems)[:1000])
 
 
 # ---------------------------------------------------------------------------------------------------- status

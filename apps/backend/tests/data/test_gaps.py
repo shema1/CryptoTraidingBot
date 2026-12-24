@@ -327,7 +327,10 @@ async def test_edge_slots_of_the_window_are_gaps_and_the_touching_window_is_not(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_repeat_is_silent_and_a_filled_hole_can_reopen(conn: AsyncConnection, fake_clock: FakeClock) -> None:
+async def test_repeat_is_silent_and_a_filled_hole_can_reopen(
+    owner_conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    conn = owner_conn  # свічку посеред сценарію видаляє людина від власника: `ctb_app` не має `DELETE`
     await _detect(conn, start_ms=GRID, end_ms=GRID + HOUR)
     [(gap_id, from_ms, to_ms)] = await _open_gaps(conn)
     assert (from_ms, to_ms) == (GRID, GRID + HOUR)
@@ -638,9 +641,10 @@ async def test_a_gap_split_in_the_middle_keeps_its_detection_time(conn: AsyncCon
 @pytest.mark.integration
 @pytest.mark.asyncio
 async def test_a_lost_candle_between_two_gaps_joins_them_and_warns(
-    conn: AsyncConnection, fake_clock: FakeClock
+    owner_conn: AsyncConnection, fake_clock: FakeClock
 ) -> None:
     """Зник слот між двома дірками — нові пропущені дані: `warning`; другий рядок закривається як злитий."""
+    conn = owner_conn  # свічку посеред сценарію видаляє людина від власника: `ctb_app` не має `DELETE`
     await _store(conn, [GRID + HOUR, GRID + 3 * HOUR, GRID + 4 * HOUR, GRID + 5 * HOUR])
     await _detect(conn)
     [(first_id, _f1, _t1), (second_id, _f2, _t2)] = await _open_gaps(conn)

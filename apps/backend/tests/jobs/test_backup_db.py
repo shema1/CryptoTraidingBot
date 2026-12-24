@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from decimal import Decimal
 from pathlib import Path
 from typing import IO
@@ -16,13 +16,16 @@ from typing import IO
 import asyncpg
 import pytest
 import pytest_asyncio
-from sqlalchemy import insert
+from sqlalchemy import insert, text
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import DBAPIError
+from structlog.testing import capture_logs
 
 from app.core.config import Settings
 from app.data.models import Candle
 from app.jobs import backup
 from app.jobs.backup import EXIT_VERIFY_FAILED, BackupError, DockerPgTools
+from tests.db.conftest import app_role_url
 from tests.db.dbutil import make_engine, run_alembic
 from tests.db.factories import T0, make_account, make_order
 
@@ -189,6 +192,92 @@ async def test_failed_restore_drops_the_scratch_db(source: URL, tmp_path: Path) 
         await backup.run_verify(settings, DockerPgTools(), restore_name=scratch)
     assert excinfo.value.reason == "pg_restore_failed"
     assert not await _exists(source, scratch)
+
+
+def _before_role_check(monkeypatch: pytest.MonkeyPatch, scratch: URL, action: Callable[[URL], Awaitable[None]]) -> None:
+    """Дія в уже відновленій тимчасовій БД, перед справжньою перевіркою прав (сама перевірка не підміняється)."""
+    real = backup._check_app_role
+
+    async def wrapped(conn: asyncpg.Connection, entry: backup.BackupEntry) -> None:
+        await action(scratch)
+        await real(conn, entry)
+
+    monkeypatch.setattr(backup, "_check_app_role", wrapped)
+
+
+async def test_the_app_role_keeps_its_rights_in_the_restored_copy(
+    source: URL, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Після аварії бот має писати ордери й свічки у відновлену БД, але не змінювати журнали (T0.14)."""
+    assert source.database is not None
+    settings = _settings(source, tmp_path)
+    await backup.run_dump(settings, DockerPgTools())
+    scratch = f"{source.database}_rc"
+    checked: list[str] = []
+
+    async def as_app(url: URL) -> None:
+        # Тимчасова БД перевірки закрита для всіх, крім власника. У справжньому відновленні вхід дає 02-app-role.sh.
+        admin = await _admin(source)
+        try:
+            await admin.execute(f'GRANT CONNECT ON DATABASE "{url.database}" TO ctb_app')
+        finally:
+            await admin.close()
+        engine = make_engine(app_role_url(url))
+        try:
+            async with engine.connect() as conn:
+                tx = await conn.begin()
+                assert (await conn.execute(text("SELECT current_user"))).scalar_one() == "ctb_app"
+                account = await make_account(conn)
+                await make_order(conn, account, "demo", None, origin="ORPHAN", state="OPEN", exchange_order_id="ex-9")
+                await conn.execute(text("UPDATE candles SET volume = volume + 1"))
+                for statement in ("UPDATE audit_log SET reason = 'x'", "ALTER TABLE audit_log DISABLE TRIGGER ALL"):
+                    with pytest.raises(DBAPIError, match=r"permission denied|must be owner"):
+                        async with conn.begin_nested():
+                            await conn.execute(text(statement))
+                    checked.append(statement)
+                await tx.rollback()  # `verify` далі звіряє кількість рядків
+        finally:
+            await engine.dispose()
+
+    _before_role_check(monkeypatch, source.set(database=scratch), as_app)
+    await backup.run_verify(settings, DockerPgTools(), restore_name=scratch)
+    assert len(checked) == 2
+
+
+async def test_verify_fails_when_the_restored_app_role_has_extra_rights(
+    source: URL, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert source.database is not None
+    settings = _settings(source, tmp_path)
+    await backup.run_dump(settings, DockerPgTools())
+    scratch = f"{source.database}_rc"
+
+    async def loosen(url: URL) -> None:
+        engine = make_engine(url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text("GRANT DELETE ON audit_log TO ctb_app"))
+        finally:
+            await engine.dispose()
+
+    _before_role_check(monkeypatch, source.set(database=scratch), loosen)
+    with pytest.raises(BackupError) as excinfo:
+        await backup.run_verify(settings, DockerPgTools(), restore_name=scratch)
+    assert (excinfo.value.reason, excinfo.value.exit_code) == ("app_role_rights_wrong", EXIT_VERIFY_FAILED)
+    assert "audit_log" in excinfo.value.detail
+    assert not await _exists(source, scratch)
+
+
+async def test_a_copy_older_than_the_role_is_verified_with_a_warning(source: URL, tmp_path: Path) -> None:
+    """Копія на 0022 справна: прав ще немає, їх дасть `alembic upgrade head` після відновлення."""
+    assert source.database is not None
+    await run_alembic(source, "downgrade", "0022")
+    settings = _settings(source, tmp_path)
+    made = await backup.run_dump(settings, DockerPgTools())
+    assert made.entry.manifest.alembic_revision == "0022"
+    with capture_logs() as logs:
+        await backup.run_verify(settings, DockerPgTools(), restore_name=f"{source.database}_rc")
+    assert [e["alembic_revision"] for e in logs if e["event"] == "restore_app_role_not_in_backup"] == ["0022"]
 
 
 async def test_snapshot_reports_versions_and_counts(source: URL, tmp_path: Path) -> None:

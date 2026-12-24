@@ -61,7 +61,7 @@ def _optuna_params(*, experiment_id: str | None = None) -> dict[str, Any]:
 
 
 async def _clear_optuna(api: Api) -> None:
-    await api.sql(delete(Job).where(Job.dedup_key == DEDUP))
+    await api.owner_sql(delete(Job).where(Job.dedup_key == DEDUP))
 
 
 async def test_optuna_spec_matches_the_search_and_research_defaults(api_factory: Any) -> None:

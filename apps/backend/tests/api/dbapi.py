@@ -27,7 +27,7 @@ from tests.api.fakes import (
     make_app,
     make_settings,
 )
-from tests.db.dbutil import make_engine
+from tests.db.dbutil import make_engine, owner_begin
 
 HOST = "t6"
 AUTH = {"Authorization": f"Bearer {API_TOKEN}"}
@@ -64,6 +64,11 @@ class Api:
     async def sql(self, stmt: Any) -> Any:
         async with self.engine.begin() as conn:
             return await conn.execute(stmt)
+
+    async def owner_sql(self, stmt: Any) -> None:
+        """Прибирання (`DELETE`), якого роль застосунку не може."""
+        async with owner_begin(self.engine) as conn:
+            await conn.execute(stmt)
 
     async def audit(self, action: str, **where: Any) -> list[Any]:
         stmt = select(

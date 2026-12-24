@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import os
 from pathlib import Path
 from typing import Annotated
@@ -35,6 +36,7 @@ def test_defaults() -> None:
     assert settings.log_backup_count == 10
     assert settings.log_console is True
     assert settings.postgres_password is None
+    assert settings.postgres_app_password is None
     assert settings.lock_wait_s == 60
 
 
@@ -179,7 +181,7 @@ def test_postgres_port_bounds(port: int) -> None:
 
 
 def test_database_url_main_and_test() -> None:
-    settings = _settings(postgres_password=DB_PASSWORD, postgres_db="ctb", postgres_port=5433)
+    settings = _settings(postgres_app_password=DB_PASSWORD, postgres_db="ctb", postgres_port=5433)
     main = settings.database_url()
     test = settings.database_url(test=True)
     assert (main.drivername, main.host, main.port, main.database) == ("postgresql+asyncpg", "127.0.0.1", 5433, "ctb")
@@ -188,14 +190,53 @@ def test_database_url_main_and_test() -> None:
 
 
 def test_database_url_hides_password() -> None:
-    url = _settings(postgres_password=DB_PASSWORD).database_url()
-    assert DB_PASSWORD not in repr(url)
-    assert DB_PASSWORD not in str(url)
+    settings = _settings(postgres_app_password=DB_PASSWORD, postgres_password=DB_PASSWORD)
+    for url in (settings.database_url(), settings.owner_database_url()):
+        assert DB_PASSWORD not in repr(url)
+        assert DB_PASSWORD not in str(url)
 
 
 def test_database_url_requires_password() -> None:
-    with pytest.raises(ValueError, match="POSTGRES_PASSWORD"):
+    with pytest.raises(ValueError, match="POSTGRES_APP_PASSWORD"):
         _settings().database_url()
+    with pytest.raises(ValueError, match="POSTGRES_PASSWORD"):
+        _settings().owner_database_url()
+
+
+# --- Роль застосунку й власник БД (T0.14, рішення 0069) ---
+
+
+def test_the_app_never_connects_as_the_owner() -> None:
+    owner_secret = "owner-" + DB_PASSWORD
+    settings = _settings(postgres_user="ctb", postgres_password=owner_secret, postgres_app_password=DB_PASSWORD)
+    app, owner = settings.database_url(), settings.owner_database_url(test=True)
+    assert (app.username, app.password) == ("ctb_app", DB_PASSWORD)
+    assert (owner.username, owner.password, owner.database) == ("ctb", owner_secret, "ctb_test")
+
+
+def test_a_missing_app_password_has_no_fallback_to_the_owner() -> None:
+    with pytest.raises(ValueError, match="POSTGRES_APP_PASSWORD"):
+        _settings(postgres_password=DB_PASSWORD).database_url()
+
+
+def test_the_owner_may_not_be_the_app_role() -> None:
+    with pytest.raises(ValidationError, match="ctb_app"):
+        _settings(postgres_user="ctb_app")
+
+
+def test_only_migrations_and_backups_use_the_owner() -> None:
+    """Будь-який інший виклик повернув би застосунку права на `DISABLE TRIGGER`."""
+    backend = REPO_ROOT / "apps" / "backend"
+    names = {"owner_database_url", "postgres_password", "postgres_user"}
+    users = {
+        path.relative_to(backend).as_posix()
+        for path in [*(backend / "app").rglob("*.py"), backend / "migrations" / "env.py"]
+        if any(
+            isinstance(node, ast.Attribute) and node.attr in names
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
+        )
+    }
+    assert users == {"app/core/config.py", "app/jobs/backup.py", "migrations/env.py"}
 
 
 # ---------------------------------------------------------------- локальний API (T0.7)

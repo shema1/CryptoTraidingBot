@@ -1,5 +1,9 @@
 """Фікстури integration-тестів схеми (T0.4). Працюють лише з тестовою БД `<POSTGRES_DB>_test`.
 
+Ролі (T0.14, рішення 0069): `migrated_db` і `conn` — роль застосунку `ctb_app`, тобто ті самі права, що в роботі;
+`owner_db` і `owner_conn` — власник БД: міграції, підготовка й прибирання рядків, тести самих тригерів. Пароль ролі
+тести не ставлять (звичайний `pytest` іде в кластер із `.env`): це робить `infra/db/init/02-app-role.sh`.
+
 Без запущеної БД тести пропускаються з причиною; `CTB_REQUIRE_DB=1` перетворює пропуск на помилку.
 Кожен тест працює у власній транзакції, яка відкочується (дані між тестами не протікають).
 
@@ -11,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
@@ -18,6 +23,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import IO
 
+import asyncpg
 import pytest
 import pytest_asyncio
 from sqlalchemy.engine import URL
@@ -42,8 +48,9 @@ def _require_db() -> bool:
 
 @pytest.fixture(scope="session")
 def test_db_url() -> URL:
+    """Тестова БД від імені власника (міграції, створення й прибирання БД)."""
     try:
-        url = Settings().database_url(test=True)
+        url = Settings().owner_database_url(test=True)
     except ValueError as exc:  # немає POSTGRES_PASSWORD
         if _require_db():
             raise
@@ -130,19 +137,64 @@ def test_db_lock(test_db_url: URL) -> IO[str] | None:
     return hold_test_db_lock(test_db_url.database)
 
 
+def app_role_url(owner_url: URL) -> URL:
+    """Та сама БД від ролі застосунку `ctb_app` (пароль — `POSTGRES_APP_PASSWORD`)."""
+    return Settings().database_url(test=True).set(database=owner_url.database)
+
+
 @pytest.fixture(scope="session")
-def migrated_db(test_db_url: URL, test_db_lock: IO[str] | None) -> URL:
-    """Тестова БД на `head`, починаючи з порожньої схеми. Лише під блокуванням `test_db_lock`."""
+def owner_db(test_db_url: URL, test_db_lock: IO[str] | None) -> URL:
+    """Тестова БД на `head` від імені власника, починаючи з порожньої схеми. Лише під блокуванням `test_db_lock`."""
     asyncio.run(clear_mechanical_rows(test_db_url))
     asyncio.run(run_alembic(test_db_url, "downgrade", "base"))
     asyncio.run(run_alembic(test_db_url, "upgrade", "head"))
     return test_db_url
 
 
+@pytest.fixture(scope="session")
+def migrated_db(owner_db: URL) -> URL:
+    """Тестова БД на `head` від ролі застосунку `ctb_app`: код у тестах має рівно ті права, що в роботі."""
+    try:
+        url = app_role_url(owner_db)
+    except ValueError as exc:  # немає POSTGRES_APP_PASSWORD
+        if _require_db():
+            raise
+        pytest.skip(f"роль застосунку не налаштована: {exc}")
+
+    async def _ping() -> None:
+        engine = make_engine(url)
+        try:
+            async with engine.connect():
+                pass
+        finally:
+            await engine.dispose()
+
+    try:
+        asyncio.run(_ping())
+    except asyncpg.InvalidPasswordError:
+        if _require_db():
+            raise
+        pytest.skip("пароль ролі ctb_app не поставлено: infra/db/init/02-app-role.sh (getting-started, розділ 4)")
+    return url
+
+
 @pytest_asyncio.fixture
 async def conn(migrated_db: URL) -> AsyncIterator[AsyncConnection]:
-    """З'єднання з відкритою транзакцією; після тесту — rollback."""
-    engine = make_engine(migrated_db)
+    """З'єднання ролі застосунку з відкритою транзакцією; після тесту — rollback."""
+    async with rolled_back(migrated_db) as connection:
+        yield connection
+
+
+@pytest_asyncio.fixture
+async def owner_conn(owner_db: URL) -> AsyncIterator[AsyncConnection]:
+    """Те саме від власника: тести самих тригерів і підготовка, якої роль застосунку не може."""
+    async with rolled_back(owner_db) as connection:
+        yield connection
+
+
+@contextlib.asynccontextmanager
+async def rolled_back(url: URL) -> AsyncIterator[AsyncConnection]:
+    engine = make_engine(url)
     try:
         async with engine.connect() as connection:
             transaction = await connection.begin()

@@ -70,12 +70,11 @@ from typing import Final
 
 from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.core.clock import now_ms
 from app.core.config import REPO_ROOT, Settings
-from app.core.db import create_engine, session_factory
+from app.core.db import DB_ERRORS, create_engine, session_factory
 from app.core.instance_lock import LOCK_NAMESPACE, RESEARCH_LOCK_ID
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.data.backfill import backfill_symbols
@@ -332,7 +331,7 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
     try:
         url = settings.database_url()
     except ValueError:
-        _LOG.error("research_config_invalid", reason="POSTGRES_PASSWORD")
+        _LOG.error("research_config_invalid", reason="POSTGRES_APP_PASSWORD")
         return EXIT_CONFIG_INVALID
     engine = create_engine(url)
     try:
@@ -502,7 +501,7 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
         # кінцю запечатаного вікна (рішення 0025), тож це означає зміну даних на початку вікна чи витік — розібратись.
         _LOG.error("research_split_rejected", error=str(exc), hint="docs/runbooks/getting-started.md, крок 5А.3")
         return EXIT_SPLIT_REJECTED
-    except (OSError, SQLAlchemyError) as exc:
+    except DB_ERRORS as exc:
         _LOG.error("research_db_unavailable", error_type=type(exc).__name__)
         return EXIT_DB_UNAVAILABLE
     finally:

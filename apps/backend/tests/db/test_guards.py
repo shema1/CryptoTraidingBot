@@ -99,7 +99,8 @@ async def test_no_transitions_from_terminal_states(conn: AsyncConnection, termin
     )
 
 
-async def test_orders_cannot_be_deleted_or_truncated(conn: AsyncConnection) -> None:
+async def test_orders_cannot_be_deleted_or_truncated(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # перевіряється сам тригер: у `ctb_app` права `DELETE` немає взагалі
     _, _, order = await _bot_order(conn)
     await expect_violation(conn, delete(Order).where(Order.id == order), "orders: DELETE is forbidden")
     await expect_violation(conn, text("TRUNCATE orders CASCADE"), "orders: TRUNCATE is forbidden")
@@ -614,7 +615,8 @@ async def test_exchange_order_qty_grows_with_partial_fills(conn: AsyncConnection
     )
 
 
-async def test_open_position_cannot_be_deleted(conn: AsyncConnection) -> None:
+async def test_open_position_cannot_be_deleted(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # перевіряється сам тригер: у `ctb_app` права `DELETE` немає взагалі
     account = await make_account(conn)
     bot = await make_bot(conn, account)
     position = await ok(conn, insert(Position).values(position_values(bot, account)).returning(Position.id))

@@ -36,6 +36,7 @@ from app.data.backfill import SessionFactory
 from app.jobs.models import Job, ProcessStatus
 from app.jobs.processes import load_processes
 from app.jobs.worker import ERROR_STALE_HEARTBEAT, EXIT_LOCK_HELD, EXIT_LOCK_LOST, EXIT_OK
+from tests.db.dbutil import owner_begin
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow, pytest.mark.asyncio]
 
@@ -112,7 +113,7 @@ class Start(Protocol):
 
 
 async def _wipe(engine: AsyncEngine) -> None:
-    async with engine.begin() as conn:
+    async with owner_begin(engine) as conn:
         await conn.execute(delete(Job))
         await conn.execute(delete(ProcessStatus))
 

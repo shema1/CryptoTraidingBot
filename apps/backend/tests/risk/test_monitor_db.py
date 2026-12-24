@@ -31,12 +31,12 @@ from app.risk.models import EmergencyRun, EquitySnapshot, LedgerEntry, RiskEvent
 from app.risk.monitor import RiskEvaluation, RiskMonitor, RiskReleaseRefused, reanchor_equity, release_halted
 from app.trading.models import Bot
 from app.trading.models import Position as PositionRow
-from tests.db.conftest import migrated_db, test_db_lock, test_db_url
+from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 from tests.db.factories import make_audit, make_bot, position_values
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL
 from tests.risk.gate_world import World, build_world, gate_engine, risk_limits
 
-__all__ = ["gate_engine", "migrated_db", "test_db_lock", "test_db_url"]
+__all__ = ["gate_engine", "migrated_db", "owner_db", "test_db_lock", "test_db_url"]
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 

@@ -55,6 +55,7 @@ from app.jobs.worker import (
 )
 from tests.data.test_derivatives_backfill import Book, _fill
 from tests.data.test_order_flow_backfill import TRADES, Archive
+from tests.db.dbutil import owner_begin
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL, hourly_candle, make_fake
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -73,7 +74,7 @@ def _instant(clock: FakeClock) -> Callable[[float], Coroutine[Any, Any, None]]:
 
 
 async def _wipe(engine: AsyncEngine) -> None:
-    async with engine.begin() as conn:
+    async with owner_begin(engine) as conn:
         await conn.execute(delete(DataGap))
         await conn.execute(delete(Candle))
         await conn.execute(delete(FundingRate))

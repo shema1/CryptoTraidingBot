@@ -52,7 +52,8 @@ cp .env.example .env && chmod 600 .env
 
 | Змінна | Що це | Як отримати |
 | --- | --- | --- |
-| `POSTGRES_PASSWORD` | пароль власника БД `ctb` | довгий випадковий рядок (команда нижче) |
+| `POSTGRES_PASSWORD` | пароль власника БД `ctb`: лише міграції й резервні копії | довгий випадковий рядок (команда нижче) |
+| `POSTGRES_APP_PASSWORD` | пароль ролі `ctb_app`, від якої працюють торговий процес, воркер, колектор і команди. Вона не може вимкнути захист журналів (рішення 0069). Без нього вони не стартують (код виходу 15) | ще один довгий випадковий рядок |
 | `POSTGRES_READONLY_PASSWORD` | пароль read-only ролі `ctb_readonly` (MCP `postgres-readonly`) | інший довгий випадковий рядок |
 | `API_TOKEN` | bearer-токен локального API: «пароль», без якого жодна сторінка в браузері не може керувати ботом (ТЗ §14). Без нього торговий процес не стартує (код виходу 15) | `≥ 32` символи `[A-Za-z0-9._~+/-]`, з них ≥ 10 різних — команда нижче |
 | `HOST_ID` | ідентифікатор цього комп'ютера (ТЗ §6.4): входить у кожен `clientOrderId`, і акаунт біржі торгується лише з комп'ютера, чий `HOST_ID` дорівнює `allowed_host_id` акаунта. Без нього торговий процес не стартує (код виходу 15) | придумайте самі: рівно 2 символи `[a-z0-9]`, різні на кожному комп'ютері (напр. `w1` — Windows-ПК, `m1` — Mac) |
@@ -63,8 +64,10 @@ cp .env.example .env && chmod 600 .env
 python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-- Паролі `POSTGRES_*` застосовуються **лише при першому створенні volume** БД. Змінити їх пізніше — через
-  `ALTER ROLE … PASSWORD …` у `psql`, а не правкою `.env`.
+- Паролі `POSTGRES_PASSWORD` і `POSTGRES_READONLY_PASSWORD` застосовуються **лише при першому створенні volume** БД.
+  Змінити їх пізніше — через `ALTER ROLE … PASSWORD …` у `psql`, а не правкою `.env`.
+- `POSTGRES_APP_PASSWORD` можна змінити будь-коли: новий рядок у `.env`, далі кроки 5 і 6 з розділу 8.1 і перезапуск
+  процесів.
 - Зберігайте копію `.env` у менеджері паролів (не поряд із дампами БД, ТЗ §14).
 - Токен або пароль засвітився — згенеруйте новий, замініть у `.env` і перезапустіть бекенд.
 
@@ -285,7 +288,8 @@ docker compose up -d --wait timescaledb
 ```
 
 Команда чекає стану `healthy`. Помилка `задайте POSTGRES_PASSWORD у .env` — не заповнено крок 2.
-Повна перевірка (порт лише на 127.0.0.1, read-only роль не пише, тестова БД існує) — з паролем `ctb_readonly`:
+Повна перевірка (порт лише на 127.0.0.1, read-only роль не пише, тестова БД існує, `ctb_app` входить зі своїм паролем і
+не може вимкнути захист журналів) — з паролем `ctb_readonly`:
 
 ```bash
 PGRO_PASSWORD=<POSTGRES_READONLY_PASSWORD> bash scripts/check_db.sh
@@ -420,7 +424,7 @@ cd apps/backend && uv run python -m app.ml.mechanical create --strategy ema_cros
 модель → «Створити» → «Старт». Біля моделі має бути чип «Механічний», а в Telegram про угоди — рядок «Механічний бот:
 перевірка механіки, не модель». `--strategy breakout` — друге правило каталогу. Сигнали рідкі: за кілька днів угод може
 бути одиниці, тож ордери перевіряйте ще й через `[Test Long]`/`[Test Short]`. Коди: 2 — символ поза `TRADING_SYMBOL` і
-`RESEARCH_SYMBOLS`, 11 — БД недоступна, 15 — немає `POSTGRES_PASSWORD`, 19 — відмова (найчастіше незакомічені зміни
+`RESEARCH_SYMBOLS`, 11 — БД недоступна, 15 — немає `POSTGRES_APP_PASSWORD`, 19 — відмова (найчастіше незакомічені зміни
 коду). Логи — `logs/mechanical/`.
 
 Калібрування slippage (T5.8): коли боти Demo чи Live набрали виконані ордери, звіт фактичного slippage проти моделі
@@ -433,7 +437,7 @@ cd apps/backend && uv run python -m app.ml.slippage_calibration
 
 `--model-version <версія>` — одна модель, `--json` — машинний формат. Рядків ще немає — «Рядків slippage немає»
 (код 0); невідома модель чи модель без `cost_model` — код 13 (`slippage_calibration_model_refused`, звіти інших
-моделей однаково друкуються); БД недоступна — код 11; немає `POSTGRES_PASSWORD` — код 15. Рекомендацію
+моделей однаково друкуються); БД недоступна — код 11; немає `POSTGRES_APP_PASSWORD` — код 15. Рекомендацію
 рахують лише рядки Demo і Live (Testnet показано окремо), лише щонайменше з 20 вчасних рядків на ногу і лише в бік
 більших витрат. Логи — `logs/slippage_calibration/`.
 
@@ -782,6 +786,12 @@ Emergency Stop екран відправляє лише після діалог�
 | Симптом | Причина | Що зробити |
 | --- | --- | --- |
 | `python -m app` → код 15, `api_token_missing` | немає `API_TOKEN` у `.env` | крок 2 |
+| `python -m app` → код 15, `database_password_missing`; команда → код 15, `…_config_invalid` з `reason: POSTGRES_APP_PASSWORD` | немає `POSTGRES_APP_PASSWORD` у `.env` | крок 2; на наявній БД — розділ 8.1 |
+| код 11, у лозі `InvalidPasswordError` (`last_error` чи `error_type`) | БД працює, але не приймає пароль `ctb_app`: роль ще без пароля або пароль у `.env` змінено, а в БД ні | розділ 8.1, кроки 5 і 6 |
+| код 15, `db_role_unsafe` (critical) | права ролі не ті, що задумано; `problems` називає їх: `superuser`, `owner`, `member_of`, `excess_…` — зайві, `missing_…`, `schema_missing` — бракує | `missing_…`/`schema_missing` — `uv run alembic upgrade head`; зайві права — розділ 8.1, «Якщо права зайві» |
+| код 11, `db_role_check_unavailable` | БД не відповіла на перевірку прав ролі | крок 4 і перезапуск |
+| `alembic upgrade head` → `role ctb_app has excess rights` | роль `ctb_app` уже є й має зайві права | розділ 8.1, «Якщо права зайві» |
+| помилка валідації `POSTGRES_USER — власник БД, а не роль застосунку ctb_app` | у `POSTGRES_USER` вписано `ctb_app` | лишити порожнім: власник — `ctb` |
 | помилка валідації `API_TOKEN: щонайменше 32 символи…` | токен закороткий або слабкий | згенерувати командою з кроку 2 |
 | помилка валідації `CONFIRM_TOKEN: …` / `CONFIRM_TOKEN має відрізнятися від API_TOKEN` | токен підтвердження слабкий або збігається з `API_TOKEN` | згенерувати окремо командою з кроку 2 |
 | дія з підтвердженням → 503 `CONFIRMATION_UNAVAILABLE` | немає `CONFIRM_TOKEN` у `.env` (Live-старт, послаблення лімітів, approve моделі, позначка спроби, тестовий вхід, закриття позиції) | задати (розділ 2, необов'язкові) і перезапустити `python -m app` |
@@ -800,11 +810,11 @@ Emergency Stop екран відправляє лише після діалог�
 | `startup_reconcile_escalated` (critical) | стартова звірка акаунта не проходить довше `RECONCILE_ESCALATION_S` (біржа відповідає помилками, приватний WS не підключається, налаштування акаунта Bybit не ті — `account_config_invalid`) | дивитися попередні `startup_reconcile_failed` / `account_config_invalid` у лозі; боти стоять у `STARTING`, захист працює, звірка повторюється сама |
 | `risk_monitor_failed` (`RiskConfigMissing`), боти стоять у `STARTING` | немає `risk_config` акаунта | створити ліміти ризику акаунта (UI/API — T6.2) й перезапустити процес |
 | `runtime_task_died` (critical) | задача акаунта (потік, звірка) завершилась аварійно; входи акаунта заблоковані до перезапуску | перезапустити процес; захист інших задач працює |
-| `python -m app.jobs.worker` → код 15, `worker_db_not_configured` | немає `POSTGRES_PASSWORD` | крок 2 |
+| `python -m app.jobs.worker` → код 15, `worker_db_not_configured` | немає `POSTGRES_APP_PASSWORD` | крок 2; на наявній БД — розділ 8.1 |
 | воркер → код 10, `instance_lock_held_by_other` | уже працює інший воркер на тій самій БД | зупинити його; лог показує pid процесу |
 | воркер → код 11, `instance_lock_db_unavailable` або `worker_db_unavailable` | БД не запущена | крок 4 |
 | воркер → код 12, `instance_lock_lost` | БД перезапустилась або обірвалось з'єднання | запустити воркер знову; задачу, що виконувалась, буде позначено `FAILED` |
-| `python -m app.data.collector` → код 15, `collector_db_not_configured` | немає `POSTGRES_PASSWORD` | крок 2 |
+| `python -m app.data.collector` → код 15, `collector_db_not_configured` | немає `POSTGRES_APP_PASSWORD` | крок 2; на наявній БД — розділ 8.1 |
 | колектор → код 10, `instance_lock_held_by_other` | уже працює інший колектор на тій самій БД | зупинити його; лог показує pid процесу |
 | колектор → код 11, `instance_lock_db_unavailable` | БД не запущена | крок 4 |
 | колектор → код 12, `instance_lock_lost` | БД перезапустилась, обірвалось з'єднання або Mac перезавантажився | під агентом (`launch_agents.sh install`) — нічого, перезапуск сам; вручну — запустити знову; простій ляже в `data_gaps` |
@@ -869,3 +879,70 @@ Emergency Stop екран відправляє лише після діалог�
 ```
 
 Перевірте, чи не з'явились нові обов'язкові змінні: `git diff HEAD@{1} -- .env.example`.
+
+### 8.1. Перехід наявної БД на роль застосунку
+
+Один раз на кожному комп'ютері, де БД створено до T0.14 (міграція `0023`, рішення
+[`0069`](../decisions/0069-app-db-role.md)). Раніше бот заходив у БД як її власник і міг би вимкнути захист журналів;
+тепер він заходить як `ctb_app` і цього не може. Дані не змінюються й лишаються у volume.
+
+**Робіть це без відкритих позицій.** Поки перехід не завершено, бот не працює: він не рухає стоп-лос, не закриває
+позицію за часом і не помітить, що стоп на біржі зник. Помилка в паролі чи правах розтягне цю паузу з хвилин на
+невідомий час, а гроші в позиції весь цей час без нагляду. Тож спершу закрийте позиції або дочекайтеся закриття й
+зупиніть ботів, і лише тоді оновлюйте код.
+
+1. **Немає відкритих позицій і ордерів.** Перевірте в UI («Огляд») і на сайті Bybit.
+2. **Зупиніть усі служби** — торговий процес, воркер, колектор — і все, що запущено вручну:
+
+   | macOS (launchd) | Linux / WSL2 (systemd) |
+   | --- | --- |
+   | `scripts/macos/launch_agents.sh uninstall-backend` | `scripts/wsl/systemd_units.sh uninstall-backend` |
+   | `scripts/macos/launch_agents.sh uninstall` | `scripts/wsl/systemd_units.sh uninstall` |
+
+   Команда нижче не має показати жодного рядка. Якщо показує, стара програма ще працює — зупиніть її:
+
+   ```bash
+   docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT pid, usename, application_name FROM pg_stat_activity WHERE application_name LIKE '"'"'ctb-%'"'"'"'
+   ```
+
+   Це обов'язково: новий процес не має права завершити сесію, відкриту власником БД. Примусове перехоплення lock
+   (ТЗ §6.4) у такому разі не спрацює, хоча запис про нього в `audit_log` уже з'явиться.
+3. **Зробіть копію:** `cd apps/backend && uv run python -m app.jobs.backup dump` (потрібен `BACKUP_DIR`, розділ 2).
+   Дочекайтеся коду 0.
+4. **Оновіть код** (`git pull`, `cd apps/backend && uv sync`) і додайте в `.env` рядок `POSTGRES_APP_PASSWORD=` з новим
+   випадковим значенням (команда — розділ 2).
+5. **Передайте пароль контейнеру.** Docker перестворить контейнер, дані лишаться у volume. З кореня репозиторію:
+
+   ```bash
+   docker compose up -d --wait timescaledb
+   ```
+
+6. **Створіть роль і задайте їй пароль.** Команду можна повторювати:
+
+   ```bash
+   docker compose exec -T timescaledb sh /docker-entrypoint-initdb.d/02-app-role.sh
+   ```
+
+   Очікується `роль ctb_app готова`.
+7. **Видайте права на таблиці** (міграція, від власника БД):
+
+   ```bash
+   (cd apps/backend && uv run alembic upgrade head)
+   ```
+
+8. **Перевірте вхід і права** — усі рядки мають бути `ok`:
+
+   ```bash
+   PGRO_PASSWORD=<POSTGRES_READONLY_PASSWORD> bash scripts/check_db.sh
+   ```
+
+9. **Запустіть служби** (`install`, `install-backend` тих самих скриптів). У лозі кожного процесу має бути
+   `db_role_ok` з `role: ctb_app`.
+
+Щось не вийшло — процеси просто не стартують (коди 11 і 15, таблиця в розділі 7), дані на місці. Повернутися до
+старого коду можна без відкату БД: він заходить як власник і працює на новій схемі.
+
+**Якщо права зайві** (`db_role_unsafe` або `role ctb_app has excess rights`): хтось видав `ctb_app` більше, ніж треба.
+Зайві атрибути (`SUPERUSER`, `CREATEDB` тощо) прибирає повтор кроку 6. Членство в іншій ролі — `REVOKE <роль> FROM
+ctb_app`, зайве право на таблицю — `REVOKE <право> ON <таблиця> FROM ctb_app` у `psql` від власника; назви — у `problems`
+або в тексті помилки.

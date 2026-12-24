@@ -36,7 +36,8 @@ from app.risk.reasons import RiskReason
 from app.risk.sizing import assess_entry
 from app.trading.models import Bot, DecisionLog, Fill, Signal
 from app.trading.models import Position as PositionRow
-from tests.db.conftest import migrated_db, test_db_lock, test_db_url
+from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
+from tests.db.dbutil import owner_begin
 from tests.db.factories import fill_values, make_order, position_values
 from tests.exchange.factories import FAKE_NOW_MS, INSTRUMENT, OTHER_SYMBOL, SYMBOL
 from tests.risk.gate_world import (
@@ -52,7 +53,7 @@ from tests.risk.gate_world import (
     risk_limits,
 )
 
-__all__ = ["gate_engine", "migrated_db", "test_db_lock", "test_db_url"]
+__all__ = ["gate_engine", "migrated_db", "owner_db", "test_db_lock", "test_db_url"]
 
 D = Decimal
 MIN = 60_000
@@ -282,8 +283,8 @@ async def test_1_active_emergency_stop_blocks(world: World) -> None:
 @pytest.mark.asyncio
 async def test_1_missing_system_state_blocks(world: World) -> None:
     # Рядок створює тригер, видалення забороняє інший (міграція 0010); перевірка gate — запобіжник на випадок ручного
-    # втручання в БД. Тригери тут вимикає лише ця транзакція тесту (superuser тестової БД).
-    async with world.engine.begin() as conn:
+    # втручання в БД. Тригери тут вимикає лише ця транзакція тесту (власник тестової БД).
+    async with owner_begin(world.engine) as conn:
         await conn.execute(text("SET LOCAL session_replication_role = replica"))
         await conn.execute(delete(SystemState).where(SystemState.account_id == world.account))
     signal = await world.signal()
@@ -534,7 +535,7 @@ async def test_2_open_data_gap_in_the_feature_window_blocks(
         else:
             assert isinstance(outcome, PermitView)
     finally:
-        async with world.engine.begin() as conn:
+        async with owner_begin(world.engine) as conn:
             await conn.execute(delete(DataGap).where(DataGap.id == gap))
 
 
@@ -643,7 +644,7 @@ async def test_2_only_gaps_of_model_feature_sources_block(
         else:
             assert isinstance(outcome, PermitView), outcome
     finally:
-        async with world.engine.begin() as conn:
+        async with owner_begin(world.engine) as conn:
             await conn.execute(delete(DataGap).where(DataGap.id == gap))
 
 
@@ -671,7 +672,7 @@ async def _open_gap(
 
 
 async def _drop_gaps(world: World, *ids: int) -> None:
-    async with world.engine.begin() as conn:
+    async with owner_begin(world.engine) as conn:
         await conn.execute(delete(DataGap).where(DataGap.id.in_(ids)))
 
 

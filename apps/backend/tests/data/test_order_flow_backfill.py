@@ -29,7 +29,7 @@ from app.exchange.errors import ExchangeUnavailable
 from app.exchange.models import Instrument as StoredInstrument
 from app.exchange.trade_archive import ArchiveDayMissing
 from app.jobs.models import Job
-from tests.db.dbutil import make_engine
+from tests.db.dbutil import make_engine, owner_begin
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL
 
 HOUR = 3_600_000
@@ -159,7 +159,7 @@ async def real(migrated_db: URL) -> AsyncIterator[AsyncEngine]:
     engine = make_engine(migrated_db)
 
     async def wipe() -> None:
-        async with engine.begin() as connection:
+        async with owner_begin(engine) as connection:
             for table in (OrderFlowHourly, Candle, DataGap):
                 await connection.execute(delete(table))
 
@@ -253,7 +253,8 @@ async def test_interrupted_day_leaves_nothing_and_the_rerun_loads_only_that_day(
     assert len(await _rows(conn)) == 48
 
 
-async def test_volume_mismatch_missing_candle_and_rpi_hours_are_order_flow_gaps(conn: AsyncConnection) -> None:
+async def test_volume_mismatch_missing_candle_and_rpi_hours_are_order_flow_gaps(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # власник: свічку посеред сценарію видаляє людина, `ctb_app` не має `DELETE`
     archive = Archive()
     archive.put(SYMBOL, D1, TRADES, rpi_hours=(23,))
     volumes = _volumes(TRADES)

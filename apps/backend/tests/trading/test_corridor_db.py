@@ -345,7 +345,8 @@ async def test_unmeasurable_trade_pauses_without_changing_the_series(
     assert [entry["log_level"] for entry in logs if entry["event"] == "corridor_trade_unmeasurable"] == ["critical"]
 
 
-async def test_failed_pause_leaves_no_result_and_the_trade_pending(conn: AsyncConnection) -> None:
+async def test_failed_pause_leaves_no_result_and_the_trade_pending(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # тригер-збій у транзакції тесту створює лише власник
     # Рядок оцінки й причина паузи — одна транзакція (рішення 0049 п. 6): збій паузи не лишає «оціненої» угоди без
     # паузи, вхід далі заблоковано `CORRIDOR_PENDING`. Збій — справжній, з БД (тригер у транзакції тесту).
     world = await _world(conn)
@@ -384,7 +385,8 @@ async def test_broken_corridor_leaves_the_trade_pending(conn: AsyncConnection) -
     assert await _rows(world) == []
 
 
-async def test_database_keeps_one_result_per_position_and_per_series_step(conn: AsyncConnection) -> None:
+async def test_database_keeps_one_result_per_position_and_per_series_step(owner_conn: AsyncConnection) -> None:
+    conn = owner_conn  # перевіряється сам тригер append-only: у `ctb_app` прав на зміну немає взагалі
     world = await _world(conn)
     evaluated = await _trade(world, "-1")
     await _evaluate(world)

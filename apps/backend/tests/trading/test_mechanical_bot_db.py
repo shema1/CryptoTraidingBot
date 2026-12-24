@@ -35,7 +35,7 @@ from app.risk.reasons import RiskReason
 from app.trading import bot_control
 from app.trading.bot_loop import LoadedBotModel
 from app.trading.models import Bot, BotModelSwap
-from tests.db.dbutil import make_engine
+from tests.db.dbutil import make_engine, owner_begin
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL, make_fake
 from tests.risk.gate_world import (
     StubClock,
@@ -84,12 +84,12 @@ async def _guard_off(engine: AsyncEngine, off: bool) -> AsyncIterator[None]:
     if not off:
         yield
         return
-    async with engine.begin() as conn:
+    async with owner_begin(engine) as conn:
         await conn.execute(text("ALTER TABLE bots DISABLE TRIGGER trg_bots_mechanical_guard"))
     try:
         yield
     finally:
-        async with engine.begin() as conn:
+        async with owner_begin(engine) as conn:
             await conn.execute(text("ALTER TABLE bots ENABLE TRIGGER trg_bots_mechanical_guard"))
 
 

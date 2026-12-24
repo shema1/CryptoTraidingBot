@@ -18,7 +18,7 @@ from app.notify.center import Alert, Severity
 from app.notify.display import utc_day
 from app.notify.drift import DRIFT_MISSING_AFTER_MS, DRIFT_NOTIFY_LOOKBACK_MS, DriftNotifier, drift_alert
 from app.trading.models import Bot
-from tests.db.dbutil import make_engine
+from tests.db.dbutil import make_engine, owner_begin
 from tests.db.factories import make_model
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -42,7 +42,7 @@ async def engine(migrated_db: URL) -> AsyncIterator[AsyncEngine]:
     try:
         yield value
     finally:
-        async with value.begin() as conn:
+        async with owner_begin(migrated_db) as conn:
             await conn.execute(delete(Job).where(Job.kind == "drift_check"))
         await value.dispose()
 

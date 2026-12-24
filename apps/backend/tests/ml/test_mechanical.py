@@ -445,8 +445,9 @@ async def test_db_never_gives_a_mechanical_model_to_a_live_bot(conn: AsyncConnec
 
 @integration
 @pytest.mark.asyncio
-async def test_db_guard_never_blocks_stopping_a_live_bot(conn: AsyncConnection) -> None:
+async def test_db_guard_never_blocks_stopping_a_live_bot(owner_conn: AsyncConnection) -> None:
     """Навіть якщо механічна модель якось опинилась у Live-бота, пауза, `ERROR` і зупинка проходять (інваріант 6)."""
+    conn = owner_conn  # обійти тригери для підготовки може лише власник
     await conn.execute(insert(ModelArtifact).values(_mechanical_values("mechanical-stuck")))
     pending = await make_mechanical_model(conn)
     account = await make_account(conn, "live")
