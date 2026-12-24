@@ -80,8 +80,14 @@ _PAIR = ("ret_std_24", "upper_wick_ratio")
 
 @pytest.fixture
 def chosen_columns(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Тестова пара; справжню записує рішення 0060 після `python -m app.ml.order_flow_columns` (частина 3/3).
+    # Тестова пара, навмисно не та, що в рішенні 0060 (справжню звіряє `test_order_flow_columns.py`).
     monkeypatch.setattr(features, "ORDER_FLOW_REPLACED_PRICE_COLUMNS", _PAIR)
+
+
+@pytest.fixture
+def unchosen_columns(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Порожня стала — вибір не записано: стадія мусить відмовити (fail-closed).
+    monkeypatch.setattr(features, "ORDER_FLOW_REPLACED_PRICE_COLUMNS", ())
 
 
 @pytest.fixture
@@ -232,9 +238,10 @@ def test_verdict_of_stage_one_follows_decision_0060() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("unchosen_columns")
 async def test_research_without_chosen_columns_is_refused_before_the_database() -> None:
     books, split = _two_folds()
-    # Сталу ще не заповнено (fail-closed): без колонок, що поступаються, набору фіч немає.
+    # Без колонок, що поступаються, набору фіч немає.
     with pytest.raises(OrderFlowRefused) as refused:
         await run_order_flow_research(_no_db, books, **_common(split, feature_data=_flow_data(books)))  # type: ignore[arg-type]
     assert refused.value.kind == "columns_not_chosen"
@@ -278,6 +285,7 @@ def test_require_order_flow_features_checks_columns_and_every_fold() -> None:
     require_order_flow_features(_flow_data(books, hole_at=split.folds[-1].test_start_ms + 3 * HOUR), symbols, split)
 
 
+@pytest.mark.usefixtures("unchosen_columns")
 def test_require_order_flow_features_refuses_unchosen_columns() -> None:
     books, split = _two_folds()
     with pytest.raises(OrderFlowColumnsNotChosen):

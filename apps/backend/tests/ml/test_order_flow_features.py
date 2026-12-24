@@ -91,7 +91,7 @@ _COLUMNS_BEFORE_T2_27 = (
 )
 
 
-# Тестова пара: справжню обирає `python -m app.ml.order_flow_columns` і записує рішення 0060 (T2.27).
+# Тестова пара, навмисно не та, що в рішенні 0060 (справжню звіряє `test_order_flow_columns.py`).
 _TEST_REPLACED = ("ret_std_24", "upper_wick_ratio")
 
 
@@ -170,6 +170,17 @@ def test_order_flow_is_refused_until_the_two_columns_are_chosen(
         _rows(_symbol(FEATURE_LOOKBACK_BARS + 2))
     # Без потоку ордерів нічого не змінюється.
     assert feature_columns(DERIVATIVE_SOURCES) == _COLUMNS_BEFORE_T2_27
+
+
+def test_the_choice_changes_the_schema_hash_only_with_order_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Чинні моделі без потоку ордерів вибору не помічають: інший хеш заблокував би їхній інференс (`assert_runtime`).
+    plain = (feature_columns(()), feature_columns(DERIVATIVE_SOURCES))
+    columns = feature_columns(_WITH_OF)
+    chosen = [feature_schema_hash(item) for item in (*plain, columns)]
+    monkeypatch.setattr(features, "ORDER_FLOW_REPLACED_PRICE_COLUMNS", ())
+    empty = [feature_schema_hash(item) for item in (*plain, columns)]
+    assert chosen[:2] == empty[:2]
+    assert chosen[2] != empty[2]
 
 
 def test_order_flow_takes_the_place_of_liq_ratio_and_two_price_columns() -> None:

@@ -37,6 +37,7 @@ from app.ml.statistics import (
     HOLDOUT_BLOCK_COSTS,
     HOLDOUT_BLOCK_DERIVATIVES,
     HOLDOUT_BLOCK_LIMITS,
+    HOLDOUT_BLOCK_ORDER_FLOW,
     HOLDOUT_BLOCK_REOPEN,
     HOLDOUT_BLOCK_TIMEFRAME,
     HOLDOUT_BLOCK_TREES,
@@ -386,6 +387,24 @@ async def test_holdout_is_blocked_for_4h_and_derivatives_research(conn: AsyncCon
     assert (first.verdict, [r.code for r in first.reasons]) == (rs.VERDICT_BLOCKED, [HOLDOUT_BLOCK_TIMEFRAME])
     assert (second.verdict, [r.code for r in second.reasons]) == (rs.VERDICT_BLOCKED, [HOLDOUT_BLOCK_DERIVATIVES])
     assert _states(first)[rs.STAGE_HOLDOUT] == rs.STATUS_BLOCKED
+
+
+async def test_holdout_is_blocked_for_order_flow_research(conn: AsyncConnection) -> None:
+    # Рішення 0060: справжня стадія — на 4h, тож причин дві; на 1h лишається власна причина стадії.
+    for exp_id, bar_ms, codes in (
+        ("exp-9132", 4 * HOUR_MS, [HOLDOUT_BLOCK_ORDER_FLOW, HOLDOUT_BLOCK_TIMEFRAME]),
+        ("exp-9133", HOUR_MS, [HOLDOUT_BLOCK_ORDER_FLOW]),
+    ):
+        exp = await _experiment(
+            conn,
+            exp_id,
+            timeframe="4h" if bar_ms != HOUR_MS else "1h",
+            params=_params(bar_ms=bar_ms, stage="order_flow_meta"),
+        )
+        await _trial(conn, exp, 1)
+        summary = await _summary(conn, exp, _gate())
+        assert (summary.verdict, [r.code for r in summary.reasons]) == (rs.VERDICT_BLOCKED, codes)
+        assert _states(summary)[rs.STAGE_HOLDOUT] == rs.STATUS_BLOCKED
 
 
 async def test_holdout_is_blocked_by_settings_the_admission_would_refuse(conn: AsyncConnection) -> None:

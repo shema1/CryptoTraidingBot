@@ -285,7 +285,7 @@ DERIVATIVES_REFUSAL_HINTS: Final[Mapping[str, str]] = {
 ORDER_FLOW_REFUSAL_HINTS: Final[Mapping[str, str]] = {
     "columns_not_chosen": (
         "колонки, що поступаються потоку ордерів, ще не обрано: python -m app.ml.order_flow_columns, результат — у "
-        "рішення 0060 і ORDER_FLOW_REPLACED_PRICE_COLUMNS (T2.27, частина 3/3)"
+        "рішення 0060 і ORDER_FLOW_REPLACED_PRICE_COLUMNS"
     ),
     "not_covered": (
         "потік ордерів не покриває train якогось фолду (прогалина order_flow чи немає годин): python -m "

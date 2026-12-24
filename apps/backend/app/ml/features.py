@@ -156,9 +156,9 @@ TIME_COLUMNS: Final = ("hour_sin", "hour_cos", "dow_sin", "dow_cos")
 ORDER_FLOW_COLUMNS: Final = ("taker_imb_1", "taker_imb_24", "trade_size_ratio_24")
 # Колонки, що поступаються потоку ордерів (стеля 30, ТЗ §5А.4). Обирає `python -m app.ml.order_flow_columns`
 # (`select_replaced_price_columns` на train першого фолду ліній BTC і ETH; рішення власника 2026-12-22 у T2.27) до
-# першого прогону, результат — у рішенні 0060, розділ 3. Порожньо — ще не обрано: потік ордерів не вмикається
-# (`OrderFlowColumnsNotChosen`). Зміна після першого прогону — лише новим рішенням.
-ORDER_FLOW_REPLACED_PRICE_COLUMNS: tuple[str, ...] = ()
+# першого прогону, результат — у рішенні 0060, розділ 3 (2026-12-25; збіг перевіряє тест). Порожньо — не обрано:
+# потік ордерів не вмикається (`OrderFlowColumnsNotChosen`). Зміна після першого прогону — лише новим рішенням.
+ORDER_FLOW_REPLACED_PRICE_COLUMNS: tuple[str, ...] = ("ema20_slope", "atr_pct")
 ORDER_FLOW_REPLACED_COUNT: Final = 2
 _COLUMN_SOURCE: Final = {
     "funding_rate": SOURCE_FUNDING,
@@ -270,7 +270,12 @@ def require_tradable_columns(columns: Sequence[str]) -> None:
 
 
 def feature_schema_hash(columns: Sequence[str]) -> str:
-    """`sha256:` канонічного опису колонок і параметрів вікон. Той самий набір — той самий хеш."""
+    """`sha256:` канонічного опису колонок і параметрів вікон. Той самий набір — той самий хеш.
+
+    `ORDER_FLOW_REPLACED_PRICE_COLUMNS` входить лише в хеш наборів з потоком ордерів. Решти наборів вибір не змінює,
+    тож і хеш їхній той самий (порожній список): інакше запис вибору заблокував би інференс чинних моделей.
+    """
+    replaced = list(ORDER_FLOW_REPLACED_PRICE_COLUMNS) if set(columns) & set(ORDER_FLOW_COLUMNS) else []
     payload = {
         "preprocessing_version": PREPROCESSING_VERSION,
         "lookback_bars": FEATURE_LOOKBACK_BARS,
@@ -287,7 +292,7 @@ def feature_schema_hash(columns: Sequence[str]) -> str:
             "oi_change_bars": OI_CHANGE_BARS,
             "liq_bars": LIQ_BARS,
             "order_flow_bars": ORDER_FLOW_BARS,
-            "order_flow_replaced_price_columns": list(ORDER_FLOW_REPLACED_PRICE_COLUMNS),
+            "order_flow_replaced_price_columns": replaced,
             "daily_slope_lag": DAILY_SLOPE_LAG,
             "funding_max_stale_ms": FUNDING_MAX_STALE_MS,
             "derivative_lag_ms": DERIVATIVE_LAG_MS,

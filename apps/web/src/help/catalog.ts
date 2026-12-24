@@ -122,6 +122,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "status.research.reason.G1_LOOSENED",
       "status.research.reason.HOLDOUT_BLOCK_EXHAUSTED",
       "status.research.reason.HOLDOUT_BLOCK_DERIVATIVES",
+      "status.research.reason.HOLDOUT_BLOCK_ORDER_FLOW",
       "status.research.reason.HOLDOUT_BLOCK_TIMEFRAME",
       "status.research.reason.HOLDOUT_BLOCK_BACKTEST",
       "status.research.reason.HOLDOUT_BLOCK_LIMITS",

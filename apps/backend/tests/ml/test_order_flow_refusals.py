@@ -27,6 +27,7 @@ from app.ml.features import (
 )
 from app.ml.meta_model import _feature_series, fit_frozen_meta, lgbm_journal_params
 from app.ml.models import HoldoutOpening
+from app.ml.statistics import HOLDOUT_BLOCK_DERIVATIVES, HOLDOUT_BLOCK_ORDER_FLOW, holdout_blockers
 from app.ml.strategy import BREAKOUT, EMA_CROSS, SymbolHistory
 from app.ml.trade_sim import TargetParams
 from app.ml.validation import ORDER_FLOW_STAGES, create_experiment
@@ -44,7 +45,7 @@ _WITH_OF = frozenset({*DERIVATIVE_SOURCES, SOURCE_ORDER_FLOW})
 
 @pytest.fixture(autouse=True)
 def _replaced_columns(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Тестова пара; справжню записує рішення 0060 після `python -m app.ml.order_flow_columns`.
+    # Тестова пара, навмисно не та, що в рішенні 0060 (справжню звіряє `test_order_flow_columns.py`).
     monkeypatch.setattr(features, "ORDER_FLOW_REPLACED_PRICE_COLUMNS", ("ret_std_24", "upper_wick_ratio"))
 
 
@@ -149,6 +150,10 @@ async def test_holdout_never_opens_for_order_flow_experiments(conn: AsyncConnect
             )
             with pytest.raises(ValueError, match="0060"):
                 await open_holdout_after_gate(session, experiment_id=experiment_id, trial_id=1, model_version="m")
+            # Зведення ML Studio називає ту саму причину окремим кодом, а не лише 4h чи деривативи.
+            blockers = await holdout_blockers(session, experiment_id)
+            assert HOLDOUT_BLOCK_ORDER_FLOW in blockers
+            assert HOLDOUT_BLOCK_DERIVATIVES not in blockers
         assert (await session.execute(select(func.count()).select_from(HoldoutOpening))).scalar_one() == 0
 
 

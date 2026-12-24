@@ -1236,6 +1236,10 @@
     "short": "Дослідження правил із даних деривативів не відкриває hold-out: допуск, артефакт і live для цих правил не підтримуються.",
     "level": "tooltip"
   },
+  "status.research.reason.HOLDOUT_BLOCK_ORDER_FLOW": {
+    "short": "Дослідження потоку ордерів не відкриває hold-out: допуск, артефакт і live для моделей з цими фічами не підтримуються.",
+    "level": "tooltip"
+  },
   "status.research.reason.HOLDOUT_BLOCK_TIMEFRAME": {
     "short": "Hold-out відкривають лише експерименти на 1h. Таймфрейм 4h — лише дослідження: допуск, артефакт і live для нього не підтримуються.",
     "level": "tooltip"

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import math
+import re
 from decimal import Decimal
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -13,7 +16,19 @@ from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 from app.core.config import H1_MS
 from app.data.gaps import GapRange
 from app.data.models import Candle, DataGap
-from app.ml.features import FEATURE_LOOKBACK_BARS, FEATURE_LOOKBACK_MS, PRICE_COLUMNS, CandleBar, SymbolData
+from app.ml.features import (
+    DERIVATIVE_SOURCES,
+    EMA_FAST,
+    FEATURE_LOOKBACK_BARS,
+    FEATURE_LOOKBACK_MS,
+    ORDER_FLOW_REPLACED_PRICE_COLUMNS,
+    PRICE_COLUMNS,
+    SOURCE_ORDER_FLOW,
+    CandleBar,
+    SymbolData,
+    compute_features,
+    feature_columns,
+)
 from app.ml.order_flow_columns import (
     DEFAULT_EXPERIMENTS,
     ChoiceDataError,
@@ -28,6 +43,7 @@ HOUR = H1_MS
 DAY = 24 * HOUR
 SYMBOL = "BTC/USDT:USDT"
 OTHER = "ETH/USDT:USDT"
+DECISION = Path(__file__).resolve().parents[4] / "docs" / "decisions" / "0060-order-flow-research.md"
 
 
 def _split(days: int, trades: int):  # type: ignore[no-untyped-def]
@@ -55,6 +71,28 @@ def _candles(n: int, *, seed: int) -> tuple[CandleBar, ...]:
 
 def test_defaults_are_the_lines_of_decision_0060() -> None:
     assert DEFAULT_EXPERIMENTS == ("exp-0005", "exp-0010")
+
+
+def test_the_constant_is_the_choice_recorded_in_decision_0060() -> None:
+    recorded = re.findall(r"`ORDER_FLOW_REPLACED_PRICE_COLUMNS = (\([^)]*\))`", DECISION.read_text(encoding="utf-8"))
+    # Рядок вибору в рішенні один: друга версія без нового рішення — прихований перебір.
+    assert len(recorded) == 1
+    assert ast.literal_eval(recorded[0]) == ORDER_FLOW_REPLACED_PRICE_COLUMNS
+    columns = feature_columns({*DERIVATIVE_SOURCES, SOURCE_ORDER_FLOW})
+    assert len(columns) == 30
+    assert not set(ORDER_FLOW_REPLACED_PRICE_COLUMNS) & set(columns)
+    assert {"dist_ema_20", "ret_std_24"} <= set(columns)
+
+
+def test_distance_to_ema_and_ema_slope_are_the_same_feature() -> None:
+    """Крок 1 вибору — точна нічия: обидві колонки пропорційні `close - ema_prev`, тож яку прибрано, неважливо."""
+    rows = compute_features(
+        {SYMBOL: SymbolData(candles=_candles(FEATURE_LOOKBACK_BARS + 50, seed=5))}, enabled_sources=frozenset()
+    )
+    distance, slope = rows.column("dist_ema_20")[rows.valid], rows.column("ema20_slope")[rows.valid]
+    alpha = 2.0 / (EMA_FAST + 1)
+    assert distance.size == 51
+    np.testing.assert_allclose(slope, distance * alpha / (1.0 - alpha), rtol=0.0, atol=1e-12)
 
 
 def test_common_window_is_the_intersection_of_first_fold_trains() -> None:

@@ -1157,8 +1157,9 @@ async def preview_gate_g1(
 
 
 # Чому hold-out експерименту не відкриється навіть після G1: ті самі перевірки, що на початку
-# `open_holdout_after_gate` (рішення 0025, 0056, 0057, 0067). Коди — для перегляду в ML Studio (T6.13).
+# `open_holdout_after_gate` (рішення 0025, 0056, 0057, 0060, 0067). Коди — для перегляду в ML Studio (T6.13).
 HOLDOUT_BLOCK_DERIVATIVES = "HOLDOUT_BLOCK_DERIVATIVES"
+HOLDOUT_BLOCK_ORDER_FLOW = "HOLDOUT_BLOCK_ORDER_FLOW"
 HOLDOUT_BLOCK_TIMEFRAME = "HOLDOUT_BLOCK_TIMEFRAME"
 HOLDOUT_BLOCK_BACKTEST = "HOLDOUT_BLOCK_BACKTEST"
 HOLDOUT_BLOCK_LIMITS = "HOLDOUT_BLOCK_LIMITS"
@@ -1181,6 +1182,7 @@ async def holdout_blockers(
     blockers: list[str] = []
     for code, check in (
         (HOLDOUT_BLOCK_DERIVATIVES, _require_not_derivatives_research),
+        (HOLDOUT_BLOCK_ORDER_FLOW, _require_not_order_flow_research),
         (HOLDOUT_BLOCK_TIMEFRAME, _require_one_hour_line_experiment),
         (HOLDOUT_BLOCK_BACKTEST, _require_current_backtest),
         (HOLDOUT_BLOCK_LIMITS, _require_live_limits),
