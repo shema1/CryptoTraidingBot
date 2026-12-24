@@ -14,10 +14,9 @@ paths:
 4. Перевір згенерований файл вручну: autogenerate створює `CHECK` і часткові індекси нових таблиць з моделей, але **не помічає змін** `CHECK` в існуючих таблицях і не бачить TimescaleDB-функцій (`create_hypertable`, `set_integer_now_func`, `add_compression_policy`) та тригерів (append-only — `ctb_forbid_mutation()`) — допиши через `op.execute`.
 5. Типи: час — `BIGINT` мс (`TimeMs`/`CreatedMs` з `app/core/db.py`); гроші — `NUMERIC` (`Money`); статуси — `TEXT + CHECK` (`enum_check()`). Назви обмежень ≤ 63 символів (інакше PostgreSQL обріже; довгим — явне `name=`).
 6. Для великих таблиць (`candles`, `fills`, `order_events`) — індекси під реальні запити; без блокуючих операцій на заповнених таблицях без пояснення.
-7. Перевірка на локальній dev-БД:
+7. Допиши крок нової міграції в `test_upgrade_downgrade_upgrade` (`tests/db/test_migrations.py`) і запусти з кореня проєкту:
    ```bash
-   uv run alembic upgrade head && uv run alembic downgrade -1 && uv run alembic upgrade head
-   uv run alembic check
-   uv run pytest -q -m integration tests/db
+   scripts/test_backend.sh -q tests/db
    ```
+   Тест сам робить `upgrade` → `downgrade` → `upgrade` і шукає розбіжності моделей на окремій тестовій БД. Вручну `alembic downgrade` не запускай: hook питає на нього дозволу, і робота стоїть.
 8. Додай тест, що обмеження реально спрацьовує (вставка дубля → `IntegrityError`).
