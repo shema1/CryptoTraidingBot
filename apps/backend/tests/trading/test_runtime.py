@@ -36,7 +36,7 @@ from app.exchange.fake import FakeExchangeAdapter, Fault
 from app.exchange.key_check import ApiKeyInfo
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import AccountRateLimiter, ProcessRole, PublicRateLimiter, RateLimiter, RequestPriority
-from app.exchange.types import Order, PositionSide, Side
+from app.exchange.types import Order, PositionProtection, PositionSide, Side
 from app.exchange.types import Position as ExchangePosition
 from app.notify.catalog import alert_for
 from app.protection.emergency import request_emergency_stop
@@ -547,14 +547,27 @@ async def test_missing_trade_permission_does_not_stop_the_stop_loss_and_the_time
         async def protected() -> bool:
             async with world.sessions() as session:
                 status = await session.scalar(select(Position.protection_status).where(Position.account_id == account))
-            return status == "PROTECTED"
+            position = await _exchange_position(world, account)
+            return (
+                status == "PROTECTED"
+                and position is not None
+                and position.stop_loss == Decimal("55000")
+                and not runtime.accounts[account].protection.degraded(account)
+            )
 
+        def stop_losses() -> list[Decimal | None]:
+            calls = exchange.calls_to("set_position_protection")
+            return [cast(PositionProtection, call.args["request"]).stop_loss for call in calls]
+
+        # Кадр позиції після fill знято ще до SL: PPM обробляє його вже після підтвердження, на мить іде в `degraded`
+        # і ставить той самий SL знову. Тому перевіряється стан і значення SL, а не кількість викликів.
         await _until(protected, "PPM поставив і підтвердив SL")
-        assert len(exchange.calls_to("set_position_protection")) == 1
-        position = await _exchange_position(world, account)
-        assert position is not None
-        assert position.stop_loss == Decimal("55000")
-        assert await _key_result(world, account) == "TRADE_PERMISSION_MISSING"
+        assert set(stop_losses()) == {Decimal("55000")}
+
+        async def key_refused() -> bool:
+            return await _key_result(world, account) == "TRADE_PERMISSION_MISSING"
+
+        await _until(key_refused, "ключ перевірено")  # окрема задача: PPM її не чекає
         assert (await world.status(bot))[0] == "STARTING"
         assert runtime.accounts[account].stream.entries_confirmed is False
         # Час позиції вийшов: виконавець time-stop закриває її `reduceOnly`.
@@ -572,6 +585,7 @@ async def test_missing_trade_permission_does_not_stop_the_stop_loss_and_the_time
             return await _exchange_position(world, account) is None
 
         await _until(flat, "time-stop закрив позицію")
+        assert set(stop_losses()) == {Decimal("55000")}
         assert (await world.status(bot))[0] == "STARTING"
     async with world.sessions() as session:
         exits = (

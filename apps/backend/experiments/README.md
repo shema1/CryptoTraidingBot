@@ -25,9 +25,11 @@ PYTHONPATH=. uv run python -m experiments.key_permission_pairs                  
 - перед відкриттям позиції за символом перевіряється, що її немає. Відкрите закривається reduceOnly у `finally`;
 - вивід — JSON з полями відповідей біржі, без ключа, секрету, UID і `conn_id`.
 - `key_permission_pairs` (T3.9) бере не ключ бота, а окремі ключі `BYBIT_TESTNET_PROBE_CONTRACT_*` /
-  `BYBIT_TESTNET_PROBE_DERIV_*` (читає їх сам, не `Settings`; перевіряє ті, що є). Ключ із `Withdraw` для ордерів не
-  використовується — ордери лише для ключа з класифікацією `OK`; ордер — далекий LIMIT `PostOnly`, скасовується одразу
-  і ще раз у `finally` (якщо зняти не вдалось — вихід з помилкою й `orderLinkId` для ручного скасування);
+  `BYBIT_TESTNET_PROBE_DERIV_*` (читає їх сам, не `Settings`; перевіряє ті, що є). Ордери — лише для ключа з
+  класифікацією `OK` або `TRADE_PERMISSION_MISSING` (саме ключ без одного з торгових дозволів тут і перевіряється;
+  боти з ним не стартують, T3.12); `Withdraw`, незнайомий дозвіл та інші результати зупиняють прогін. Ордер — далекий
+  LIMIT `PostOnly`, скасовується одразу і ще раз у `finally` (якщо зняти не вдалось — вихід з помилкою й `orderLinkId`
+  для ручного скасування);
 - адаптер із ключем бере чергу акаунта на хості режиму (`limiter.for_account(id, host=PRIVATE_HOSTS[mode])`, T3.8, T3.11): у експерименту акаунта в БД немає — разовий id; лише публічні дані — `limiter.for_public(PUBLIC_HOSTS[mode])`.
 
 Перевірка коду: `uv run ruff check experiments && uv run mypy --strict experiments`.

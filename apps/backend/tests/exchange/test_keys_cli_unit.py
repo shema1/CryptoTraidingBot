@@ -243,14 +243,31 @@ def test_one_time_prompt_says_the_exchange_returned_no_permission_list() -> None
     text = describe(replace(_prompt(), permissions={}, one_time=True), 120)
     assert "НЕ повернула переліку дозволів" in text
     assert "одноразове" in text
-    # Переліку немає — брак торгових дозволів перевірка не побачить, його перевіряє людина (T3.12).
-    assert "«Контракт: Ордери» і «Позиції»" in text
-    assert "не поставить SL" in text
 
 
-def test_prompt_with_a_permission_list_has_no_trade_permission_reminder() -> None:
+def _condition(text: str) -> str:
+    """Речення «Підтверджуйте, лише якщо …» — те, під чим людина підписується назвою акаунта."""
+    start = text.index("Підтверджуйте, лише якщо")
+    return text[start : text.index("Ключ із правом виводу", start)].replace("\n", " ")
+
+
+def test_one_time_condition_requires_the_trade_permissions_too() -> None:
+    """Переліку немає — брак торгових дозволів перевірка не побачить: це частина умови, а не лише порада (T3.12)."""
+    from dataclasses import replace
+
+    text = describe(replace(_prompt(), permissions={}, one_time=True), 120)
+    condition = _condition(text)
+    assert "ВИМКНЕНО Withdraw" in condition
+    assert "«Контракт: Ордери» і «Позиції» УВІМКНЕНО" in condition
+    assert "не поставить SL" in condition
+    assert text.count("«Контракт: Ордери»") == 1  # без дублювання
+
+
+def test_condition_with_a_permission_list_is_only_about_withdrawals() -> None:
     # Перелік є: ключ на запис без торгових дозволів сюди не доходить (`TRADE_PERMISSION_MISSING`).
-    assert "«Контракт: Ордери»" not in describe(_prompt(), 120)
+    text = describe(_prompt(), 120)
+    assert "ВИМКНЕНО Withdraw" in _condition(text)
+    assert "«Контракт: Ордери»" not in text
 
 
 def test_refusal_message_says_how_to_fix_missing_trade_permissions() -> None:

@@ -14,7 +14,9 @@
 
 На кожному ключі: `GET /v5/user/query-api` (дозволи й класифікація `classify_key_info`), читання позицій,
 далекий LIMIT `PostOnly` Buy на мінімальну кількість (≈ 50% нижче ринку — не виконається) і негайне скасування.
-Ордери — лише для ключа з класифікацією `OK` (без `Withdraw`, без невідомих дозволів, не лише читання).
+Ордери — лише для ключа з класифікацією `OK` або `TRADE_PERMISSION_MISSING`: саме ключ без одного з торгових дозволів
+скрипт і перевіряє (боти з таким ключем не стартують, T3.12). Будь-який інший результат (`WITHDRAW_ENABLED`,
+`UNVERIFIABLE`, `READ_ONLY` …) і ключ без торгового дозволу, але з незнайомим, зупиняють прогін до ордерів.
 
 Запуск з `apps/backend`: `PYTHONPATH=. uv run python -m experiments.key_permission_pairs`. Лише Testnet.
 """
@@ -30,7 +32,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.core.config import ENV_FILE
 from app.exchange.bybit import ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
-from app.exchange.key_check import WITHDRAW_PERMISSION, KeyCheckResult, classify_key_info
+from app.exchange.key_check import WITHDRAW_PERMISSION, KeyCheckOutcome, KeyCheckResult, classify_key_info
 from app.exchange.types import new_client_order_id
 from experiments.bybit_common import (
     EXPERIMENT_HOST_ID,
@@ -46,6 +48,8 @@ from experiments.bybit_common import (
 
 SYMBOL = "BTC/USDT:USDT"
 EX_SYMBOL = "BTCUSDT"
+# З якими результатами перевірки ключа скрипт шле свій далекий LIMIT-ордер Testnet (і одразу скасовує).
+ORDER_RESULTS = frozenset({KeyCheckResult.OK, KeyCheckResult.TRADE_PERMISSION_MISSING})
 
 
 class ProbeKeys(BaseSettings):
@@ -81,6 +85,12 @@ def _code(body: dict[str, object]) -> dict[str, object]:
     return {"retCode": body.get("retCode"), "retMsg": body.get("retMsg")}
 
 
+def orders_allowed(outcome: KeyCheckOutcome) -> bool:
+    """Чи слати ордери цим ключем. Незнайомий дозвіл зупиняє й тоді, коли він лише в попередженнях, бо результат —
+    `TRADE_PERMISSION_MISSING`: перевірка не знає, що він дає."""
+    return outcome.result in ORDER_RESULTS and not any(w.startswith("unknown_permission:") for w in outcome.warnings)
+
+
 async def _probe(name: str, credentials: BybitCredentials) -> None:
     async with session(ExchangeMode.TESTNET, credentials) as s:
         info = await s.adapter.fetch_api_key_info()
@@ -99,8 +109,9 @@ async def _probe(name: str, credentials: BybitCredentials) -> None:
         )
         if any(WITHDRAW_PERMISSION in items for items in info.permissions.values()):
             raise SystemExit(f"ключ {name} має право виводу — замініть ключ; ордери не надсилаються")
-        if outcome.result is not KeyCheckResult.OK:
-            raise SystemExit(f"ключ {name}: {outcome.result.value} ({outcome.reason}) — ордери не надсилаються")
+        if not orders_allowed(outcome):
+            why = "; ".join((outcome.reason, *outcome.warnings))
+            raise SystemExit(f"ключ {name}: {outcome.result.value} ({why}) — ордери не надсилаються")
         await _orders(name, s)
 
 
