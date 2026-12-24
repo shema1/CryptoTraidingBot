@@ -414,7 +414,9 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
     скасування за `entry_timeout_s`, після фонового розв'язання `SUBMISSION_UNKNOWN` у `FILLED`/`CANCELED`. Періодична
     звірка сигналів не закриває. Після рестарту це робить крок 8 стартової. Назад зі статусу ходу немає.
 11. Відкрита позиція на символі: рішення моделі лишається в рядку, дія — ніяка. Статус `EXPIRED_UNEXECUTED`,
-    `decision_log` (`SIGNAL`, `POSITION_OPEN`). Gate не викликається. Розвороту й доливання немає.
+    `decision_log` (`SIGNAL`, `POSITION_OPEN`). Gate не викликається. Розвороту й доливання немає. Те саме, якщо
+    позицію вже закрито, але на `open[t]` вона ще була (`closed_at_ms ≥ t`): бектест на свічці виходу не входить
+    (T5.20, рішення 0056).
 12. `decision = SKIP` — теж без ордера (`EXPIRED_UNEXECUTED` з причиною правила: `CONFIDENCE_BELOW_MIN`,
     `EDGE_BELOW_MIN`, `UNUSABLE_EXIT`).
 13. `decision = ENTER` і позиції немає. Далі лише якщо бот `RUNNING`, годинник `entries_allowed`, інструмент не
@@ -505,11 +507,20 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
 - **Кроки 10–13.** Рішення, відоме до вставки, пишеться відразу кінцевим статусом: сигнал `SKIP` і `ENTER` з відмовою
   до gate вставляються вже `EXPIRED_UNEXECUTED` у тій самій транзакції, що журнал. `NEW` живе лише на шляху до gate.
   Журнал `SIGNAL`: перший рядок — рішення моделі (`ENTER`/`SKIP`, `p`, край, причина правила, `latency_ms`), другий —
-  відмова: `POSITION_OPEN` (відкрита позиція бота **або** живий вхідний ордер — він ще може дати позицію),
-  `SIGNAL_STALE`, `BOT_NOT_RUNNING`, `CORRIDOR_PENDING` (закрита угода бота без оцінки коридору, T5.8, рішення 0049),
-  `CLOCK_BLOCKED`, `INSTRUMENT_BLOCKED`. Оцінка закритих угод за коридором (`evaluate_closed_trades`) — на кожній
+  відмова: `POSITION_OPEN` (позиція бота, відкрита зараз або ще на `open[t]`, **або** живий вхідний ордер — він ще
+  може дати позицію), `SIGNAL_STALE`, `BOT_NOT_RUNNING`, `CORRIDOR_PENDING` (закрита угода бота без оцінки
+  коридору, T5.8, рішення 0049), `CLOCK_BLOCKED`, `INSTRUMENT_BLOCKED`. Оцінка закритих угод за коридором (`evaluate_closed_trades`) — на кожній
   свічці після `MODEL_SWAP`, до кандидата; збій — CRITICAL `corridor_evaluation_failed`, вхід блокує `CORRIDOR_PENDING`.
   Механічний артефакт коридору не має: оцінка — `NO_CORRIDOR`, лише R без порогу й паузи (рішення 0065).
+- **Свічка, на `open` якої позиція ще була (T5.20, рішення 0056).** `BotLoop._held_at_open` одним запитом (один знімок
+  БД, тож `OPEN → CLOSED` не проскочить між перевірками) шукає позицію бота: `OPEN`; або `closed_at_ms ≥ t`; або
+  `closed_at_ms ∈ [t − CLOCK_DRIFT_LIMIT_MS, t)`, якщо в неї є time-stop-ордер (`exit_reason = TIME_STOP`) хоч з
+  одним fill — локальний годинник попереду біржі, і вихід свічки `t` виконався за мить до `open[t]`. Знайдено —
+  `POSITION_OPEN` з `position_id`, для закритої — ще й `closed_at_ms`. Інший вихід до `t` стався всередині `t-1`, вхід
+  дозволений. Причина закриття (біржа, людина, зовнішнє, аварійне) значення не має. Перевірка забороняє лише вхід, і
+  лише на цій свічці. Виняток — `closed_at_ms` у майбутньому (зовнішнє закриття датується локальним годинником):
+  входів немає, доки `open` свічки його не мине, а якщо він попереду більш ніж на `CLOCK_DRIFT_LIMIT_MS` — ще й
+  warning `bot_position_closed_in_future`. Залишкові розбіжності з бектестом — рішення 0056, «Наслідки».
 - **Крок 14.** Коди відмов після допуску, `stage = ORDER`: `LEVERAGE_FAILED` (мережа, 5xx, відмова біржі або межа
   `EntryPermit.remaining_ms`), `ENTRIES_NOT_CONFIRMED` (повторна перевірка потоку під локом входів), `ENTRY_BLOCKED`
   (`check_entry_allowed`), `PERMIT_EXPIRED` (`create_order`). `NEW → EXECUTING` і `create_order` — одна транзакція.
@@ -948,6 +959,7 @@ time-stop-виходу — `IntegrityError`; time-stop у дорозі не за
 | `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» | входів акаунта немає (gate п. 3). Цикл SL не ставить |
 | `SUBMITTING` / `SUBMISSION_UNKNOWN` | нових входів немає ні в бота (`check_entry_allowed`), ні в акаунта (gate п. 5, суворіше за «лише цей бот») |
 | Годинник не `entries_allowed` | входу немає, захист і time-stop ідуть |
+| Позицію закрито, але на `open[t]` вона ще була (T5.20) | входу на свічці `t` немає (`POSITION_OPEN`, `_refusal`). Захист, time-stop і закриття ідуть |
 | Закрита угода бота без оцінки коридору (T5.8) | входу немає (`CORRIDOR_PENDING`, перевірка циклу `_refusal`, не gate: інших шляхів входу бота немає; ручні входи T6.2 без сигналу — не угоди моделі). Захист і time-stop ідуть |
 
 Emergency Stop цикл не блокує і не чекає його завершення, щоб скасувати свій вхід: скасування входу під час запуску

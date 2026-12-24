@@ -37,10 +37,12 @@
 8. ATR(t-1) (`atr_before_entry`, той самий, що в дослідженні) і інференс: meta — `infer_entry`, `rule_only` —
    `accept_primary`. Будь-який виняток — error `bot_inference_failed`, свічка вже позначена обробленою, сигналу немає;
 9. сигнал однією транзакцією разом із `decision_log` (`SIGNAL`): `SKIP` — одразу `EXPIRED_UNEXECUTED` з причиною
-   правила; `ENTER` з відкритою позицією бота чи живим вхідним ордером (`POSITION_OPEN`), stale (`SIGNAL_STALE`),
-   бот не `RUNNING` (`BOT_NOT_RUNNING`), закрита угода без оцінки коридору (`CORRIDOR_PENDING`), годинник
-   (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`), зламане налаштування `bots.config["max_hold_bars"]`
-   (`MAX_HOLD_BARS_INVALID`) — одразу `EXPIRED_UNEXECUTED` з другим рядком журналу; інакше `NEW`.
+   правила; `ENTER` з позицією бота, відкритою зараз або ще на `open[t]` (закрита з `closed_at_ms ≥ t`, time-stop —
+   і трохи раніше: `_held_at_open`, рішення 0056), чи з живим вхідним ордером (`POSITION_OPEN`), stale
+   (`SIGNAL_STALE`), бот не `RUNNING` (`BOT_NOT_RUNNING`), закрита угода без оцінки коридору (`CORRIDOR_PENDING`),
+   годинник (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`), зламане налаштування
+   `bots.config["max_hold_bars"]` (`MAX_HOLD_BARS_INVALID`) — одразу `EXPIRED_UNEXECUTED` з другим рядком журналу;
+   інакше `NEW`.
    Сигнал несе `open[t]` (`reference_price`) і ATR(t-1) (`entry_atr`), `ENTER` — ще й
    `max_hold_bars` (`risk.limits.bot_max_hold_bars`: горизонт моделі, бот може лише скоротити; T5.3), який копіює
    позиція входу. `UNIQUE (bot_id, entry_candle_open_time_ms)`: рядок уже є — новий не вставляється, входу немає;
@@ -71,12 +73,12 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Final, Protocol
 
-from sqlalchemy import and_, insert, select, update
+from sqlalchemy import Select, and_, exists, insert, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.stdlib import BoundLogger
 
-from app.core.clock import monotonic_ms, now_ms
+from app.core.clock import CLOCK_DRIFT_LIMIT_MS, monotonic_ms, now_ms
 from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import ExchangeMode
@@ -115,7 +117,7 @@ from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, P
 from app.trading.order_state import NewOrder, SubmissionBlocked, check_entry_allowed, create_order
 from app.trading.slippage import CostModels, SlippageWatch, check_series, record_slippage
 from app.trading.submission import SubmissionPolicy, SubmitOutcome, submit_order
-from app.trading.time_stop import TimeStopWaker
+from app.trading.time_stop import TIME_STOP_EXIT_REASON, TimeStopWaker
 
 __all__ = [
     "ACTIVE_BOT_STATUSES",
@@ -709,17 +711,55 @@ class BotLoop:
             return
         await self._enter(signal_id, atr=atr, reference_price=open_price)
 
+    def _held_at_open(self, decision_ms: int) -> Select[tuple[uuid.UUID, int | None]]:
+        """Позиція бота, відкрита зараз або ще на `open[t]` (T5.20, рішення 0056): на такій свічці бектест не входить
+        ніколи, тож швидко записане закриття не має відкривати live-вхід. Один запит — один знімок БД: перехід
+        `OPEN → CLOSED` не проскочить між двома перевірками. `OPEN` — перша, далі — найпізніше закрита.
+
+        Time-stop свічки `t` може виконатися за мить до `open[t]` за годинником біржі (локальний попереду, не більше
+        `CLOCK_DRIFT_LIMIT_MS`): такий вихід рахується виходом на `t`. Інше закриття до `open[t]` — усередині `t-1`,
+        вхід дозволений."""
+        time_stop_filled = exists().where(
+            Order.position_id == Position.id,
+            Order.bot_id == self._bot_id,
+            Order.exit_reason == TIME_STOP_EXIT_REASON,
+            Order.filled_qty > 0,
+        )
+        return (
+            select(Position.id, Position.closed_at_ms)
+            .where(
+                Position.bot_id == self._bot_id,
+                or_(
+                    Position.status == "OPEN",
+                    Position.closed_at_ms >= decision_ms,
+                    and_(Position.closed_at_ms >= decision_ms - CLOCK_DRIFT_LIMIT_MS, time_stop_filled),
+                ),
+            )
+            .order_by(Position.closed_at_ms.desc().nulls_first())
+            .limit(1)
+        )
+
     async def _refusal(self, decision_ms: int, computed_at_ms: int) -> tuple[str, dict[str, Any]] | None:
-        """Умови до gate (b2 §5 кроки 11, 13 і stale): відкрита позиція бота або живий вхідний ордер, вік сигналу,
-        статус `RUNNING`, неоцінена закрита угода (коридор, T5.8), годинник, інструмент. Перша відмова —
-        `(причина, деталі)`."""
+        """Умови до gate (b2 §5 кроки 11, 13 і stale): позиція бота, відкрита зараз або на `open[t]`, чи живий вхідний
+        ордер, вік сигналу, статус `RUNNING`, неоцінена закрита угода (коридор, T5.8), годинник, інструмент. Перша
+        відмова — `(причина, деталі)`."""
         current = now_ms()
         async with self._sessions() as session:
-            position = await session.scalar(
-                select(Position.id).where(Position.bot_id == self._bot_id, Position.status == "OPEN").limit(1)
-            )
-            if position is not None:
-                return "POSITION_OPEN", {"position_id": str(position)}
+            held = (await session.execute(self._held_at_open(decision_ms))).one_or_none()
+            if held is not None:
+                details: dict[str, Any] = {"position_id": str(held.id)}
+                if held.closed_at_ms is not None:
+                    details["closed_at_ms"] = held.closed_at_ms
+                    if held.closed_at_ms > current + CLOCK_DRIFT_LIMIT_MS:
+                        # Зовнішнє закриття датується локальним годинником: стрибок уперед блокує входи, доки `open`
+                        # свічки не мине цей час. Fail-closed, але людина має знати (рішення 0056).
+                        self._log.warning(
+                            "bot_position_closed_in_future",
+                            position_id=str(held.id),
+                            closed_at_ms=held.closed_at_ms,
+                            now_ms=current,
+                        )
+                return "POSITION_OPEN", details
             live_entry = await session.scalar(
                 select(Order.id)
                 .where(

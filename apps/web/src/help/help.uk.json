@@ -1937,7 +1937,7 @@
   },
   "status.decision.reason.POSITION_OPEN": {
     "label": "Позиція вже відкрита",
-    "short": "У бота вже є відкрита позиція або живий вхідний ордер.",
+    "short": "У бота вже є відкрита позиція чи живий вхідний ордер, або позицію закрито вже на цій свічці.",
     "level": "tooltip"
   },
   "status.decision.reason.SIGNAL_STALE": {

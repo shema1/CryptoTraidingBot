@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
 import app.risk.permit as permit_module
-from app.core.clock import FakeClock
+from app.core.clock import CLOCK_DRIFT_LIMIT_MS, FakeClock
 from app.exchange.bybit import ExchangeMode
 from app.exchange.fake import Fault, FaultKind
 from app.exchange.rate_limit import RequestPriority
@@ -39,8 +39,10 @@ from app.exchange.types import (
     Timeframe,
 )
 from app.ml.artifacts import ArtifactError
+from app.ml.backtest import BacktestReason
 from app.ml.features import FEATURE_LOOKBACK_BARS, FeatureBuffer, FeatureRows, feature_schema_hash
 from app.ml.trade_sim import SimCandle, atr_before_entry
+from app.protection.positions import apply_fill
 from app.reconcile.orders import apply_exchange_order
 from app.trading.bot_data import WindowCheck
 from app.trading.bot_loop import BotContext, BotLoop, Verdict, run_bot
@@ -662,7 +664,7 @@ async def test_refusals_before_the_gate_expire_the_signal(harness: Harness, case
     assert harness.calls == []
 
 
-async def _closed_trade(harness: Harness, *, r: str, corridor: Any) -> uuid.UUID:
+async def _closed_trade(harness: Harness, *, r: str, corridor: Any, closed_at_ms: int = T - 5 * HOUR) -> uuid.UUID:
     """Закрита угода бота з результатом `r` R (бюджет стопа 100 × 0.010 = 1 USDT) і коридор моделі `corridor`."""
     from app.ml.models import ModelArtifact
 
@@ -713,7 +715,7 @@ async def _closed_trade(harness: Harness, *, r: str, corridor: Any) -> uuid.UUID
                         model_version=world.model,
                         realized_pnl=D(r),
                         opened_at_ms=T - 10 * HOUR,
-                        closed_at_ms=T - 5 * HOUR,
+                        closed_at_ms=closed_at_ms,
                     )
                 )
                 .returning(Position.id)
@@ -794,6 +796,406 @@ async def test_closed_trade_the_corridor_cannot_evaluate_blocks_entries(harness:
     assert harness.calls == []
     # Стійкий збій не мовчить: бот у `RUNNING` не торгує, тож людина має знати (рев'ю T5.8).
     assert [entry["log_level"] for entry in logs if entry["event"] == "corridor_evaluation_failed"] == ["critical"]
+
+
+# --- свічка, на `open` якої бот ще тримав позицію (T5.20, рішення 0056) ---
+
+# Код відмови — той самий, що в бектесті.
+_POSITION_OPEN_JOURNAL = [
+    ("SIGNAL", "ENTER", None),
+    ("SIGNAL", "EXPIRED_UNEXECUTED", BacktestReason.POSITION_OPEN.value),
+]
+_WIDE_CORRIDOR = {"n_trades": [1], "p5_cum_r": ["-0.5"], "max_loss_streak": 5}
+
+
+async def _held_position(harness: Harness, *, closed_at_ms: int | None, status: str = "CLOSED") -> uuid.UUID:
+    """Позиція бота без сигналу (коридор її не оцінює), закрита з прибутком — cooldown гейту входу не заважає; без
+    `closed_at_ms` — `OPEN`."""
+    closed = {} if closed_at_ms is None else {"status": status, "closed_at_ms": closed_at_ms, "realized_pnl": D("5")}
+    async with harness.world.engine.begin() as conn:
+        position_id: uuid.UUID = (
+            await conn.execute(
+                insert(Position)
+                .values(
+                    position_values(
+                        harness.world.bot,
+                        harness.world.account,
+                        mode=harness.world.mode,
+                        opened_at_ms=T - 10 * HOUR,
+                        **closed,
+                    )
+                )
+                .returning(Position.id)
+            )
+        ).scalar_one()
+    return position_id
+
+
+async def _exit_order(
+    harness: Harness, position_id: uuid.UUID, *, exit_reason: str, filled: str, state: str = "FILLED"
+) -> uuid.UUID:
+    """Вихід бота з позиції 0.010, виконаний на `filled`."""
+    async with harness.world.engine.begin() as conn:
+        order_id: uuid.UUID = (
+            await conn.execute(
+                insert(Order)
+                .values(
+                    order_values(
+                        harness.world.account,
+                        harness.world.mode,
+                        harness.world.bot,
+                        origin="BOT",
+                        side="SELL",
+                        reduce_only=True,
+                        position_id=position_id,
+                        exit_reason=exit_reason,
+                        state=state,
+                        filled_qty=D(filled),
+                        exchange_order_id=f"ex-exit-{uuid.uuid4().hex}",
+                    )
+                )
+                .returning(Order.id)
+            )
+        ).scalar_one()
+    return order_id
+
+
+async def _refusal_details(harness: Harness) -> dict[str, Any]:
+    """`details` єдиної відмови `POSITION_OPEN` у журналі."""
+    async with harness.world.sessions() as session:
+        details: dict[str, Any] = (
+            await session.execute(
+                select(DecisionLog.details).where(
+                    DecisionLog.bot_id == harness.world.bot, DecisionLog.reason_code == "POSITION_OPEN"
+                )
+            )
+        ).scalar_one()
+    return details
+
+
+async def _signal_statuses(harness: Harness) -> dict[int, str]:
+    return {row.entry_candle_open_time_ms: row.status for row in await harness.signals()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["CLOSED", "CLOSED_EXTERNALLY"])
+@pytest.mark.parametrize("offset", [0, 1, 200], ids=["at_open", "after_1ms", "after_200ms"])
+async def test_position_closed_on_the_entry_candle_refuses_the_entry(
+    harness: Harness, offset: int, status: str
+) -> None:
+    """На `open[t]` бот ще тримав позицію: бектест на `t` не входить ніколи — live теж, хоч закриття вже в БД."""
+    position = await _held_position(harness, closed_at_ms=T + offset, status=status)
+    await harness.loop().on_candle(_candle())
+    assert await _signal_statuses(harness) == {T: "EXPIRED_UNEXECUTED"}
+    assert await harness.journal() == _POSITION_OPEN_JOURNAL
+    assert await _refusal_details(harness) == {"position_id": str(position), "closed_at_ms": T + offset}
+    assert harness.calls == []
+    # Відмова — лише про вхід: виконавця time-stop розбуджено раніше, до кроку даних.
+    assert harness.time_stop.boundaries == [(T, 0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_reason", [None, "MANUAL_CLOSE"], ids=["exchange_stop", "manual"])
+@pytest.mark.parametrize("offset", [1, 500], ids=["1ms", "500ms"])
+async def test_position_closed_inside_the_previous_candle_does_not_refuse_the_entry(
+    harness: Harness, offset: int, exit_reason: str | None
+) -> None:
+    """Вихід усередині `t-1`, що не time-stop, входу на `t` не забороняє — як у бектесті."""
+    position = await _held_position(harness, closed_at_ms=T - offset)
+    if exit_reason is not None:
+        await _exit_order(harness, position, exit_reason=exit_reason, filled="0.010")
+    await harness.loop().on_candle(_candle())
+    assert await _signal_statuses(harness) == {T: "EXECUTING"}
+    assert harness.calls.count("place_order") == 1
+
+
+@pytest.mark.asyncio
+async def test_refusal_lasts_one_candle(harness: Harness) -> None:
+    await _held_position(harness, closed_at_ms=T - HOUR + 200)
+    loop = harness.loop()
+    harness.clock.set_now(T - HOUR + 300)
+    await loop.on_candle(_candle(T - HOUR))
+    assert harness.calls == []
+    harness.clock.set_now(T + 300)
+    await loop.on_candle(_candle())
+    assert await _signal_statuses(harness) == {T - HOUR: "EXPIRED_UNEXECUTED", T: "EXECUTING"}
+    assert harness.calls.count("place_order") == 1
+
+
+@pytest.mark.asyncio
+async def test_late_candle_with_a_close_after_its_open_is_position_open_not_stale(harness: Harness) -> None:
+    # Порядок відмов — як у бектесті: `POSITION_OPEN` раніше за вік сигналу.
+    await _held_position(harness, closed_at_ms=T - HOUR + 30_000)
+    loop = harness.loop()
+    harness.clock.set_now(T - HOUR + 60_000)
+    await loop.on_candle(_candle(T - HOUR))
+    assert await harness.journal() == _POSITION_OPEN_JOURNAL
+    harness.clock.set_now(T + 300)
+    await loop.on_candle(_candle())
+    assert (await _signal_statuses(harness))[T] == "EXECUTING"
+
+
+@pytest.mark.asyncio
+async def test_position_closed_during_the_data_step_refuses_the_entry(harness: Harness) -> None:
+    """Гонка: на початку свічки позиція `OPEN`, а закриття записано, поки цикл докачує дані."""
+    position = await _held_position(harness, closed_at_ms=None)
+    on_closed = harness.data.on_closed
+
+    async def closing(candle: Any) -> WindowCheck:
+        async with harness.world.engine.begin() as conn:
+            await conn.execute(
+                update(Position)
+                .where(Position.id == position)
+                .values(status="CLOSED", closed_at_ms=T + 50, realized_pnl=D("5"))
+            )
+        return await on_closed(candle)
+
+    harness.data.on_closed = closing  # type: ignore[method-assign]
+    await harness.loop().on_candle(_candle())
+    assert await harness.journal() == _POSITION_OPEN_JOURNAL
+    assert (await _refusal_details(harness))["closed_at_ms"] == T + 50
+    assert harness.calls == []
+
+
+@pytest.mark.asyncio
+async def test_trade_closed_and_evaluated_before_the_refusal_check_is_still_position_open(harness: Harness) -> None:
+    """Сама діра T5.20: угоду закрито на `t` і вже оцінено коридором, тож `CORRIDOR_PENDING` її не ловить."""
+    from app.trading.models import BotTradeResultRow
+
+    position = await _closed_trade(harness, r="0.5", corridor=_WIDE_CORRIDOR, closed_at_ms=T + 200)
+    await harness.loop().on_candle(_candle())
+    async with harness.world.sessions() as session:
+        evaluated = await session.scalar(
+            select(func.count()).select_from(BotTradeResultRow).where(BotTradeResultRow.position_id == position)
+        )
+    assert evaluated == 1
+    assert (await _signal_statuses(harness))[T] == "EXPIRED_UNEXECUTED"
+    assert await _refusal_details(harness) == {"position_id": str(position), "closed_at_ms": T + 200}
+    assert harness.calls == []
+
+
+@pytest.mark.asyncio
+async def test_trade_closed_after_the_corridor_step_is_position_open_not_corridor_pending(harness: Harness) -> None:
+    async def closing(open_time_ms: int, *, deadline_ms: int) -> Decimal | None:
+        await _closed_trade(harness, r="0.5", corridor=_WIDE_CORRIDOR, closed_at_ms=T + 200)
+        return PRICE
+
+    harness.feed.open_price = closing  # type: ignore[method-assign]
+    await harness.loop().on_candle(_candle())
+    reasons = [row[2] for row in await harness.journal()]
+    assert "POSITION_OPEN" in reasons
+    assert "CORRIDOR_PENDING" not in reasons
+    assert harness.calls == []
+
+
+@pytest.mark.asyncio
+async def test_refusal_names_the_latest_of_several_closed_positions(harness: Harness) -> None:
+    await _held_position(harness, closed_at_ms=T - 2 * HOUR)
+    latest = await _held_position(harness, closed_at_ms=T + 200)
+    await _held_position(harness, closed_at_ms=T + 100)
+    await harness.loop().on_candle(_candle())
+    assert await _refusal_details(harness) == {"position_id": str(latest), "closed_at_ms": T + 200}
+
+
+@pytest.mark.asyncio
+async def test_refusal_names_the_open_position_before_a_recently_closed_one(harness: Harness) -> None:
+    await _held_position(harness, closed_at_ms=T + 200)
+    opened = await _held_position(harness, closed_at_ms=None)
+    await harness.loop().on_candle(_candle())
+    assert await _refusal_details(harness) == {"position_id": str(opened)}
+
+
+@pytest.mark.asyncio
+async def test_recently_closed_position_of_another_bot_does_not_refuse_the_entry(harness: Harness) -> None:
+    other = await harness.world.add_bot("ETH/USDT:USDT")
+    async with harness.world.engine.begin() as conn:
+        await conn.execute(
+            insert(Position).values(
+                position_values(
+                    other,
+                    harness.world.account,
+                    mode=harness.world.mode,
+                    symbol="ETH/USDT:USDT",
+                    status="CLOSED",
+                    closed_at_ms=T + 200,
+                    realized_pnl=D("5"),
+                )
+            )
+        )
+    await harness.loop().on_candle(_candle())
+    assert await _signal_statuses(harness) == {T: "EXECUTING"}
+
+
+@pytest.mark.asyncio
+async def test_skip_with_a_recently_closed_position_keeps_its_own_reason(harness: Harness) -> None:
+    await _held_position(harness, closed_at_ms=T + 200)
+    harness.model.verdict = Verdict("SKIP", "NONE", D("0.3"), D("0.01"), "EDGE_BELOW_MIN")
+    await harness.loop().on_candle(_candle())
+    assert await harness.journal() == [("SIGNAL", "SKIP", "EDGE_BELOW_MIN")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("offset", "refused"),
+    [(1, True), (CLOCK_DRIFT_LIMIT_MS, True), (CLOCK_DRIFT_LIMIT_MS + 1, False)],
+    ids=["1ms", "at_limit", "beyond_limit"],
+)
+async def test_time_stop_filled_just_before_the_open_refuses_within_the_clock_drift(
+    harness: Harness, offset: int, refused: bool
+) -> None:
+    """Локальний годинник попереду біржі: time-stop свічки `t` виконався за мить до `T`; у бектесті — на `t`."""
+    position = await _held_position(harness, closed_at_ms=T - offset)
+    await _exit_order(harness, position, exit_reason="TIME_STOP", filled="0.010")
+    await harness.loop().on_candle(_candle())
+    assert await _signal_statuses(harness) == {T: "EXPIRED_UNEXECUTED" if refused else "EXECUTING"}
+    if refused:
+        assert await _refusal_details(harness) == {"position_id": str(position), "closed_at_ms": T - offset}
+        assert harness.calls == []
+
+
+@pytest.mark.asyncio
+async def test_time_stop_order_without_fills_is_not_a_time_stop_exit(harness: Harness) -> None:
+    # Time-stop відхилено, а позицію закрив біржовий SL усередині `t-1`: вхід на `t` дозволений.
+    position = await _held_position(harness, closed_at_ms=T - 500)
+    await _exit_order(harness, position, exit_reason="TIME_STOP", filled="0", state="REJECTED")
+    await harness.loop().on_candle(_candle())
+    assert await _signal_statuses(harness) == {T: "EXECUTING"}
+
+
+@pytest.mark.asyncio
+async def test_time_stop_finished_by_a_retry_order_refuses_the_entry(harness: Harness) -> None:
+    position = await _held_position(harness, closed_at_ms=T - 300)
+    await _exit_order(harness, position, exit_reason="TIME_STOP", filled="0", state="REJECTED")
+    await _exit_order(harness, position, exit_reason="TIME_STOP", filled="0.010")
+    await harness.loop().on_candle(_candle())
+    assert await harness.journal() == _POSITION_OPEN_JOURNAL
+    assert harness.calls == []
+
+
+async def _position_from_fills(harness: Harness) -> uuid.UUID:
+    """`OPEN`-позиція 0.010, створена справжнім `apply_fill` з fill входу."""
+    signal = await harness.world.signal(entry_ms=T - 10 * HOUR, status="DONE")
+    entry = await _entry_order(harness, signal, state="FILLED", filled_qty=D("0.010"))
+    async with harness.world.engine.begin() as conn:
+        values = fill_values(entry, harness.world.account, harness.world.mode, f"e-in-{uuid.uuid4().hex}")
+        values.update(price=PRICE, ts_ms=T - 10 * HOUR + 500)
+        await conn.execute(insert(Fill_).values(values))
+    async with harness.world.sessions() as session, session.begin():
+        change = await apply_fill(session, account_id=harness.world.account, order_id=entry)
+    assert change is not None
+    assert change.status == "OPEN"
+    return change.position_id
+
+
+async def _stop_loss_fill(harness: Harness, exchange_order_id: str, *, qty: str, ts_ms: int) -> str:
+    """Fill біржового SL справжнім шляхом (`ingest_fill` → `apply_fill`). Повертає статус позиції."""
+    fill = Fill(
+        exec_id=f"e-sl-{uuid.uuid4().hex}",
+        symbol=SYMBOL,
+        exchange_order_id=exchange_order_id,
+        client_order_id=None,
+        side=Side.SELL,
+        price=PRICE,
+        qty=D(qty),
+        fee=D("0.1"),
+        fee_currency="USDT",
+        is_maker=False,
+        exec_type=ExecType.TRADE,
+        ts_ms=ts_ms,
+        stop_order_type=StopOrderType.STOP_LOSS,
+    )
+    result = await ingest_fill(harness.world.sessions, account_id=harness.world.account, fill=fill, source="WS")
+    assert result.order_id is not None
+    async with harness.world.sessions() as session, session.begin():
+        change = await apply_fill(session, account_id=harness.world.account, order_id=result.order_id)
+    assert change is not None
+    return change.status
+
+
+@pytest.mark.asyncio
+async def test_exit_filled_on_both_sides_of_the_open_refuses_the_entry(harness: Harness) -> None:
+    """Частина виходу до `T`, решта після: час закриття — останній fill, на `open[t]` позиція ще була."""
+    position = await _position_from_fills(harness)
+    order = f"ex-{uuid.uuid4().hex}"
+    assert await _stop_loss_fill(harness, order, qty="0.004", ts_ms=T - 200) == "OPEN"
+    assert await _stop_loss_fill(harness, order, qty="0.006", ts_ms=T + 200) == "CLOSED"
+    await harness.loop().on_candle(_candle())
+    assert await _refusal_details(harness) == {"position_id": str(position), "closed_at_ms": T + 200}
+    assert harness.calls == []
+
+
+@pytest.mark.asyncio
+async def test_partial_time_stop_finished_by_the_stop_loss_refuses_the_entry(harness: Harness) -> None:
+    """Time-stop виконався частково, решту о `T − 500` закрив SL: досить будь-якого fill time-stop-ордера."""
+    position = await _position_from_fills(harness)
+    exit_order = await _exit_order(harness, position, exit_reason="TIME_STOP", filled="0.004", state="CANCELED")
+    async with harness.world.engine.begin() as conn:
+        values = fill_values(exit_order, harness.world.account, harness.world.mode, f"e-ts-{uuid.uuid4().hex}")
+        values.update(side="SELL", qty=D("0.004"), price=PRICE, ts_ms=T - 700)
+        await conn.execute(insert(Fill_).values(values))
+    assert await _stop_loss_fill(harness, f"ex-{uuid.uuid4().hex}", qty="0.006", ts_ms=T - 500) == "CLOSED"
+    await harness.loop().on_candle(_candle())
+    assert await _refusal_details(harness) == {"position_id": str(position), "closed_at_ms": T - 500}
+    assert harness.calls == []
+
+
+def _future_closes(logs: Sequence[Any]) -> list[Any]:
+    return [entry for entry in logs if entry["event"] == "bot_position_closed_in_future"]
+
+
+@pytest.mark.asyncio
+async def test_close_time_in_the_future_refuses_with_a_warning_until_it_passes(harness: Harness) -> None:
+    """Зовнішнє закриття записано за годинником, що стрибнув уперед: входів немає, доки `T` не мине цей час."""
+    now = T - HOUR + 300
+    closed_at = now + 30 * 60_000
+    position = await _held_position(harness, closed_at_ms=closed_at, status="CLOSED_EXTERNALLY")
+    loop = harness.loop()
+    harness.clock.set_now(now)
+    with capture_logs() as logs:
+        await loop.on_candle(_candle(T - HOUR))
+    [warning] = _future_closes(logs)
+    assert warning["log_level"] == "warning"
+    assert (warning["position_id"], warning["closed_at_ms"], warning["now_ms"]) == (str(position), closed_at, now)
+    assert harness.calls == []
+    harness.clock.set_now(T + 300)
+    with capture_logs() as logs:
+        await loop.on_candle(_candle())
+    assert _future_closes(logs) == []
+    assert await _signal_statuses(harness) == {T - HOUR: "EXPIRED_UNEXECUTED", T: "EXECUTING"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ahead", "warnings"), [(CLOCK_DRIFT_LIMIT_MS, 0), (CLOCK_DRIFT_LIMIT_MS + 1, 1)], ids=["at_limit", "beyond_limit"]
+)
+async def test_close_time_within_the_clock_drift_gives_no_warning(harness: Harness, ahead: int, warnings: int) -> None:
+    await _held_position(harness, closed_at_ms=T + 300 + ahead)
+    with capture_logs() as logs:
+        await harness.loop().on_candle(_candle())
+    assert len(_future_closes(logs)) == warnings
+    assert await harness.journal() == _POSITION_OPEN_JOURNAL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["recover", "same_candle"])
+async def test_resumed_signal_is_refused_after_a_close_on_its_candle(harness: Harness, path: str) -> None:
+    """Свіжий `NEW` без ордера (рестарт або повтор свічки після збою) проходить ту саму перевірку."""
+    signal = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200)
+    position = await _held_position(harness, closed_at_ms=T + 100)
+    loop = harness.loop()
+    if path == "recover":
+        await loop.recover()
+    else:
+        await loop.on_candle(_candle())
+    assert await _status(harness, signal) == "EXPIRED_UNEXECUTED"
+    assert await harness.journal() == [("SIGNAL", "EXPIRED_UNEXECUTED", "POSITION_OPEN")]
+    assert await _refusal_details(harness) == {"position_id": str(position), "closed_at_ms": T + 100}
+    # Та сама свічка ще раз — і в цьому циклі, і в новому — другого сигналу не дає.
+    await loop.on_candle(_candle())
+    await harness.loop().on_candle(_candle())
+    assert len(await harness.signals()) == 1
+    assert harness.model.decisions == 0
+    assert harness.calls == []
 
 
 @pytest.mark.asyncio

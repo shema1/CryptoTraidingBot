@@ -116,6 +116,7 @@
 | 66е | T5.17 | Сповіщення про чужі акаунти — лише на релізному комп'ютері | GEN-216 | R3 | opus / xhigh | код T5.16 |
 | 66ж | T5.18 | Механічний артефакт `rule_only` лише для Demo/Testnet | GEN-227 | R3 | opus / xhigh | T5.8, T2.11 |
 | 66з | T5.19 | Відмова `model_market_differs` на старті бота і в `MODEL_SWAP` | GEN-235 | R3 | opus / xhigh | T5.4, T5.18 |
+| 66и | T5.20 | Без входу на свічці, на `open` якої позиція ще була | GEN-236 | R3 | opus / xhigh | T5.19 |
 | 67 | T6.1 | REST API (ТЗ §16) | — | R2 | opus / high | T5.1 |
 | 68 | T6.2 | Небезпечні дії в API | — | R3 | opus / xhigh | T6.1, T4.6 |
 | 69 | T6.3 | WebSocket-канали для UI | — | R1 | sonnet / high | T6.1 |
@@ -431,6 +432,10 @@
 #### T5.19 · Відмова `model_market_differs` на старті бота і в `MODEL_SWAP`
 - **Ризик:** R3 · **Модель:** Opus 5.6 (`opus`, `xhigh`), Plan Mode · **ТЗ:** §5.4.1, §6.2
 - **Картка:** [`docs/ai/tasks/T5.19.md`](tasks/T5.19.md)
+
+#### T5.20 · Без входу на свічці, на `open` якої позиція ще була
+- **Ризик:** R3 · **Модель:** Opus 5.6 (`opus`, `xhigh`), Plan Mode · **ТЗ:** §5.2.3, §6.3
+- **Картка:** [`docs/ai/tasks/T5.20.md`](tasks/T5.20.md)
 
 ### Етап 6. API та UI
 
