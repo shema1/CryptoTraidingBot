@@ -791,7 +791,7 @@ Emergency Stop екран відправляє лише після діалог�
 | `python -m app` → код 15, `api_token_missing` | немає `API_TOKEN` у `.env` | крок 2 |
 | `python -m app` → код 15, `database_password_missing`; команда → код 15, `…_config_invalid` з `reason: POSTGRES_APP_PASSWORD` | немає `POSTGRES_APP_PASSWORD` у `.env` | крок 2; на наявній БД — розділ 8.1 |
 | код 11, у лозі `InvalidPasswordError` (`last_error` чи `error_type`) | БД працює, але не приймає пароль `ctb_app`: роль ще без пароля або пароль у `.env` змінено, а в БД ні. Виняток — команда підтвердження ключів біржі: за того самого хибного пароля вона завершується з кодом 1 | розділ 8.1, кроки 5 і 6 |
-| код 15, `db_role_unsafe` (critical) | права ролі не ті, що задумано; `problems` називає їх: `superuser`, `owner`, `member_of`, `excess_…` — зайві, `trigger_disabled`, `search_path_not_pinned` — захист журналів ослаблено, `missing_…`, `schema_missing` — бракує | **спершу перевірити на Bybit, чи немає відкритої позиції і чи стоїть у неї стоп-лос**: бот за нею не наглядає, доки не стартує. Далі `missing_…`/`schema_missing` — `uv run alembic upgrade head`; решта — розділ 8.1, «Якщо права зайві» |
+| код 15, `db_role_unsafe` (critical) | права ролі не ті, що задумано; `problems` називає їх: `superuser`, `owner`, `member_of`, `excess_…` — зайві, `trigger_disabled`, `search_path_not_pinned` — захист журналів ослаблено, `missing_…`, `schema_missing` — бракує | **спершу перевірити на Bybit, чи немає відкритої позиції і чи стоїть у неї стоп-лос**: бот за нею не наглядає, доки не стартує. Далі `missing_…`/`schema_missing` — `uv run alembic upgrade head`; не допомогло або назва інша — розділ 8.1, «Якщо права зайві» |
 | код 11, `db_role_check_unavailable` | БД не відповіла на перевірку прав ролі | крок 4 і перезапуск |
 | `alembic upgrade head` → `role ctb_app has excess rights` | роль `ctb_app` уже є й має зайві права | розділ 8.1, «Якщо права зайві» |
 | помилка валідації `POSTGRES_USER — власник БД, а не роль застосунку ctb_app` | у `POSTGRES_USER` вписано `ctb_app` | лишити порожнім: власник — `ctb` |
@@ -952,16 +952,22 @@ Emergency Stop екран відправляє лише після діалог�
 **Якщо права зайві** (`db_role_unsafe` або `role ctb_app has excess rights`): хтось видав `ctb_app` більше, ніж треба, або
 вимкнув захист журналів. **Спершу подивіться на Bybit, чи немає відкритої позиції.** Доки права не виправлено, бот не
 стартує й не наглядає за нею, діє лише стоп-лос на біржі. Немає стоп-лоса — поставте його або закрийте позицію на
-сайті. Потім прибирайте зайве; назви — у `problems` або в тексті помилки, команди — у `psql` від власника:
+сайті. Потім прибирайте зайве; назви — у `problems` або в тексті помилки, команди — у `psql` від власника.
+
+**Починайте з `member_of` і `owner`**, навіть якщо вони в кінці списку: одне членство в ролі дає десятки рядків
+`excess_…`, які зникають разом із ним. Повний список — у лозі `db_role_unsafe`: текст самої помилки і `detail` у `verify`
+обрізані. Після виправлень запустіть процес знову: зміна власника показує нові рядки `missing_…`, це нормально.
 
 | У `problems` | Що зробити |
 | --- | --- |
 | `superuser`, `createdb`, `createrole`, `replication`, `bypassrls` | повторити крок 6 |
+| `missing_select`, `missing_insert`, `missing_update` (таблиця) | крок 7; якщо схема вже актуальна, він нічого не змінить, тоді `GRANT <право> ON <таблиця> TO ctb_app`, а для `missing_update` на `holdout_openings` — лише `GRANT UPDATE (result) ON holdout_openings TO ctb_app` |
+| `missing_usage` (послідовність) | крок 7, далі `GRANT USAGE, SELECT ON SEQUENCE <послідовність> TO ctb_app` |
 | `excess_database_temp`, `excess_database_create` | `REVOKE TEMPORARY, CREATE ON DATABASE <БД> FROM ctb_app, PUBLIC` |
 | `member_of` (роль) | `REVOKE <роль> FROM ctb_app` |
-| `owner` (об'єкт) | `ALTER TABLE <таблиця> OWNER TO <POSTGRES_USER>` |
+| `owner` (об'єкт) | таблиця — `ALTER TABLE <таблиця> OWNER TO <POSTGRES_USER>`, функція (назва з дужками) — `ALTER FUNCTION … OWNER TO …`, сама БД — `ALTER DATABASE … OWNER TO …`. Права таблиці переходять до нового власника, тож далі — `GRANT` за рядками `missing_…` |
 | `excess_insert`, `excess_update`, `excess_delete`, `excess_truncate`, `excess_trigger` (таблиця) | `REVOKE <право> ON <таблиця> FROM ctb_app, PUBLIC`; для `holdout_openings` після цього `GRANT UPDATE (result) ON holdout_openings TO ctb_app` |
 | `excess_schema_create` | `REVOKE CREATE ON SCHEMA public FROM ctb_app, PUBLIC` |
 | `excess_parameter` | `REVOKE ALL ON PARAMETER session_replication_role FROM ctb_app, PUBLIC` |
-| `trigger_disabled` (таблиця.тригер) | `ALTER TABLE <таблиця> ENABLE TRIGGER <тригер>` і з'ясувати, хто вимкнув: рядки журналу могли змінити |
+| `trigger_disabled` (таблиця.тригер) | `ALTER TABLE <таблиця> ENABLE TRIGGER ALL` (саме `ALL`: разом із ним могли вимкнути й перевірку зовнішніх ключів, а її `problems` не показує) і з'ясувати, хто вимкнув: рядки журналу могли змінити |
 | `search_path_not_pinned` (функція) | `ALTER FUNCTION <функція> SET search_path = pg_catalog, public, pg_temp` |
