@@ -1,0 +1,73 @@
+# Перевірка наживо
+
+Рецепт для скіла `verify`: локальний запуск на тестовій БД, без ключів біржі, Telegram і робочих даних.
+
+## Межі
+
+- Запускай **лише з worktree без файлу `.env`**. В основній теці застосунок підхопив би з нього ключі біржі, Telegram і
+  heartbeat: змінні нижче перекривають лише БД, `HOST_ID`, порт і токен.
+- Тестовий `HOST_ID` — `vf`. Live-режим, mainnet-ордери й бот, що відправляє ордери на Demo/Testnet, — ні (`AGENTS.md`).
+- Робоча БД — порт 5432, тестова — 5433. Перед запуском перевір, що `POSTGRES_PORT=5433`.
+- Служби й процеси власника не зупиняй. Порт зайнятий — візьми інший `API_PORT`.
+
+## Новий worktree
+
+Одразу після створення, з його кореня. Без `node_modules` перевірка перед завершенням (`ai_kit_gate.py`) падає з
+`tsc: not found`, навіть якщо задача не чіпає фронтенд.
+
+```bash
+npm --prefix apps/web ci --prefer-offline
+```
+
+## Тести
+
+```bash
+scripts/test_backend.sh -q -n 4 -m "not slow"    # швидкий набір; без slow-фільтра — повний
+npm --prefix apps/web run typecheck && npm --prefix apps/web test
+```
+
+Скрипт сам запускає тестову БД і дає кожному worktree окрему назву БД. Звичайний `uv run pytest` у worktree мовчки
+пропускає тести з БД, бо пароля там немає.
+
+## Запуск бекенду
+
+З `apps/backend` свого worktree. `<n>` — номер задачі, щоб паралельні перевірки не ділили БД; порт теж свій.
+
+```bash
+export POSTGRES_PORT=5433 POSTGRES_USER=ctb POSTGRES_PASSWORD=ctb-test-only POSTGRES_DB=ctb_verify_<n>
+export HOST_ID=vf API_PORT=8010 API_TOKEN=verify-only-local-token-not-a-secret-0001
+docker compose -f ../../docker-compose.test.yml up -d --wait --no-recreate
+docker compose -f ../../docker-compose.test.yml exec -T timescaledb psql -h 127.0.0.1 -U ctb -d postgres -c "CREATE DATABASE $POSTGRES_DB"
+uv run alembic upgrade head
+uv run python -m app          # у фоні
+```
+
+- **Готовність:** порт `API_PORT` слухає, у виводі є `api_starting`.
+- **Журнал:** вивід процесу й `logs/backend/` у worktree.
+- **Зупинка:** `SIGTERM` процесу, що слухає порт; останній рядок — `backend_exit` з `exit_code: 0`.
+- **Прибирання:** `DROP DATABASE ctb_verify_<n>` тією самою командою `psql`. Контейнер лишай: ним можуть користуватися інші.
+
+## Веб-інтерфейс
+
+`npm --prefix apps/web run dev` (або сервер `web` з `.claude/launch.json`) → `http://127.0.0.1:5173`. Порт фіксований,
+тож одночасно веб перевіряє лише одна сесія. На вході — `API_PORT` і `API_TOKEN` з команд вище.
+
+Без Telegram `GET /system/alerts` відповідає 503 `ALERTS_UNAVAILABLE`, а шапка показує «CRITICAL: не вдалося
+перевірити». У цьому рецепті це очікувано.
+
+## Сценарії
+
+### API: старт і доступ
+
+| Дія | Очікувано |
+|---|---|
+| `GET /system/health` з токеном | 200, `status: ok`, `instance_lock` і `database` — `true` |
+| `GET /system/health` без токена | 401 |
+| `GET /bots` на порожній БД | 200, `items: []` |
+
+### Веб: вхід
+
+| Дія | Очікувано |
+|---|---|
+| Вхід із хибним токеном | лишається форма входу, «Неправильний токен API» |
+| Вхід із правильним токеном | «Огляд», у шапці «Зв'язок є», «Ботів ще немає» |

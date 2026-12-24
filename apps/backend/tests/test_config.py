@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Annotated
 
@@ -13,6 +14,13 @@ from app.core.config import CONFIRM_TOKEN_MAX_LEN, REPO_ROOT, Settings
 
 DB_PASSWORD = "db-Pa55word-for-tests"
 RO_PASSWORD = "ro-Pa55word-for-tests"
+
+
+@pytest.fixture(autouse=True)
+def _no_postgres_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Defaults перевіряються без `POSTGRES_*` оточення: `scripts/test_backend.sh` чи профіль shell їх експортують."""
+    for name in [key for key in os.environ if key.upper().startswith("POSTGRES_")]:
+        monkeypatch.delenv(name)
 
 
 def _settings(**kwargs: object) -> Settings:

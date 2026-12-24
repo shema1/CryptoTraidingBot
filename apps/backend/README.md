@@ -61,6 +61,8 @@ uv run mypy                                       # app/, tests/, migrations/env
   `<POSTGRES_DB>_test_gw<N>` (створюється на льоту з `timescaledb`, міграції й блокування T0.8 — на ній; після прогону
   видаляється `tests/conftest.py::pytest_sessionfinish`; БД від перерваного прогону перевикористовується). Без `-n`
   тести йдуть на спільній `<POSTGRES_DB>_test`, тож послідовний і паралельний прогони не заважають одне одному.
+  Прогони в різних worktree — через `scripts/test_backend.sh` (окрема БД `docker-compose.test.yml` на порту 5433, своя
+  назва БД на worktree, без БД — помилка, а не skip): напряму вони ділили б ті самі `<POSTGRES_DB>_test_gw<N>`.
   Імена тестів мають бути однаковими в усіх процесах: параметри з випадковими значеннями задають явні `ids=` (інакше
   xdist падає з «Different tests were collected»). Перевірка, що паралельність не змінює результатів:
   `python3 scripts/compare_test_runs.py seq.xml par.xml` (JUnit-звіти `--junitxml`; потестове порівняння набору й

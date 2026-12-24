@@ -13,6 +13,7 @@ import yaml
 from app.core.config import REPO_ROOT
 
 COMPOSE = REPO_ROOT / "docker-compose.yml"
+TEST_COMPOSE = REPO_ROOT / "docker-compose.test.yml"
 INIT_DIR = REPO_ROOT / "infra" / "db" / "init"
 
 
@@ -73,3 +74,33 @@ def test_init_script_defines_readonly_role_and_test_db() -> None:
     assert "ctb_readonly" in script
     assert "default_transaction_read_only" in script
     assert "_test" in script
+
+
+# ---------------------------------------------------------------- одноразова БД для тестів (docker-compose.test.yml)
+
+
+@pytest.fixture(scope="module")
+def test_db_compose() -> dict[str, Any]:
+    data: dict[str, Any] = yaml.safe_load(TEST_COMPOSE.read_text(encoding="utf-8"))
+    return data
+
+
+def test_test_db_is_separate_from_main_db(test_db_compose: dict[str, Any], service: dict[str, Any]) -> None:
+    """Інший проєкт, порт і volume: тестовий прогін не може зачепити робочу БД."""
+    main = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    test_service = test_db_compose["services"]["timescaledb"]
+    assert test_db_compose["name"] == "ctb-test"
+    assert test_service["ports"] == ["127.0.0.1:5433:5432"]
+    assert "127.0.0.1:5433:5432" not in service["ports"]
+    assert set(test_db_compose["volumes"]).isdisjoint(main["volumes"])
+
+
+def test_test_db_uses_the_same_image(test_db_compose: dict[str, Any], service: dict[str, Any]) -> None:
+    assert test_db_compose["services"]["timescaledb"]["image"] == service["image"]
+
+
+def test_test_db_config_does_not_depend_on_checkout(test_db_compose: dict[str, Any]) -> None:
+    """Змінні чи bind mount змінили б конфігурацію контейнера між worktree, а змінні ще й могли б внести секрет."""
+    assert "${" not in TEST_COMPOSE.read_text(encoding="utf-8")
+    sources = [v.split(":")[0] for v in test_db_compose["services"]["timescaledb"]["volumes"]]
+    assert set(sources) == set(test_db_compose["volumes"])

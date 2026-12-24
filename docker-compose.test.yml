@@ -1,0 +1,38 @@
+# Одноразова TimescaleDB лише для тестів: окремий compose-проєкт і порт, без зв'язку з робочою БД та її паролями.
+# Запускає її scripts/test_backend.sh. Пароль тут навмисно відкритий: БД слухає лише loopback і містить лише дані тестів.
+# Назва сервісу — та сама `timescaledb`: тести резервних копій викликають `docker compose exec timescaledb pg_dump`.
+# Без bind mount і змінних: інакше конфігурація контейнера залежала б від worktree, з якого його запущено.
+name: ctb-test
+services:
+  timescaledb:
+    image: timescale/timescaledb:2.17.2-pg16
+    restart: "no"
+    environment:
+      POSTGRES_DB: ctb
+      POSTGRES_USER: ctb
+      POSTGRES_PASSWORD: ctb-test-only
+    # Довговічність тестовим даним не потрібна; з'єднань і фонових процесів — на кілька паралельних прогонів.
+    command:
+      - postgres
+      - -cfsync=off
+      - -csynchronous_commit=off
+      - -cfull_page_writes=off
+      - -cshared_buffers=256MB
+      - -cmax_connections=200
+      - -cmax_worker_processes=64
+      - -ctimescaledb.max_background_workers=32
+    ports:
+      # Лише loopback (AGENTS.md, інваріант 13).
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - timescaledb_test_data:/var/lib/postgresql/data
+    healthcheck:
+      # Через TCP: під час ініціалізації образ слухає лише unix-сокет, і перевірка сокетом дала б «готово» зарано.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ctb -d ctb"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+
+volumes:
+  timescaledb_test_data:
