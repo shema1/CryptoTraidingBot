@@ -1,0 +1,414 @@
+{
+  "version": "0.9.1",
+  "files": {
+    "AGENTS.md#ai-kit": "1101603327c6d404c7a5469420297572b0e9903785a40ad003943b74d957a0c0",
+    ".claude/hooks/ai_kit_guard.py": "e051c20edde8e5e2dcbcfc2044e153f07566dcce8e7407020ccfdd7902fbf01b",
+    ".claude/skills/archive/SKILL.md": "103b40f239190317ef1db3b582723ae5648184c395eaa9a55d095c3d0718e732",
+    "scripts/linear-archive.mjs": "da5789db927ed2c2dc9ce83ab03d480da98e90374b5891bdaa3d1cede10b4dfb",
+    ".claude/skills/clarify-task/SKILL.md": "565ed4b4d870d64030f664d39de855e9fad8381af5176c860f7a1fe4ba1df5e8",
+    ".claude/skills/clarify-task/agents/openai.yaml": "9197e9ad18d6dabedcc869d31e89127267718cf49593e491ac0d71e2c3b2bae0",
+    ".claude/skills/replan/SKILL.md": "f31a1f00c6d8259593fbd248f7d3a679c7eb871bd9f4e137091062f2f2752765",
+    ".claude/skills/replan/agents/openai.yaml": "9197e9ad18d6dabedcc869d31e89127267718cf49593e491ac0d71e2c3b2bae0",
+    ".claude/skills/replan/scripts/scan_work.py": "5f70d1b367d3afc3bd3df9872552c8397767c3b8fb31b49d8e1ed9e765cbb692",
+    ".claude/skills/review-change/SKILL.md": "9b8d1cc05d448bd07da2996cefd9e7a4aa5a2473494bc1281725540ebfd65473",
+    ".claude/skills/review-change/scripts/test_changes.py": "8963ea47eddcab033fd045ba6813e44e045bde21e0d74c901d3d33ce4533f9d4",
+    ".claude/skills/verify/SKILL.md": "61551b3e220f22647fcf9730cf11471bf1df3aec85c0e1878adc7ddcff4ad561",
+    ".claude/hooks/ai_kit_gate.py": "f8f36e185c7d023e33387ec7b2ff7a9b356b3c9f8f7f30c495c52aa2ff8a1f64",
+    ".claude/hooks/ai_kit_deps.py": "0767c11630bf0d85e0d051356e5272183e1049abddc61d8a687625744c0a83a2",
+    ".claude/hooks/ai_kit_remind.py": "995e6acabe40aa9d669a54422a68a14234d63e0f62d74f93bf4dac2da5c089f4",
+    ".claude/skills/fix-test/SKILL.md": "1049bdf4b4df4d7ed29b7b5b3d41e3bcfe648a7dc9cd7def13e098d57db789de",
+    ".claude/skills/code-map/SKILL.md": "b7edff725fcd9c21421317effae755de9f52ecb31799cd70dce41d363d0954d8",
+    ".claude/skills/code-map/agents/openai.yaml": "9197e9ad18d6dabedcc869d31e89127267718cf49593e491ac0d71e2c3b2bae0",
+    ".claude/skills/second-opinion/SKILL.md": "4a65b9a438d1863ba7598074c0b2a13aae4dbe171ce04f8cc0ba78d2a89f9bc0",
+    ".claude/skills/second-opinion/agents/openai.yaml": "9197e9ad18d6dabedcc869d31e89127267718cf49593e491ac0d71e2c3b2bae0",
+    ".claude/skills/work/SKILL.md": "0c25b7ec78ae6d77c85bd037ffcbe79c7a1116057f7436a769a4cdc781df7eb3",
+    ".claude/skills/work/agents/openai.yaml": "9197e9ad18d6dabedcc869d31e89127267718cf49593e491ac0d71e2c3b2bae0"
+  },
+  "links": {
+    ".agents/skills/archive": "../../.claude/skills/archive",
+    ".agents/skills/clarify-task": "../../.claude/skills/clarify-task",
+    ".agents/skills/replan": "../../.claude/skills/replan",
+    ".agents/skills/review-change": "../../.claude/skills/review-change",
+    ".agents/skills/verify": "../../.claude/skills/verify",
+    ".agents/skills/fix-test": "../../.claude/skills/fix-test",
+    ".agents/skills/code-map": "../../.claude/skills/code-map",
+    ".agents/skills/second-opinion": "../../.claude/skills/second-opinion",
+    ".agents/skills/work": "../../.claude/skills/work"
+  },
+  "json": {
+    ".claude/settings.json": [
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/.env)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/.env.local)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/.env.development)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/.env.staging)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/.env.production)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/*.pem)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/*.key)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/*.p12)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/*.pfx)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/*.p8)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/*.jks)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/*.keystore)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/GoogleService-Info.plist)"
+      ],
+      [
+        [
+          "permissions",
+          "deny"
+        ],
+        "item",
+        "Read(**/google-services.json)"
+      ],
+      [
+        [
+          "hooks",
+          "UserPromptSubmit"
+        ],
+        "item",
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai_kit_guard.py\" prompt",
+              "timeout": 10
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PreToolUse"
+        ],
+        "item",
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai_kit_guard.py\" bash",
+              "timeout": 10
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PreToolUse"
+        ],
+        "item",
+        {
+          "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai_kit_guard.py\" edit",
+              "timeout": 10
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PreToolUse"
+        ],
+        "item",
+        {
+          "matcher": "Read|Grep",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai_kit_guard.py\" read",
+              "timeout": 10
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PreToolUse"
+        ],
+        "item",
+        {
+          "matcher": "Bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai_kit_deps.py\" claude",
+              "timeout": 20
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "SessionStart"
+        ],
+        "item",
+        {
+          "matcher": "startup|resume|clear|compact",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai_kit_gate.py\" start",
+              "timeout": 30
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "Stop"
+        ],
+        "item",
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai_kit_gate.py\" stop",
+              "timeout": 400
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PostToolUse"
+        ],
+        "item",
+        {
+          "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/ai_kit_remind.py\" claude",
+              "timeout": 10
+            }
+          ]
+        }
+      ]
+    ],
+    ".codex/hooks.json": [
+      [
+        [
+          "hooks",
+          "UserPromptSubmit"
+        ],
+        "item",
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_guard.py\" prompt",
+              "timeout": 10,
+              "commandWindows": "python .claude/hooks/ai_kit_guard.py prompt"
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PreToolUse"
+        ],
+        "item",
+        {
+          "matcher": "^Bash$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_guard.py\" codex-bash",
+              "timeout": 10,
+              "commandWindows": "python .claude/hooks/ai_kit_guard.py codex-bash"
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PreToolUse"
+        ],
+        "item",
+        {
+          "matcher": "^apply_patch$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_guard.py\" codex-edit",
+              "timeout": 10,
+              "commandWindows": "python .claude/hooks/ai_kit_guard.py codex-edit"
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PreToolUse"
+        ],
+        "item",
+        {
+          "matcher": "^Bash$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_deps.py\" codex",
+              "timeout": 20,
+              "commandWindows": "python .claude/hooks/ai_kit_deps.py codex"
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "SessionStart"
+        ],
+        "item",
+        {
+          "matcher": "startup|resume|clear|compact",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_gate.py\" start",
+              "timeout": 30,
+              "commandWindows": "python .claude/hooks/ai_kit_gate.py start"
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "Stop"
+        ],
+        "item",
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_gate.py\" stop",
+              "timeout": 400,
+              "commandWindows": "python .claude/hooks/ai_kit_gate.py stop"
+            }
+          ]
+        }
+      ],
+      [
+        [
+          "hooks",
+          "PostToolUse"
+        ],
+        "item",
+        {
+          "matcher": "^apply_patch$",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_remind.py\" codex",
+              "timeout": 10,
+              "commandWindows": "python .claude/hooks/ai_kit_remind.py codex"
+            }
+          ]
+        }
+      ]
+    ]
+  }
+}

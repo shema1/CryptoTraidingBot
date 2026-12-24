@@ -1,0 +1,34 @@
+{
+  "modules": [
+    "core",
+    "secrets-guard",
+    "linear",
+    "linear-archive",
+    "clarify-task",
+    "replan",
+    "model-choice",
+    "review",
+    "verify",
+    "quality-gate",
+    "deps-guard",
+    "reminders",
+    "test-repair",
+    "graphify",
+    "second-opinion",
+    "autopilot"
+  ],
+  "params": {
+    "linear_project": "TradingBot",
+    "issue_prefix": "GEN",
+    "verify_doc": "docs/verify.md",
+    "check_command": "uv run --directory apps/backend ruff check . && uv run --directory apps/backend ruff format --check . && uv run --directory apps/backend mypy app && npm --prefix apps/web run typecheck && python3 scripts/check_tasks.py",
+    "owner_label": "Перевірка власника"
+  },
+  "exclude": [],
+  "codex_skills": "symlink",
+  "guard": {
+    "push": "ask",
+    "shell": [],
+    "edit": []
+  }
+}

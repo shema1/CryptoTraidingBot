@@ -1,3 +1,6 @@
+# AGENTS.md з блоком ai-kit більший за типові 32 КБ, а решту Codex обрізає.
+project_doc_max_bytes = 65536
+
 # MCP-сервери Codex; ті самі, що в .mcp.json (Claude Code) і .cursor/mcp.json (Cursor).
 [mcp_servers.context7]
 command = "npx"

@@ -11,6 +11,7 @@
 | Запобіжники (hooks) | `.claude/settings.json` → `.claude/hooks/guard.py` | `.codex/hooks.json` → той самий `guard.py` | `.cursor/hooks.json` → той самий `guard.py` | `.claude/hooks/` |
 | MCP-сервери | `.mcp.json` | `.codex/config.toml` | `.cursor/mcp.json` | усі три файли (синтаксис змінних різний) |
 | Що не передавати в AI | `permissions.deny` + hooks | hooks | `.cursorignore` + hooks | — |
+| Спільна база ai-kit | блок у `AGENTS.md`, скіли, hooks `ai_kit_*.py` | те саме через `.agents/skills/` і `.codex/hooks.json` | лише блок у `AGENTS.md` і скіли; hooks бази не підключено | репозиторій [ai-kit](https://github.com/shema1/ai-kit), вибір модулів — `ai-kit.json` |
 | План робіт і вибір моделі | Linear (конектор) + `docs/ai/TASKS.md` | `docs/ai/TASKS.md` (Linear — через людину) | `docs/ai/TASKS.md` (Linear — через людину) | Linear (епіки, порядок, статуси), `docs/ai/TASKS.md` (індекс карток), `docs/ai/tasks/` (картки), `docs/ai/TASK_RULES.md` |
 
 Згенеровані копії (`.cursor/rules/`, `.codex/agents/`, симлінки `.agents/skills/`) вручну не редагуються:
@@ -92,6 +93,25 @@ Fable недоступна на тарифі власника (2026-11-17), то
 - **Codex — відмінності.** Codex редагує файли через `apply_patch`, тому `guard.py codex-edit` бере шляхи з заголовків патча (`*** Add/Update/Delete File:`, `*** Move to:`). Патч усередині shell-команди перевіряє `codex-bash`. Окремого інструмента читання в Codex немає, файли читаються через shell, тож секрети (`.env*`, `*.pem/*.key/*.p12/*.pfx`) захищають правила для shell-команд. Запитати підтвердження hook у Codex не може, тому все зі списку «з підтвердженням» у Codex **блокується**: таку дію (зміна `AppInfo.md`, `git reset --hard`, `rm -r`…) виконує людина сама. Субагенти Codex на відміну від Claude Code не мають заборони Edit на рівні інструментів: рев'юер не редагує файли лише за інструкцією.
 - **На старті сесії, після `/clear` і після стиснення контексту (`session_context.py`):** агент отримує список задач у роботі, `git status` і останні коміти (без секретів).
 - **Перед завершенням відповіді (Claude Code і Codex, `docs_sync_check.py`):** якщо в git змінено код, але не змінено жодного документа, агент отримує нагадування і мусить оновити документацію або пояснити, чому вона не зачеплена (правило `documentation.md`). Працює після `git init` (задача T0.1). У Cursor це правило діє через `.cursor/rules/documentation.mdc` (завжди активне).
+
+## ai-kit: спільна база
+
+[ai-kit](https://github.com/shema1/ai-kit) 0.9.1 (підключено 2026-12-24) — спільні для проєктів власника правила, скіли й hooks, скопійовані в репозиторій. Правила проєкту мають пріоритет: `AGENTS.md`, розділ «Пріоритет правил проєкту над блоком ai-kit».
+
+| Модуль | Що дає |
+|---|---|
+| `core`, `linear`, `model-choice` | лише правила в `AGENTS.md`; таблицю моделей замінює `TASK_RULES.md` |
+| `secrets-guard` | hook `ai_kit_guard.py`: секрети, push лише на прохання власника, руйнівні команди. Діє разом із `guard.py` |
+| `quality-gate` | hook `ai_kit_gate.py`: якщо файли змінилися, перед завершенням відповіді запускає ruff, mypy, typecheck і `check_tasks.py` (`check_command` в `ai-kit.json`). Тестів не запускає |
+| `deps-guard` | hook `ai_kit_deps.py`: нові пакети npm, uv і pip не молодші за 7 днів |
+| `reminders` | hook `ai_kit_remind.py`: правило для зміненого файлу; у Codex показує `.claude/rules/` |
+| `replan`, `clarify-task`, `verify`, `second-opinion` | однойменні скіли |
+| `linear-archive`, `test-repair`, `review`, `graphify`, `autopilot` | скіли `archive`, `fix-test`, `review-change`, `code-map`, `work` |
+
+- **Потрібні дії власника:** `archive` — ключ Linear у сховищі системи; `code-map` — програма graphify; `second-opinion` — команда `codex`; `deps-guard` — `exclude-newer = "7 days"` у `[tool.uv]` і npm 11.10+ з `min-release-age=7` у `.npmrc`. Доки цього немає, `deps-guard` блокує `uv add` і `npm install <пакет>`; встановлення за lock-файлом працює.
+- **Не встановлено,** бо є своє: `docs-ua`, `decisions`, `session-context`, `linear-epics`, `linear-inbox`.
+- **Файли бази вручну не змінюються:** блок `ai-kit:start…end`, `.claude/hooks/ai_kit_*.py`, скіли бази, `scripts/linear-archive.mjs`, `ai-kit.lock.json`. Оновлення й зміна набору — з клону ai-kit: `python3 ai_kit.py update <проєкт> --dry-run`, перевірка — `python3 ai_kit.py audit <проєкт>`.
+- `AGENTS.md` перевищує типовий ліміт Codex (32 КБ), тому в `.codex/config.toml` задано `project_doc_max_bytes`.
 
 ## Встановлення (один раз)
 

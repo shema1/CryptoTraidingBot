@@ -10,6 +10,17 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "startup|resume|clear|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_gate.py\" start",
+            "timeout": 30,
+            "commandWindows": "python .claude/hooks/ai_kit_gate.py start"
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -32,6 +43,39 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_guard.py\" codex-bash",
+            "timeout": 10,
+            "commandWindows": "python .claude/hooks/ai_kit_guard.py codex-bash"
+          }
+        ]
+      },
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_guard.py\" codex-edit",
+            "timeout": 10,
+            "commandWindows": "python .claude/hooks/ai_kit_guard.py codex-edit"
+          }
+        ]
+      },
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_deps.py\" codex",
+            "timeout": 20,
+            "commandWindows": "python .claude/hooks/ai_kit_deps.py codex"
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -44,6 +88,17 @@
             "timeout": 90
           }
         ]
+      },
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_remind.py\" codex",
+            "timeout": 10,
+            "commandWindows": "python .claude/hooks/ai_kit_remind.py codex"
+          }
+        ]
       }
     ],
     "Stop": [
@@ -53,6 +108,28 @@
             "type": "command",
             "command": "python3 \"$(git rev-parse --show-toplevel)/.claude/hooks/docs_sync_check.py\"",
             "timeout": 15
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_gate.py\" stop",
+            "timeout": 400,
+            "commandWindows": "python .claude/hooks/ai_kit_gate.py stop"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "p=$(command -v python3); case \"$p\" in ''|*WindowsApps*) p=python;; esac; \"$p\" \"$(git rev-parse --show-toplevel)/.claude/hooks/ai_kit_guard.py\" prompt",
+            "timeout": 10,
+            "commandWindows": "python .claude/hooks/ai_kit_guard.py prompt"
           }
         ]
       }

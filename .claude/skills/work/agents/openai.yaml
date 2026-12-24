@@ -1,0 +1,3 @@
+# Лише для Codex: скіл запускається тільки явно ($назва), а не за здогадом моделі.
+policy:
+  allow_implicit_invocation: false
