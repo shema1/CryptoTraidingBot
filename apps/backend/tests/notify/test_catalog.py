@@ -66,6 +66,8 @@ HANDED_OVER_WARNING = (
     "kline_stream_lost",
     # T5.17: свій Live-акаунт на комп'ютері без dead-man's switch (`HEARTBEAT_URL`).
     "live_account_without_heartbeat",
+    # T5.20 (рішення 0056): час закриття позиції в майбутньому — бот не входить, доки свічка його не мине.
+    "bot_position_closed_in_future",
 )
 
 
@@ -137,6 +139,19 @@ def test_accounts_of_another_computer_warn_once_per_host() -> None:
     assert alert.severity is Severity.WARNING
     assert alert.key == same.key
     assert alert.key != other.key
+
+
+def test_position_closed_in_the_future_is_keyed_by_the_position() -> None:
+    # T5.20: подія повторюється на кожному сигналі входу; ключ — позиція, без часу.
+    def alert(position_id: str, now_ms: int) -> Any:
+        return alert_for(
+            "warning",
+            fields("bot_position_closed_in_future", bot_id="b", position_id=position_id, now_ms=now_ms),
+        )
+
+    first, same, other = alert(ORDER, 1), alert(ORDER, 2), alert(RUN, 1)
+    assert first.key == same.key != other.key
+    assert "не входить" in first.text
 
 
 def test_account_skipped_on_this_host_is_critical_but_a_foreign_one_is_silent() -> None:

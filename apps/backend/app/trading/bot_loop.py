@@ -752,12 +752,15 @@ class BotLoop:
                     details["closed_at_ms"] = held.closed_at_ms
                     if held.closed_at_ms > current + CLOCK_DRIFT_LIMIT_MS:
                         # Зовнішнє закриття датується локальним годинником: стрибок уперед блокує входи, доки `open`
-                        # свічки не мине цей час. Fail-closed, але людина має знати (рішення 0056).
+                        # свічки не мине цей час. Fail-closed, але людина має знати (рішення 0056): подія — в
+                        # каталозі сповіщень.
                         self._log.warning(
                             "bot_position_closed_in_future",
                             position_id=str(held.id),
                             closed_at_ms=held.closed_at_ms,
                             now_ms=current,
+                            hint="нових входів немає, доки свічка не мине closed_at_ms; захист і закриття працюють. "
+                            "Перевірте годинник комп'ютера й синхронізацію часу",
                         )
                 return "POSITION_OPEN", details
             live_entry = await session.scalar(

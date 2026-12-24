@@ -1063,6 +1063,17 @@ async def test_time_stop_order_without_fills_is_not_a_time_stop_exit(harness: Ha
 
 
 @pytest.mark.asyncio
+async def test_time_stop_of_an_older_position_does_not_count_for_the_last_one(harness: Harness) -> None:
+    # Виконаний time-stop — старої позиції; останню закрив біржовий SL усередині `t-1`: вхід на `t` дозволений.
+    older = await _held_position(harness, closed_at_ms=T - 5 * HOUR)
+    await _exit_order(harness, older, exit_reason="TIME_STOP", filled="0.010")
+    await _held_position(harness, closed_at_ms=T - 500)
+    await harness.loop().on_candle(_candle())
+    assert await _signal_statuses(harness) == {T: "EXECUTING"}
+    assert harness.calls.count("place_order") == 1
+
+
+@pytest.mark.asyncio
 async def test_time_stop_finished_by_a_retry_order_refuses_the_entry(harness: Harness) -> None:
     position = await _held_position(harness, closed_at_ms=T - 300)
     await _exit_order(harness, position, exit_reason="TIME_STOP", filled="0", state="REJECTED")

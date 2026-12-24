@@ -520,7 +520,7 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
   дозволений. Причина закриття (біржа, людина, зовнішнє, аварійне) значення не має. Перевірка забороняє лише вхід, і
   лише на цій свічці. Виняток — `closed_at_ms` у майбутньому (зовнішнє закриття датується локальним годинником):
   входів немає, доки `open` свічки його не мине, а якщо він попереду більш ніж на `CLOCK_DRIFT_LIMIT_MS` — ще й
-  warning `bot_position_closed_in_future`. Залишкові розбіжності з бектестом — рішення 0056, «Наслідки».
+  warning `bot_position_closed_in_future` (лог і Telegram). Залишкові розбіжності з бектестом — рішення 0056, «Наслідки».
 - **Крок 14.** Коди відмов після допуску, `stage = ORDER`: `LEVERAGE_FAILED` (мережа, 5xx, відмова біржі або межа
   `EntryPermit.remaining_ms`), `ENTRIES_NOT_CONFIRMED` (повторна перевірка потоку під локом входів), `ENTRY_BLOCKED`
   (`check_entry_allowed`), `PERMIT_EXPIRED` (`create_order`). `NEW → EXECUTING` і `create_order` — одна транзакція.

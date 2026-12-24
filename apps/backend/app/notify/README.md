@@ -61,7 +61,8 @@
   `account_id` / `bot_id` / `order_id` / `position_id` / `symbol` / `task`).
 - WARNING — лише події каталогу з `warning=True`: статус `RESTRICTED`, годинник (`clock_drift_exceeded`,
   `clock_jump_detected`, `clock_recheck_requested`), `instrument_not_trading`, прогалини (`data_gap`,
-  `bot_data_gap`), розриви потоків (`private_stream_lost`, `kline_stream_lost`), `no_own_accounts` (T5.16: акаунти
+  `bot_data_gap`), `bot_position_closed_in_future` (T5.20: час закриття позиції — у майбутньому, бот не входить, доки
+  свічка його не мине; ключ `position_id`), розриви потоків (`private_stream_lost`, `kline_stream_lost`), `no_own_accounts` (T5.16: акаунти
   в БД є, але жоден не цього `HOST_ID`; ключ `host_id`; T5.17: торговий процес пише його warning лише на релізному
   комп'ютері з `HEARTBEAT_URL` або з чужим Live-акаунтом чи невідомим режимом, на машині розробки — info,
   сповіщенням не стає), `live_account_without_heartbeat` (T5.17: свій Live-акаунт на комп'ютері без

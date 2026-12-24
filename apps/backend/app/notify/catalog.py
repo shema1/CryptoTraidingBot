@@ -132,6 +132,10 @@ RULES: Final[Mapping[str, EventRule]] = {
     "instrument_not_trading": EventRule("Інструмент не торгується", ("mode", "symbol"), warning=True),
     "data_gap": EventRule("Прогалина в даних", ("source", "exchange", "symbol", "timeframe"), warning=True),
     "bot_data_gap": EventRule("Боту бракує даних (DATA_GAP)", ("bot_id",), warning=True),
+    # T5.20 (рішення 0056): зовнішнє закриття датується локальним годинником, який стрибнув уперед.
+    "bot_position_closed_in_future": EventRule(
+        "Час закриття позиції — у майбутньому: бот не входить, доки свічка його не мине", ("position_id",), warning=True
+    ),
     # --- моніторинг моделі (ТЗ §5.7, T5.8): стан триває до ручного відновлення бота ---
     "model_underperforms": EventRule("Модель нижче коридору: бот на паузі (MODEL_UNDERPERFORMS)", ("bot_id",)),
     "corridor_trade_unmeasurable": EventRule("Угоду не виміряти для коридору моделі", ("position_id",)),
