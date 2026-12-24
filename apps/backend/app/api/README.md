@@ -240,8 +240,10 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 200 `{"host_id", "accounts": [{"account_id", "name", "mode", "allowed_host_id", "key_check_result", "key_check_at_ms",
 "reason", "warnings", "unverifiable_confirmed", "trading_block"}]}` — по рядку на кожен акаунт `exchange_accounts`
 (ТЗ §14, §16). Лише результат: ключа, секрету й відбитка ключа у відповіді немає. `key_check_result` — `OK` /
-`WITHDRAW_ENABLED` / `KEY_MISSING` / `UNVERIFIABLE` / `KEY_INVALID` / `READ_ONLY` / `CHECK_FAILED` або `null` (ще не
-перевірявся); невідоме значення показується як `CHECK_FAILED`. `trading_block` — чому боти акаунта не стартують на
+`WITHDRAW_ENABLED` / `KEY_MISSING` / `UNVERIFIABLE` / `KEY_INVALID` / `READ_ONLY` / `TRADE_PERMISSION_MISSING` /
+`CHECK_FAILED` або `null` (ще не перевірявся); невідоме значення показується як `CHECK_FAILED`. `reason` — машинний код,
+для `TRADE_PERMISSION_MISSING` — `missing_trade_permission:…` з відсутніми дозволами; `warnings` самі не блокують
+(перелік — `app/exchange/README.md`). `trading_block` — чому боти акаунта не стартують на
 цьому комп'ютері (`TradingBlock`: `HOST_ID_MISMATCH`, `KEY_SET_MISMATCH`, `KEY_NOT_CHECKED`,
 `UNVERIFIABLE_NOT_CONFIRMED`, `KEY_CHECK`), `null` — допущений; та сама логіка, що й `account_trading_block`:
 результат попереднього запуску процесу або для іншого ключа, ніж у `.env`, показується, але дає `KEY_NOT_CHECKED`.

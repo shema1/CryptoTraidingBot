@@ -32,7 +32,7 @@ from app.trading.bot_status import MANUAL_RELEASE_REASONS
 from app.trading.drift_guard import drift_lock_key
 from app.trading.models import Bot
 from tests.db.dbutil import make_engine
-from tests.trading.test_bot_control_db import SETTINGS, World, _refused, _world
+from tests.trading.test_bot_control_db import SETTINGS, World, _refused, _set_key_result, _world
 from tests.trading.test_bot_model_db import _model, _rollback, _set, _set_previous, _swaps
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -129,6 +129,16 @@ async def test_release_to_running_is_refused_while_the_account_is_blocked(engine
     refused = await _refused(_release(world, "UNKNOWN_POSITION", checked_since_ms=now_ms() + 60_000))
     assert refused.reason == "trading_blocked"
     assert list((await world.row()).pause_reasons) == ["UNKNOWN_POSITION"]
+
+
+async def test_release_to_running_is_refused_while_the_key_lacks_a_trade_permission(engine: AsyncEngine) -> None:
+    world = await _world(engine, status="PAUSED", reasons=("UNKNOWN_POSITION",))
+    await _set_key_result(world, "TRADE_PERMISSION_MISSING")
+    refused = await _refused(_release(world, "UNKNOWN_POSITION"))
+    assert refused.reason == "trading_blocked"
+    assert refused.details["block"] == "KEY_CHECK"
+    row = await world.row()
+    assert (row.status, list(row.pause_reasons)) == ("PAUSED", ["UNKNOWN_POSITION"])
 
 
 async def test_live_release_requires_a_confirmation(engine: AsyncEngine) -> None:

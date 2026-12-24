@@ -243,3 +243,17 @@ def test_one_time_prompt_says_the_exchange_returned_no_permission_list() -> None
     text = describe(replace(_prompt(), permissions={}, one_time=True), 120)
     assert "НЕ повернула переліку дозволів" in text
     assert "одноразове" in text
+    # Переліку немає — брак торгових дозволів перевірка не побачить, його перевіряє людина (T3.12).
+    assert "«Контракт: Ордери» і «Позиції»" in text
+    assert "не поставить SL" in text
+
+
+def test_prompt_with_a_permission_list_has_no_trade_permission_reminder() -> None:
+    # Перелік є: ключ на запис без торгових дозволів сюди не доходить (`TRADE_PERMISSION_MISSING`).
+    assert "«Контракт: Ордери»" not in describe(_prompt(), 120)
+
+
+def test_refusal_message_says_how_to_fix_missing_trade_permissions() -> None:
+    message = keys_cli._MESSAGES[ConfirmOutcome.NOT_UNVERIFIABLE]
+    assert "TRADE_PERMISSION_MISSING" in message
+    assert "перезапустіть бекенд" in message

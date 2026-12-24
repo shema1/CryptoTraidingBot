@@ -1,10 +1,11 @@
-"""Перевірка дозволів ключа API біржі при старті (ТЗ §14, рішення 0002 і 0032, T3.6).
+"""Перевірка дозволів ключа API біржі при старті (ТЗ §14, рішення 0002 і 0032, T3.6, T3.12).
 
 Ключ має право лише торгувати: **право виводу** (`Wallet: Withdraw` у `GET /v5/user/query-api`) → боти режиму не
-стартують. Правило fail-closed: `OK` дає лише відповідь, у якій кожен непорожній дозвіл — з відомого безпечного
-переліку `SAFE_PERMISSIONS`. Невідомий дозвіл, незрозуміла відповідь чи маршрут, якого немає, — `UNVERIFIABLE`
-(боти режиму стоять до ручного підтвердження людиною, `app/exchange/accounts.py`). Збій мережі чи сервера —
-`CHECK_FAILED` (не «ок» і не «вивід»: перевірку можна повторити).
+стартують. Бракує хоча б одного з `TRADE_PERMISSIONS` — теж: `TRADE_PERMISSION_MISSING` (вхід міг би пройти, а SL —
+ні). Правило fail-closed: `OK` дає лише відповідь, у якій є всі торгові дозволи, а кожен непорожній дозвіл — з
+відомого безпечного переліку `SAFE_PERMISSIONS`. Невідомий дозвіл, незрозуміла відповідь чи маршрут, якого немає, —
+`UNVERIFIABLE` (боти режиму стоять до ручного підтвердження людиною, `app/exchange/accounts.py`). Збій мережі чи
+сервера — `CHECK_FAILED` (не «ок» і не «вивід»: перевірку можна повторити).
 
 Модуль чистий: не читає `Settings`, не пише в БД. Ключа не зберігає й не логує; у `details` — лише білий список полів
 відповіді (без `apiKey`, `userID`, IP-адрес). `key_fingerprint` — короткий sha256 публічної частини ключа (не
@@ -14,7 +15,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from types import MappingProxyType
@@ -43,6 +44,7 @@ class KeyCheckResult(StrEnum):
     UNVERIFIABLE = "UNVERIFIABLE"  # відповідь не дозволяє вирішити — лише ручне підтвердження
     KEY_INVALID = "KEY_INVALID"  # біржа не прийняла ключ (недійсний, прострочений, підпис, IP)
     READ_ONLY = "READ_ONLY"  # ключ лише на читання — торгувати не може
+    TRADE_PERMISSION_MISSING = "TRADE_PERMISSION_MISSING"  # бракує дозволу з `TRADE_PERMISSIONS` — ручно не знімається
     CHECK_FAILED = "CHECK_FAILED"  # мережа / 5xx / ліміт — результат невідомий, перевірку повторити
 
 
@@ -67,8 +69,8 @@ WITHDRAW_PERMISSION: Final = "Withdraw"
 # `DerivativesTrade` немає — ключ, створений лише з «Контракт: Ордери, Позиції», біржа повертає з
 # `Derivatives: DerivativesTrade`, і він ставить і скасовує LIMIT linear. Ключа лише з однією парою в кабінеті не
 # створити; як він поводиться — не перевірялось. `ContractTrade: Position` — окрема галочка: без неї вхід може пройти,
-# а SL (`trading-stop`) і плече — ні (рев'ю T3.9; не перевірялось на біржі). Бракує хоча б одного — попередження
-# `no_trade_permission`, не блок (чи блокувати ботів — питання власнику, docs/ai/OWNER_QUESTIONS.md).
+# а SL (`trading-stop`) і плече — ні (рев'ю T3.9; не перевірялось на біржі). Бракує хоча б одного —
+# `TRADE_PERMISSION_MISSING`, боти режиму не стартують (T3.12, рішення 0032, доповнення 2026-12-24).
 TRADE_PERMISSIONS: Final[frozenset[tuple[str, str]]] = frozenset(
     {("ContractTrade", "Order"), ("ContractTrade", "Position"), ("Derivatives", "DerivativesTrade")}
 )
@@ -105,7 +107,8 @@ class ApiKeyInfoSource(Protocol):
 @dataclass(frozen=True, slots=True)
 class KeyCheckOutcome:
     result: KeyCheckResult
-    # Машинний код причини (`withdraw_permission`, `unknown_permission:Wallet.X`, `auth_failed` …), без секретів.
+    # Машинний код причини (`withdraw_permission`, `missing_trade_permission:ContractTrade.Position`,
+    # `unknown_permission:Wallet.X`, `auth_failed` …), без секретів.
     reason: str
     warnings: tuple[str, ...] = ()
     # Що зберегти в `exchange_accounts.key_check_details` (JSON, білий список).
@@ -113,15 +116,23 @@ class KeyCheckOutcome:
 
 
 def classify_key_info(info: ApiKeyInfo) -> KeyCheckOutcome:
-    """Рішення за відповіддю біржі. Порядок: вивід → невідомий дозвіл → лише читання → `OK`."""
+    """Рішення за відповіддю біржі. Порядок: вивід → брак торгових дозволів → невідомий дозвіл → лише читання → `OK`.
+
+    Брак торгових дозволів — раніше за невідомий: `UNVERIFIABLE` людина може підтвердити, і ключ без «Позицій» пішов би
+    торгувати без біржового SL (T3.12). Ключа лише на читання це не стосується: він не торгує взагалі, тож для нього —
+    попередження `no_trade_permission`. Невідомий дозвіл за браком торгових не губиться — він теж у попередженнях.
+    """
     granted = [(category, item) for category, items in info.permissions.items() for item in items]
-    unknown = [
-        f"{category}.{item}" for category, item in granted if item not in SAFE_PERMISSIONS.get(category, frozenset())
-    ]
+    unknown = [pair for pair in granted if pair[1] not in SAFE_PERMISSIONS.get(pair[0], frozenset())]
+    unknown_reason = _permission_reason("unknown_permission", unknown)
+    missing = TRADE_PERMISSIONS.difference(granted)
     if any(item == WITHDRAW_PERMISSION for _category, item in granted):
         result, reason = KeyCheckResult.WITHDRAW_ENABLED, "withdraw_permission"
+    elif missing and not info.read_only:
+        result = KeyCheckResult.TRADE_PERMISSION_MISSING
+        reason = _permission_reason("missing_trade_permission", missing)
     elif unknown:
-        result, reason = KeyCheckResult.UNVERIFIABLE, "unknown_permission:" + ",".join(sorted(unknown))
+        result, reason = KeyCheckResult.UNVERIFIABLE, unknown_reason
     elif info.read_only:
         result, reason = KeyCheckResult.READ_ONLY, "read_only"
     else:
@@ -133,7 +144,10 @@ def classify_key_info(info: ApiKeyInfo) -> KeyCheckOutcome:
         warnings.append("no_ip_whitelist")
     if info.deadline_day is not None and 0 <= info.deadline_day <= EXPIRY_WARNING_DAYS:
         warnings.append("expires_soon")
-    if not TRADE_PERMISSIONS.issubset(granted):
+    if result is KeyCheckResult.TRADE_PERMISSION_MISSING:
+        if unknown:
+            warnings.append(unknown_reason)
+    elif missing:
         warnings.append("no_trade_permission")
     details: dict[str, Any] = {
         "read_only": info.read_only,
@@ -148,6 +162,11 @@ def classify_key_info(info: ApiKeyInfo) -> KeyCheckOutcome:
         "reason": reason,
     }
     return KeyCheckOutcome(result=result, reason=reason, warnings=tuple(warnings), details=details)
+
+
+def _permission_reason(code: str, permissions: Iterable[tuple[str, str]]) -> str:
+    """`<код>:Категорія.Дозвіл,…` у сталому порядку: від тексту причини залежить `confirmation_target`."""
+    return f"{code}:" + ",".join(sorted(f"{category}.{item}" for category, item in permissions))
 
 
 def failed(result: KeyCheckResult, reason: str) -> KeyCheckOutcome:

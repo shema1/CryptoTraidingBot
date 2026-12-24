@@ -65,6 +65,19 @@ uv run python -m app          # у фоні
 | `GET /system/health` без токена | 401 |
 | `GET /bots` на порожній БД | 200, `items: []` |
 
+### Ключі біржі: допуск ботів
+
+Передумова: акаунт `demo` з `allowed_host_id = vf`, `env_key_set = BYBIT_DEMO` і зупинений бот з моделлю
+(`make_bot`, `make_mechanical_model` з `tests/db/factories.py`). Ключа в середовищі немає. Інший результат перевірки
+записує `run_startup_key_checks` з окремого процесу з вигаданим ключем і `source_factory`, що повертає `ApiKeyInfo` без
+мережі. Справжнього ключа сюди не давай: бекенд пішов би з ним на біржу.
+
+| Дія | Очікувано |
+|---|---|
+| `GET /system/keys` після старту без ключа | `KEY_MISSING`, `reason: key_not_configured`, `trading_block: KEY_CHECK` |
+| Записати результат ключа без `ContractTrade: Position`, `GET /system/keys` | `TRADE_PERMISSION_MISSING`, `reason: missing_trade_permission:ContractTrade.Position`, `trading_block: KEY_CHECK` |
+| `POST /bots/{id}/start` за такого результату | 409 `COMMAND_REFUSED`, `reason: trading_blocked`, `block: KEY_CHECK`; бот лишається `STOPPED` |
+
 ### Веб: вхід
 
 | Дія | Очікувано |

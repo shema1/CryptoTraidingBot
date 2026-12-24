@@ -157,6 +157,25 @@ def test_unknown_stored_result_is_shown_as_check_failed_and_stays_blocked() -> N
     assert account["trading_block"] == "KEY_CHECK"
 
 
+def test_missing_trade_permission_is_shown_with_the_missing_names() -> None:
+    reader = FakeKeyStatuses(
+        statuses=[
+            _status(
+                key_check_result="TRADE_PERMISSION_MISSING",
+                reason="missing_trade_permission:ContractTrade.Position",
+                warnings=("unknown_permission:FiatP2P.FiatP2POrder",),
+                block=TradingBlock.KEY_CHECK,
+            )
+        ]
+    )
+    with _client(reader) as client:
+        account = client.get("/system/keys", headers=AUTH).json()["accounts"][0]
+    assert account["key_check_result"] == "TRADE_PERMISSION_MISSING"
+    assert account["reason"] == "missing_trade_permission:ContractTrade.Position"
+    assert account["warnings"] == ["unknown_permission:FiatP2P.FiatP2POrder"]
+    assert account["trading_block"] == "KEY_CHECK"
+
+
 def test_keys_is_in_openapi_without_idempotency_header() -> None:
     with _client(FakeKeyStatuses()) as client:
         schema = client.get("/openapi.json", headers=AUTH).json()

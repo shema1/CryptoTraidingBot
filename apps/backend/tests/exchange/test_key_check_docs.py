@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 import app.keys as keys_cli
 from app.core.config import REPO_ROOT
 from app.exchange.accounts import UNVERIFIABLE_CONFIRM_ACTION, TradingBlock
-from app.exchange.key_check import EXPIRY_WARNING_DAYS, KeyCheckResult
+from app.exchange.key_check import EXPIRY_WARNING_DAYS, TRADE_PERMISSIONS, KeyCheckResult
 from app.exchange.models import KEY_CHECK_RESULTS
 
 DOCS = {
@@ -33,6 +35,22 @@ def test_every_result_is_documented(doc: str) -> None:
     text = _text(doc)
     missing = [result.value for result in KeyCheckResult if f"`{result.value}`" not in text]
     assert missing == []
+
+
+def test_every_result_has_a_ui_hint() -> None:
+    """Довідка UI пояснює кожен результат (`keys.result.<РЕЗУЛЬТАТ>`) і не має зайвих."""
+    entries = json.loads((REPO_ROOT / "apps/web/src/help/help.uk.json").read_text(encoding="utf-8"))
+    prefix = "keys.result."
+    hints = {key.removeprefix(prefix) for key in entries if key.startswith(prefix)}
+    assert hints == {result.value for result in KeyCheckResult}
+
+
+def test_trade_permissions_are_documented() -> None:
+    """Кожен обов'язковий торговий дозвіл названо в ТЗ, рішенні й runbook (T3.12)."""
+    for doc in ("tz", "decision", "exchange", "runbook"):
+        text = _text(doc)
+        missing = [f"{category}: {item}" for category, item in TRADE_PERMISSIONS if f"{category}: {item}" not in text]
+        assert missing == [], doc
 
 
 def test_every_trading_block_is_documented_for_the_api() -> None:

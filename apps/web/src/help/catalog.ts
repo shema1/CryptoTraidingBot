@@ -297,6 +297,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "keys.result.UNVERIFIABLE",
       "keys.result.KEY_INVALID",
       "keys.result.READ_ONLY",
+      "keys.result.TRADE_PERMISSION_MISSING",
       "keys.result.CHECK_FAILED",
     ],
   },

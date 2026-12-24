@@ -634,19 +634,23 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   `key_check_details` (білий список полів + `key_fingerprint`, без ключа, UID та IP). Мережа — поза транзакціями.
   Збій одного акаунта не зупиняє інших; будь-який збій — не `OK`.
 - **Класифікація (fail-closed):** `Withdraw` у будь-якій категорії → `WITHDRAW_ENABLED` (CRITICAL `key_withdraw_enabled`);
-  будь-який непорожній дозвіл поза `SAFE_PERMISSIONS` → `UNVERIFIABLE` (`unknown_permission:…`); лише читання →
-  `READ_ONLY`; інакше `OK`. Збій відповіді: auth → `KEY_INVALID`, незрозуміла відповідь / маршрут недоступний /
-  відмова → `UNVERIFIABLE`, мережа / 5xx / ліміт / інше → `CHECK_FAILED`. Попередження без блоку:
+  ключ не лише на читання, якому бракує хоча б одного з `TRADE_PERMISSIONS` (`ContractTrade: Order`,
+  `ContractTrade: Position`, `Derivatives: DerivativesTrade`; T3.9, T3.12), → `TRADE_PERMISSION_MISSING`
+  (`missing_trade_permission:…` з усіма відсутніми); будь-який непорожній дозвіл поза `SAFE_PERMISSIONS` →
+  `UNVERIFIABLE` (`unknown_permission:…`); лише читання → `READ_ONLY`; інакше `OK`. Збій відповіді: auth →
+  `KEY_INVALID`, незрозуміла відповідь / маршрут недоступний / відмова → `UNVERIFIABLE`, мережа / 5xx / ліміт / інше →
+  `CHECK_FAILED`. Попередження, які самі не блокують:
   `master_account_key`, `no_ip_whitelist`, `expires_soon` (≤ `EXPIRY_WARNING_DAYS` = 7 днів), `no_trade_permission`
-  (бракує хоча б одного з `TRADE_PERMISSIONS`: `ContractTrade: Order`, `ContractTrade: Position`,
-  `Derivatives: DerivativesTrade`, T3.9).
+  (бракує торгового дозволу, а результат уже `WITHDRAW_ENABLED` чи ключ лише на читання), `unknown_permission:…`
+  (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING`).
 - **Допуск ботів** (`account_trading_block(session, account_id, *, settings, checked_since_ms)`, етап 5 / T4.4; та
   сама функція `_block` у `key_statuses` і в стартовому статусі): `None` лише якщо акаунт цього комп'ютера, набір
   ключів режиму, перевірку зроблено **цим** процесом (`key_check_at_ms ≥ checked_since_ms`), перевірено саме ключ із
   `.env` цього процесу (`current_key_fingerprint` = `key_check_details.key_fingerprint`) і результат `OK` або
   `UNVERIFIABLE` з підтвердженням людини для цього ключа й набору дозволів. `WITHDRAW_ENABLED`, `READ_ONLY`,
-  `KEY_INVALID`, `KEY_MISSING` знімає лише інший ключ і перезапуск; `CHECK_FAILED` — повторна перевірка (торговий
-  процес повторює її сам, з backoff).
+  `KEY_INVALID`, `KEY_MISSING` знімає лише інший ключ і перезапуск; `TRADE_PERMISSION_MISSING` — галочки, додані в
+  кабінеті тому самому ключу, і перезапуск (підтвердження людини його не знімає); `CHECK_FAILED` — повторна перевірка
+  (торговий процес повторює її сам, з backoff). Захист і закриття позицій від допуску не залежать (рішення 0043).
 - **Ручне підтвердження `UNVERIFIABLE`** — `python -m app.keys confirm --account <назва> --reason "…"` (`app/keys.py`):
   лише людиною з TTY і на комп'ютері акаунта (агентам заборонено hook-ом). Запит показує причину, непорожні дозволи,
   назву ключа з кабінету (`note`, ≤ `NOTE_MAX_LEN` = 64 символи; керівні символи прибрано) і відбиток. Відмова, якщо
@@ -668,7 +672,7 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   `Derivatives: DerivativesTrade`, і він ставить і скасовує LIMIT linear. Ключа лише з однією парою в кабінеті не
   створити (чи можна через API керування ключами — не перевірялось). `ContractTrade: Position` — окрема галочка: без
   неї SL (`trading-stop`) і плече, ймовірно, не пройдуть (не перевірялось). Тому `TRADE_PERMISSIONS` вимагає всі три
-  дозволи; бракує хоча б одного → `no_trade_permission` (попередження, не блок; блокувати — питання власнику).
+  дозволи; бракує хоча б одного → `TRADE_PERMISSION_MISSING`, боти режиму не стартують (T3.12, рішення 0032).
 
 ## Таблиці БД
 
@@ -676,9 +680,10 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   (назва набору змінних `.env`, напр. `BYBIT_DEMO` → `BYBIT_DEMO_API_KEY`/`_SECRET`; самих ключів у БД немає;
   **UNIQUE** — два записи з тими самими ключами означали б один реальний акаунт із розділеними лімітами),
   `allowed_host_id` (`^[a-z0-9]{2}$`, ТЗ §6.4), результат перевірки ключа `key_check_result`
-  (`OK` / `WITHDRAW_ENABLED` / `KEY_MISSING` / `UNVERIFIABLE` / `KEY_INVALID` / `READ_ONLY` / `CHECK_FAILED`, останні
-  три — міграція `0009`, T3.6) разом із `key_check_at_ms` і `key_check_details`. `UNIQUE (id, mode)` — ціль складених FK: режим бота, ордера, позиції, fill дорівнює
-  режиму акаунта.
+  (`OK` / `WITHDRAW_ENABLED` / `KEY_MISSING` / `UNVERIFIABLE`; `KEY_INVALID` / `READ_ONLY` / `CHECK_FAILED` — міграція
+  `0009`, T3.6; `TRADE_PERMISSION_MISSING` — міграція `0022`, T3.12) разом із `key_check_at_ms` і
+  `key_check_details`. `UNIQUE (id, mode)` — ціль складених FK: режим бота, ордера, позиції, fill дорівнює режиму
+  акаунта.
 - `instruments` — кеш правил, PK `(exchange, mode, symbol)` (символ — канонічний CCXT) (на Testnet правила можуть відрізнятися): `tick_size`,
   `qty_step`, `min_qty` (> 0), `min_notional` (≥ 0), `max_qty`, `max_leverage` (≥ 1), `launch_time_ms` (≥ 0, мс UTC;
   міграція `0003` додає колонку і стирає старі рядки кешу — час лістингу вигадати не можна), `status` (як повертає

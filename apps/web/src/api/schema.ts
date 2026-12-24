@@ -1215,7 +1215,8 @@ export interface components {
             name: string;
             /**
              * Reason
-             * @description Машинний код причини (`ok`, `withdraw_permission`, `key_not_configured`, `unknown_permission:…` …).
+             * @description Машинний код причини (`ok`, `withdraw_permission`, `missing_trade_permission:…`, `key_not_configured`,
+             *     `unknown_permission:…` …); після двокрапки — дозволи `Категорія.Дозвіл` через кому.
              */
             reason: string | null;
             /** @description Чому боти акаунта не стартують на цьому комп'ютері; `null` — ключ допущений до торгівлі. */
@@ -1228,7 +1229,9 @@ export interface components {
             unverifiable_confirmed: boolean;
             /**
              * Warnings
-             * @description Попередження без блокування (`no_ip_whitelist`, `expires_soon`, `master_account_key`, `no_trade_permission`).
+             * @description Попередження, які самі не блокують: `no_ip_whitelist`, `expires_soon`, `master_account_key`,
+             *     `no_trade_permission` (бракує торгового дозволу, а результат уже `WITHDRAW_ENABLED` чи ключ лише на читання),
+             *     `unknown_permission:…` (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING`).
              */
             warnings: string[];
         };
@@ -2793,7 +2796,7 @@ export interface components {
          * @description Результат перевірки. Збігається з CHECK `key_check_result` у `exchange_accounts` (тест).
          * @enum {string}
          */
-        KeyCheckResult: "OK" | "WITHDRAW_ENABLED" | "KEY_MISSING" | "UNVERIFIABLE" | "KEY_INVALID" | "READ_ONLY" | "CHECK_FAILED";
+        KeyCheckResult: "OK" | "WITHDRAW_ENABLED" | "KEY_MISSING" | "UNVERIFIABLE" | "KEY_INVALID" | "READ_ONLY" | "TRADE_PERMISSION_MISSING" | "CHECK_FAILED";
         /** KeysResponse */
         KeysResponse: {
             /**

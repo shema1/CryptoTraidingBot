@@ -102,9 +102,12 @@ class AccountKeyCheck(ApiModel):
     key_check_at_ms: int | None
     """Час останньої перевірки, мс UTC."""
     reason: str | None
-    """Машинний код причини (`ok`, `withdraw_permission`, `key_not_configured`, `unknown_permission:…` …)."""
+    """Машинний код причини (`ok`, `withdraw_permission`, `missing_trade_permission:…`, `key_not_configured`,
+    `unknown_permission:…` …); після двокрапки — дозволи `Категорія.Дозвіл` через кому."""
     warnings: list[str]
-    """Попередження без блокування (`no_ip_whitelist`, `expires_soon`, `master_account_key`, `no_trade_permission`)."""
+    """Попередження, які самі не блокують: `no_ip_whitelist`, `expires_soon`, `master_account_key`,
+    `no_trade_permission` (бракує торгового дозволу, а результат уже `WITHDRAW_ENABLED` чи ключ лише на читання),
+    `unknown_permission:…` (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING`)."""
     unverifiable_confirmed: bool
     """`UNVERIFIABLE` підтверджено людиною для ключа й дозволів останньої перевірки (за відбитком у БД; якщо ключ
     у `.env` з того часу замінили, `trading_block` = `KEY_NOT_CHECKED`); підтверджує лише людина з терміналу."""

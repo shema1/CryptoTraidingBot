@@ -161,11 +161,12 @@ async def test_already_confirmed_key_needs_no_new_record_or_question(conn: Async
         ("OK", ConfirmOutcome.NOT_UNVERIFIABLE),
         ("WITHDRAW_ENABLED", ConfirmOutcome.NOT_UNVERIFIABLE),
         ("READ_ONLY", ConfirmOutcome.NOT_UNVERIFIABLE),
+        ("TRADE_PERMISSION_MISSING", ConfirmOutcome.NOT_UNVERIFIABLE),
         ("KEY_INVALID", ConfirmOutcome.NOT_UNVERIFIABLE),
         ("CHECK_FAILED", ConfirmOutcome.NOT_UNVERIFIABLE),
         (None, ConfirmOutcome.NOT_UNVERIFIABLE),
     ],
-    ids=["ok", "withdraw", "read-only", "invalid", "check-failed", "never-checked"],
+    ids=["ok", "withdraw", "read-only", "no-trade-permission", "invalid", "check-failed", "never-checked"],
 )
 async def test_only_unverifiable_can_be_confirmed(
     conn: AsyncConnection, result: str | None, expected: ConfirmOutcome

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from itertools import combinations
 
 import pytest
 from pydantic import SecretStr
@@ -25,6 +26,7 @@ from app.exchange.errors import (
 )
 from app.exchange.key_check import (
     NOTE_MAX_LEN,
+    TRADE_PERMISSIONS,
     ApiKeyInfo,
     KeyCheckResult,
     check_key,
@@ -38,6 +40,9 @@ from tests.exchange.test_bybit_public import _ok, _raw
 
 API_KEY = "XXkeyForTests0123"
 API_SECRET = "XXsecretForTests0123456789abcdef"  # noqa: S105 — вигаданий рядок
+# Дозволи торгівлі linear, без яких ключ — `TRADE_PERMISSION_MISSING` (T3.12). Як ключ бота з кабінету Testnet (T3.9):
+# галочка «Контракт: Ордери» дає і `Derivatives: DerivativesTrade`.
+TRADE = {"ContractTrade": ("Order", "Position"), "Derivatives": ("DerivativesTrade",)}
 
 
 def _key_body(**overrides: object) -> dict[str, object]:
@@ -85,12 +90,7 @@ def _key_body(**overrides: object) -> dict[str, object]:
 def _info(**overrides: object) -> ApiKeyInfo:
     values: dict[str, object] = {
         "read_only": False,
-        # Як ключ бота з кабінету Testnet (T3.9): галочка «Контракт: Ордери» дає і `Derivatives: DerivativesTrade`.
-        "permissions": {
-            "ContractTrade": ("Order", "Position"),
-            "Derivatives": ("DerivativesTrade",),
-            "Wallet": ("AccountTransfer",),
-        },
+        "permissions": {**TRADE, "Wallet": ("AccountTransfer",)},
         "ip_bound": True,
         "is_master": False,
         "deadline_day": None,
@@ -224,13 +224,15 @@ def test_withdraw_in_an_unexpected_category_still_blocks() -> None:
     ids=repr,
 )
 def test_unknown_permission_is_unverifiable_not_ok(permissions: Mapping[str, tuple[str, ...]]) -> None:
-    outcome = classify_key_info(_info(permissions=permissions))
+    outcome = classify_key_info(_info(permissions={**TRADE, **permissions}))
     assert outcome.result is KeyCheckResult.UNVERIFIABLE
     assert "unknown_permission" in outcome.reason
+    # Дозвіл уже в причині — попередження його не дублює.
+    assert outcome.warnings == ()
 
 
 def test_empty_unknown_category_is_harmless() -> None:
-    outcome = classify_key_info(_info(permissions={"ContractTrade": ("Order", "Position"), "BrandNew": ()}))
+    outcome = classify_key_info(_info(permissions={**TRADE, "BrandNew": ()}))
     assert outcome.result is KeyCheckResult.OK
 
 
@@ -245,9 +247,8 @@ def test_read_only_key_cannot_trade() -> None:
         ({"ip_bound": False}, "no_ip_whitelist"),
         ({"deadline_day": 7}, "expires_soon"),
         ({"deadline_day": 0}, "expires_soon"),
-        ({"permissions": {"Wallet": ("AccountTransfer",)}}, "no_trade_permission"),
     ],
-    ids=["master", "ip", "7d", "0d", "no-trade"],
+    ids=["master", "ip", "7d", "0d"],
 )
 def test_warnings_do_not_block(overrides: dict[str, object], warning: str) -> None:
     outcome = classify_key_info(_info(**overrides))
@@ -281,35 +282,121 @@ def test_details_are_a_json_whitelist_without_the_key() -> None:
     }
 
 
-# --- Пара дозволів торгівлі linear (T3.9) ---
+# --- Дозволи торгівлі linear: бракує хоча б одного — блок (T3.9, T3.12) ---
 
 
 @pytest.mark.parametrize(
-    "permissions",
+    ("permissions", "missing"),
     [
-        {"ContractTrade": ("Order", "Position")},
-        {"ContractTrade": ("Position",), "Derivatives": ("DerivativesTrade",)},
-        {"ContractTrade": ("Position",), "Derivatives": ()},
-        {"Spot": ("SpotTrade",), "Options": ("OptionsTrade",)},
-        # Без «Позицій» вхід пройде, а SL (`trading-stop`) і плече — ні (рев'ю T3.9).
-        {"ContractTrade": ("Order",), "Derivatives": ("DerivativesTrade",)},
+        ({"ContractTrade": ("Order", "Position")}, "Derivatives.DerivativesTrade"),
+        ({"ContractTrade": ("Position",), "Derivatives": ("DerivativesTrade",)}, "ContractTrade.Order"),
+        (
+            {"ContractTrade": ("Position",), "Derivatives": ()},
+            "ContractTrade.Order,Derivatives.DerivativesTrade",
+        ),
+        (
+            {"Spot": ("SpotTrade",), "Options": ("OptionsTrade",)},
+            "ContractTrade.Order,ContractTrade.Position,Derivatives.DerivativesTrade",
+        ),
+        # Без «Позицій» вхід може пройти, а SL (`trading-stop`) і плече — ні (рев'ю T3.9; на біржі не перевірялось).
+        ({"ContractTrade": ("Order",), "Derivatives": ("DerivativesTrade",)}, "ContractTrade.Position"),
+        ({}, "ContractTrade.Order,ContractTrade.Position,Derivatives.DerivativesTrade"),
+        # Дозвіл в іншій категорії не рахується.
+        ({**TRADE, "ContractTrade": ("Order",), "Spot": ("Position",)}, "ContractTrade.Position"),
     ],
-    ids=["no-derivatives", "no-contract-order", "position-only", "other-trade-only", "no-position"],
+    ids=[
+        "no-derivatives",
+        "no-contract-order",
+        "position-only",
+        "other-trade-only",
+        "no-position",
+        "none",
+        "wrong-category",
+    ],
 )
-def test_key_without_both_linear_pairs_warns(permissions: dict[str, tuple[str, ...]]) -> None:
-    """Обидві пари обов'язкові для попередження: кабінет Bybit видає їх разом (Testnet, 2026-11-20, T3.9).
-
-    Ключ лише з однією парою можна отримати тільки через API керування ключами; чи торгує він linear — не
-    перевірено, тому попередження (не блок: біржа відхилить ордер, коштам це не загрожує).
-    """
+def test_key_without_all_linear_permissions_is_blocked(permissions: dict[str, tuple[str, ...]], missing: str) -> None:
+    """Потрібні всі три дозволи: ключ без «Позицій» міг би відкрити позицію без біржового SL (T3.12, рішення 0032)."""
     outcome = classify_key_info(_info(permissions=permissions))
-    assert outcome.result is KeyCheckResult.OK
-    assert "no_trade_permission" in outcome.warnings
+    assert outcome.result is KeyCheckResult.TRADE_PERMISSION_MISSING
+    # Причина називає саме відсутні дозволи, порядок сталий.
+    assert outcome.reason == f"missing_trade_permission:{missing}"
+    assert outcome.details["reason"] == outcome.reason
+    assert "no_trade_permission" not in outcome.warnings
+
+
+def test_missing_permissions_are_named_in_a_stable_order() -> None:
+    forward = {"Wallet": ("AccountTransfer",), "Spot": ("SpotTrade",)}
+    backward = {"Spot": ("SpotTrade",), "Wallet": ("AccountTransfer",)}
+    assert (
+        classify_key_info(_info(permissions=forward)).reason
+        == classify_key_info(_info(permissions=backward)).reason
+        == "missing_trade_permission:ContractTrade.Order,ContractTrade.Position,Derivatives.DerivativesTrade"
+    )
+
+
+def test_withdraw_outranks_missing_trade_permissions() -> None:
+    permissions = {"ContractTrade": ("Order",), "Wallet": ("Withdraw",)}
+    outcome = classify_key_info(_info(permissions=permissions))
+    assert outcome.result is KeyCheckResult.WITHDRAW_ENABLED
+    # Людина все одно створюватиме новий ключ: одразу видно, що й торгових дозволів бракує.
+    assert outcome.warnings == ("no_trade_permission",)
+
+
+def test_missing_trade_permission_outranks_an_unknown_one_and_names_it() -> None:
+    """Інакше ключ без «Позицій» з незнайомим дозволом був би `UNVERIFIABLE`: його можна підтвердити й запустити."""
+    permissions = {
+        "ContractTrade": ("Order",),
+        "Derivatives": ("DerivativesTrade",),
+        "FiatP2P": ("FiatP2POrder",),
+        "BitCard": ("BitCard",),
+    }
+    outcome = classify_key_info(_info(permissions=permissions))
+    assert outcome.result is KeyCheckResult.TRADE_PERMISSION_MISSING
+    assert outcome.reason == "missing_trade_permission:ContractTrade.Position"
+    assert outcome.warnings == ("unknown_permission:BitCard.BitCard,FiatP2P.FiatP2POrder",)
+    assert outcome.details["warnings"] == list(outcome.warnings)
+
+
+@pytest.mark.parametrize(
+    ("extra", "result", "reason"),
+    [
+        ({}, KeyCheckResult.READ_ONLY, "read_only"),
+        (
+            {"FiatP2P": ("FiatP2POrder",)},
+            KeyCheckResult.UNVERIFIABLE,
+            "unknown_permission:FiatP2P.FiatP2POrder",
+        ),
+    ],
+    ids=["read-only", "read-only-unknown"],
+)
+def test_read_only_key_keeps_its_result_and_warns_about_trade_permissions(
+    extra: dict[str, tuple[str, ...]], result: KeyCheckResult, reason: str
+) -> None:
+    """Ключ лише на читання результату не змінює (T3.12); брак торгових дозволів видно в попередженні."""
+    outcome = classify_key_info(_info(read_only=True, permissions={"ContractTrade": ("Order",), **extra}))
+    assert outcome.result is result
+    assert outcome.reason == reason
+    assert outcome.warnings == ("no_trade_permission",)
+
+
+def test_no_incomplete_set_of_trade_permissions_can_be_admitted() -> None:
+    """Жодна неповна множина трьох дозволів не дає `OK` чи `UNVERIFIABLE` (його підтверджує людина) — навіть разом із
+    незнайомим дозволом."""
+    checked = 0
+    for size in range(len(TRADE_PERMISSIONS)):
+        for subset in combinations(sorted(TRADE_PERMISSIONS), size):
+            for extra in ({}, {"BrandNew": ("Anything",)}):
+                granted: dict[str, tuple[str, ...]] = dict(extra)
+                for category, item in subset:
+                    granted[category] = (*granted.get(category, ()), item)
+                outcome = classify_key_info(_info(permissions=granted))
+                assert outcome.result is KeyCheckResult.TRADE_PERMISSION_MISSING, granted
+                checked += 1
+    assert checked == 14
 
 
 def test_key_with_all_linear_permissions_has_no_trade_warning() -> None:
-    permissions = {"ContractTrade": ("Order", "Position"), "Derivatives": ("DerivativesTrade",)}
-    outcome = classify_key_info(_info(permissions=permissions))
+    outcome = classify_key_info(_info(permissions=TRADE))
     assert outcome.result is KeyCheckResult.OK
     assert outcome.warnings == ()
 

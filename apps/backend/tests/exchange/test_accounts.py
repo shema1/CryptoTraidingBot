@@ -42,6 +42,11 @@ from tests.exchange.factories import FAKE_NOW_MS
 
 KEY = "AAkeyForAccountsTest1"
 SECRET = "AAsecretForAccountsTest0123456789"  # noqa: S105 — вигаданий рядок
+# Як реальний ключ бота (T3.9): «Контракт: Ордери» в кабінеті дає і `Derivatives: DerivativesTrade`.
+TRADE = {"ContractTrade": ("Order", "Position"), "Derivatives": ("DerivativesTrade",)}
+# Ключ з усіма торговими дозволами й незнайомим дозволом — `UNVERIFIABLE` (без торгових був би блок T3.12).
+UNKNOWN = {**TRADE, "FiatP2P": ("FiatP2POrder",)}
+NO_POSITION = {"ContractTrade": ("Order",), "Derivatives": ("DerivativesTrade",)}
 
 pytestmark = pytest.mark.integration
 
@@ -59,8 +64,7 @@ def _demo_keys() -> dict[str, str]:
 def _info(**overrides: object) -> ApiKeyInfo:
     values: dict[str, object] = {
         "read_only": False,
-        # Як реальний ключ бота (T3.9): «Контракт: Ордери» в кабінеті дає і `Derivatives: DerivativesTrade`.
-        "permissions": {"ContractTrade": ("Order", "Position"), "Derivatives": ("DerivativesTrade",)},
+        "permissions": TRADE,
         "ip_bound": True,
         "is_master": False,
         "deadline_day": None,
@@ -357,7 +361,7 @@ async def test_unverifiable_needs_a_cli_confirmation_for_this_key_and_permission
 ) -> None:
     account = await _account(conn, host="u3")
     settings = _settings("u3", **_demo_keys())
-    factory = _Factory(_info(permissions={"FiatP2P": ("FiatP2POrder",)}))
+    factory = _Factory(_info(permissions=UNKNOWN))
     await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
     target = await _target(conn, account)
     assert target is not None
@@ -387,16 +391,14 @@ async def test_new_permission_on_the_same_key_needs_a_new_confirmation(
     # який бачила людина.
     account = await _account(conn, host="u7")
     settings = _settings("u7", **_demo_keys())
-    await run_startup_key_checks(
-        _sessions(conn), settings, source_factory=_Factory(_info(permissions={"FiatP2P": ("FiatP2POrder",)}))
-    )
+    await run_startup_key_checks(_sessions(conn), settings, source_factory=_Factory(_info(permissions=UNKNOWN)))
     await _confirm(conn, account, await _target(conn, account))
     assert await _block(conn, account, settings) is None
     fake_clock.advance(1_000)
     statuses = await run_startup_key_checks(
         _sessions(conn),
         settings,
-        source_factory=_Factory(_info(permissions={"FiatP2P": ("FiatP2POrder",), "BitCard": ("BitCardTrade",)})),
+        source_factory=_Factory(_info(permissions={**UNKNOWN, "BitCard": ("BitCardTrade",)})),
     )
     assert statuses[0].block == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
     assert statuses[0].unverifiable_confirmed is False
@@ -428,17 +430,62 @@ async def test_confirmation_never_unblocks_other_results(conn: AsyncConnection, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "permissions",
+    [NO_POSITION, {**NO_POSITION, "FiatP2P": ("FiatP2POrder",)}],
+    ids=["no-position", "no-position-and-unknown"],
+)
+async def test_missing_trade_permission_blocks_and_a_confirmation_does_not_help(
+    conn: AsyncConnection, fake_clock: FakeClock, permissions: dict[str, tuple[str, ...]]
+) -> None:
+    """T3.12: ключ без «Позицій» не допускає жодне ручне підтвердження — ні нове, ні дане раніше для `UNVERIFIABLE`."""
+    account = await _account(conn, host="u4")
+    settings = _settings("u4", **_demo_keys())
+    with capture_logs() as logs:
+        statuses = await run_startup_key_checks(
+            _sessions(conn), settings, source_factory=_Factory(_info(permissions=permissions))
+        )
+    assert statuses[0].block == TradingBlock.KEY_CHECK
+    assert statuses[0].key_check_result == "TRADE_PERMISSION_MISSING"
+    assert statuses[0].reason == "missing_trade_permission:ContractTrade.Position"
+    assert (await _row(conn, account)).key_check_result == "TRADE_PERMISSION_MISSING"
+    blocked = [entry for entry in logs if entry["event"] == "key_check_blocked"]
+    assert [(entry["log_level"], entry["reason"]) for entry in blocked] == [
+        ("error", "missing_trade_permission:ContractTrade.Position")
+    ]
+    await _confirm(conn, account, await _target(conn, account))
+    assert await _block(conn, account, settings) == TradingBlock.KEY_CHECK
+    assert await _listed(conn, account, settings) == TradingBlock.KEY_CHECK
+
+
+@pytest.mark.asyncio
+async def test_adding_the_missing_permission_unblocks_the_same_key_after_a_new_check(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    """Галочку додали в кабінеті: ключ той самий, але допуск з'являється лише після нової перевірки (перезапуску)."""
+    account = await _account(conn, host="u4")
+    settings = _settings("u4", **_demo_keys())
+    await run_startup_key_checks(_sessions(conn), settings, source_factory=_Factory(_info(permissions=NO_POSITION)))
+    assert await _block(conn, account, settings) == TradingBlock.KEY_CHECK
+    fake_clock.advance(1_000)
+    statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=_Factory(_info()))
+    assert statuses[0].key_check_result == "OK"
+    assert await _block(conn, account, settings, since=FAKE_NOW_MS + 1_000) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("answer", "keys", "key_set", "expected"),
     [
         (_info(), True, None, None),
-        (_info(permissions={"FiatP2P": ("FiatP2POrder",)}), True, None, TradingBlock.UNVERIFIABLE_NOT_CONFIRMED),
+        (_info(permissions=UNKNOWN), True, None, TradingBlock.UNVERIFIABLE_NOT_CONFIRMED),
         (_info(permissions={"Wallet": ("Withdraw",)}), True, None, TradingBlock.KEY_CHECK),
+        (_info(permissions=NO_POSITION), True, None, TradingBlock.KEY_CHECK),
         (_info(read_only=True), True, None, TradingBlock.KEY_CHECK),
         (ExchangeTimeout("t"), True, None, TradingBlock.KEY_CHECK),
         (_info(), False, None, TradingBlock.KEY_CHECK),
         (_info(), True, "BYBIT_DEMO_OTHER", TradingBlock.KEY_SET_MISMATCH),
     ],
-    ids=["ok", "unverifiable", "withdraw", "read-only", "check-failed", "no-key", "key-set"],
+    ids=["ok", "unverifiable", "withdraw", "no-position", "read-only", "check-failed", "no-key", "key-set"],
 )
 async def test_key_statuses_and_trading_block_agree(
     conn: AsyncConnection,
@@ -496,9 +543,7 @@ async def test_api_view_of_real_statuses_has_no_key_or_fingerprint(
 
     account = await _account(conn, host="w1")
     settings = _settings("w1", **_demo_keys())
-    await run_startup_key_checks(
-        _sessions(conn), settings, source_factory=_Factory(_info(permissions={"FiatP2P": ("FiatP2POrder",)}))
-    )
+    await run_startup_key_checks(_sessions(conn), settings, source_factory=_Factory(_info(permissions=UNKNOWN)))
     stored = (await _row(conn, account)).key_check_details or {}
     assert stored["key_fingerprint"] == key_fingerprint(SecretStr(KEY))
     async with _sessions(conn)() as session:

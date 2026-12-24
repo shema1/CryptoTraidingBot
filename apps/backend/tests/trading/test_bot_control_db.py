@@ -277,6 +277,20 @@ async def test_start_is_refused_while_the_key_is_not_checked(engine: AsyncEngine
     await _assert_still_stopped(world)
 
 
+async def _set_key_result(world: World, result: str) -> None:
+    await world.sql(update(ExchangeAccount).where(ExchangeAccount.id == world.account).values(key_check_result=result))
+
+
+async def test_start_is_refused_while_the_key_lacks_a_trade_permission(engine: AsyncEngine) -> None:
+    """T3.12: ключ без «Ордерів», «Позицій» чи `DerivativesTrade` — боти режиму не стартують (ТЗ §14)."""
+    world = await _world(engine)
+    await _set_key_result(world, "TRADE_PERMISSION_MISSING")
+    refused = await _refused(world.start())
+    assert refused.reason == "trading_blocked"
+    assert refused.details["block"] == "KEY_CHECK"
+    await _assert_still_stopped(world)
+
+
 async def test_start_is_refused_while_an_emergency_run_is_active(engine: AsyncEngine) -> None:
     world = await _world(engine)
     run = (
@@ -546,6 +560,18 @@ async def test_resume_to_running_is_refused_while_the_account_is_blocked(engine:
         resume_bot(world.sessions, world.bot, settings=SETTINGS, checked_since_ms=world.checked_since_ms + 1)
     )
     assert refused.reason == "trading_blocked"
+    row = await world.row()
+    assert (row.status, list(row.pause_reasons)) == ("PAUSED", ["MANUAL"])
+
+
+async def test_resume_to_running_is_refused_while_the_key_lacks_a_trade_permission(engine: AsyncEngine) -> None:
+    world = await _world(engine, status="PAUSED")
+    await _set_key_result(world, "TRADE_PERMISSION_MISSING")
+    refused = await _refused(
+        resume_bot(world.sessions, world.bot, settings=SETTINGS, checked_since_ms=world.checked_since_ms)
+    )
+    assert refused.reason == "trading_blocked"
+    assert refused.details["block"] == "KEY_CHECK"
     row = await world.row()
     assert (row.status, list(row.pause_reasons)) == ("PAUSED", ["MANUAL"])
 

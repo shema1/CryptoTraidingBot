@@ -16,6 +16,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from typing import Any, cast
 
 import pytest
@@ -35,15 +36,20 @@ from app.exchange.fake import FakeExchangeAdapter, Fault
 from app.exchange.key_check import ApiKeyInfo
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import AccountRateLimiter, ProcessRole, PublicRateLimiter, RateLimiter, RequestPriority
-from app.exchange.types import Order
+from app.exchange.types import Order, PositionSide, Side
+from app.exchange.types import Position as ExchangePosition
 from app.notify.catalog import alert_for
+from app.protection.emergency import request_emergency_stop
 from app.reconcile.startup import StartupBlock
 from app.risk.config import save_risk_limits
+from app.risk.models import EmergencyRun
 from app.trading.bot_control import BotControlRefused, start_bot
 from app.trading.bot_loop import BotContext
 from app.trading.instrument_status import INSTRUMENT_NOT_TRADING
 from app.trading.liveness import BOT_START_LIMIT_MS
-from app.trading.models import Bot
+from app.trading.models import Bot, Position
+from app.trading.models import Order as OrderRow
+from app.trading.order_state import begin_submission
 from app.trading.runtime import (
     BOT_SCAN_MS,
     KEY_CHECK_RETRY_BASE_MS,
@@ -55,9 +61,12 @@ from app.trading.runtime import (
     PublicAdapter,
     TradingRuntime,
 )
+from app.trading.time_stop import TIME_STOP_EXIT_REASON
 from tests.db.dbutil import make_engine
-from tests.db.factories import make_account, make_bot, make_model
-from tests.exchange.factories import make_fake
+from tests.db.factories import HOUR_MS, make_account, make_bot, make_model
+from tests.exchange.factories import SYMBOL, make_fake, market
+from tests.protection.world import World as EntryWorld
+from tests.protection.world import created_order
 from tests.risk.gate_world import risk_limits
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -78,10 +87,10 @@ def _settings(*modes: str) -> Settings:
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
 
 
-def _key_info(*, read_only: bool = False) -> ApiKeyInfo:
+def _key_info(*, read_only: bool = False, contract: tuple[str, ...] = ("Order", "Position")) -> ApiKeyInfo:
     return ApiKeyInfo(
         read_only=read_only,
-        permissions={"ContractTrade": ("Order", "Position"), "Derivatives": ("DerivativesTrade",)},
+        permissions={"ContractTrade": contract, "Derivatives": ("DerivativesTrade",)},
         ip_bound=True,
         is_master=False,
         deadline_day=None,
@@ -490,6 +499,114 @@ async def _key_check_blocked_case(
         assert await world.status(bot) == ("STARTING", [])
         # Періодична не стартує, поки стартова не дійшла до кінця.
         assert _events(logs, "periodic_reconcile_started") == 0
+
+
+async def _key_result(world: World, account: uuid.UUID) -> str | None:
+    async with world.sessions() as session:
+        return await session.scalar(select(ExchangeAccount.key_check_result).where(ExchangeAccount.id == account))
+
+
+async def test_missing_trade_permission_keeps_protection_assembled_and_bots_starting(world: World) -> None:
+    """T3.12: ключ без «Позицій» — боти стоять, як за `READ_ONLY`, а захист зібраний (рішення 0043)."""
+    account, bot = await _own_account(world, "demo")
+    async with world.engine.begin() as conn:
+        stopped = await make_bot(
+            conn, account, "demo", status="STOPPED", symbol="ETH/USDT:USDT", model_version=await make_model(conn)
+        )
+    world.key_plans[account] = [_key_info(contract=("Order",))]
+    settings = _settings("demo")
+    runtime = world.runtime(settings)
+    with capture_logs() as logs:
+        await _key_check_blocked_case(world, runtime, settings, account, bot, stopped, logs)
+    assert await _key_result(world, account) == "TRADE_PERMISSION_MISSING"
+
+
+async def _exchange_position(world: World, account: uuid.UUID) -> ExchangePosition | None:
+    rows = await world.exchanges[account].fetch_positions(priority=RequestPriority.RECONCILE)
+    return next((row for row in rows if row.symbol == SYMBOL), None)
+
+
+async def test_missing_trade_permission_does_not_stop_the_stop_loss_and_the_time_stop(world: World) -> None:
+    """Вхід, відправлений до рестарту, виконався, а в ключа вже немає «Позицій»: PPM ставить біржовий SL, time-stop
+    закриває позицію, хоча допуск непорожній (інваріант 6, рішення 0043). Чи прийме справжня біржа `trading-stop` від
+    такого ключа, тут не перевіряється: Fake дозволів не моделює."""
+    account, bot = await _own_account(world, "demo")
+    entry_world = EntryWorld(sessions=world.sessions, engine=world.engine, account=account, bot=bot)
+    entry, permit = await created_order(entry_world, side="BUY", qty="0.010", reduce_only=False, sl="55000")
+    entry = await begin_submission(world.sessions, entry, permit=permit)
+    world.key_plans[account] = [_key_info(contract=("Order",))]
+    runtime = world.runtime(_settings("demo"))
+    async with _running(runtime):
+        exchange = world.exchanges[account]
+        await _until(lambda: len(exchange.calls_to("subscribe_private_stream")) == 1, "приватний потік підключено")
+        # Без SL у самому ордері: біржовий SL має поставити саме PPM.
+        await exchange.place_order(
+            market(Side.BUY, "0.010", client_order_id=entry.client_order_id), priority=RequestPriority.RECONCILE
+        )
+
+        async def protected() -> bool:
+            async with world.sessions() as session:
+                status = await session.scalar(select(Position.protection_status).where(Position.account_id == account))
+            return status == "PROTECTED"
+
+        await _until(protected, "PPM поставив і підтвердив SL")
+        assert len(exchange.calls_to("set_position_protection")) == 1
+        position = await _exchange_position(world, account)
+        assert position is not None
+        assert position.stop_loss == Decimal("55000")
+        assert await _key_result(world, account) == "TRADE_PERMISSION_MISSING"
+        assert (await world.status(bot))[0] == "STARTING"
+        assert runtime.accounts[account].stream.entries_confirmed is False
+        # Час позиції вийшов: виконавець time-stop закриває її `reduceOnly`.
+        async with world.engine.begin() as conn:
+            await conn.execute(
+                update(Position)
+                .where(Position.account_id == account)
+                .values(max_hold_bars=1, opened_at_ms=world.clock.now_ms() - 3 * HOUR_MS)
+            )
+
+        # Без пробудження виконавець прийшов би сам — за інтервалом у реальному часі.
+        runtime.accounts[account].time_stop.wake("test")
+
+        async def flat() -> bool:
+            return await _exchange_position(world, account) is None
+
+        await _until(flat, "time-stop закрив позицію")
+        assert (await world.status(bot))[0] == "STARTING"
+    async with world.sessions() as session:
+        exits = (
+            await session.scalars(
+                select(OrderRow.exit_reason).where(OrderRow.account_id == account, OrderRow.reduce_only.is_(True))
+            )
+        ).all()
+    assert list(exits) == [TIME_STOP_EXIT_REASON]
+
+
+async def test_missing_trade_permission_does_not_stop_the_emergency_stop(world: World) -> None:
+    account, bot = await _own_account(world, "demo")
+    world.prepare[account] = lambda exchange: exchange.open_external_position(
+        symbol=SYMBOL, side=PositionSide.LONG, qty=Decimal("0.010")
+    )
+    world.key_plans[account] = [_key_info(contract=("Order",))]
+    runtime = world.runtime(_settings("demo"))
+    async with _running(runtime):
+
+        async def refused() -> bool:
+            return await _key_result(world, account) == "TRADE_PERMISSION_MISSING"
+
+        await _until(refused, "ключ перевірено")
+        run_id = await request_emergency_stop(
+            world.sessions, account_id=account, trigger="UI", reason="test", waker=runtime.accounts[account].emergency
+        )
+
+        async def completed() -> bool:
+            async with world.sessions() as session:
+                status = await session.scalar(select(EmergencyRun.status).where(EmergencyRun.id == run_id))
+            return status == "COMPLETED"
+
+        await _until(completed, "Emergency Stop закрив позицію")
+        assert await _exchange_position(world, account) is None
+    assert (await world.status(bot))[0] == "EMERGENCY_STOP"
 
 
 async def test_check_failed_key_is_retried_with_backoff_and_then_bots_run(world: World) -> None:

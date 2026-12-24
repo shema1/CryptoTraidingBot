@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
-from sqlalchemy import text
+from sqlalchemy import Update, select, text, update
 from sqlalchemy.engine import URL, Connection
 from sqlalchemy.exc import DBAPIError
 
 from app.core.db import load_models
+from app.exchange.models import ExchangeAccount
 from tests.db.dbutil import clear_mechanical_rows, make_engine, run_alembic
-from tests.db.factories import make_mechanical_model
+from tests.db.factories import make_account, make_mechanical_model
 
 pytestmark = pytest.mark.integration
 
@@ -197,6 +199,17 @@ async def _gap_source_check(url: URL) -> str:
     return str(rows[0])
 
 
+KEY_CHECK_SQL = (
+    "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_exchange_accounts_key_check_result'"
+)
+
+
+async def _key_check_definition(url: URL) -> str:
+    rows = await _scalars(url, KEY_CHECK_SQL)
+    assert len(rows) == 1
+    return str(rows[0])
+
+
 async def _public_tables(url: URL) -> set[str]:
     rows = await _scalars(url, "SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
     return {str(r) for r in rows} - {"alembic_version"}
@@ -229,6 +242,15 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _functions(migrated_db) >= FUNCTIONS
     assert await _premium_range_checks(migrated_db) == PREMIUM_CHECKS_0004
     assert await _scalars(migrated_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0022 (T3.12): результат `TRADE_PERMISSION_MISSING`. Відкат повертає перелік 0009.
+    assert "TRADE_PERMISSION_MISSING" in await _key_check_definition(migrated_db)
+    await run_alembic(migrated_db, "downgrade", "-1")
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0021"]
+    definition = await _key_check_definition(migrated_db)
+    assert "TRADE_PERMISSION_MISSING" not in definition
+    for value in ("WITHDRAW_ENABLED", "KEY_INVALID", "READ_ONLY", "CHECK_FAILED"):
+        assert value in definition
 
     # 0021 (T5.18): відкат прибирає статус `MECHANICAL`, його гарди й результат `NO_CORRIDOR`.
     assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
@@ -330,15 +352,12 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
     assert await _scalars(migrated_db, RISK_STATUS_0010_COLUMNS_SQL) == []
 
     # 0009 (T3.6): нові результати перевірки ключа. Відкат повертає старий перелік.
-    key_check_sql = (
-        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_exchange_accounts_key_check_result'"
-    )
-    definition = str((await _scalars(migrated_db, key_check_sql))[0])
+    definition = await _key_check_definition(migrated_db)
     for value in ("KEY_INVALID", "READ_ONLY", "CHECK_FAILED"):
         assert value in definition
     await run_alembic(migrated_db, "downgrade", "-1")
     assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0008"]
-    definition = str((await _scalars(migrated_db, key_check_sql))[0])
+    definition = await _key_check_definition(migrated_db)
     assert "UNVERIFIABLE" in definition
     assert "CHECK_FAILED" not in definition
 
@@ -440,7 +459,8 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
         "order_flow_hourly",
         "process_status",
     }
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0021"]
+    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0022"]
+    assert "TRADE_PERMISSION_MISSING" in await _key_check_definition(migrated_db)
     assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
     assert {"ctb_models_mechanical_guard", "ctb_bot_mechanical_guard"} <= await _functions(migrated_db)
     assert "'order_flow'" in await _gap_source_check(migrated_db)
@@ -464,8 +484,7 @@ async def test_upgrade_downgrade_upgrade(migrated_db: URL) -> None:
         "system_state.halt_release_audit_id",
         "system_state.risk_status_changed_at_ms",
     ]
-    definition = str((await _scalars(migrated_db, key_check_sql))[0])
-    assert "CHECK_FAILED" in definition
+    assert "CHECK_FAILED" in await _key_check_definition(migrated_db)
     assert await _scalars(migrated_db, HOLDOUT_UNIQUE_SQL) == ["uq_holdout_openings_segment_opening_no"]
     assert await _scalars(migrated_db, LEDGER_CURSOR_SQL) == [
         "fk_equity_snapshots_ledger_cursor",
@@ -489,12 +508,60 @@ async def test_downgrade_0021_refuses_to_lose_mechanical_rows(migrated_db: URL, 
             )
     finally:
         await engine.dispose()
-    with pytest.raises(DBAPIError, match="mechanical models or their trade results exist"):
-        await run_alembic(migrated_db, "downgrade", "-1")
-    assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0021"]
-    assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
-    kept = await _rows(migrated_db, "SELECT model_version, status FROM models")
-    assert (version, status) in kept
+    # Спершу до 0021: `downgrade -1` з head відкотив би 0022 і відмови 0021 не побачив.
+    await run_alembic(migrated_db, "downgrade", "0021")
+    try:
+        with pytest.raises(DBAPIError, match="mechanical models or their trade results exist"):
+            await run_alembic(migrated_db, "downgrade", "-1")
+        assert await _scalars(migrated_db, "SELECT version_num FROM alembic_version") == ["0021"]
+        assert await _scalars(migrated_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
+        kept = await _rows(migrated_db, "SELECT model_version, status FROM models")
+        assert (version, status) in kept
+    finally:
+        await run_alembic(migrated_db, "upgrade", "head")  # БД спільна для тестів воркера
+
+
+@pytest.mark.asyncio
+async def test_downgrade_0022_resets_the_new_result_and_keeps_the_others(migrated_db: URL) -> None:
+    """Стара схема не знає `TRADE_PERMISSION_MISSING`: такий рядок стає «ще не перевірявся» (допуску немає)."""
+    engine = make_engine(migrated_db)
+    try:
+        async with engine.begin() as conn:
+            ids = {result: await make_account(conn) for result in ("TRADE_PERMISSION_MISSING", "READ_ONLY")}
+            for result, account in ids.items():
+                await conn.execute(_key_result(account, result))
+        await run_alembic(migrated_db, "downgrade", "0021")
+        try:
+            async with engine.connect() as conn:
+                rows = await conn.execute(
+                    select(
+                        ExchangeAccount.id,
+                        ExchangeAccount.key_check_result,
+                        ExchangeAccount.key_check_at_ms,
+                        ExchangeAccount.key_check_details,
+                    ).where(ExchangeAccount.id.in_(ids.values()))
+                )
+                assert {row[0]: tuple(row[1:]) for row in rows} == {
+                    ids["TRADE_PERMISSION_MISSING"]: (None, None, None),
+                    ids["READ_ONLY"]: ("READ_ONLY", 1, {"reason": "r"}),
+                }
+            with pytest.raises(DBAPIError, match="ck_exchange_accounts_key_check_result"):
+                async with engine.begin() as conn:
+                    await conn.execute(_key_result(ids["READ_ONLY"], "TRADE_PERMISSION_MISSING"))
+        finally:
+            await run_alembic(migrated_db, "upgrade", "head")
+        async with engine.begin() as conn:
+            await conn.execute(_key_result(ids["TRADE_PERMISSION_MISSING"], "TRADE_PERMISSION_MISSING"))
+    finally:
+        await engine.dispose()
+
+
+def _key_result(account: uuid.UUID, result: str) -> Update:
+    return (
+        update(ExchangeAccount)
+        .where(ExchangeAccount.id == account)
+        .values(key_check_result=result, key_check_at_ms=1, key_check_details={"reason": "r"})
+    )
 
 
 @pytest.mark.asyncio

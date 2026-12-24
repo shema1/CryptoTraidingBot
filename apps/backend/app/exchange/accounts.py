@@ -9,7 +9,8 @@
   процесом (`checked_since_ms`) саме ключа з `.env` цього процесу (відбиток) і результату `OK` або `UNVERIFIABLE` з
   ручним підтвердженням людиною з терміналу для цього ключа й набору дозволів (`audit_log`,
   `UNVERIFIABLE_CONFIRM_ACTION`, `actor = cli`, `target` = `confirmation_target`). `WITHDRAW_ENABLED` і решту не
-  знімає ніщо, крім іншого ключа й перезапуску.
+  знімає ніщо, крім іншого ключа й перезапуску; `TRADE_PERMISSION_MISSING` — ще й додані в кабінеті галочки того
+  самого ключа, теж після перезапуску (T3.12).
 
 Мережеві виклики — поза транзакціями: спершу читання акаунтів, потім запити до біржі, потім короткий запис на акаунт.
 """
@@ -66,7 +67,8 @@ class TradingBlock(StrEnum):
     KEY_SET_MISMATCH = "KEY_SET_MISMATCH"  # `env_key_set` ≠ `BYBIT_<MODE>` режиму акаунта
     KEY_NOT_CHECKED = "KEY_NOT_CHECKED"  # цей процес ще не перевіряв ключ
     UNVERIFIABLE_NOT_CONFIRMED = "UNVERIFIABLE_NOT_CONFIRMED"  # біржа не дала перевірити, людина не підтвердила
-    KEY_CHECK = "KEY_CHECK"  # результат перевірки не `OK` (вивід, лише читання, недійсний, немає, збій)
+    # Результат перевірки не `OK` (вивід, бракує торгового дозволу, лише читання, недійсний, немає, збій).
+    KEY_CHECK = "KEY_CHECK"
 
 
 @dataclass(frozen=True, slots=True)
