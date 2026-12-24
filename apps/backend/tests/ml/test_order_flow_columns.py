@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import math
 import re
 from decimal import Decimal
@@ -13,7 +14,7 @@ import pytest
 from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 
-from app.core.config import H1_MS
+from app.core.config import DEFAULT_RESEARCH_SYMBOLS, H1_MS
 from app.data.gaps import GapRange
 from app.data.models import Candle, DataGap
 from app.ml.features import (
@@ -37,7 +38,8 @@ from app.ml.order_flow_columns import (
     load_series,
     load_splits,
 )
-from app.ml.validation import build_split, train_coverage_ms
+from app.ml.research_cycle import ORDER_FLOW_CHOICE_SYMBOLS, ORDER_FLOW_CHOICE_WINDOW_MS
+from app.ml.validation import H4_MS, build_split, train_coverage_ms
 
 HOUR = H1_MS
 DAY = 24 * HOUR
@@ -82,6 +84,30 @@ def test_the_constant_is_the_choice_recorded_in_decision_0060() -> None:
     assert len(columns) == 30
     assert not set(ORDER_FLOW_REPLACED_PRICE_COLUMNS) & set(columns)
     assert {"dist_ema_20", "ret_std_24"} <= set(columns)
+
+
+def test_the_recorded_choice_window_and_symbols_match_decision_0060_and_the_split() -> None:
+    """Вікно й символи вибору — ті, що дає розбивка варіанта B на запечатаному відрізку, і ті, що записані в рішенні."""
+
+    def ms(*parts: int) -> int:
+        return int(dt.datetime(*parts, tzinfo=dt.UTC).timestamp()) * 1000  # type: ignore[arg-type,misc]
+
+    split = build_split(
+        data_from_ms=ms(2021, 10, 15),
+        data_to_ms=ms(2026, 11, 6, 8),
+        horizon_bars=48,
+        # На 4h угод мало: кожен тест подовжується до 180 діб, як у звітах обох ліній. Train першого фолду не залежить.
+        count_trades=lambda _start, _end: 0,
+        bar_ms=H4_MS,
+    )
+    assert (split.holdout_from_ms, split.holdout_to_ms) == (ms(2025, 11, 1, 16), ms(2026, 11, 6, 8))
+    assert len(split.folds) == 6
+    assert train_coverage_ms(split, split.folds[0].index) == ORDER_FLOW_CHOICE_WINDOW_MS
+    assert (ms(2021, 10, 15), ms(2022, 10, 7)) == ORDER_FLOW_CHOICE_WINDOW_MS
+    assert "2021-10-15 00:00 … 2022-10-07 00:00 UTC" in DECISION.read_text(encoding="utf-8")
+    assert set(ORDER_FLOW_CHOICE_SYMBOLS) == set(DEFAULT_RESEARCH_SYMBOLS)
+    # Перша доба train — у train кожного фолду: прогалина потоку ордерів у ній вимикає джерело всюди (`not_covered`).
+    assert {fold.train_start_ms for fold in split.folds} == {ms(2021, 10, 15)}
 
 
 def test_distance_to_ema_and_ema_slope_are_the_same_feature() -> None:

@@ -117,6 +117,18 @@ def test_artifact_and_inference_refuse_order_flow_columns() -> None:
         assert_runtime(_with_columns(meta, columns), columns)
 
 
+@pytest.mark.parametrize("broken", [["log_ret_1"], {"log_ret_1": 1}, None, 7], ids=["list", "object", "null", "int"])
+def test_corrupted_columns_of_the_artifact_block_inference(broken: object) -> None:
+    """Зіпсована назва колонки в метаданих — `InferenceBlocked`, а не інший виняток, якого live не чекає."""
+    meta = copy.deepcopy(_metadata())
+    columns = tuple(meta["recipe"]["feature_columns"])
+    versions = meta["reproducibility"]["library_versions"]
+    assert_runtime(meta, columns, versions=versions)
+    meta["recipe"]["feature_columns"] = [broken, *columns[1:]]
+    with pytest.raises(InferenceBlocked, match="feature_schema_hash"):
+        assert_runtime(meta, columns, versions=versions)
+
+
 def test_live_and_drift_refuse_order_flow_columns() -> None:
     columns = feature_columns(_WITH_OF)
     # `sources_from_columns` читають лише live (`bot_data`) і drift: обидва ловлять `ValueError` як «не торгує» /

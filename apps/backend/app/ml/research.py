@@ -287,6 +287,10 @@ ORDER_FLOW_REFUSAL_HINTS: Final[Mapping[str, str]] = {
         "колонки, що поступаються потоку ордерів, ще не обрано: python -m app.ml.order_flow_columns, результат — у "
         "рішення 0060 і ORDER_FLOW_REPLACED_PRICE_COLUMNS"
     ),
+    "choice_mismatch": (
+        "колонки обрано на іншому вікні або символах: python -m app.ml.order_flow_columns, далі — порядок звірки в "
+        "рішенні 0060, розділ 3"
+    ),
     "not_covered": (
         "потік ордерів не покриває train якогось фолду (прогалина order_flow чи немає годин): python -m "
         "app.jobs.enqueue order-flow; прогалини, які не закриваються (ADA 2021), — рішення власника (рішення 0060)"
@@ -299,7 +303,10 @@ ORDER_FLOW_REFUSAL_HINTS: Final[Mapping[str, str]] = {
         "етапу 2 (рішення 0060): більше — лише новим рішенням"
     ),
     "missing": "спершу python -m app.ml.research order-flow з тим самим --trading-symbol і --seed",
-    "inconsistent": "журнал етапу 1 не збігається з даними прогону: розібратись; order-flow повторно не запускати (+N)",
+    "inconsistent": (
+        "журнал етапу 1 не збігається з прогоном: передати ті самі --seed, капітал, маржу й ліміти, що в етапі 1, або "
+        "розібратись; order-flow повторно не запускати (+N)"
+    ),
     "no_signal": "етап 1 не виконав умови етапу 2: Optuna не запускається, лінія зупиняється (рішення 0060)",
     "direct_search_missing": "умову виконав лише direct: пошук для direct — окрема робота за рішенням власника",
 }

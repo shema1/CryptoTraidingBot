@@ -274,8 +274,10 @@ def feature_schema_hash(columns: Sequence[str]) -> str:
 
     `ORDER_FLOW_REPLACED_PRICE_COLUMNS` входить лише в хеш наборів з потоком ордерів. Решти наборів вибір не змінює,
     тож і хеш їхній той самий (порожній список): інакше запис вибору заблокував би інференс чинних моделей.
+    Колонки з метаданих можуть бути зіпсовані (не рядок): хеш тоді просто інший, без винятку.
     """
-    replaced = list(ORDER_FLOW_REPLACED_PRICE_COLUMNS) if set(columns) & set(ORDER_FLOW_COLUMNS) else []
+    with_order_flow = any(name in ORDER_FLOW_COLUMNS for name in columns)
+    replaced = list(ORDER_FLOW_REPLACED_PRICE_COLUMNS) if with_order_flow else []
     payload = {
         "preprocessing_version": PREPROCESSING_VERSION,
         "lookback_bars": FEATURE_LOOKBACK_BARS,

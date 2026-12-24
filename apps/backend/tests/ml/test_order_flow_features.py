@@ -183,6 +183,23 @@ def test_the_choice_changes_the_schema_hash_only_with_order_flow(monkeypatch: py
     assert chosen[2] != empty[2]
 
 
+def test_schema_hash_without_order_flow_is_pinned() -> None:
+    """Еталон хешу двох наборів без потоку ордерів: випадкова зміна опису схеми блокує інференс чинних моделей.
+
+    Еталон міняють лише свідомо: коли змінюються формули, вікна чи склад колонок, разом із `PREPROCESSING_VERSION`
+    (моделі тоді перенавчаються). Впав сам собою — виправляти треба `feature_schema_hash`, а не це число.
+    """
+    assert PREPROCESSING_VERSION == "2.0.0"
+    assert (
+        feature_schema_hash(feature_columns(()))
+        == "sha256:67728d84963b76a0afdfceb655195495f4b3cce2051802c7f9b48bb6df68280a"
+    )
+    assert (
+        feature_schema_hash(feature_columns(DERIVATIVE_SOURCES))
+        == "sha256:9fb4e07e556e7088c0792604c061caaacad40190daf98f19f7d576ff9c28dea1"
+    )
+
+
 def test_order_flow_takes_the_place_of_liq_ratio_and_two_price_columns() -> None:
     assert ORDER_FLOW_REPLACED_COUNT == 2
     replaced = features.ORDER_FLOW_REPLACED_PRICE_COLUMNS

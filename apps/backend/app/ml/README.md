@@ -513,8 +513,10 @@ Hold-out цикл не відкриває: `IterationOneReport.hold_out_opened` 
 Завантажувач — `load_research_inputs(order_flow=True)`; інші команди годин потоку ордерів не отримують.
 
 **Перевірки до будь-якого запису** (`OrderFlowRefused`, код виходу 18): `columns_not_chosen` —
-`ORDER_FLOW_REPLACED_PRICE_COLUMNS` порожня чи зіпсована (заповнена 2026-12-25); `not_covered` — ряд `order_flow` не покриває train якогось фолду в якомусь
-символі (`require_order_flow_features`: те саме правило `sources_covering`, яким навчання вмикає джерело; одна
+`ORDER_FLOW_REPLACED_PRICE_COLUMNS` порожня чи зіпсована (заповнена 2026-12-25); `choice_mismatch` — train першого
+фолду або символи прогону не ті, на яких колонки обрано (`ORDER_FLOW_CHOICE_WINDOW_MS`, `ORDER_FLOW_CHOICE_SYMBOLS`:
+вибір зроблено без журналу, рішення 0060 розділ 3), — звірити командою `order_flow_columns`; самих свічок ця перевірка
+не порівнює; `not_covered` — ряд `order_flow` не покриває train якогось фолду в якомусь символі (`require_order_flow_features`: те саме правило `sources_covering`, яким навчання вмикає джерело; одна
 прогалина `order_flow` у train вимикає джерело на весь фолд, і спроба без нових фіч лише збільшила б N); `repeated`,
 `holdout_opened`, `budget_line`, `budget_journal` — як у стадії деривативів. Ті самі перевірки колонок і покриття
 роблять `run_meta_experiment(stage=order_flow_meta)`, `run_direct_experiment(stage=order_flow_direct)` і
@@ -544,8 +546,8 @@ hold-out); умову виконала meta — `order_flow_optuna`; лише `d
 немає: окрема робота за рішенням власника); ніхто — `order_flow_stop`.
 
 **Етап 2** — `python -m app.ml.research order-flow-optuna --trading-symbol …`, `run_order_flow_search`. Етап 1
-читається з журналу (рівно один `direct` і одна meta на тих самих фолдах, символах, seed і поточній семантиці
-бектесту; інакше `missing` / `inconsistent`), умова — з їхніх фолдів (`choose_order_flow_search`: лише meta; лише
+читається з журналу (рівно один `direct` і одна meta на тих самих фолдах, символах, seed, поточній семантиці бектесту
+й з тими самими лімітами, капіталом і ставкою маржі; інакше `missing` / `inconsistent`), умова — з їхніх фолдів (`choose_order_flow_search`: лише meta; лише
 `direct` — `direct_search_missing`; ніхто — `no_signal`). Пошук — `run_optuna_study(stage=order_flow_optuna)` у
 власному експерименті, межі §5А.7, ті самі дані, фолди, таргет і рецепт правила входу, `trial_bounds = (1, 30)`.
 Перерваний пошук продовжує той самий експеримент тією самою командою; `ORDER_FLOW_OPTUNA_LINE_BUDGET` (30) точок на
@@ -556,7 +558,8 @@ N ≤ `ORDER_FLOW_JOURNAL_LIMIT` (102): план перевіряється до
 
 `data_hash` (`artifacts.hash_inputs`): ряди фіч без годин потоку ордерів хешуються без ключа `order_flow`
 (`_feature_payload`) — хеш той самий, що до T2.27; години, коли є, входять у хеш. Тести —
-`tests/ml/test_order_flow_research.py`, `tests/ml/test_research_runner.py`.
+`tests/ml/test_order_flow_research.py`, `tests/ml/test_order_flow_four_hour.py` (обидва етапи й look-ahead наскрізно
+на 4h), `tests/ml/test_research_runner.py`.
 
 ## Калібрування slippage (T5.8 3/4, ТЗ §5.2.2, рішення 0049 п. 9)
 

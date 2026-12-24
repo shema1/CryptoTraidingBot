@@ -1341,6 +1341,7 @@ async def _liquidations(session: AsyncSession, symbol: str, before_ms: int) -> t
 
 
 def _trim_history(history: SymbolHistory, data_to_ms: int) -> SymbolHistory:
+    """Історія до `data_to_ms`, той самий таймфрейм. Рядів деривативів немає: кандидати Optuna їх не читають."""
     candles = tuple(bar for bar in history.candles if bar.open_time_ms < data_to_ms)
     if not candles:
         raise OptunaDataError("після межі розбивки не лишилось свічок")
@@ -1355,6 +1356,7 @@ def _trim_history(history: SymbolHistory, data_to_ms: int) -> SymbolHistory:
         instrument=history.instrument,
         mark_candles=trimmed_marks,
         funding=funding,
+        bar_ms=history.bar_ms,
     )
 
 

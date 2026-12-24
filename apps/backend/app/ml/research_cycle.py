@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.logging import get_logger
 from app.ml.direct_model import DirectExperiment, run_direct_experiment
-from app.ml.features import OrderFlowColumnsNotChosen, SymbolData
+from app.ml.features import SOURCE_ORDER_FLOW, OrderFlowColumnsNotChosen, SymbolData, feature_columns
 from app.ml.fingerprint import read_fingerprint
 from app.ml.meta_model import MetaExperiment, run_meta_experiment
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
@@ -76,11 +76,13 @@ from app.ml.validation import (
     ORDER_FLOW_DIRECT_STAGE,
     ORDER_FLOW_META_STAGE,
     ORDER_FLOW_OPTUNA_STAGE,
+    BacktestSettings,
     OrderFlowNotCovered,
     RecordedTrial,
     ResearchSplit,
     _lock_journal,
     _lock_line,
+    backtest_from_payload,
     backtest_payload,
     costs_payload,
     create_experiment,
@@ -89,6 +91,7 @@ from app.ml.validation import (
     record_trial,
     require_order_flow_features,
     target_payload,
+    train_coverage_ms,
     validation_payload,
 )
 from app.risk.costs import CostModel
@@ -948,6 +951,20 @@ ORDER_FLOW_JOURNAL_LIMIT: int = 102
 ORDER_FLOW_MIN_POSITIVE_FOLDS: int = 4
 # Правило meta лінії — те, яке обрала ітерація 1 варіанта B (BTC — `exp-0005`/`exp-0006`, ETH — `exp-0010`/`exp-0011`).
 ORDER_FLOW_META_RULES: Mapping[str, StrategySpec] = {"BTC/USDT:USDT": EMA_CROSS, "ETH/USDT:USDT": BREAKOUT}
+# Дані, на яких обрано `ORDER_FLOW_REPLACED_PRICE_COLUMNS` (рішення 0060, розділ 3, 2026-12-25): train першого фолду
+# `[start, end)` мс UTC (2021-10-15 00:00 … 2022-10-07 00:00) і символи. Вибір зроблено без журналу, тож інша розбивка
+# лінії — відмова `choice_mismatch`: спершу звірити вибір командою `python -m app.ml.order_flow_columns`.
+ORDER_FLOW_CHOICE_WINDOW_MS: tuple[int, int] = (1_634_256_000_000, 1_665_100_800_000)
+ORDER_FLOW_CHOICE_SYMBOLS: tuple[str, ...] = (
+    "BTC/USDT:USDT",
+    "ETH/USDT:USDT",
+    "SOL/USDT:USDT",
+    "XRP/USDT:USDT",
+    "BNB/USDT:USDT",
+    "DOGE/USDT:USDT",
+    "ADA/USDT:USDT",
+    "LTC/USDT:USDT",
+)
 ORDER_FLOW_STAGE_ONE_STAGES: frozenset[str] = frozenset({ORDER_FLOW_DIRECT_STAGE, ORDER_FLOW_META_STAGE})
 # Наступний крок після етапу 1 або пошуку. G1 на порогах ТЗ — окрема задача live до hold-out (рішення 0060, розділ 5).
 ORDER_FLOW_STOP = "order_flow_stop"
@@ -959,6 +976,7 @@ _META_SUFFIX = " · meta"
 
 OrderFlowProblem = Literal[
     "columns_not_chosen",
+    "choice_mismatch",
     "not_covered",
     "repeated",
     "holdout_opened",
@@ -975,11 +993,12 @@ OrderFlowRole = Literal["direct", "meta"]
 class OrderFlowRefused(ValueError):
     """Стадію `order_flow` відмовлено до будь-якого запису (рішення 0060). `kind` — щоб людина знала, що робити.
 
-    `columns_not_chosen` — колонки, що поступаються потоку ордерів, ще не обрано; `not_covered` — потік ордерів не
-    покриває train якогось фолду (без нових фіч спроба лише збільшила б N); `repeated` — етап 1 на цих фолдах уже
-    прогнано або пошук пройшов бюджет; `holdout_opened` — відрізок уже відкривали; `budget_line` / `budget_journal` —
-    план не вміщується в бюджет; `missing` / `inconsistent` — для пошуку немає етапу 1 лінії на цих фолдах або журнал
-    не збігається з прогоном; `no_signal` — етап 1 не виконав умови етапу 2; `direct_search_missing` — умову виконав
+    `columns_not_chosen` — колонки, що поступаються потоку ордерів, ще не обрано; `choice_mismatch` — train першого
+    фолду або символи не ті, на яких їх обрано (`ORDER_FLOW_CHOICE_*`); `not_covered` — потік ордерів не покриває
+    train якогось фолду (без нових фіч спроба лише збільшила б N); `repeated` — етап 1 на цих фолдах уже прогнано
+    або пошук пройшов бюджет; `holdout_opened` — відрізок уже відкривали; `budget_line` / `budget_journal` — план
+    не вміщується в бюджет; `missing` / `inconsistent` — для пошуку немає етапу 1 лінії на цих фолдах або журнал не
+    збігається з прогоном; `no_signal` — етап 1 не виконав умови етапу 2; `direct_search_missing` — умову виконав
     лише `direct`, а пошуку для `direct` немає (рішення власника 2026-12-22: лише окремою роботою).
     """
 
@@ -1101,11 +1120,22 @@ def _require_order_flow_inputs(
     feature_data: Mapping[str, SymbolData] | None,
     split: ResearchSplit,
 ) -> None:
-    """Колонки обрано і потік ордерів покриває train кожного фолду — інакше `OrderFlowRefused` до будь-якого запису."""
+    """Колонки обрано на цій розбивці й символах, а потік ордерів покриває train кожного фолду — інакше
+    `OrderFlowRefused` до будь-якого запису."""
+    symbols = tuple(history.symbol for history in histories)
     try:
-        require_order_flow_features(feature_data, tuple(history.symbol for history in histories), split)
+        feature_columns(frozenset({SOURCE_ORDER_FLOW}))
     except OrderFlowColumnsNotChosen as exc:
         raise OrderFlowRefused("columns_not_chosen", str(exc)) from exc
+    window = train_coverage_ms(split, split.folds[0].index)
+    if window != ORDER_FLOW_CHOICE_WINDOW_MS or set(symbols) != set(ORDER_FLOW_CHOICE_SYMBOLS):
+        raise OrderFlowRefused(
+            "choice_mismatch",
+            f"колонки обрано на train {ORDER_FLOW_CHOICE_WINDOW_MS} мс і символах {sorted(ORDER_FLOW_CHOICE_SYMBOLS)}, "
+            f"а в прогоні {window} і {sorted(symbols)} (рішення 0060, розділ 3)",
+        )
+    try:
+        require_order_flow_features(feature_data, symbols, split)
     except OrderFlowNotCovered as exc:
         raise OrderFlowRefused("not_covered", str(exc)) from exc
 
@@ -1292,7 +1322,17 @@ async def run_order_flow_search(
                 "holdout_opened", "hold-out цього відрізка вже відкривали: дослідження після перегляду — не дослідження"
             )
         same = await _same_folds(session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model)
-        signals = await _stage_one_signals(session, same, split=split, symbols=symbols, seed=seed, meta_spec=meta_spec)
+        signals = await _stage_one_signals(
+            session,
+            same,
+            split=split,
+            symbols=symbols,
+            seed=seed,
+            meta_spec=meta_spec,
+            backtest=BacktestSettings(
+                limits=limits, initial_equity=initial_equity, maintenance_margin_rate=maintenance_margin_rate
+            ),
+        )
         choose_order_flow_search(signals)
         searches = [item for item in same if item.params.get("stage") == ORDER_FLOW_OPTUNA_STAGE]
         if len(searches) > 1:
@@ -1405,8 +1445,13 @@ async def _stage_one_signals(
     symbols: Sequence[str],
     seed: int,
     meta_spec: StrategySpec,
+    backtest: BacktestSettings,
 ) -> tuple[StageTwoSignal, ...]:
-    """Етап 1 лінії з журналу: рівно один `direct` і одна meta стадії `order_flow` на цих фолдах — інакше відмова."""
+    """Етап 1 лінії з журналу: рівно один `direct` і одна meta стадії `order_flow` на цих фолдах — інакше відмова.
+
+    `backtest` — налаштування цього прогону: умова етапу 2 рахувалась з лімітами й капіталом етапу 1, тож пошук з
+    іншими порівнював би різні речі.
+    """
     direct = [item for item in same if item.params.get("stage") == ORDER_FLOW_DIRECT_STAGE]
     meta = [item for item in same if item.params.get("stage") == ORDER_FLOW_META_STAGE]
     if not direct and not meta:
@@ -1420,12 +1465,36 @@ async def _stage_one_signals(
             raise OrderFlowRefused("inconsistent", f"seed експерименту {item.id} — {item.seed}, а не {seed}")
         if not is_current_backtest(item.params.get("backtest")):
             raise OrderFlowRefused("inconsistent", f"бектест експерименту {item.id} іншої семантики (рішення 0056)")
+        changed = _changed_backtest(item.params.get("backtest"), backtest)
+        if changed:
+            raise OrderFlowRefused(
+                "inconsistent",
+                f"налаштування бектесту експерименту {item.id} не ті, що в прогоні: {', '.join(changed)}",
+            )
     if meta[0].primary_strategy != meta_spec.metadata():
         raise OrderFlowRefused("inconsistent", f"правило meta {meta[0].id} не те, що в рішенні 0060 для лінії")
     return (
         await _journal_signal(session, "direct", DIRECT_SPEC_NAME, direct[0].id, split),
         await _journal_signal(session, "meta", meta_spec.name + _META_SUFFIX, meta[0].id, split),
     )
+
+
+def _changed_backtest(stored: object, current: BacktestSettings) -> tuple[str, ...]:
+    """Поля налаштувань бектесту, що відрізняються від журналу. Запис, який не розібрати, — теж відмінність."""
+    try:
+        recorded = backtest_from_payload(stored)
+    except ValueError as exc:
+        return (str(exc),)
+    changed = [
+        f"limits.{name}"
+        for name in RiskLimits.model_fields
+        if getattr(recorded.limits, name) != getattr(current.limits, name)
+    ]
+    if recorded.initial_equity != current.initial_equity:
+        changed.append("initial_equity")
+    if recorded.maintenance_margin_rate != current.maintenance_margin_rate:
+        changed.append("maintenance_margin_rate")
+    return tuple(changed)
 
 
 async def _journal_signal(

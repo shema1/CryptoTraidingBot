@@ -82,6 +82,10 @@ _PAIR = ("ret_std_24", "upper_wick_ratio")
 def chosen_columns(monkeypatch: pytest.MonkeyPatch) -> None:
     # Тестова пара, навмисно не та, що в рішенні 0060 (справжню звіряє `test_order_flow_columns.py`).
     monkeypatch.setattr(features, "ORDER_FLOW_REPLACED_PRICE_COLUMNS", _PAIR)
+    # «Вибір» зроблено на синтетичних даних тестів: інакше стадія відмовить (`choice_mismatch`).
+    books, split = _two_folds()
+    monkeypatch.setattr(research_cycle, "ORDER_FLOW_CHOICE_WINDOW_MS", train_coverage_ms(split, split.folds[0].index))
+    monkeypatch.setattr(research_cycle, "ORDER_FLOW_CHOICE_SYMBOLS", _symbols(books))
 
 
 @pytest.fixture
@@ -248,6 +252,26 @@ async def test_research_without_chosen_columns_is_refused_before_the_database() 
     with pytest.raises(OrderFlowRefused) as search:
         await run_order_flow_search(_no_db, books, **_common(split, feature_data=_flow_data(books)))  # type: ignore[arg-type]
     assert search.value.kind == "columns_not_chosen"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["start", "end", "symbols"])
+@pytest.mark.usefixtures("chosen_columns", "breakout_line")
+async def test_split_other_than_the_recorded_choice_is_refused_before_the_database(
+    changed: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Колонки обрано без журналу (рішення 0060, розділ 3): інше вікно чи символи — вибір спершу звіряє людина."""
+    books, split = _two_folds()
+    start, end = train_coverage_ms(split, split.folds[0].index)
+    if changed == "symbols":
+        monkeypatch.setattr(research_cycle, "ORDER_FLOW_CHOICE_SYMBOLS", (*_symbols(books), "XRP/USDT:USDT"))
+    else:
+        window = (start - HOUR, end) if changed == "start" else (start, end - HOUR)
+        monkeypatch.setattr(research_cycle, "ORDER_FLOW_CHOICE_WINDOW_MS", window)
+    for stage in (run_order_flow_research, run_order_flow_search):
+        with pytest.raises(OrderFlowRefused) as refused:
+            await stage(_no_db, books, **_common(split, feature_data=_flow_data(books)))  # type: ignore[arg-type]
+        assert refused.value.kind == "choice_mismatch"
 
 
 @pytest.mark.asyncio
@@ -627,6 +651,17 @@ async def test_search_needs_stage_one_and_its_signal(conn: AsyncConnection, monk
     with pytest.raises(OrderFlowRefused) as other_seed:
         await _search(sessions, books, split, seed=_SEED + 1)
     assert other_seed.value.kind == "inconsistent"
+    # Інші налаштування бектесту: етап 1 і точки пошуку рахувались би з різними грошима й лімітами.
+    others: list[dict[str, Any]] = [
+        {"initial_equity": _EQUITY * 2},
+        {"maintenance_margin_rate": _MARGIN * 2},
+        {"limits": _wide_limits().model_copy(update={"risk_per_trade_pct": Decimal("0.001")})},
+    ]
+    for other in others:
+        with pytest.raises(OrderFlowRefused, match=next(iter(other))) as settings:
+            await _search(sessions, books, split, **other)
+        assert settings.value.kind == "inconsistent"
+    assert len(await _experiments(sessions)) == 2
 
 
 @pytest.mark.slow
