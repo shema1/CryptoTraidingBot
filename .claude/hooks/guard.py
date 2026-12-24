@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.environ.get("CURSOR_PROJECT_DIR") or Path(__file__).resolve().parents[2])
 
 # ---------- правила для shell-команд ----------
+DESTRUCTIVE_SQL = r"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE(?=\s|/\*|--|\\?\"\w)(?!\s+ON\b))"
 # (regex, рішення, пояснення)
 SHELL_RULES: list[tuple[str, str, str]] = [
     (r"(?:^|[\s/'\"=:<>])\.env(?!\.example\b)(?:\.[\w-]+)?\b", "deny",
@@ -46,20 +47,30 @@ SHELL_RULES: list[tuple[str, str, str]] = [
      "Використання live-ключів агентом заборонене. Для перевірок — BYBIT_TESTNET_* або BYBIT_DEMO_*."),
     (r"docker\s+(?:compose\s+down\b.*\s-v\b|compose\s+down\b.*--volumes|volume\s+(?:rm|prune))|docker-compose\s+down\b.*\s-v\b", "deny",
      "Видалення Docker volume знищить дані БД (свічки, ордери, журнал)."),
-    (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+(?:/|~|\$HOME|\.|\*|models\b|apps/backend/migrations\b)(?:\s|/?$)", "deny",
-     "Рекурсивне видалення кореня, домашньої теки, models/ або migrations/ заборонене."),
     (r"git\s+push\b.*(?:--force\b|\s-f\b|--force-with-lease\b)", "deny",
      "Force-push заборонений."),
-    (r"\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE(?=\s|/\*|--|\\?\"\w)(?!\s+ON\b))", "ask",
+    (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+(?:\./)?(?:models|apps/backend/migrations)(?:\s|/?$)", "deny",
+     "Рекурсивне видалення models/ або migrations/ заборонене."),
+    (r"\b(?:psql\b|execute\w*\()[\s\S]*" + DESTRUCTIVE_SQL, "ask",
      "Руйнівна SQL-команда. Підтвердіть, що це локальна dev/test БД."),
     (r"alembic\s+downgrade\b", "ask",
      "alembic downgrade змінює схему БД. Підтвердіть, що це dev/test БД."),
+    (r"\b(?:pip|uv\s+pip)\s+install\b(?!.*-r\b)", "ask",
+     "Встановлення пакета поза lock-файлом. Краще `uv add <pkg>` з поясненням, навіщо залежність."),
+]
+
+# Те саме перевіряє hook бази ai_kit_guard.py, і точніше: він розбирає команду, а не шукає слово. У Claude Code і Codex
+# він працює поруч, тож ці правила лишаються для Cursor, якого база не підтримує, і на випадок, коли файлу бази немає.
+KIT_GUARD = Path(__file__).resolve().with_name("ai_kit_guard.py")
+SHARED_RULES: list[tuple[str, str, str]] = [
+    (r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f?\s+(?:/|~|\$HOME|\.|\*)(?:\s|/?$)", "deny",
+     "Рекурсивне видалення кореня чи домашньої теки заборонене."),
+    (DESTRUCTIVE_SQL, "ask",
+     "Руйнівна SQL-команда. Підтвердіть, що це локальна dev/test БД."),
     (r"git\s+(?:reset\s+--hard|clean\s+-[a-zA-Z]*f|checkout\s+--\s|restore\s+\.)", "ask",
      "Команда безповоротно відкидає локальні зміни."),
     (r"\brm\s+-[a-zA-Z]*r", "ask", "Рекурсивне видалення файлів."),
     (r"(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b", "ask", "Виконання скрипта з інтернету."),
-    (r"\b(?:pip|uv\s+pip)\s+install\b(?!.*-r\b)", "ask",
-     "Встановлення пакета поза lock-файлом. Краще `uv add <pkg>` з поясненням, навіщо залежність."),
 ]
 
 # Заголовки файлів у патчі Codex `apply_patch` (формат V4A): Add/Update/Delete File і Move to.
@@ -76,11 +87,10 @@ def rel(path: str) -> str:
         return path
 
 
-def check_shell(cmd: str) -> tuple[str, str]:
-    for pattern, decision, reason in SHELL_RULES:
-        if re.search(pattern, cmd, flags=re.IGNORECASE):
-            return decision, reason
-    return "allow", ""
+def check_shell(cmd: str, *, beside_kit: bool = False) -> tuple[str, str]:
+    """beside_kit: команду перевіряє ще й hook бази, тому спільних правил не повторюємо."""
+    rules = SHELL_RULES if beside_kit and KIT_GUARD.is_file() else SHELL_RULES + SHARED_RULES
+    return strictest([(decision, reason) for pattern, decision, reason in rules if re.search(pattern, cmd, flags=re.IGNORECASE)])
 
 
 def is_git_tracked(path: Path) -> bool:
@@ -139,7 +149,7 @@ def strictest(results: list[tuple[str, str]]) -> tuple[str, str]:
 
 
 def codex_shell(cmd: str, cwd: str) -> tuple[str, str]:
-    results = [check_shell(cmd)]
+    results = [check_shell(cmd, beside_kit=True)]
     if "*** Begin Patch" in cmd:
         results += [check_edit(p) for p in patch_paths(cmd, cwd)]
     return strictest(results)
@@ -193,7 +203,7 @@ def main() -> int:
     tool_input = data.get("tool_input") or {}
 
     if mode == "bash":
-        return claude_respond(*check_shell(str(tool_input.get("command", ""))))
+        return claude_respond(*check_shell(str(tool_input.get("command", "")), beside_kit=True))
     if mode == "edit":
         path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
         return claude_respond(*check_edit(str(path)))
