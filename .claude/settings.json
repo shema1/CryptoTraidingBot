@@ -28,7 +28,6 @@
     ],
     "ask": [
       "Bash(git push *)",
-      "Bash(git commit *)",
       "Bash(uv add *)",
       "Bash(npm install *)",
       "Bash(docker compose down*)",
