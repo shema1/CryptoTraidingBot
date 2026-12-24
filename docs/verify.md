@@ -95,7 +95,7 @@ uv run python -m app          # у фоні
 | Старт `python -m app` і `python -m app.jobs.worker` | `db_role_ok` у лозі, `GET /system/health` — 200; у `pg_stat_activity` сесії цієї БД від `ctb_app` |
 | Старт без `POSTGRES_APP_PASSWORD` | код 15, `reason: POSTGRES_APP_PASSWORD` |
 | Старт із хибним паролем (`LOCK_WAIT_S=3`) | код 11, у лозі `InvalidPasswordError`, самого пароля немає |
-| Від власника `GRANT DELETE ON audit_log TO ctb_app`, старт | код 15, `db_role_unsafe` з назвою таблиці; бот не працює |
+| Від власника `GRANT DELETE ON audit_log TO ctb_app` або `GRANT TEMPORARY ON DATABASE <БД> TO PUBLIC`, старт бекенду й воркера | код 15, `db_role_unsafe` з назвою таблиці чи БД; бот не працює. Після `REVOKE` — знову `db_role_ok` |
 | Новий volume: окремий compose-файл у тимчасовій теці (своя назва проєкту й порт, `tmpfs` замість volume, `infra/db/init` змонтовано), `COMPOSE_FILE=<файл> PGRO_PASSWORD=… bash scripts/check_db.sh` до і після міграцій | усі рядки `ok`; без `POSTGRES_APP_PASSWORD` ініціалізація завершується, а `check_db.sh` каже `ctb_app не входить` |
 | Від `ctb_app`: `ALTER TABLE audit_log DISABLE TRIGGER ALL`, `SET session_replication_role = replica` | `must be owner of table audit_log`, `permission denied to set parameter` |
 

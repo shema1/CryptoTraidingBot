@@ -53,7 +53,7 @@ from pydantic import ValidationError
 
 from app.core.clock import monotonic_ms, now_ms
 from app.core.config import APP_DB_ROLE, REPO_ROOT, TEST_DB_SUFFIX, Settings
-from app.core.db_role import ROLE_PROBLEMS_SQL
+from app.core.db_role import DATABASE_LEVEL_PROBLEMS, ROLE_PROBLEMS_SQL
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.core.telegram import TelegramClient, TelegramError
 
@@ -822,13 +822,15 @@ async def _restore_into(settings: Settings, tools: PgTools, entry: BackupEntry, 
 async def _check_app_role(conn: asyncpg.Connection, entry: BackupEntry) -> None:
     """Права `ctb_app` відновлюються з дампу: після аварії бот має писати ордери, але не журнали (рішення 0069).
 
-    Копія, старша за міграцію 0023, цих прав ще не містить — їх дасть `alembic upgrade head` після відновлення.
+    Копія, старша за міграцію 0023, цих прав ще не містить — їх дасть `alembic upgrade head` після відновлення. Права
+    рівня БД (`DATABASE_LEVEL_PROBLEMS`) дамп не містить за задумом: після відновлення їх ставить 02-app-role.sh.
     """
     revision = entry.manifest.alembic_revision
     if revision is None or revision < APP_ROLE_REVISION:
         _LOG.warning("restore_app_role_not_in_backup", file=entry.dump_path.name, alembic_revision=revision)
         return
-    problems = [f"{row[0]}:{row[1]}" for row in await conn.fetch(ROLE_PROBLEMS_SQL, APP_DB_ROLE)]
+    rows = await conn.fetch(ROLE_PROBLEMS_SQL, APP_DB_ROLE)
+    problems = [f"{row[0]}:{row[1]}" for row in rows if row[0] not in DATABASE_LEVEL_PROBLEMS]
     if problems:
         raise BackupError("app_role_rights_wrong", EXIT_VERIFY_FAILED, ", ".join(problems)[:1000])
 

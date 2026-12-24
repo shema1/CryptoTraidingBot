@@ -263,7 +263,7 @@ T5.9, ТЗ §12.2; модуль — `app/jobs/backup.py` (опис — [`app/job
   підтвердження небезпечних дій записом `audit_log` (`ctb_require_confirmed_audit`) — деталі в README модулів.
 - Дві ролі (T0.14, рішення 0069): процеси й CLI входять як `ctb_app` (`Settings.database_url()`), міграції й резервні
   копії — як власник `POSTGRES_USER` (`owner_database_url()`). `ctb_app` не має `DELETE`, не змінює журналів і не
-  вимикає тригерів; процес на старті перевіряє це сам (`app/core/db_role.py`).
+  вимикає тригерів; процес на старті перевіряє це сам і із зайвим правом не стартує (`app/core/db_role.py`).
 - Single-instance lock: `tests/db/test_instance_lock_db.py` (реальні сесії, перехоплення з `audit_log`) і
   `tests/db/test_instance_lock_process.py` (маркери `integration` + `slow`: реальні процеси `python -m app` — другий
   не стартує, `kill -9` звільняє lock, SIGTERM — код 0, зокрема під час очікування зайнятого lock).

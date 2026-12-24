@@ -15,8 +15,9 @@ T5.10, ТЗ §6.4, §12, §12.1, §12.1.1, рішення [0051](../decisions/00
 - прапорця перехоплення lock у службах немає і не буде (T0.6). Якщо процес уже запущено вручну, служба чекає lock
   `LOCK_WAIT_S` (60 с), завершується з кодом 10 і пробує знову. Ручний процес треба зупинити;
 - торговий процес вмикається окремою командою `install-backend`, бо торгує ключами;
-- після `git pull` повторіть `install` / `install-backend`, щоб процеси перезапустилися з новим кодом. Скрипт спершу
-  зупиняє наявний агент (`launchctl bootout`), потім чекає, доки `launchctl print` перестане його бачити (до 40 с:
+- після `git pull` повторіть `install` / `install-backend`, щоб процеси перезапустилися з новим кодом. **Виняток —
+  перше оновлення до версії з T0.14:** спершу [`getting-started.md`](getting-started.md), розділ 8.1, без відкритих
+  позицій, інакше новий код не стартує. Скрипт спершу зупиняє наявний агент (`launchctl bootout`), потім чекає, доки `launchctl print` перестане його бачити (до 40 с:
   `ExitTimeOut` 30 с + запас), і лише тоді завантажує знову (`bootstrap`). Якщо за 40 с агент не вивантажився,
   скрипт завершується помилкою «launchd не вивантажив …» і нічого не завантажує: дочекайтеся зупинки процесу й
   повторіть команду (без цього очікування `bootstrap` падав із `Bootstrap failed: 5: Input/output error`).
@@ -288,7 +289,8 @@ scripts/wsl/systemd_units.sh status
 
 - `collector`, `worker`, `backend` мають бути `state=active`, `linger: yes`; логи — `logs/<процес>/`, вивід systemd —
   `logs/systemd/`;
-- після `git pull` повторіть `install` / `install-backend`;
+- після `git pull` повторіть `install` / `install-backend`; перше оновлення до версії з T0.14 — лише за
+  [`getting-started.md`](getting-started.md), розділ 8.1, без відкритих позицій;
 - **копії БД** (`install-backup`) на Ubuntu лише за рішенням про релізний комп'ютер (GEN-212). Якщо Ubuntu — релізний ПК
   для Live, копії обов'язкові, а `BACKUP_DIR` має лежати на іншому фізичному диску, ніж volume БД (команда та сама
   `install-backup`, розклад — як у розділі 2, крок 5). На ПК, що лише розробляє й працює з Demo/Testnet, таймерів
@@ -329,7 +331,7 @@ scripts/wsl/systemd_units.sh status
 | Ознака | Причина і що робити |
 |---|---|
 | `Bootstrap failed: 5: Input/output error` при `install*` | старий скрипт: `bootstrap` одразу після `bootout`; оновіться (`git pull`) і повторіть — тепер скрипт чекає вивантаження. «launchd не вивантажив …» — процес довго зупиняється: повторіть команду |
-| `last_exit=15` | у `.env` немає `HOST_ID`, `API_TOKEN` чи `POSTGRES_APP_PASSWORD`: заповніть, служба підніметься сама за ≤ 30 с. У лозі `db_role_unsafe` — роль БД не налаштована: [`getting-started.md`](getting-started.md), розділ 8.1 |
+| `last_exit=15` | у `.env` немає `HOST_ID`, `API_TOKEN` чи `POSTGRES_APP_PASSWORD`: заповніть, служба підніметься сама за ≤ 30 с. У лозі `db_role_unsafe` — права ролі БД не ті: спершу перевірте позиції на Bybit, потім [`getting-started.md`](getting-started.md), розділ 8.1 |
 | `last_exit=10`, перезапуски кожні ~90 с | lock тримає інший процес (запущений вручну): зупиніть його |
 | `last_exit=11` | БД недоступна `LOCK_WAIT_S`: `docker compose ps`; у WSL — `systemctl status docker` |
 | `last_exit=16` | порт `API_PORT` зайнятий: інший процес слухає `127.0.0.1:8000` |

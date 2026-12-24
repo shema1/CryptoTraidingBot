@@ -3,10 +3,11 @@
 Застосунок працює не від власника таблиць, тож append-only тригерів не вимкнути, а рядків журналів не змінити й не
 видалити навіть помилкою в коді. Торговий процес, воркер і колектор звіряють це на старті (`ensure_app_role`): після
 взяття lock і до роботи. Відмова — лише за доведеного порушення (`DbRoleUnsafe`); збій самого запиту — окремий
-виняток `DbRoleCheckUnavailable`, для процесу це «БД недоступна». Працюючий процес перевірка не зупиняє.
+виняток `DbRoleCheckUnavailable`, для процесу це «БД недоступна». Уже запущений процес перевірка не зупиняє. Процес,
+якому відмовлено, не наглядає за відкритою позицією, доки права не виправлять: діє лише SL на біржі (рішення 0069).
 
 `role_problems` дивиться лише в каталог і приймає назву ролі, тож `app/jobs/backup.py verify` перевіряє тим самим
-запитом (`ROLE_PROBLEMS_SQL`) і відновлену копію від імені власника.
+запитом (`ROLE_PROBLEMS_SQL`) і відновлену копію від імені власника — крім прав рівня БД (`DATABASE_LEVEL_PROBLEMS`).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from app.core.config import APP_DB_ROLE
 from app.core.logging import get_logger
 
 __all__ = [
+    "DATABASE_LEVEL_PROBLEMS",
     "INSERT_ONLY_TABLES",
     "ROLE_PROBLEMS_SQL",
     "UPDATE_COLUMNS_ONLY",
@@ -54,9 +56,23 @@ _ALLOWED_COLUMN: Final = " OR ".join(
     f"(t.name = '{table}' AND a.attname = ANY ({_array(columns)}))" for table, columns in UPDATE_COLUMNS_ONLY.items()
 )
 
+# Права рівня БД: у дамп `pg_dump` вони не потрапляють (їх ставить 02-app-role.sh після `CREATE DATABASE`), тож `verify`
+# резервної копії ці рядки пропускає. Старт процесу — ні.
+DATABASE_LEVEL_PROBLEMS: Final = frozenset({"excess_database_temp", "excess_database_create"})
+
+# Закріплення `search_path` тригерних функцій (міграція 0023), як його зберігає `pg_proc.proconfig`.
+_PINNED_SEARCH_PATH: Final = "search_path=pg_catalog, public, pg_temp"
+
 # Рядки `(problem, object)`; порожньо — права рівно такі, як задумано. `$1` — назва ролі.
 # Superuser має всі права одразу, тож для нього достатньо одного рядка: решта лише ховала б причину.
-# `excess_*` перевіряються на журналах (append-only, insert-only, `holdout_openings`), `missing_*` — на всіх таблицях.
+# Права рахуються ефективні: видані ролі, через `PUBLIC` чи через членство.
+# - `member_of` — членство в будь-якій ролі: `ctb_app` не має входити в жодну;
+# - `excess_delete|truncate|trigger` — усі таблиці `public`; `excess_update` — журнали й `holdout_openings`;
+#   `excess_insert|update` на `alembic_version` — підмінена ревізія сховала б потрібну міграцію;
+# - `excess_database_*`, `excess_schema_create` — нові об'єкти, якими можна підмінити журнал чи функцію;
+# - `excess_parameter` — `session_replication_role` вимикає всі тригери сесії;
+# - `trigger_disabled`, `search_path_not_pinned` — права чисті, а захист у БД однаково не діє;
+# - `missing_*` — бракує права, без якого процес не запише стан.
 ROLE_PROBLEMS_SQL: Final = f"""
 WITH role AS (
     SELECT oid, rolname::text AS name, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls
@@ -86,10 +102,25 @@ WITH role AS (
     UNION ALL
     SELECT 'member_of', o.rolname::text
     FROM role r JOIN pg_roles o ON o.oid <> r.oid AND pg_has_role(r.oid, o.oid, 'MEMBER')
-    WHERE o.rolsuper
-       OR o.rolname IN ('pg_execute_server_program', 'pg_write_server_files', 'pg_read_server_files')
-       OR o.oid IN (SELECT relowner FROM t)
-       OR o.oid = (SELECT datdba FROM pg_database WHERE datname = current_database())
+    UNION ALL
+    SELECT 'excess_database_' || lower(x.privilege), current_database()::text
+    FROM role r CROSS JOIN (VALUES ('TEMP'), ('CREATE')) AS x (privilege)
+    WHERE has_database_privilege(r.oid, current_database(), x.privilege)
+    UNION ALL
+    SELECT 'excess_schema_create', 'public' FROM role r WHERE has_schema_privilege(r.oid, 'public', 'CREATE')
+    UNION ALL
+    SELECT 'excess_parameter', 'session_replication_role'
+    FROM role r WHERE has_parameter_privilege(r.oid, 'session_replication_role', 'SET, ALTER SYSTEM')
+    UNION ALL
+    SELECT 'trigger_disabled', c.relname::text || '.' || g.tgname::text
+    FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_proc p ON p.oid = g.tgfoid
+    WHERE NOT g.tgisinternal AND g.tgenabled NOT IN ('O', 'A') AND p.proname LIKE 'ctb\\_%'
+      AND c.relnamespace = 'public'::regnamespace AND p.pronamespace = 'public'::regnamespace
+    UNION ALL
+    SELECT 'search_path_not_pinned', p.oid::regprocedure::text
+    FROM pg_proc p
+    WHERE p.pronamespace = 'public'::regnamespace AND p.prorettype = 'trigger'::regtype AND p.proname LIKE 'ctb\\_%'
+      AND NOT ('{_PINNED_SEARCH_PATH}' = ANY (coalesce(p.proconfig, ARRAY[]::text[])))
     UNION ALL
     SELECT 'owner', d.datname::text
     FROM role r JOIN pg_database d ON d.datdba = r.oid AND d.datname = current_database()
@@ -101,11 +132,15 @@ WITH role AS (
     UNION ALL
     SELECT 'excess_' || lower(x.privilege), t.name
     FROM role r CROSS JOIN t CROSS JOIN (VALUES ('DELETE'), ('TRUNCATE'), ('TRIGGER')) AS x (privilege)
-    WHERE (t.insert_only OR t.some_columns) AND t.relowner <> r.oid AND has_table_privilege(r.oid, t.oid, x.privilege)
+    WHERE t.relowner <> r.oid AND has_table_privilege(r.oid, t.oid, x.privilege)
+    UNION ALL
+    SELECT 'excess_insert', t.name
+    FROM role r CROSS JOIN t
+    WHERE t.read_only AND t.relowner <> r.oid AND has_any_column_privilege(r.oid, t.oid, 'INSERT')
     UNION ALL
     SELECT 'excess_update', t.name
     FROM role r CROSS JOIN t JOIN updatable u ON u.oid = t.oid
-    WHERE t.relowner <> r.oid AND (t.insert_only OR (t.some_columns AND u.excess))
+    WHERE t.relowner <> r.oid AND (t.insert_only OR t.read_only OR (t.some_columns AND u.excess))
     UNION ALL
     SELECT 'missing_' || lower(x.privilege), t.name
     FROM role r CROSS JOIN t CROSS JOIN (VALUES ('SELECT'), ('INSERT'), ('UPDATE')) AS x (privilege)
@@ -163,8 +198,8 @@ async def ensure_app_role(engine: AsyncEngine) -> None:
             "db_role_unsafe",
             role=session_role,
             problems=[f"{problem}:{name}" for problem, name in problems],
-            hint="застосуйте міграції (alembic upgrade head) і 02-app-role.sh: docs/runbooks/getting-started.md, "
-            "«Перехід наявної БД на роль застосунку»",
+            hint="процес не стартує й не наглядає за позицією: спершу перевірте позиції та SL на Bybit, далі "
+            "docs/runbooks/getting-started.md, розділ 8.1 (перехід на роль застосунку, «Якщо права зайві»)",
         )
         raise DbRoleUnsafe(problems)
     _LOG.info("db_role_ok", role=session_role)

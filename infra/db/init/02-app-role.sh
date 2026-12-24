@@ -11,8 +11,10 @@ if [ -z "${POSTGRES_APP_PASSWORD:-}" ]; then
     echo "02-app-role.sh: POSTGRES_APP_PASSWORD не задано, тож роль ctb_app увійти не зможе." >&2
     echo "Заповніть змінну, виконайте docker compose up -d --wait timescaledb і запустіть цей скрипт ще раз." >&2
     # Під час ініціалізації volume сервер слухає лише сокет. Помилка тут лишила б БД напівстворену: образ удруге
-    # init-скриптів не запускає. Тож тоді — лише попередження.
-    if [ -z "$(run_psql -tAc 'SHOW listen_addresses')" ]; then exit 0; fi
+    # init-скриптів не запускає. Тож тоді — лише попередження. Окреме присвоєння: якщо psql не підключився, `set -e`
+    # зупиняє скрипт з помилкою, а порожній вивід не сприймається як ініціалізація.
+    listen="$(run_psql -tAc 'SHOW listen_addresses')"
+    if [ -z "$listen" ]; then exit 0; fi
     exit 1
 fi
 

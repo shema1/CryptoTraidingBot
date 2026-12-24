@@ -66,8 +66,10 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 
 - Паролі `POSTGRES_PASSWORD` і `POSTGRES_READONLY_PASSWORD` застосовуються **лише при першому створенні volume** БД.
   Змінити їх пізніше — через `ALTER ROLE … PASSWORD …` у `psql`, а не правкою `.env`.
-- `POSTGRES_APP_PASSWORD` можна змінити будь-коли: новий рядок у `.env`, далі кроки 5 і 6 з розділу 8.1 і перезапуск
-  процесів.
+- `POSTGRES_APP_PASSWORD` змінюйте **лише без відкритих позицій**: зупиніть служби (розділ 8.1, кроки 1 і 2), вставте
+  новий рядок у `.env`, виконайте кроки 5 і 6 і знову запустіть служби. Чому так: крок 5 перестворює контейнер БД, а
+  нового пароля БД не знає до кроку 6. Увесь цей час бот не може ввійти в БД і не наглядає за позицією, діє лише
+  стоп-лос на біржі.
 - Зберігайте копію `.env` у менеджері паролів (не поряд із дампами БД, ТЗ §14).
 - Токен або пароль засвітився — згенеруйте новий, замініть у `.env` і перезапустіть бекенд.
 
@@ -295,7 +297,8 @@ docker compose up -d --wait timescaledb
 PGRO_PASSWORD=<POSTGRES_READONLY_PASSWORD> bash scripts/check_db.sh
 ```
 
-Міграції схеми (і після кожного `git pull`, що додав нові):
+Міграції схеми (і після кожного `git pull`, що додав нові). Якщо БД уже була до T0.14 (бот ще не працював від `ctb_app`),
+спершу пройдіть розділ 8.1, без відкритих позицій: сама міграція пароля ролі не задає, і бот після неї не стартує.
 
 ```bash
 cd apps/backend && uv run alembic upgrade head
@@ -787,8 +790,8 @@ Emergency Stop екран відправляє лише після діалог�
 | --- | --- | --- |
 | `python -m app` → код 15, `api_token_missing` | немає `API_TOKEN` у `.env` | крок 2 |
 | `python -m app` → код 15, `database_password_missing`; команда → код 15, `…_config_invalid` з `reason: POSTGRES_APP_PASSWORD` | немає `POSTGRES_APP_PASSWORD` у `.env` | крок 2; на наявній БД — розділ 8.1 |
-| код 11, у лозі `InvalidPasswordError` (`last_error` чи `error_type`) | БД працює, але не приймає пароль `ctb_app`: роль ще без пароля або пароль у `.env` змінено, а в БД ні | розділ 8.1, кроки 5 і 6 |
-| код 15, `db_role_unsafe` (critical) | права ролі не ті, що задумано; `problems` називає їх: `superuser`, `owner`, `member_of`, `excess_…` — зайві, `missing_…`, `schema_missing` — бракує | `missing_…`/`schema_missing` — `uv run alembic upgrade head`; зайві права — розділ 8.1, «Якщо права зайві» |
+| код 11, у лозі `InvalidPasswordError` (`last_error` чи `error_type`) | БД працює, але не приймає пароль `ctb_app`: роль ще без пароля або пароль у `.env` змінено, а в БД ні. Виняток — команда підтвердження ключів біржі: за того самого хибного пароля вона завершується з кодом 1 | розділ 8.1, кроки 5 і 6 |
+| код 15, `db_role_unsafe` (critical) | права ролі не ті, що задумано; `problems` називає їх: `superuser`, `owner`, `member_of`, `excess_…` — зайві, `trigger_disabled`, `search_path_not_pinned` — захист журналів ослаблено, `missing_…`, `schema_missing` — бракує | **спершу перевірити на Bybit, чи немає відкритої позиції і чи стоїть у неї стоп-лос**: бот за нею не наглядає, доки не стартує. Далі `missing_…`/`schema_missing` — `uv run alembic upgrade head`; решта — розділ 8.1, «Якщо права зайві» |
 | код 11, `db_role_check_unavailable` | БД не відповіла на перевірку прав ролі | крок 4 і перезапуск |
 | `alembic upgrade head` → `role ctb_app has excess rights` | роль `ctb_app` уже є й має зайві права | розділ 8.1, «Якщо права зайві» |
 | помилка валідації `POSTGRES_USER — власник БД, а не роль застосунку ctb_app` | у `POSTGRES_USER` вписано `ctb_app` | лишити порожнім: власник — `ctb` |
@@ -873,6 +876,9 @@ Emergency Stop екран відправляє лише після діалог�
 
 ## 8. Після `git pull`
 
+**Перше оновлення наявної БД до версії з T0.14** (у `.env` ще немає `POSTGRES_APP_PASSWORD`) — не командами нижче, а за
+розділом 8.1, і лише **без відкритих позицій**. Інакше бот після перезапуску не стартує, і позиція лишиться без нагляду.
+
 ```bash
 (cd apps/backend && uv sync && uv run alembic upgrade head)
 (cd apps/web && npm ci)
@@ -899,10 +905,11 @@ Emergency Stop екран відправляє лише після діалог�
    | `scripts/macos/launch_agents.sh uninstall-backend` | `scripts/wsl/systemd_units.sh uninstall-backend` |
    | `scripts/macos/launch_agents.sh uninstall` | `scripts/wsl/systemd_units.sh uninstall` |
 
-   Команда нижче не має показати жодного рядка. Якщо показує, стара програма ще працює — зупиніть її:
+   Команда нижче показує всі підключення до цієї БД, крім власного, і не має показати жодного рядка. Рядок є — якась
+   програма ще працює: процес бота (`ctb-…`), команда в терміналі (назва порожня) або переглядач БД. Закрийте її:
 
    ```bash
-   docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT pid, usename, application_name FROM pg_stat_activity WHERE application_name LIKE '"'"'ctb-%'"'"'"'
+   docker compose exec -T timescaledb sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT pid, usename, application_name, client_addr FROM pg_stat_activity WHERE datname = current_database() AND client_port IS NOT NULL AND pid <> pg_backend_pid()"'
    ```
 
    Це обов'язково: новий процес не має права завершити сесію, відкриту власником БД. Примусове перехоплення lock
@@ -942,7 +949,19 @@ Emergency Stop екран відправляє лише після діалог�
 Щось не вийшло — процеси просто не стартують (коди 11 і 15, таблиця в розділі 7), дані на місці. Повернутися до
 старого коду можна без відкату БД: він заходить як власник і працює на новій схемі.
 
-**Якщо права зайві** (`db_role_unsafe` або `role ctb_app has excess rights`): хтось видав `ctb_app` більше, ніж треба.
-Зайві атрибути (`SUPERUSER`, `CREATEDB` тощо) прибирає повтор кроку 6. Членство в іншій ролі — `REVOKE <роль> FROM
-ctb_app`, зайве право на таблицю — `REVOKE <право> ON <таблиця> FROM ctb_app` у `psql` від власника; назви — у `problems`
-або в тексті помилки.
+**Якщо права зайві** (`db_role_unsafe` або `role ctb_app has excess rights`): хтось видав `ctb_app` більше, ніж треба, або
+вимкнув захист журналів. **Спершу подивіться на Bybit, чи немає відкритої позиції.** Доки права не виправлено, бот не
+стартує й не наглядає за нею, діє лише стоп-лос на біржі. Немає стоп-лоса — поставте його або закрийте позицію на
+сайті. Потім прибирайте зайве; назви — у `problems` або в тексті помилки, команди — у `psql` від власника:
+
+| У `problems` | Що зробити |
+| --- | --- |
+| `superuser`, `createdb`, `createrole`, `replication`, `bypassrls` | повторити крок 6 |
+| `excess_database_temp`, `excess_database_create` | `REVOKE TEMPORARY, CREATE ON DATABASE <БД> FROM ctb_app, PUBLIC` |
+| `member_of` (роль) | `REVOKE <роль> FROM ctb_app` |
+| `owner` (об'єкт) | `ALTER TABLE <таблиця> OWNER TO <POSTGRES_USER>` |
+| `excess_insert`, `excess_update`, `excess_delete`, `excess_truncate`, `excess_trigger` (таблиця) | `REVOKE <право> ON <таблиця> FROM ctb_app, PUBLIC`; для `holdout_openings` після цього `GRANT UPDATE (result) ON holdout_openings TO ctb_app` |
+| `excess_schema_create` | `REVOKE CREATE ON SCHEMA public FROM ctb_app, PUBLIC` |
+| `excess_parameter` | `REVOKE ALL ON PARAMETER session_replication_role FROM ctb_app, PUBLIC` |
+| `trigger_disabled` (таблиця.тригер) | `ALTER TABLE <таблиця> ENABLE TRIGGER <тригер>` і з'ясувати, хто вимкнув: рядки журналу могли змінити |
+| `search_path_not_pinned` (функція) | `ALTER FUNCTION <функція> SET search_path = pg_catalog, public, pg_temp` |

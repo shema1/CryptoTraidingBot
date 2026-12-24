@@ -1,4 +1,6 @@
-"""Пароль ролі застосунку в кожній точці входу (T0.14): без нього — код 15, з хибним — код 11 і назва помилки в лозі.
+"""Роль застосунку в кожній точці входу (T0.14): без пароля — код 15, з хибним — код 11 і назва помилки в лозі.
+
+Воркер і колектор ще й перевіряють права ролі до роботи (торговий процес — `tests/test_main.py`).
 
 Запасного варіанта «від власника БД» немає ніде: пароль власника в налаштуваннях є, а процес однаково відмовляє.
 """
@@ -8,13 +10,16 @@ from __future__ import annotations
 import argparse
 import uuid
 from collections.abc import Awaitable, Callable
+from types import ModuleType
 from typing import Any
 
 import pytest
 from sqlalchemy.engine import URL
+from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
-from app.core.config import DEFAULT_TRADING_SYMBOL, Settings
+from app.core.config import APP_DB_ROLE, DEFAULT_TRADING_SYMBOL, Settings
+from app.core.db_role import DbRoleCheckUnavailable, DbRoleUnsafe
 from app.data import collector
 from app.jobs import enqueue, worker
 from app.ml import mechanical, order_flow_columns, research, slippage_calibration
@@ -77,3 +82,57 @@ async def test_a_wrong_app_password_is_named_in_the_log(name: str, migrated_db: 
     assert code == EXIT_DB_UNAVAILABLE
     assert "InvalidPasswordError" in repr(logs)
     assert wrong not in repr(logs)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (DbRoleUnsafe([("excess_delete", "audit_log")]), EXIT_CONFIG_INVALID),
+        (DbRoleCheckUnavailable("TimeoutError"), EXIT_DB_UNAVAILABLE),
+    ],
+    ids=["unsafe-role", "check-failed"],
+)
+@pytest.mark.parametrize(
+    ("module", "first_steps"),
+    [
+        (worker, ("_record_start", "run_worker")),
+        (collector, ("record_process_start", "collect_with_clock")),
+    ],
+    ids=["worker", "collector"],
+)
+async def test_the_role_check_stops_the_process_before_any_work(
+    monkeypatch: pytest.MonkeyPatch,
+    migrated_db: URL,
+    module: ModuleType,
+    first_steps: tuple[str, str],
+    error: Exception,
+    code: int,
+) -> None:
+    """Справжній lock у БД; перевірка — між ним і роботою. Без її виклику процес дійшов би до `no_work`."""
+    checked: list[str | None] = []
+    worked: list[str] = []
+
+    async def failing(engine: AsyncEngine) -> None:
+        checked.append(engine.url.username)
+        raise error
+
+    def no_work(step: str) -> Callable[..., Awaitable[None]]:
+        async def call(*_args: object, **_kwargs: object) -> None:
+            worked.append(step)
+
+        return call
+
+    monkeypatch.setattr(module, "ensure_app_role", failing)
+    for step in first_steps:
+        monkeypatch.setattr(module, step, no_work(step))
+    assert migrated_db.password is not None
+    settings = _settings(
+        postgres_app_password=str(migrated_db.password),
+        postgres_host=migrated_db.host,
+        postgres_port=migrated_db.port,
+        postgres_db=migrated_db.database,
+    )
+    assert await module.serve(settings) == code
+    assert (checked, worked) == ([APP_DB_ROLE], [])

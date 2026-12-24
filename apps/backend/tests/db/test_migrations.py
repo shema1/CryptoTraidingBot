@@ -13,6 +13,7 @@ from sqlalchemy.engine import URL, Connection
 from sqlalchemy.exc import DBAPIError
 
 from app.core.db import load_models
+from app.core.db_role import role_problems
 from app.exchange.models import ExchangeAccount
 from tests.db.dbutil import clear_mechanical_rows, make_engine, run_alembic
 from tests.db.factories import make_account, make_mechanical_model
@@ -481,6 +482,12 @@ async def test_upgrade_downgrade_upgrade(owner_db: URL) -> None:
     assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0023"]
     assert await _scalars(owner_db, APP_ROLE_0023_SQL) == [True]
     assert await _scalars(owner_db, PINNED_0023_SQL) == [True]
+    engine = make_engine(owner_db)
+    try:
+        async with engine.connect() as conn:
+            assert await role_problems(conn) == []  # після відкату й повторного оновлення процеси стартують
+    finally:
+        await engine.dispose()
     assert "TRADE_PERMISSION_MISSING" in await _key_check_definition(owner_db)
     assert await _scalars(owner_db, MECHANICAL_CHECKS_0021_SQL) == MECHANICAL_CHECKS_0021
     assert {"ctb_models_mechanical_guard", "ctb_bot_mechanical_guard"} <= await _functions(owner_db)

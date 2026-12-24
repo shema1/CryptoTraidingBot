@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -100,6 +102,28 @@ def test_app_role_script_keeps_the_password_out_of_sight() -> None:
         assert script.index(setting) < script.index("ALTER ROLE ctb_app")
     for attribute in ("NOSUPERUSER", "NOCREATEDB", "NOCREATEROLE", "NOREPLICATION", "NOBYPASSRLS"):
         assert f" {attribute}" in script
+
+
+@pytest.mark.parametrize(
+    ("psql", "code"),
+    [("exit 0", 0), ("echo '*'", 1), ("exit 2", 2)],
+    ids=["volume-init", "running-server", "psql-cannot-connect"],
+)
+def test_app_role_script_without_a_password(tmp_path: Path, psql: str, code: int) -> None:
+    """Порожній пароль прощається лише під час ініціалізації volume; недоступна БД — не ініціалізація."""
+    stub = tmp_path / "psql"
+    stub.write_text(f"#!/bin/sh\n{psql}\n", encoding="utf-8")
+    stub.chmod(0o755)
+    result = subprocess.run(  # noqa: S603 — власний скрипт репозиторію з підставним psql
+        ["/bin/sh", str(INIT_DIR / "02-app-role.sh")],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "POSTGRES_USER": "ctb", "POSTGRES_DB": "ctb"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == code
+    assert "POSTGRES_APP_PASSWORD не задано" in result.stderr
 
 
 # ---------------------------------------------------------------- одноразова БД для тестів (docker-compose.test.yml)

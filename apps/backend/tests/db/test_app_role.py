@@ -18,7 +18,7 @@ from sqlalchemy import insert, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from app.api.models import AuditLog
 from app.core.config import APP_DB_ROLE
@@ -347,6 +347,78 @@ async def test_a_wrong_right_is_reported(owner_conn: AsyncConnection, grant: str
     assert await _problems(owner_conn) == [problem]
 
 
+def _on_database(statement: str) -> str:
+    return f"DO $$ BEGIN EXECUTE format('{statement}', current_database()); END $$"
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        # Видалення й тригери — не лише на журналах.
+        ("GRANT DELETE ON candles TO ctb_app", ("excess_delete", "candles")),
+        ("GRANT DELETE ON orders TO PUBLIC", ("excess_delete", "orders")),
+        ("GRANT TRUNCATE ON jobs TO ctb_app", ("excess_truncate", "jobs")),
+        ("GRANT TRIGGER ON bots TO ctb_app", ("excess_trigger", "bots")),
+        # Історія міграцій: підмінена ревізія сховала б потрібну міграцію.
+        ("GRANT INSERT ON alembic_version TO ctb_app", ("excess_insert", "alembic_version")),
+        ("GRANT INSERT (version_num) ON alembic_version TO ctb_app", ("excess_insert", "alembic_version")),
+        ("GRANT UPDATE ON alembic_version TO ctb_app", ("excess_update", "alembic_version")),
+        ("GRANT UPDATE (version_num) ON alembic_version TO ctb_app", ("excess_update", "alembic_version")),
+        ("GRANT DELETE ON alembic_version TO ctb_app", ("excess_delete", "alembic_version")),
+        # Нові об'єкти: тимчасова таблиця чи функція може підмінити журнал. Право через PUBLIC таке саме дієве.
+        (_on_database("GRANT TEMPORARY ON DATABASE %I TO ctb_app"), ("excess_database_temp", "<db>")),
+        (_on_database("GRANT TEMPORARY ON DATABASE %I TO PUBLIC"), ("excess_database_temp", "<db>")),
+        (_on_database("GRANT CREATE ON DATABASE %I TO ctb_app"), ("excess_database_create", "<db>")),
+        (_on_database("GRANT CREATE ON DATABASE %I TO PUBLIC"), ("excess_database_create", "<db>")),
+        ("GRANT CREATE ON SCHEMA public TO ctb_app", ("excess_schema_create", "public")),
+        ("GRANT CREATE ON SCHEMA public TO PUBLIC", ("excess_schema_create", "public")),
+        # Параметр вимикає всі тригери сесії.
+        (
+            "GRANT SET ON PARAMETER session_replication_role TO ctb_app",
+            ("excess_parameter", "session_replication_role"),
+        ),
+        (
+            "GRANT ALTER SYSTEM ON PARAMETER session_replication_role TO ctb_app",
+            ("excess_parameter", "session_replication_role"),
+        ),
+        # Права чисті, а захист не діє: тригер вимкнено або його функція шукає таблиці, де скаже сесія.
+        (
+            "ALTER TABLE audit_log DISABLE TRIGGER trg_audit_log_append_only",
+            ("trigger_disabled", "audit_log.trg_audit_log_append_only"),
+        ),
+        (
+            "ALTER TABLE ledger ENABLE REPLICA TRIGGER trg_ledger_no_truncate",
+            ("trigger_disabled", "ledger.trg_ledger_no_truncate"),
+        ),
+        (
+            "ALTER TABLE risk_config DISABLE TRIGGER trg_risk_config_confirmed_audit",
+            ("trigger_disabled", "risk_config.trg_risk_config_confirmed_audit"),
+        ),
+        (
+            "ALTER FUNCTION ctb_require_confirmed_audit() RESET search_path",
+            ("search_path_not_pinned", "ctb_require_confirmed_audit()"),
+        ),
+        (
+            "ALTER FUNCTION ctb_forbid_mutation() SET search_path = pg_temp, public",
+            ("search_path_not_pinned", "ctb_forbid_mutation()"),
+        ),
+    ],
+)
+async def test_every_way_around_the_protection_is_reported(
+    owner_conn: AsyncConnection, change: str, problem: tuple[str, str]
+) -> None:
+    database = str(await owner_conn.scalar(text("SELECT current_database()")))
+    await owner_conn.execute(text(change))  # відкочується разом із транзакцією тесту, зокрема право на параметр
+    assert await _problems(owner_conn) == [(problem[0], problem[1].replace("<db>", database))]
+
+
+@pytest.mark.parametrize("role", ["pg_write_all_data", "pg_signal_backend", "pg_checkpoint", "pg_read_all_data"])
+async def test_any_membership_is_reported(owner_conn: AsyncConnection, role: str) -> None:
+    """Членство діє на весь кластер, тож лише в транзакції, що відкочується. Роль не має входити в жодну іншу."""
+    await owner_conn.execute(text(f"GRANT {role} TO {APP_DB_ROLE}"))
+    assert ("member_of", role) in await _problems(owner_conn)
+
+
 async def test_membership_in_the_owner_role_is_reported_and_stops_the_migration(
     owner_conn: AsyncConnection, owner_db: URL
 ) -> None:
@@ -380,30 +452,39 @@ def _candle(index: int) -> dict[str, Any]:
     }
 
 
-@pytest_asyncio.fixture
-async def compressed_before_role(owner_db: URL) -> AsyncIterator[None]:
-    """Схема 0022, свічки в стиснутому чанку, далі 0023 — як на наявній робочій БД."""
+async def _store_compressed(engine: AsyncEngine) -> None:
+    async with engine.begin() as conn:
+        await conn.execute(insert(Candle), [_candle(i) for i in range(OLD_CANDLES)])
+        chunks: Sequence[str] = [
+            str(c)
+            for c in (
+                await conn.execute(
+                    text(
+                        "SELECT compress_chunk(c, if_not_compressed => true) FROM show_chunks('candles',"
+                        " older_than => CAST(:to AS bigint), newer_than => CAST(:from AS bigint)) c"
+                    ),
+                    {"from": T0 - 30 * 24 * HOUR_MS, "to": T0 + 60 * 24 * HOUR_MS},
+                )
+            ).scalars()
+        ]
+        assert chunks
+
+
+@pytest_asyncio.fixture(params=["before-0023", "after-0023"])
+async def compressed_candles(owner_db: URL, request: pytest.FixtureRequest) -> AsyncIterator[None]:
+    """Свічки в стиснутому чанку: стиснуто до 0023 (як на наявній робочій БД) або після (щоденне стиснення)."""
     engine = make_engine(owner_db)
     try:
-        await run_alembic(owner_db, "downgrade", "0022")
-        try:
-            async with engine.begin() as conn:
-                await conn.execute(insert(Candle), [_candle(i) for i in range(OLD_CANDLES)])
-                chunks: Sequence[str] = [
-                    str(c)
-                    for c in (
-                        await conn.execute(
-                            text(
-                                "SELECT compress_chunk(c, if_not_compressed => true) FROM show_chunks('candles',"
-                                " older_than => CAST(:to AS bigint), newer_than => CAST(:from AS bigint)) c"
-                            ),
-                            {"from": T0 - 30 * 24 * HOUR_MS, "to": T0 + 60 * 24 * HOUR_MS},
-                        )
-                    ).scalars()
-                ]
-                assert chunks
-        finally:
-            await run_alembic(owner_db, "upgrade", "head")
+        if request.param == "before-0023":
+            await run_alembic(owner_db, "downgrade", "0022")
+            try:
+                await _store_compressed(engine)
+            finally:
+                await run_alembic(owner_db, "upgrade", "head")
+        else:
+            await _store_compressed(engine)
+        async with engine.connect() as conn:
+            assert await _problems(conn) == []  # перехід 0022 → 0023 не дає хибних відмов
         yield
         async with engine.begin() as conn:
             await conn.execute(text("DELETE FROM candles WHERE symbol = :s"), {"s": OLD_SYMBOL})
@@ -411,9 +492,15 @@ async def compressed_before_role(owner_db: URL) -> AsyncIterator[None]:
         await engine.dispose()
 
 
-async def test_chunks_compressed_before_the_role_stay_readable_and_writable(
-    compressed_before_role: None, conn: AsyncConnection
-) -> None:
+async def test_compressed_chunks_stay_readable_and_writable(compressed_candles: None, conn: AsyncConnection) -> None:
+    compressed = await conn.scalar(
+        text(
+            "SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_name = 'candles' AND is_compressed"
+            " AND range_start_integer <= :at AND range_end_integer > :at"
+        ),
+        {"at": T0},
+    )
+    assert compressed == 1
     count = select(text("count(*)")).select_from(Candle).where(Candle.symbol == OLD_SYMBOL)
     assert await conn.scalar(count) == OLD_CANDLES
     # Дубль у стиснутому чанку (backfill) і новий рядок у ньому ж.
@@ -426,6 +513,28 @@ async def test_chunks_compressed_before_the_role_stay_readable_and_writable(
     await conn.execute(insert(Candle).values(_candle(24 * 400)))
     assert await conn.scalar(count) == OLD_CANDLES + 2
     await denied(conn, "DELETE FROM candles")
+
+
+async def test_the_known_gap_reaches_market_series_but_not_journals(
+    compressed_candles: None, conn: AsyncConnection
+) -> None:
+    """Відома межа (рішення 0069): внутрішня `drop_chunk` TimescaleDB 2.17.2 не перевіряє власника.
+
+    Тож `ctb_app` може стерти чанк ринкового ряду. Журнали й факти про гроші мають лишатися звичайними таблицями:
+    hypertable з них цю межу перетнула б.
+    """
+    chunk = await conn.scalar(
+        text(
+            "SELECT format('%I.%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks"
+            " WHERE hypertable_name = 'candles' AND range_start_integer <= :at AND range_end_integer > :at"
+        ),
+        {"at": T0},
+    )
+    await conn.execute(text("SELECT _timescaledb_functions.drop_chunk(CAST(:chunk AS regclass))"), {"chunk": chunk})
+    assert await conn.scalar(select(text("count(*)")).select_from(Candle).where(Candle.symbol == OLD_SYMBOL)) == 0
+    hypertables = set(await names(conn, "SELECT hypertable_name FROM timescaledb_information.hypertables"))
+    protected = {*await names(conn, APPEND_ONLY_SQL), *INSERT_ONLY_TABLES, *UPDATE_COLUMNS_ONLY, "orders"}
+    assert hypertables & protected == set()
 
 
 # ------------------------------------------------------------------------------------------ звичайна робота
