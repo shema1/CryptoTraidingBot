@@ -97,12 +97,12 @@ Fable недоступна на тарифі власника (2026-11-17), то
 
 ## ai-kit: спільна база
 
-[ai-kit](https://github.com/shema1/ai-kit) 0.10.0 (підключено 2026-12-24) — спільні для проєктів власника правила, скіли й hooks, скопійовані в репозиторій. Правила проєкту мають пріоритет: `AGENTS.md`, розділ «Пріоритет правил проєкту над блоком ai-kit».
+[ai-kit](https://github.com/shema1/ai-kit) 0.12.1 (підключено й оновлено 2026-12-24) — спільні для проєктів власника правила, скіли й hooks, скопійовані в репозиторій. Правила проєкту мають пріоритет: `AGENTS.md`, розділ «Пріоритет правил проєкту над блоком ai-kit».
 
 | Модуль | Що дає |
 |---|---|
 | `core`, `linear`, `model-choice` | лише правила в `AGENTS.md`; таблицю моделей замінює `TASK_RULES.md` |
-| `secrets-guard` | hook `ai_kit_guard.py`: секрети, push лише на прохання власника, руйнівні команди. Діє разом із `guard.py` |
+| `secrets-guard` | hook `ai_kit_guard.py`: секрети, push лише на прохання власника або за рівнем `work`, руйнівні команди. Діє разом із `guard.py` |
 | `quality-gate` | hook `ai_kit_gate.py`: якщо файли змінилися, перед завершенням відповіді запускає ruff, mypy, typecheck і `check_tasks.py` (`check_command` в `ai-kit.json`). Тестів не запускає |
 | `deps-guard` | hook `ai_kit_deps.py`: нові пакети npm, uv і pip не молодші за 7 днів |
 | `reminders` | hook `ai_kit_remind.py`: правило для зміненого файлу; у Codex показує `.claude/rules/` |
@@ -112,6 +112,7 @@ Fable недоступна на тарифі власника (2026-11-17), то
 - **Потрібні дії власника:** `archive` — ключ Linear у сховищі системи; `code-map` — програма graphify; `second-opinion` — команда `codex`; `deps-guard` — `exclude-newer = "7 days"` у `[tool.uv]` і npm 11.10+ з `min-release-age=7` у `.npmrc`. Доки цього немає, `deps-guard` блокує `uv add` і `npm install <пакет>`; встановлення за lock-файлом працює.
 - **Не встановлено,** бо є своє: `docs-ua`, `decisions`, `session-context`, `linear-epics`, `linear-inbox`.
 - **`work` без зупинок** (рішення 0068): рішення приймає агент, власнику лишається короткий список (`AGENTS.md`, «Дозволи автономної роботи»). Окремо від правил роботу зупиняють запити дозволів із `permissions.ask` у `.claude/settings.json`, зокрема зміна `AppInfo.md`. Прибирає їх лише власник, агент своїх дозволів не змінює. `git commit` власник прибрав зі списку 2026-12-24; push і далі перевіряється окремо.
+- **Рівень `work` — 5** (`work_level` в `ai-kit.json`, вибір власника 2026-12-24; на один запуск його змінює «рівень N»). На ньому hook бази в сесії `work` не питає про push гілок і базової гілки, злиття PR, втрату змін і `rm -r` в окремому worktree та `DROP` / `TRUNCATE` у локальній БД із `test` у назві. Сильнішими за рівень лишаються розділ «Дозволи автономної роботи» в `AGENTS.md` (push, PR і злиття — лише власник, тож готова робота поки лишається в локальній гілці) і `permissions.ask` у `.claude/settings.json` (там є `git push`).
 - **Файли бази вручну не змінюються:** блок `ai-kit:start…end`, `.claude/hooks/ai_kit_*.py`, скіли бази, `scripts/linear-archive.mjs`, `ai-kit.lock.json`. Оновлення й зміна набору — з клону ai-kit: `python3 ai_kit.py update <проєкт> --dry-run`, перевірка — `python3 ai_kit.py audit <проєкт>`.
 - `AGENTS.md` перевищує типовий ліміт Codex (32 КБ), тому в `.codex/config.toml` задано `project_doc_max_bytes`.
 
