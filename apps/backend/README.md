@@ -272,7 +272,7 @@ T5.9, ТЗ §12.2; модуль — `app/jobs/backup.py` (опис — [`app/job
   (другий одночасний прогін pytest чекає, а не зносить схему першому, T0.8; під xdist — на БД свого воркера, T0.11), кожен тест — у транзакції з rollback;
   фабрики рядків — `tests/db/factories.py`. Фікстури `migrated_db` і `conn` — роль `ctb_app`, як у роботі; `owner_db`,
   `owner_conn` і `owner_begin` — власник: міграції, прибирання, тести самих тригерів. Без БД — skip з причиною,
-  `CTB_REQUIRE_DB=1` перетворює skip на помилку. Async-тести — `pytest-asyncio` (strict, `@pytest.mark.asyncio`).
+  `CTB_REQUIRE_DB=1` перетворює skip на помилку. БД є, а роль `ctb_app` не налаштована — завжди помилка. Async-тести — `pytest-asyncio` (strict, `@pytest.mark.asyncio`).
 
 ## Логи і час
 

@@ -4,7 +4,8 @@
 `owner_db` і `owner_conn` — власник БД: міграції, підготовка й прибирання рядків, тести самих тригерів. Пароль ролі
 тести не ставлять (звичайний `pytest` іде в кластер із `.env`): це робить `infra/db/init/02-app-role.sh`.
 
-Без запущеної БД тести пропускаються з причиною; `CTB_REQUIRE_DB=1` перетворює пропуск на помилку.
+Без запущеної БД тести пропускаються з причиною; `CTB_REQUIRE_DB=1` перетворює пропуск на помилку. БД запущена, але
+роль `ctb_app` не налаштована — завжди помилка.
 Кожен тест працює у власній транзакції, яка відкочується (дані між тестами не протікають).
 
 Тестова БД одна на комп'ютер, а `migrated_db` на старті робить `downgrade base` → `upgrade head`: другий
@@ -153,13 +154,14 @@ def owner_db(test_db_url: URL, test_db_lock: IO[str] | None) -> URL:
 
 @pytest.fixture(scope="session")
 def migrated_db(owner_db: URL) -> URL:
-    """Тестова БД на `head` від ролі застосунку `ctb_app`: код у тестах має рівно ті права, що в роботі."""
+    """Тестова БД на `head` від ролі застосунку `ctb_app`: код у тестах має рівно ті права, що в роботі.
+
+    БД є, а роль не налаштована — помилка, а не пропуск: інакше зелений прогін приховав би, що тести БД не бігли.
+    """
     try:
         url = app_role_url(owner_db)
     except ValueError as exc:  # немає POSTGRES_APP_PASSWORD
-        if _require_db():
-            raise
-        pytest.skip(f"роль застосунку не налаштована: {exc}")
+        pytest.fail(f"роль застосунку не налаштована: {exc} (getting-started, розділ 8.1)")
 
     async def _ping() -> None:
         engine = make_engine(url)
@@ -172,9 +174,7 @@ def migrated_db(owner_db: URL) -> URL:
     try:
         asyncio.run(_ping())
     except asyncpg.InvalidPasswordError:
-        if _require_db():
-            raise
-        pytest.skip("пароль ролі ctb_app не поставлено: infra/db/init/02-app-role.sh (getting-started, розділ 4)")
+        pytest.fail("БД не приймає пароль ролі ctb_app: виконайте 02-app-role.sh (getting-started, розділ 8.1)")
     return url
 
 
