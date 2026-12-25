@@ -1,6 +1,6 @@
 // «Огляд», first block: what needs attention, why, and what to do (T6.17, b3-ui.md E6). The backend collects the items
 // and the state of every source; this block only shows them. What it may claim is decided in ./attention.ts.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useState } from "react";
 
 import { apiGet, type Schemas, type Session } from "../api/client";
 import { usePolled } from "../api/usePolled";
@@ -13,7 +13,18 @@ import { Loading, SourceState } from "../ui/States";
 import { ModeChip } from "../ui/ModeChip";
 import { Time } from "../ui/Time";
 import { Word, wordFor } from "../ui/Word";
-import { countBySeverity, SEVERITY_LABELS, verdict, type Attention, type AttentionItem, type Severity } from "./attention";
+import {
+  ageMs,
+  countBySeverity,
+  moment,
+  objectName,
+  SEVERITY_LABELS,
+  verdict,
+  watchAge,
+  type Attention,
+  type AttentionItem,
+  type Severity,
+} from "./attention";
 
 type Action = Schemas["AttentionAction"];
 type Release = (bot: { id: string; symbol: string; mode: string }, reason: string) => void;
@@ -32,25 +43,28 @@ type Props = {
 const CHIPS: Record<Severity, string> = { CRITICAL: "chip chip--bad", WARNING: "chip chip--warn", INFO: "chip" };
 
 export function AttentionBlock({ session, onUnauthorized, commands, onRelease, onDone, tick }: Props) {
+  const wakes = useAgeWatch();
   const source = usePolled(
     useCallback(async () => {
       // The age counts from the request: an answer that took long is as old as its question.
-      const askedAt = Date.now();
+      const askedAt = moment();
       return { askedAt, body: await apiGet<Attention>(session, "/system/attention") };
     }, [session]),
     onUnauthorized,
     "Не вдалося прочитати «Потребує уваги»",
-    { tick },
+    // Both only grow, so their sum changes with either.
+    { tick: tick + wakes },
   );
-  const now = useNow();
-  const mountedAt = useRef(now);
+  const [openedAt] = useState(moment);
   const health = useShell().link.health;
   const answer = source.data?.body ?? null;
   const state = verdict({
     answer,
     failed: source.error !== null,
     health,
-    ageMs: now - (source.data?.askedAt ?? mountedAt.current),
+    // The clocks are read here, at render, and not kept in state (`ageMs`).
+    ageMs: ageMs(source.data?.askedAt ?? openedAt, moment()),
+    hidden: document.visibilityState === "hidden",
   });
   const unchecked = answer?.sources.filter((row) => !row.checked) ?? [];
   const checked = answer?.sources.filter((row) => row.checked) ?? [];
@@ -123,7 +137,7 @@ export function AttentionBlock({ session, onUnauthorized, commands, onRelease, o
 
 function Item({ item, commands, onRelease, onDone }: { item: AttentionItem } & Pick<Props, "commands" | "onRelease" | "onDone">) {
   const { object } = item;
-  const subject = [object.symbol, object.name, object.account_name].filter((part) => part !== null).join(" · ");
+  const subject = [object.symbol, objectName(item), object.account_name].filter((part) => part !== null).join(" · ");
   const action = helpEntries[item.help_id]?.action;
   const why = helpEntries[item.help_id]?.short;
   return (
@@ -257,12 +271,10 @@ function ActionButton({
   }
 }
 
-// The age must grow even when no answer comes: a hung request changes nothing else on the screen.
-function useNow(): number {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
-    return () => window.clearInterval(timer);
-  }, []);
-  return now;
+// Renders the block as time passes; the number grows each time the tab is shown again.
+function useAgeWatch(): number {
+  const [, render] = useReducer((count: number) => count + 1, 0);
+  const [wakes, wake] = useReducer((count: number) => count + 1, 0);
+  useEffect(() => watchAge(render, wake, document, window), []);
+  return wakes;
 }
