@@ -71,7 +71,7 @@ async def load_data_delay(
     """Ряди, за якими дашборд показує затримку: торговий символ і боти."""
     bots = (await session.execute(select(Bot.symbol, Bot.timeframe))).all()
     series = _series(trading_symbol, [(row.symbol, row.timeframe) for row in bots])
-    stored = await _latest(session, series)
+    stored = await latest_open_times(session, series)
     items = [
         DataDelayItem(
             symbol=symbol,
@@ -102,7 +102,8 @@ def _delay(now_ms: int, timeframe: str, last_open_ms: int | None) -> int | None:
     return candle_delay_ms(now_ms=now_ms, timeframe_ms=duration, last_open_ms=last_open_ms)
 
 
-async def _latest(session: AsyncSession, series: list[tuple[str, str]]) -> dict[tuple[str, str], int]:
+async def latest_open_times(session: AsyncSession, series: list[tuple[str, str]]) -> dict[tuple[str, str], int]:
+    """`open_time_ms` останньої свічки кожного ряду (символ, таймфрейм); ряду без свічок у відповіді немає."""
     if not series:
         return {}
     rows = (

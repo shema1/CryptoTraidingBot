@@ -48,6 +48,26 @@ class TradingControl(Protocol):
         """
         ...
 
+    @property
+    def ready(self) -> bool:
+        """Збирання закінчено, і процес не зупиняється. `False` — порожній `assembled` ще нічого не означає."""
+        ...
+
+    def clock_block_reasons(self, account_id: uuid.UUID) -> tuple[str, ...] | None:
+        """Чому годинник блокує входи акаунта (`ClockBlockReason`, та сама область, що в `RiskGate`); порожньо — не
+        блокує. `None` — контролю годинника ще немає (стан невідомий)."""
+        ...
+
+    def protection_degraded(self, account_id: uuid.UUID) -> bool:
+        """«Захист погіршений» хоч на одному символі зібраного акаунта (§9.4) — той самий стан, що читає `RiskGate`.
+        Не зібраний — `KeyError`."""
+        ...
+
+    def reconcile_confirmed(self, account_id: uuid.UUID) -> bool:
+        """Звірку зібраного акаунта підтверджено цим процесом (`AccountStream.entries_confirmed`). Не зібраний —
+        `KeyError`."""
+        ...
+
     def emergency_waker(self, account_id: uuid.UUID) -> EmergencyWaker | None:
         """Задача Emergency Stop зібраного акаунта в мить виклику (після коміту запуску). Не зібраний — `None`:
         запуск усе одно записується, але позиції закриває лише задача, коли акаунт зберуть, або людина на біржі."""

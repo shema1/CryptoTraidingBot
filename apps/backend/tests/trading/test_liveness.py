@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import inspect
+import re
 import uuid
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
 from app.trading.liveness import (
     BOT_CANDLE_MARGIN_MS,
     BOT_START_LIMIT_MS,
+    LIVENESS_CODES,
     LOOP_STALE_MS,
     AccountPulse,
     BotPulse,
@@ -57,6 +60,16 @@ def _problems(
 
 def test_working_loop_has_no_problems() -> None:
     assert _problems(_pulse()) == ()
+
+
+def test_codes_tuple_matches_the_codes_of_the_function() -> None:
+    """T6.17: за `LIVENESS_CODES` «Потребує уваги» бере текст; новий код без запису в кортежі — падіння тут."""
+    source = inspect.getsource(liveness_problems).split('"""')[2]
+    literals = set(re.findall(r'"([a-z_]+)[:"]', source))
+    literals |= {f"account_{reason}" for reason in get_args(RefusalReason)}
+    assert "bot_stalled" in literals
+    assert literals == set(LIVENESS_CODES)
+    assert len(LIVENESS_CODES) == len(set(LIVENESS_CODES))
 
 
 def test_not_assembled_process_is_not_alive() -> None:

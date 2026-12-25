@@ -13,7 +13,7 @@ from fastapi import APIRouter, Path, Request
 from fastapi.responses import JSONResponse
 
 from app.api.base import ApiModel
-from app.api.common import AccountIdPath
+from app.api.common import AccountIdPath, audit_after
 from app.api.context import ApiContext, DbPing, context, db_sessions
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
 from app.api.freshness import DataDelayResponse, load_data_delay
@@ -146,6 +146,7 @@ async def keys(request: Request) -> KeysResponse:
 
 # Причина тригера звірки з API (`reconcile_triggered.reason` у логу).
 RECONCILE_REASON: Final = "api_request"
+AUDIT_ACTION_ACCOUNT_RECONCILE: Final = "account.reconcile"
 # `alert_id` центру сповіщень — 16 hex-символів; шаблон ширший, щоб не прив'язуватись до формату.
 AlertId = Annotated[
     str, Path(pattern=r"^[A-Za-z0-9]{1,64}$", description="Ідентифікатор сповіщення (`GET /system/alerts`)")
@@ -170,7 +171,8 @@ class ReconcileRequested(ApiModel):
     },
     description=(
         "Тригер звірки: боти акаунта стають `RECONCILING`, нові входи заблоковані до підтвердженої звірки. "
-        "Лише зменшує ризик, тож не потребує підтвердження людини й lock-перевірки (ТЗ §6.1, §11, §16)."
+        "Лише зменшує ризик, тож не потребує підтвердження людини й lock-перевірки (ТЗ §6.1, §11, §16). "
+        "Прийнятий запит пишеться в `audit_log` (`account.reconcile`)."
     ),
 )
 async def request_reconcile(account_id: AccountIdPath, request: Request) -> ReconcileRequested:
@@ -186,6 +188,20 @@ async def request_reconcile(account_id: AccountIdPath, request: Request) -> Reco
             "Акаунт не зібраний цим процесом: його немає, ключ не пройшов перевірку або акаунт іншого комп'ютера",
         ) from exc
     _log.info("api_reconcile_requested", account_id=str(account_id), idempotency_key=_key(request))
+    # Після дії й окремою транзакцією (b3-ui.md М3, П7): блок входів уже піднято в пам'яті, тож ні БД без зв'язку,
+    # ні збій запису не роблять звірку невиконаною.
+    if ctx.sessions is None:
+        _log.error("api_audit_write_failed", action=AUDIT_ACTION_ACCOUNT_RECONCILE, account_id=str(account_id))
+    else:
+        await audit_after(
+            request,
+            ctx.sessions,
+            action=AUDIT_ACTION_ACCOUNT_RECONCILE,
+            account_id=account_id,
+            target=str(account_id),
+            payload={"reason": RECONCILE_REASON},
+            result={"requested": True},
+        )
     return ReconcileRequested(account_id=account_id, requested=True)
 
 
@@ -290,11 +306,12 @@ async def heartbeat_status(request: Request) -> HeartbeatResponse:
     return HeartbeatResponse(
         enabled=view is not None,
         last_delivered_at_ms=None if view is None else view.last_delivered_at_ms,
-        problems=_liveness(ctx.trading),
+        problems=read_liveness(ctx.trading),
     )
 
 
-def _liveness(trading: object) -> list[str] | None:
+def read_liveness(trading: object) -> list[str] | None:
+    """Причини, чому цикл не живий; `None` — процесу немає, живість невідома. Збій проби — `liveness_check_failed:*`."""
     if trading is None:
         return None
     probe = getattr(trading, "liveness_problems", None)

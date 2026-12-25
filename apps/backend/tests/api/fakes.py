@@ -114,6 +114,25 @@ class FakeTrading:
     wakes: list[tuple[uuid.UUID, uuid.UUID]] = field(default_factory=list)
     problems: tuple[str, ...] = ()
     liveness_error: BaseException | None = None
+    ready: bool = True
+    # Причини годинника за акаунтом (немає — не блокує); `clock_unknown` — контролю годинника ще немає.
+    clock: dict[uuid.UUID, tuple[str, ...]] = field(default_factory=dict)
+    clock_unknown: bool = False
+    degraded: set[uuid.UUID] = field(default_factory=set)
+    unconfirmed: set[uuid.UUID] = field(default_factory=set)
+
+    def clock_block_reasons(self, account_id: uuid.UUID) -> tuple[str, ...] | None:
+        return None if self.clock_unknown else self.clock.get(account_id, ())
+
+    def protection_degraded(self, account_id: uuid.UUID) -> bool:
+        if account_id not in self.assembled:
+            raise KeyError(account_id)
+        return account_id in self.degraded
+
+    def reconcile_confirmed(self, account_id: uuid.UUID) -> bool:
+        if account_id not in self.assembled:
+            raise KeyError(account_id)
+        return account_id not in self.unconfirmed
 
     def liveness_problems(self) -> tuple[str, ...]:
         if self.liveness_error is not None:

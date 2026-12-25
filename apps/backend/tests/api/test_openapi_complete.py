@@ -66,7 +66,7 @@ def operations(schema: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
 def test_schema_covers_every_group(operations: list[tuple[str, str, dict[str, Any]]]) -> None:
     groups = {path.split("/")[1] for _, path, _ in operations}
     assert groups == {"system", "risk", "data", "models", "jobs", "bots", "positions", "orders", "decisions"}
-    assert len(operations) == 62
+    assert len(operations) == 63
 
 
 class TestOperations:
@@ -82,7 +82,8 @@ class TestOperations:
             responses = op["responses"]
             expected = {"401", "403", "503"}
             # Heartbeat не читає БД і не деградує окремим тілом: живість невідома — це `problems: null`.
-            if (method, path) == ("get", "/system/heartbeat"):
+            # «Потребує уваги» відповідає 200 завжди: джерело, яке не прочитано, — `checked: false` (T6.17).
+            if (method, path) in {("get", "/system/heartbeat"), ("get", "/system/attention")}:
                 expected.discard("503")
             if method.upper() in MUTATING_METHODS:
                 expected |= {"400", "409", "413", "422"}

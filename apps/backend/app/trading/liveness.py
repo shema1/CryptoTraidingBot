@@ -24,6 +24,7 @@ from typing import Final, Literal
 __all__ = [
     "BOT_CANDLE_MARGIN_MS",
     "BOT_START_LIMIT_MS",
+    "LIVENESS_CODES",
     "LOOP_STALE_MS",
     "AccountPulse",
     "BotPulse",
@@ -39,6 +40,21 @@ LOOP_STALE_MS: Final = 180_000
 BOT_CANDLE_MARGIN_MS: Final = 300_000
 # Скільки задача бота може стартувати (модель, дані, відновлення) до першого поступу.
 BOT_START_LIMIT_MS: Final = 600_000
+
+# Усі коди `liveness_problems` (частина до `:`): за ними «Потребує уваги» (T6.17) бере текст і важливість. Нова
+# причина додається й сюди — `tests/trading/test_liveness.py` звіряє кортеж із літералами модуля.
+LIVENESS_CODES: Final[tuple[str, ...]] = (
+    "runtime_not_assembled",
+    "no_accounts",
+    "no_own_accounts",
+    "account_key_set_mismatch",
+    "account_unknown_mode",
+    "account_not_assembled",
+    "task_down",
+    "reconcile_stalled",
+    "time_stop_stalled",
+    "bot_stalled",
+)
 
 
 @dataclass(frozen=True, slots=True)

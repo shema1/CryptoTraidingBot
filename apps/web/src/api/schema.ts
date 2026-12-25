@@ -976,7 +976,7 @@ export interface paths {
         put?: never;
         /**
          * Запустити звірку акаунта
-         * @description Тригер звірки: боти акаунта стають `RECONCILING`, нові входи заблоковані до підтвердженої звірки. Лише зменшує ризик, тож не потребує підтвердження людини й lock-перевірки (ТЗ §6.1, §11, §16).
+         * @description Тригер звірки: боти акаунта стають `RECONCILING`, нові входи заблоковані до підтвердженої звірки. Лише зменшує ризик, тож не потребує підтвердження людини й lock-перевірки (ТЗ §6.1, §11, §16). Прийнятий запит пишеться в `audit_log` (`account.reconcile`).
          */
         post: operations["request_reconcile_system_accounts__account_id__reconcile_post"];
         delete?: never;
@@ -1019,6 +1019,26 @@ export interface paths {
          * @description Зупиняє лише повтори сповіщення; на торгівлю, захист і стан ботів не впливає (ТЗ §12).
          */
         post: operations["acknowledge_alert_system_alerts__alert_id__ack_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/system/attention": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Що потребує уваги
+         * @description Проблеми з усіх джерел одним списком: захист, позиції, ордери, ризик, боти, блоки й прогалини входу, ключі, живість, годинник, процеси, затримка даних, задачі, критичні сповіщення — і стан кожного джерела. Лише свої акаунти (`HOST_ID`). Джерело, яке не вдалося перевірити, — `checked: false`, а не помилка всієї відповіді (b3-ui.md Е6). Лише читання.
+         */
+        get: operations["attention_system_attention_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1416,6 +1436,163 @@ export interface components {
              * @description Активні CRITICAL-сповіщення, що чекають підтвердження.
              */
             alerts: components["schemas"]["AlertItem"][];
+        };
+        /** AttentionAction */
+        AttentionAction: {
+            /**
+             * Kind
+             * @description `open_screen` — перейти на екран; `release_pause` — зняти причину паузи бота; `ack_alert` — підтвердити
+             *     сповіщення; `reconcile` — звірка акаунта (лише зібраного цим процесом).
+             * @enum {string}
+             */
+            kind: "open_screen" | "release_pause" | "ack_alert" | "reconcile";
+            /**
+             * Screen
+             * @description Екран для `open_screen`, інакше `null`.
+             */
+            screen: ("alerts" | "bots" | "jobs" | "orders" | "positions" | "risk" | "stop") | null;
+            /**
+             * Target
+             * @description Для `release_pause` — причина паузи, для `ack_alert` — `alert_id`, для `reconcile` — `account_id`.
+             */
+            target: string | null;
+        };
+        /** AttentionItem */
+        AttentionItem: {
+            /**
+             * Acknowledged
+             * @description Лише для сповіщень: чи людина вже натиснула «Підтвердити».
+             */
+            acknowledged: boolean | null;
+            /**
+             * Actions
+             * @description Що можна зробити звідси; перша — головна. Порожньо — дія описана лише в довідці.
+             */
+            actions: components["schemas"]["AttentionAction"][];
+            /**
+             * Code
+             * @description Код стану, події чи причини — той самий, що в БД, логах і інших ендпоінтах.
+             */
+            code: string;
+            /**
+             * Count
+             * @description Скільки однакових випадків зібрано в цей пункт.
+             */
+            count: number;
+            /**
+             * Help Id
+             * @description Запис довідки: `label` — що сталося, `short` — чому, `action` — що зробити.
+             */
+            help_id: string;
+            /** @description Чого стосується пункт. */
+            object: components["schemas"]["AttentionObject"];
+            /**
+             * Severity
+             * @description `CRITICAL` — терміново; `WARNING` — увага; `INFO` — для відома.
+             * @enum {string}
+             */
+            severity: "CRITICAL" | "WARNING" | "INFO";
+            /**
+             * Since Ms
+             * @description Відколи триває, мс UTC; `null` — невідомо.
+             */
+            since_ms: number | null;
+            /**
+             * Source
+             * @description Джерело пункту.
+             * @enum {string}
+             */
+            source: "protection" | "positions" | "orders" | "risk" | "bots" | "entry_blocks" | "entry_gaps" | "keys" | "liveness" | "clock" | "processes" | "data_delay" | "jobs" | "alerts";
+            /**
+             * Text
+             * @description Текст критичного сповіщення (секрети замасковано), як у `GET /system/alerts`; інакше `null`.
+             */
+            text: string | null;
+        };
+        /** AttentionObject */
+        AttentionObject: {
+            /**
+             * Account Id
+             * @description Акаунт, якого стосується пункт; `null` — не одного акаунта.
+             */
+            account_id: string | null;
+            /**
+             * Account Name
+             * @description Назва акаунта; `null` — акаунта немає або його не вдалося прочитати.
+             */
+            account_name: string | null;
+            /**
+             * Id
+             * @description Ідентифікатор у межах виду.
+             */
+            id: string;
+            /**
+             * Kind
+             * @description Що це: `account`, `bot`, `position`, `order`, `alert`, `job`, `process`, `series`, `system`.
+             */
+            kind: string;
+            /**
+             * Mode
+             * @description Режим акаунта: `demo` / `testnet` / `live`; `null` — невідомий.
+             */
+            mode: string | null;
+            /**
+             * Name
+             * @description Власна назва об'єкта: вид задачі, роль процесу, таймфрейм ряду; `null` — немає.
+             */
+            name: string | null;
+            /**
+             * Symbol
+             * @description Символ; `null` — пункт не про символ.
+             */
+            symbol: string | null;
+        };
+        /** AttentionResponse */
+        AttentionResponse: {
+            /**
+             * All Clear
+             * @description `true` — усі джерела перевірено, пунктів немає, акаунти є. UI ще перевіряє свіжість самої відповіді.
+             */
+            all_clear: boolean;
+            /**
+             * As Of Ms
+             * @description Початок перевірки, мс UTC.
+             */
+            as_of_ms: number;
+            /**
+             * Items
+             * @description Пункти: спершу важливіші, непідтверджені й давніші.
+             */
+            items: components["schemas"]["AttentionItem"][];
+            /**
+             * No Accounts
+             * @description `true` — у БД зараз немає жодного акаунта: перевіряти ще нічого.
+             */
+            no_accounts: boolean;
+            /**
+             * Sources
+             * @description Стан кожного джерела: що саме перевірено.
+             */
+            sources: components["schemas"]["AttentionSource"][];
+        };
+        /** AttentionSource */
+        AttentionSource: {
+            /**
+             * Checked
+             * @description `true` — джерело перевірено повністю. `false` — ні: чи є в ньому проблеми, невідомо.
+             */
+            checked: boolean;
+            /**
+             * Reason
+             * @description Чому не перевірено (довідка `status.attention.reason.<код>`); `null` — перевірено. Без тексту винятку.
+             */
+            reason: ("timeout" | "db_error" | "unavailable" | "not_ready" | "host_id_missing" | "gap_check_failed" | "unexpected") | null;
+            /**
+             * Source
+             * @description Код джерела; назва — довідка `status.attention.source.<код>`.
+             * @enum {string}
+             */
+            source: "protection" | "positions" | "orders" | "risk" | "bots" | "entry_blocks" | "entry_gaps" | "keys" | "liveness" | "clock" | "processes" | "data_delay" | "jobs" | "alerts";
         };
         /** BackfillQueued */
         BackfillQueued: {
@@ -9101,6 +9278,44 @@ export interface operations {
             };
             /** @description Центр сповіщень не запущено (ALERTS_UNAVAILABLE) */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    attention_system_attention_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AttentionResponse"];
+                };
+            };
+            /** @description Немає або неправильний токен */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Недозволений Host або Origin (HOST_NOT_ALLOWED / ORIGIN_NOT_ALLOWED) */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };

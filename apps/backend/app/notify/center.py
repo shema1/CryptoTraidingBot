@@ -190,9 +190,14 @@ class AlertCenter:
         return False
 
     def active_critical(self) -> tuple[ActiveAlert, ...]:
+        """CRITICAL, що ще тривають. Підтверджений запис, який мовчить довше за `QUIET_INTERVALS` повторів, не
+        повертається, навіть якщо його ще не прибрано: прибирає `publish` чи `step`, а після підтвердження черга порожня
+        і їх може довго не бути (T6.17)."""
+        now = monotonic_ms()
         return tuple(
             ActiveAlert(e.alert_id, e.key, self._safe_text(e.text), e.acknowledged, e.deliveries, e.occurrences)
             for e in self._critical.values()
+            if not self._stale(e, now)
         )
 
     @property
@@ -325,9 +330,12 @@ class AlertCenter:
             return None
         return max(0, max(min(times), self._blocked_until_mono) - now)
 
+    def _stale(self, entry: _Critical, now: int) -> bool:
+        """Підтверджено, і нових подій із цим ключем немає `QUIET_INTERVALS` повторів."""
+        return entry.acknowledged and now - entry.last_seen_mono >= QUIET_INTERVALS * self._repeat_ms
+
     def _forget_stale(self, now: int) -> None:
-        quiet_ms = QUIET_INTERVALS * self._repeat_ms
-        for key in [k for k, e in self._critical.items() if e.acknowledged and now - e.last_seen_mono >= quiet_ms]:
+        for key in [k for k, e in self._critical.items() if self._stale(e, now)]:
             del self._critical[key]
         for key in [k for k, at in self._recent.items() if now - at >= self._repeat_ms]:
             del self._recent[key]

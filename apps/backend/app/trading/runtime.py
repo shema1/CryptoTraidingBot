@@ -103,6 +103,7 @@ from app.core.logging import get_logger
 from app.data.backfill import MarketDataSync
 from app.data.time_sync import ClockGuard
 from app.exchange.accounts import (
+    TEST_ACCOUNT_MODES,
     SourceFactory,
     bybit_source_factory,
     credentials_for,
@@ -186,10 +187,6 @@ _INSTRUMENT_RETRY_MS: Final = 5_000
 MARKET_DATA_TICK_MS: Final = 30_000
 # Як часто задача акаунта `bots` шукає активних ботів без задачі (старт людиною, рестарт процесу).
 BOT_SCAN_MS: Final = 15_000
-# ТЗ §6.4, рішення 0062 (T5.17): явно тестові режими. На машині розробки (без `HEARTBEAT_URL`) чужі акаунти цих
-# режимів не дають сповіщення `no_own_accounts`, а свої — `live_account_without_heartbeat`. Live і будь-який інший
-# режим сповіщають завжди (fail-closed).
-TEST_ACCOUNT_MODES: Final[frozenset[str]] = frozenset({ExchangeMode.DEMO.value, ExchangeMode.TESTNET.value})
 # Ринок спільних таблиць `candles` / `funding_rates` — публічний mainnet (рішення 0044): той самий хост у Demo і Live.
 _MARKET_MODE: Final = ExchangeMode.DEMO
 _EXCHANGE: Final = "bybit"
@@ -509,6 +506,25 @@ class TradingRuntime:
         """Адаптер зібраного акаунта. Не зібраний — `KeyError` (адаптера іншого акаунта чи режиму не підставляємо)."""
         return self._accounts[account_id].adapter
 
+    @property
+    def ready(self) -> bool:
+        """Збирання закінчено, і процес не зупиняється (та сама умова, що в `liveness_problems`)."""
+        return self._assembled.is_set() and not self._stopping
+
+    def clock_block_reasons(self, account_id: uuid.UUID) -> tuple[str, ...] | None:
+        """Причини блоку входів годинником в області акаунта, як у `RiskGate`; `None` — `ClockGuard` ще немає."""
+        if self._clock is None:
+            return None
+        return tuple(str(reason) for reason in self._clock.state(str(account_id)).block_reasons)
+
+    def protection_degraded(self, account_id: uuid.UUID) -> bool:
+        """«Захист погіршений» зібраного акаунта (стан PPM, який читає `RiskGate`). Не зібраний — `KeyError`."""
+        return self._accounts[account_id].protection.degraded(account_id)
+
+    def reconcile_confirmed(self, account_id: uuid.UUID) -> bool:
+        """Покоління звірки зібраного акаунта підтверджене цим процесом. Не зібраний — `KeyError`."""
+        return self._accounts[account_id].stream.entries_confirmed
+
     def emergency_waker(self, account_id: uuid.UUID) -> EmergencyWaker | None:
         """Задача Emergency Stop зібраного акаунта; не зібраний — `None` (API пише запуск і будить, коли задача є)."""
         runtime = self._accounts.get(account_id)
@@ -560,7 +576,7 @@ class TradingRuntime:
         `app/trading/liveness.py`. Мертвий бот (`ERROR`) задачі не має й не враховується: про нього є CRITICAL."""
         return liveness_problems(
             now_mono_ms=monotonic_ms(),
-            assembled=self._assembled.is_set() and not self._stopping,
+            assembled=self.ready,
             own_accounts=tuple(self._own),
             accounts=[_account_pulse(runtime) for runtime in self._accounts.values()],
             any_accounts=self._scan.total > 0,

@@ -1345,6 +1345,30 @@ async def test_liveness_needs_progress_of_every_account_loop_and_bot(world: Worl
     assert runtime.liveness_problems() == ("runtime_not_assembled",)
 
 
+async def test_port_exposes_the_same_states_the_gate_reads(world: World) -> None:
+    """T6.17: «Потребує уваги» читає з пам'яті процесу те саме, що `RiskGate`: PPM, звірку й годинник."""
+    account, _ = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    assert not runtime.ready
+    assert runtime.clock_block_reasons(account) is None
+    with pytest.raises(KeyError):
+        runtime.protection_degraded(account)
+    with pytest.raises(KeyError):
+        runtime.reconcile_confirmed(account)
+    async with _running(runtime):
+        await _until(lambda: runtime.ready and account in runtime.accounts, "зібраний акаунт")
+        await _until(lambda: runtime.reconcile_confirmed(account), "підтверджена звірка")
+        assembled = runtime.accounts[account]
+        assert not runtime.protection_degraded(account)
+        assembled.protection._degraded.add("BTC/USDT:USDT")
+        assert runtime.protection_degraded(account)
+        assembled.protection._degraded.clear()
+        assembled.stream.block_entries("test")
+        assert not runtime.reconcile_confirmed(account)
+        assert runtime.clock_block_reasons(account) is not None
+    assert not runtime.ready
+
+
 async def test_liveness_reports_a_dead_account_task_and_a_missing_account(world: World) -> None:
     account, _ = await _own_account(world, "demo")
     broken, _ = await _own_account(world, "testnet")

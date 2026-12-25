@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.audit import AuditWriter
 from app.notify.center import ActiveAlert
+from tests.api.dbapi import HOST, Api
 from tests.api.fakes import AUTH, BASE_URL, FakeAlerts, FakeLockState, FakeTrading, MemoryIdempotencyStore, make_app
+from tests.db.factories import make_account
 
 ACCOUNT = uuid.UUID("11111111-1111-4111-8111-111111111111")
 OTHER = uuid.UUID("22222222-2222-4222-8222-222222222222")
@@ -91,6 +95,51 @@ class TestReconcileRequest:
         client, _ = _client(trading=trading, lock=FakeLockState(held=False))
         response = _post(client, f"/system/accounts/{ACCOUNT}/reconcile")
         assert response.status_code == 202  # type: ignore[attr-defined]
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("real_clock")
+class TestReconcileAudit:
+    """T6.17: прийнятий запит ручної звірки — рядок `audit_log`; збій запису не робить звірку невиконаною."""
+
+    async def _account(self, api: Api) -> uuid.UUID:
+        async with api.engine.begin() as conn:
+            return await make_account(conn, "demo", host_id=HOST)
+
+    async def test_accepted_request_is_recorded_once_even_when_replayed(self, api_factory: Any) -> None:
+        trading = FakeTrading()
+        api: Api = await api_factory(trading=trading, store=MemoryIdempotencyStore())
+        account = await self._account(api)
+        trading.assembled = frozenset({account})
+        key = str(uuid.uuid4())
+        for _ in range(2):
+            response = await api.call("POST", f"/system/accounts/{account}/reconcile", key=key)
+            assert response.status_code == 202, response.text
+        [row] = await api.audit("account.reconcile", account_id=account)
+        assert (row.idempotency_key, row.target, row.confirmed) == (key, str(account), False)
+        assert row.request == {"reason": "api_request"}
+
+    async def test_refused_request_is_not_recorded(self, api_factory: Any) -> None:
+        api: Api = await api_factory(trading=FakeTrading())
+        account = await self._account(api)
+        assert (await api.call("POST", f"/system/accounts/{account}/reconcile")).status_code == 409
+        absent: Api = await api_factory()
+        assert (await absent.call("POST", f"/system/accounts/{account}/reconcile")).status_code == 503
+        assert await api.audit("account.reconcile", account_id=account) == []
+
+    async def test_audit_failure_keeps_the_answer(self, api_factory: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def broken(self: AuditWriter, *_args: object, **_kwargs: object) -> int:
+            raise OSError("db down")
+
+        monkeypatch.setattr(AuditWriter, "write", broken)
+        account = uuid.uuid4()
+        trading = FakeTrading(assembled=frozenset({account}))
+        api: Api = await api_factory(trading=trading)
+        response = await api.call("POST", f"/system/accounts/{account}/reconcile")
+        assert response.status_code == 202, response.text
+        assert trading.requests == [(account, "api_request")]
+        assert await api.audit("account.reconcile", account_id=account) == []
 
 
 class TestAlerts:

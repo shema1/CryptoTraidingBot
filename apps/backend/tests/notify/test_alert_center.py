@@ -15,6 +15,7 @@ from app.core.telegram import Button, TelegramRejected, TelegramRetryAfter, Tele
 from app.notify.center import (
     ACK_PREFIX,
     NONCRITICAL_TTL_MS,
+    QUIET_INTERVALS,
     Alert,
     AlertCenter,
     Severity,
@@ -224,6 +225,23 @@ async def test_active_critical_lists_unresolved(fake_clock: FakeClock) -> None:
         False,
         1,
     )
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_silent_critical_leaves_the_list_without_new_events(fake_clock: FakeClock) -> None:
+    """T6.17: після підтвердження черга порожня, `publish`/`step` може довго не бути — запис не висить вічно."""
+    center = _center(FakeSender())
+    acknowledged = center.publish(critical("k1", "підтверджений"))
+    center.publish(critical("k2", "не підтверджений"))
+    await drain(center, fake_clock)
+    assert acknowledged is not None
+    assert center.acknowledge(acknowledged)
+
+    fake_clock.advance(QUIET_INTERVALS * REPEAT_MS // 2)
+    assert [alert.key for alert in center.active_critical()] == ["k1", "k2"]
+    fake_clock.advance(QUIET_INTERVALS * REPEAT_MS)
+    # Непідтверджений лишається, скільки б не мовчав.
+    assert [alert.key for alert in center.active_critical()] == ["k2"]
 
 
 @pytest.mark.asyncio

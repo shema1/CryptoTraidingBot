@@ -24,6 +24,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import (
     accounts,
+    attention,
     bots,
     chart,
     data,
@@ -104,6 +105,7 @@ def create_app(ctx: ApiContext) -> FastAPI:
     app.state.ctx = ctx
     install_error_handlers(app)
     app.include_router(system.router)
+    app.include_router(attention.router)
     app.include_router(emergency.router)
     app.include_router(accounts.router)
     app.include_router(risk.router)

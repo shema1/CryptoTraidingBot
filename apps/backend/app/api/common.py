@@ -214,6 +214,7 @@ async def audit_after(
         _log.error(
             "api_audit_write_failed",
             action=action,
+            account_id=None if account_id is None else str(account_id),
             bot_id=None if bot_id is None else str(bot_id),
             error_type=type(exc).__name__,
         )

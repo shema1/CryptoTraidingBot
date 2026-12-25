@@ -55,6 +55,10 @@ UNVERIFIABLE_CONFIRM_ACTION: Final = "keys.unverifiable_confirmed"
 # Хто може підтвердити: лише людина з терміналу (`python -m app.keys confirm`); запис від API чи іншого `actor` не діє.
 UNVERIFIABLE_CONFIRM_ACTOR: Final = "cli"
 _SCOPE_HEX: Final = 16
+# ТЗ §6.4, рішення 0062 (T5.17): явно тестові режими. На машині розробки (без `HEARTBEAT_URL`) чужі акаунти цих
+# режимів не дають сповіщення `no_own_accounts`, а свої — `live_account_without_heartbeat`; так само розрізняє їх
+# «Потребує уваги» (T6.17). Live і будь-який інший режим сповіщають завжди (fail-closed).
+TEST_ACCOUNT_MODES: Final[frozenset[str]] = frozenset({ExchangeMode.DEMO.value, ExchangeMode.TESTNET.value})
 
 # (акаунт, режим, ключ) → джерело дозволів. Акаунт — щоб запит ішов у чергу лімітера саме цього UID (T3.8).
 SourceFactory = Callable[[uuid.UUID, ExchangeMode, BybitCredentials], AbstractAsyncContextManager[ApiKeyInfoSource]]
