@@ -23,8 +23,10 @@ React + Vite + TypeScript. Лише відображення й команди: 
 
 Тексти — лише в `src/help/help.uk.json` (ключ → `label`, `action`, `short`, `long`, `example`, `default`, `range`,
 `warning`, `level`). `label` — назва словами, яку екран показує замість коду API: ліміти ризику, статуси, причини пауз,
-рішень і зупинок. `action` — що зробити людині; є в кожного коду «Потребує уваги» (T6.17). `default` і `range` для полів конфігурації — маркер `from-openapi`: число бере `<FieldHelp>` з
-`openapi-fields.json`, а не з тексту. Каталог меж — поля `RiskLimitsIn` (ключі `risk.<поле>`).
+рішень і зупинок. `action` — що зробити людині; є в кожного коду «Потребує уваги» (T6.17). Кнопка, названа в `action`,
+мусить бути серед дій цього коду, а порада перезапустити — називати торговий процес і його команду
+(`tests/api/test_attention_help.py`). `default` і `range` для полів конфігурації — маркер `from-openapi`: число бере
+`<FieldHelp>` з `openapi-fields.json`, а не з тексту. Каталог меж — поля `RiskLimitsIn` (ключі `risk.<поле>`).
 Решта ключів §16А.3 (бот, ML, метрики, статуси, ключі, небезпечні дії, графік) живе в довідці без рядка схеми.
 Повний перелік — `src/help/catalog.ts`. Екрани T6.7–T6.11 ставлять ці самі `id`.
 
@@ -109,7 +111,7 @@ WebSocket іде на `ws://127.0.0.1:<порт>/ws` з підпротокола
 
 | Екран | Звідки дані |
 | --- | --- |
-| Огляд · «Потребує уваги» (перший блок) | `GET /system/attention`: пункти від найважливішого, кожен «що → чому → що зробити». Кнопки — перехід на екран або наявна команда: «Зняти» (та сама, що в таблиці ботів), «Підтвердити» (`POST /system/alerts/{id}/ack`), «Звірити» (`POST /system/accounts/{id}/reconcile`). «Усе гаразд» — лише за правилом `screens/attention.ts`: відповідь свіжа, помилки немає, зв'язок справний, усі джерела перевірено. Інакше старі пункти лишаються з позначкою |
+| Огляд · «Потребує уваги» (перший блок) | `GET /system/attention`: пункти від найважливішого, кожен «що → чому → що зробити». Кнопки — перехід на екран або наявна команда: «Зняти» (та сама, що в таблиці ботів), «Підтвердити» (`POST /system/alerts/{id}/ack`), «Звірити» (`POST /system/accounts/{id}/reconcile`). «Усе гаразд» — лише за правилом `screens/attention.ts`: відповідь свіжа, помилки немає, зв'язок справний, усі джерела перевірено, вкладка видима. Вік рахується в мить показу за двома годинниками (`ageMs`). Інакше старі пункти лишаються з позначкою |
 | Огляд | `GET /bots` і канал `bots`; `GET /risk/status`; `GET /system/heartbeat`; `GET /system/data-delay`. «Зняти» — `DELETE /bots/{id}/pause-reasons/{reason}` |
 | Боти | `GET /bots` і канал `bots`; `GET /bots/{id}` (картка); `GET /system/accounts`; `GET /models`. Команди — `POST /bots`, `POST /bots/{id}/start`, `…/pause`, `…/resume`, `…/stop`; `PUT` і `DELETE /bots/{id}/pending-model`, `POST …/pending-model/rollback`; `POST /bots/{id}/test` |
 | Ордери | `GET /orders?limit=200[&state=]` (лише перша сторінка, нові першими) і канал `orders`. Лише читання |
@@ -259,7 +261,7 @@ ML Studio (T6.9) ставить пошук Optuna для символів нал
 | `confirm/command.test.ts` | `confirm/command.ts` | перший запит без заголовків підтвердження; відмова, тайм-аут, 401; повторне натискання; умови кнопки діалогу |
 | `confirm/stop.test.ts` | `confirm/stop.ts` | запит Emergency Stop, один запит на кілька натискань, помилка й тайм-аут — не «зупинено» |
 | `screens/botControls.test.ts` | `screens/botControls.ts` | кнопки бота за статусом, свій ендпоінт у кожної, відмова доходить до людини |
-| `screens/attention.test.ts` | `screens/attention.ts` | «Усе гаразд» не з'являється за старої, невдалої чи неповної відповіді й без зв'язку (T6.17) |
+| `screens/attention.test.ts` | `screens/attention.ts` | «Усе гаразд» не з'являється за старої, невдалої чи неповної відповіді, без зв'язку, після стрибка годинника назад і на щойно відкритій вкладці; свіжа відповідь не виглядає застарілою за будь-якої фази таймера (T6.17) |
 | `screens/protection/limitsCommand.test.ts` | `screens/protection/limitsCommand.ts` | послаблення лімітів не зберігається без фрази, токена й справного зв'язку |
 | `shell/stale.test.ts` | `api/socket.ts`, `shell/useShellData.ts`, `shell/chips.ts`, `api/usePolled.ts`, `screens/heartbeat.ts` | обрив WebSocket і невдале опитування позначають дані застарілими |
 
