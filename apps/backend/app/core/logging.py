@@ -49,10 +49,10 @@ from structlog.typing import EventDict, Processor, WrappedLogger
 from app.core import clock
 from app.core.config import Settings
 
-# `enqueue`, `research`, `slippage_calibration`, `backup` і `mechanical` — команди `python -m app.jobs.enqueue`,
-# `python -m app.ml.research`, `python -m app.ml.slippage_calibration`, `python -m app.jobs.backup` і
-# `python -m app.ml.mechanical`: кожна у своїй підтеці, бо `RotatingFileHandler` не розрахований на кілька процесів в
-# одному файлі (прогін і постановка задач — паралельно).
+# `enqueue`, `research`, `slippage_calibration`, `backup`, `mechanical` і `recheck` — команди
+# `python -m app.jobs.enqueue`, `python -m app.ml.research`, `python -m app.ml.slippage_calibration`,
+# `python -m app.jobs.backup`, `python -m app.ml.mechanical` і `python -m app.ml.recheck`: кожна у своїй підтеці, бо
+# `RotatingFileHandler` не розрахований на кілька процесів в одному файлі (прогін і постановка задач — паралельно).
 Process = Literal[
     "backend",
     "worker",
@@ -63,6 +63,7 @@ Process = Literal[
     "slippage_calibration",
     "backup",
     "mechanical",
+    "recheck",
 ]
 
 APP: Final = "app"

@@ -439,7 +439,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = Settings()
     except ValidationError:
         return EXIT_CONFIG_INVALID
-    configure_logging(settings, process="research")
+    configure_logging(settings, process="recheck")
     try:
         return asyncio.run(run(settings, args.trial_id))
     except (SystemExit, KeyboardInterrupt):

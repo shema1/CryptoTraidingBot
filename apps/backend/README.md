@@ -168,9 +168,9 @@ uv run python -m app.data.collector               # публічний WS лік
   запас 1 с на межах години, довіра до годинника і стрибок, відхилений символ, таймаут підписки, stale, реконект з
   backoff, БД недоступна чи зависла, зупинка за `stop` у тихому потоці й під час з'єднання, прогалини на тестовій БД).
 
-## Команди `python -m app.jobs.enqueue`, `python -m app.ml.research`, `python -m app.ml.mechanical` і `python -m app.ml.slippage_calibration`
+## Команди `python -m app.jobs.enqueue`, `python -m app.ml.research`, `python -m app.ml.recheck`, `python -m app.ml.mechanical` і `python -m app.ml.slippage_calibration`
 
-Короткі команди без lock процесу; логи — `logs/enqueue/`, `logs/research/`, `logs/mechanical/` і
+Короткі команди без lock процесу; логи — `logs/enqueue/`, `logs/research/`, `logs/recheck/`, `logs/mechanical/` і
 `logs/slippage_calibration/` (окремі `process`, бо ротація не для кількох процесів).
 
 - `python -m app.jobs.enqueue market-data` (T1.11, рішення 0023) — лише БД: ставить `refresh_instruments`,
@@ -213,6 +213,12 @@ uv run python -m app.data.collector               # публічний WS лік
   необроблений виняток; 2 — аргументи; 11 — БД недоступна; 13 — хоча б одну модель не відкалібрувати (немає моделі
   чи `cost_model` не читається; звіти решти надруковано, причина — у лозі `slippage_calibration_model_refused`);
   15 — немає `POSTGRES_APP_PASSWORD`.
+- `python -m app.ml.recheck --trial-id <id>` (T2.12, рішення 0074) — перерахувати спробу журналу з даних БД до
+  hold-out тим самим кодом і порівняти точно. З'єднання лише для читання, нічого не пише, N не росте, hold-out не
+  відкриває; інших параметрів немає. Незбіг називає поля й імовірну причину без чисел. Триває стільки, скільки навчання
+  спроби (хвилини). Коди: 0 — збіг; 1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 15 — конфіг / немає
+  `POSTGRES_APP_PASSWORD`; 20 — незбіг; 21 — перерахувати не можна (спроби немає, тип не підтримується, розрахунок
+  упав; код причини — у лозі `recheck_refused`).
 - `python -m app.ml.mechanical create --strategy ema_cross|breakout --symbol <символ>` (T5.18, рішення 0065) — механічний
   артефакт для Demo/Testnet: каталог у `models/` і рядок `models` зі статусом `MECHANICAL`. Лише БД, без мережі й
   ключів. Друкує версію. Символ — лише `TRADING_SYMBOL` чи з `RESEARCH_SYMBOLS`. Коди: 0 — створено; 1 — необроблений
