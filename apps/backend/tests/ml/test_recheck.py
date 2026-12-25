@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
 import inspect
 import re
 import threading
@@ -796,6 +797,50 @@ async def test_unsupported_and_broken_trials_are_refused(
 
 
 # --- Доказ -----------------------------------------------------------------------------------------------------------
+
+
+async def test_the_stored_hash_format_is_fixed() -> None:
+    """Хеш лежить у `holdout_openings.result`: інший на тому самому рядку знецінив би вже зроблені відкриття.
+
+    Тест упав — повертай формат, а не міняй очікуване значення.
+    """
+    experiment = Experiment(
+        id="exp-0042",
+        research_line=BTC,
+        symbols=[BTC, "ETH/USDT:USDT"],
+        timeframe="1h",
+        label_type="meta",
+        primary_strategy={"name": "ema_cross", "params": {"slow": 50, "fast": 20}},
+        params={"costs": {"taker_fee_rate": "0.00055"}, "note": "перевірка", "validation": {"folds": [1, 2]}},
+        seed=7,
+        data_from_ms=1_600_000_000_000,
+        data_to_ms=1_700_000_000_000,
+    )
+    trial = ExperimentTrial(
+        id=17,
+        experiment_id="exp-0042",
+        trial_no=3,
+        state="COMPLETE",
+        params={"shuffled_labels": False, "min_probability": "0.50", "best_iteration": None},
+        oos_results=["1.250", "-0.75"],
+        oos_entry_ms=[1_650_000_000_000, 1_650_003_600_000],
+        metrics={"folds": [{"total_net_usd": "-12.3400", "опис": "фолд"}], "any_last_stop": True},
+        created_at_ms=1_700_000_000_123,
+    )
+    text = (
+        '{"experiment":{"data_from_ms":1600000000000,"data_to_ms":1700000000000,"id":"exp-0042","label_type":"meta",'
+        '"params":{"costs":{"taker_fee_rate":"0.00055"},"note":"перевірка","validation":{"folds":[1,2]}},'
+        '"primary_strategy":{"name":"ema_cross","params":{"fast":20,"slow":50}},"research_line":"BTC/USDT:USDT",'
+        '"seed":7,"symbols":["BTC/USDT:USDT","ETH/USDT:USDT"],"timeframe":"1h"},'
+        '"trial":{"created_at_ms":1700000000123,"experiment_id":"exp-0042","id":17,'
+        '"metrics":{"any_last_stop":true,"folds":[{"total_net_usd":"-12.3400","опис":"фолд"}]},'
+        '"oos_entry_ms":[1650000000000,1650003600000],"oos_results":["1.250","-0.75"],'
+        '"params":{"best_iteration":null,"min_probability":"0.50","shuffled_labels":false},'
+        '"state":"COMPLETE","trial_no":3}}'
+    )
+    expected = "c9befa16d10e573753b4c758a8b5490333ec04c2f1ed9a3904e47c24b530d6eb"
+    assert hashlib.sha256(text.encode()).hexdigest() == expected
+    assert trial_sha256(experiment, trial) == expected
 
 
 async def test_the_proof_cannot_be_built_by_hand() -> None:

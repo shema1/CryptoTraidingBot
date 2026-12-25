@@ -18,6 +18,9 @@ if TYPE_CHECKING:
 __all__ = ["RecheckProof", "issue_recheck_proof", "trial_sha256"]
 
 _PROOF_SEAL = object()
+# Формат постійний: `trial_sha256` зберігається в `holdout_openings.result.recheck`, і з ним звіряються допуск і
+# `CANDIDATE`. Зміна цих полів чи серіалізації в `trial_sha256` робить чесні відкриття недійсними, а відкрити
+# hold-out наново не можна (тест `test_the_stored_hash_format_is_fixed`).
 # Знімок останнього відкриття (`n_trials_line`, `dsr`, `pbo`) сюди не входить: спроби він не змінює.
 _EXPERIMENT_FIELDS = (
     "id",

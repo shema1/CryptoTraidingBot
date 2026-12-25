@@ -629,7 +629,8 @@ cd apps/backend && caffeinate -i -s uv run python -m app.ml.recheck --trial-id 1
   деривативи, потік ордерів), бракує даних або розрахунок упав. Код причини — у цьому ж рядку;
 - `recheck_db_unavailable`, код 11 — БД не відповідає або не приймає пароль: запустіть її
   (`docker compose up -d timescaledb`), а при `InvalidPasswordError` дивіться таблицю помилок (розділ 7);
-- `recheck_config_invalid`, код 15 — немає `POSTGRES_APP_PASSWORD` у `.env` (крок 2; на наявній БД — розділ 8.1).
+- `recheck_config_invalid`, код 15 — немає `POSTGRES_APP_PASSWORD` у `.env` (крок 2; на наявній БД — розділ 8.1);
+- `uncaught_exception`, код 1 — неочікувана помилка самої команди: висновку про спробу немає. Подробиці — у лозі.
 
 Ctrl+C зупиняє команду не одразу, а коли закінчиться розрахунок; у БД вона нічого не пише.
 

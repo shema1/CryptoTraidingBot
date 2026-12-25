@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from sqlalchemy import insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.api.models import AuditLog
 from app.exchange.types import PositionSide
@@ -294,6 +295,26 @@ async def test_an_opening_without_its_recheck_gives_no_admission_and_no_candidat
         await _admit(session, world)
         candidate = await _candidate(session, tmp_path, world, version="lgbm-meta-2026-12-25-002", dirty=False)
         with pytest.raises(ArtifactError, match="перерахунк"):
+            await promote_to_candidate(session, model_version=candidate, oos_trades=_oos_trades(world))
+
+
+async def test_the_candidate_checks_the_trial_of_the_database_not_of_the_session(  # type: ignore[no-untyped-def]
+    conn: AsyncConnection, tmp_path
+) -> None:
+    """Хеш відкриття збігається зі старою спробою в пам'яті сесії, але не з рядком БД: `CANDIDATE` не виникає."""
+    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+        world = await _world(session, tmp_path, version="lgbm-meta-2026-12-26-001")
+        await _admit(session, world)
+        candidate = await _candidate(session, tmp_path, world, version="lgbm-meta-2026-12-26-002", dirty=False)
+        opening = await session.get(HoldoutOpening, world.opening_id, populate_existing=True)
+        trial = await session.get(ExperimentTrial, world.trial_id)
+        assert opening is not None
+        assert trial is not None
+        # Рядок БД append-only, тож розходження — лише в пам'яті: права ролі тест не обходить.
+        set_committed_value(trial, "metrics", {**trial.metrics, "note": "старий рядок"})
+        stale = {**(opening.result or {}), "recheck": await recheck_record(session, world.trial_id)}
+        await session.execute(update(HoldoutOpening).where(HoldoutOpening.id == world.opening_id).values(result=stale))
+        with pytest.raises(ArtifactError, match="змінились після перерахунку"):
             await promote_to_candidate(session, model_version=candidate, oos_trades=_oos_trades(world))
 
 
