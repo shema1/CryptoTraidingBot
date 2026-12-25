@@ -641,6 +641,7 @@ async def read_entry_blocks(scope: Scope) -> list[Found]:
             block = entry_block(
                 status=None if row is None else row.status,
                 updated_at_ms=None if row is None else row.updated_at_ms,
+                funding_interval_min=None if row is None else row.funding_interval_min,
                 now_ms_value=now,
             )
             if block is None or (block is InstrumentEntryBlock.NOT_TRADABLE and str(block) in bot.pause_reasons):

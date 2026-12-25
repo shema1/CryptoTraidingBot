@@ -618,7 +618,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "status.task.time_stop", "status.task.bots", "status.task.emergency", "status.task.protection",
       "status.task.guard_clock", "status.task.market_data",
       "status.instrument.INSTRUMENT_NOT_TRADING", "status.instrument.INSTRUMENT_RULES_STALE",
-      "status.instrument.INSTRUMENT_UNKNOWN",
+      "status.instrument.INSTRUMENT_UNKNOWN", "status.instrument.INSTRUMENT_FUNDING_INTERVAL",
       "status.gap.candles", "status.gap.open_interest", "status.gap.premium_index", "status.gap.mark_candles",
       "status.gap.index_candles", "status.gap.long_short", "status.gap.liquidations", "status.gap.order_flow",
       "status.key_block.ACCOUNT_NOT_FOUND", "status.key_block.HOST_ID_MISMATCH", "status.key_block.KEY_SET_MISMATCH",
