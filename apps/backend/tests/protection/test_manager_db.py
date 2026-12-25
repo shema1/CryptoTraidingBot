@@ -2,16 +2,18 @@
 
 Справжня тестова БД, `FakeExchangeAdapter` на межі біржі, віртуальний час (`tests/protection/harness.py`). Кожна
 гілка ТЗ §9.2–§9.4: нативний SL, fallback, повтори, дедлайн без подій, повільна біржа, mark за SL, запізнілий fill,
-примусове закриття → `ERROR`, невдале закриття → Emergency Stop, зниклий SL, рух SL лише в бік меншого ризику,
-закриття позиції біржею, залишкові умовні ордери, черги символів незалежні.
+примусове закриття → `ERROR`, невдале закриття → Emergency Stop, зниклий SL, застарілий кадр без SL (T4.10),
+рух SL лише в бік меншого ризику, закриття позиції біржею, залишкові умовні ордери, черги символів незалежні.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 import pytest
 import pytest_asyncio
@@ -23,11 +25,25 @@ from structlog.testing import capture_logs
 from app.core.clock import FakeClock
 from app.exchange.fake import Fault
 from app.exchange.rate_limit import RequestPriority
-from app.exchange.types import PositionUpdate, new_client_order_id
+from app.exchange.types import (
+    FillUpdate,
+    OrderType,
+    PlaceOrderRequest,
+    PositionProtection,
+    PositionSide,
+    PositionUpdate,
+    Side,
+    new_client_order_id,
+)
+from app.exchange.types import Position as ExchangePosition
+from app.protection.manager import STOP_RECHECK_MS
+from app.trading.fills import ingest_fill
+from app.trading.order_state import begin_submission
 from tests.db.dbutil import make_engine
 from tests.db.factories import make_bot, make_model
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL
 from tests.protection.harness import TIMEOUT_MS, Harness, make_harness, place_request, protection_request
+from tests.protection.world import created_order
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -363,6 +379,450 @@ async def test_failed_restore_degrades_and_retries(h: Harness) -> None:
     exchange = h.exchange_position()
     assert exchange is not None
     assert exchange.stop_loss == D("59000")
+
+
+# --- кадр без SL для захищеної позиції: рішення — за свіжим REST-читанням (T4.10, рішення 0072) ---
+
+
+@dataclass(frozen=True)
+class _Side:
+    order: str
+    sl: str
+    tp: str
+    beyond: str  # mark-ціна за стопом
+    tighter: str  # SL, ближчий до ціни
+    opposite: PositionSide
+
+
+_LONG = _Side("BUY", "59000", "62000", "58500", "59500", PositionSide.SHORT)
+_SHORT = _Side("SELL", "61000", "58000", "61500", "60500", PositionSide.LONG)
+_both_sides = pytest.mark.parametrize("side", [_LONG, _SHORT], ids=["long", "short"])
+
+
+async def _protected(h: Harness, side: _Side) -> ExchangePosition:
+    """Захищена позиція з нативним SL; повертає її поточний знімок."""
+    await h.entry(side=side.order, native=True, sl=side.sl, tp=side.tp)
+    await h.settle()
+    assert (await h.position()).protection_status == "PROTECTED"
+    exchange = h.exchange_position()
+    assert exchange is not None
+    assert exchange.stop_loss == D(side.sl)
+    return exchange
+
+
+def _send_frame(h: Harness, snapshot: ExchangePosition, *, mark: str = "60000") -> None:
+    """Кадр WS без SL (знято до постановки SL або після його зникнення)."""
+    frame = snapshot.model_copy(update={"stop_loss": None, "take_profit": None, "mark_price": D(mark)})
+    h.ppm.position_updated(account_id=h.world.account, update=PositionUpdate(symbol=SYMBOL, position=frame))
+
+
+async def _settle_recheck(h: Harness) -> None:
+    """Черга порожня, і відкладена перевірка символу (якщо була) теж відпрацювала. Перевірки, що планують одна одну
+    без кінця, — помилка, а не зависання тесту."""
+
+    async def done() -> bool:
+        await asyncio.wait_for(h.settle(), timeout=10)
+        recheck = h.ppm._symbols[SYMBOL].recheck
+        return (recheck is None or recheck.done()) and h.ppm._symbols[SYMBOL].queue.empty()
+
+    await _until(done)
+    await asyncio.wait_for(h.settle(), timeout=10)
+
+
+def _logged(logs: Sequence[Mapping[str, Any]], *names: str) -> list[str]:
+    return [e["event"] for e in logs if e["event"] in names]
+
+
+def _criticals(logs: Sequence[Mapping[str, Any]]) -> list[str]:
+    return [e["event"] for e in logs if e["log_level"] == "critical"]
+
+
+def _stop(h: Harness) -> Decimal | None:
+    exchange = h.exchange_position()
+    assert exchange is not None
+    return exchange.stop_loss
+
+
+@_both_sides
+@pytest.mark.parametrize("beyond", [False, True], ids=["mark_ok", "frame_mark_beyond"])
+async def test_stale_frame_without_stop_changes_nothing(h: Harness, side: _Side, beyond: bool) -> None:
+    """Кадр знято до постановки SL, а оброблено після підтвердження: ні CRITICAL, ні блоку входів, ні другої
+    постановки, ні закриття за mark-ціною старого кадру."""
+    snapshot = await _protected(h, side)
+    with capture_logs() as logs:
+        _send_frame(h, snapshot, mark=side.beyond if beyond else "60000")
+        await _settle_recheck(h)
+
+    # `degraded` змінює лише `_degrade`, і кожен вхід у деградацію пише `protection_degraded`.
+    assert _logged(logs, "protection_degraded") == []
+    assert _criticals(logs) == []
+    assert not h.ppm.degraded(h.world.account)
+    assert h.fake.calls_to("set_position_protection") == []
+    assert h.close_orders() == []
+    assert await h.bot_status() == "RUNNING"
+    row = await h.position()
+    assert (row.status, row.protection_status, row.sl_price) == ("OPEN", "PROTECTED", D(side.sl))
+    checks = [e for e in logs if e["event"] == "protection_frame_without_stop"]
+    assert [(e["log_level"], e["outcome"]) for e in checks] == [("info", "stop_present")] * 2
+
+
+@_both_sides
+async def test_real_vanished_stop_is_critical_once_and_restored(h: Harness, side: _Side) -> None:
+    """Справжнє зникнення: один CRITICAL, SL — з `positions.sl_price`. Дубль того самого кадру після відновлення
+    другого CRITICAL не дає."""
+    snapshot = await _protected(h, side)
+    h.fake.clear_position_protection(SYMBOL)
+    with capture_logs() as logs:
+        _send_frame(h, snapshot)
+        await h.settle()
+        assert _stop(h) == D(side.sl)
+        _send_frame(h, snapshot)
+        await _settle_recheck(h)
+
+    assert _criticals(logs) == ["protection_degraded"]
+    assert _logged(logs, "protection_degraded", "protection_recovered") == [
+        "protection_degraded",
+        "protection_recovered",
+    ]
+    [call] = h.fake.calls_to("set_position_protection")
+    assert protection_request(call).stop_loss == D(side.sl)
+    assert _stop(h) == D(side.sl)
+    assert not h.ppm.degraded(h.world.account)
+    assert h.close_orders() == []
+
+
+@_both_sides
+async def test_vanished_stop_with_fresh_mark_beyond_closes(h: Harness, side: _Side) -> None:
+    """SL зник, mark кадру ще нормальна, а свіжа вже за стопом: одне закриття одразу, без спроби поставити SL."""
+    snapshot = await _protected(h, side)
+    h.fake.clear_position_protection(SYMBOL)
+    h.fake.set_price(SYMBOL, last=D(side.beyond), mark=D(side.beyond))
+    _send_frame(h, snapshot)
+    await _settle_recheck(h)
+
+    assert len(h.close_orders()) == 1
+    assert h.fake.calls_to("set_position_protection") == []
+    assert (await h.position()).status == "CLOSED"
+    assert await h.bot_status() == "ERROR"
+
+
+@_both_sides
+async def test_vanished_stop_with_only_frame_mark_beyond_is_restored(h: Harness, side: _Side) -> None:
+    """SL зник, mark кадру за стопом, але ціна вже повернулась: SL відновлено, позицію не закрито."""
+    snapshot = await _protected(h, side)
+    h.fake.clear_position_protection(SYMBOL)
+    _send_frame(h, snapshot, mark=side.beyond)
+    await _settle_recheck(h)
+
+    assert h.close_orders() == []
+    assert _stop(h) == D(side.sl)
+    assert await h.bot_status() == "RUNNING"
+    assert not h.ppm.degraded(h.world.account)
+
+
+@_both_sides
+async def test_vanished_stop_is_found_when_rest_lags_behind_the_frame(slow: Harness, side: _Side) -> None:
+    """REST ще показує SL, якого вже немає: одна відкладена перевірка знаходить це без звірки, не пізніше
+    `protection_timeout_s` від кадру."""
+    snapshot = await _protected(slow, side)
+    slow.fake.clear_position_protection(SYMBOL)
+    slow.adapter.lagging_reads = [snapshot]
+    sent_at = slow.clock.now_ms()
+    with capture_logs() as logs:
+        _send_frame(slow, snapshot)
+        await _settle_recheck(slow)
+
+    [call] = slow.fake.calls_to("set_position_protection")
+    assert protection_request(call).stop_loss == D(side.sl)
+    assert STOP_RECHECK_MS <= call.ts_ms - sent_at <= TIMEOUT_MS
+    assert _criticals(logs) == ["protection_degraded"]
+    assert _stop(slow) == D(side.sl)
+    assert not slow.ppm.degraded(slow.world.account)
+    assert slow.reconciles == []
+
+
+@pytest.mark.parametrize("planned_first", [True, False], ids=["earlier_exists", "earlier_replaces"])
+async def test_an_earlier_check_does_not_swallow_the_stop_recheck(slow: Harness, planned_first: bool) -> None:
+    """На символ — одна відкладена перевірка, раніша заміняє пізнішу. Раніша (250 мс після дозавантаження) читає
+    REST, який ще відстає, тож перевірка SL через `STOP_RECHECK_MS` від кадру все одно має відбутися."""
+    snapshot = await _protected(slow, _LONG)
+    slow.fake.clear_position_protection(SYMBOL)
+    slow.adapter.lagging_reads = [snapshot, snapshot]
+    released = asyncio.Event()
+    slow.sleep.held = {250: released, STOP_RECHECK_MS: released}
+    sent_at = slow.clock.now_ms()
+    if planned_first:
+        slow.ppm._schedule_check(SYMBOL, "backfill_recorded", delay_ms=250)
+    _send_frame(slow, snapshot)
+    await slow.settle()
+    if not planned_first:
+        slow.ppm._schedule_check(SYMBOL, "backfill_recorded", delay_ms=250)
+    released.set()
+
+    async def restored() -> bool:
+        return _stop(slow) is not None
+
+    await _until(restored)
+    await _settle_recheck(slow)
+    [call] = slow.fake.calls_to("set_position_protection")
+    assert STOP_RECHECK_MS <= call.ts_ms - sent_at <= TIMEOUT_MS
+    assert slow.reconciles == []
+
+
+async def test_stop_recheck_survives_a_failed_read(slow: Harness) -> None:
+    """Перше читання не вдалося (деградація й повтор через 250 мс), повтор прочитав REST, який ще відстає: деградацію
+    знято, але перевірка SL через `STOP_RECHECK_MS` від кадру не губиться."""
+    snapshot = await _protected(slow, _LONG)
+    slow.fake.clear_position_protection(SYMBOL)
+    slow.fake.fail_next("fetch_positions", Fault.timeout())
+    slow.adapter.lagging_reads = [snapshot]
+    sent_at = slow.clock.now_ms()
+    with capture_logs() as logs:
+        _send_frame(slow, snapshot)
+
+        async def restored() -> bool:
+            return _stop(slow) is not None
+
+        await _until(restored)
+        await _settle_recheck(slow)
+
+    [call] = slow.fake.calls_to("set_position_protection")
+    assert STOP_RECHECK_MS <= call.ts_ms - sent_at <= TIMEOUT_MS
+    reasons = [e["reason"] for e in logs if e["event"] == "protection_degraded"]
+    assert reasons == ["position_unreadable", "stop_loss_missing"]
+    assert not slow.ppm.degraded(slow.world.account)
+    assert slow.reconciles == []
+
+
+async def test_stop_recheck_works_for_the_next_position_of_the_symbol(slow: Harness, fake_clock: FakeClock) -> None:
+    """Перша позиція закрилась між кадром і читанням, тож її повторна перевірка не знадобилась. Для наступної позиції
+    символу кадр без SL знову планує свою."""
+    first = await _protected(slow, _LONG)
+    slow.fake.close_position_externally(SYMBOL)
+    await slow.ingest_new_fills(notify=False)  # fill закриття вже в БД: дозавантаження нової перевірки не планує
+    _send_frame(slow, first)
+    await _settle_recheck(slow)
+    assert (await slow.position()).status == "CLOSED"
+
+    fake_clock.advance(60_000)
+    snapshot = await _protected(slow, _LONG)
+    slow.fake.clear_position_protection(SYMBOL)
+    slow.adapter.lagging_reads = [snapshot]
+    sent_at = slow.clock.now_ms()
+    _send_frame(slow, snapshot)
+    await _settle_recheck(slow)
+
+    [call] = slow.fake.calls_to("set_position_protection")
+    assert STOP_RECHECK_MS <= call.ts_ms - sent_at <= TIMEOUT_MS
+    assert _stop(slow) == D("59000")
+    assert slow.reconciles == []
+
+
+async def test_several_stale_frames_give_one_deferred_check(h: Harness) -> None:
+    snapshot = await _protected(h, _LONG)
+    released = asyncio.Event()
+    h.sleep.held = {STOP_RECHECK_MS: released}
+    reads = len(h.fake.calls_to("fetch_positions"))
+    for _ in range(4):
+        _send_frame(h, snapshot)
+    await h.settle()
+    assert len(h.fake.calls_to("fetch_positions")) == reads + 4
+    pending = [t for t in asyncio.all_tasks() if t.get_name() == f"ppm-recheck:{SYMBOL}" and not t.done()]
+    assert len(pending) == 1
+
+    released.set()
+    await _settle_recheck(h)
+    # Відкладена перевірка одна й нової за собою не планує.
+    assert len(h.fake.calls_to("fetch_positions")) == reads + 5
+    assert h.ppm._symbols[SYMBOL].recheck_due_ms is None
+    assert h.fake.calls_to("set_position_protection") == []
+
+
+@_both_sides
+@pytest.mark.parametrize("vanished", [False, True], ids=["stop_present", "stop_vanished"])
+@pytest.mark.parametrize("failure", ["timeout", "unavailable", "hang"])
+async def test_unreadable_position_after_a_frame_without_stop(
+    slow: Harness, side: _Side, vanished: bool, failure: str
+) -> None:
+    """Кадр без SL (ще й з mark за стопом), а REST не відповідає: деградація (входи заблоковано), але жодної сліпої
+    постановки SL і жодного закриття. REST ожив — рішення за ним."""
+    snapshot = await _protected(slow, side)
+    if vanished:
+        slow.fake.clear_position_protection(SYMBOL)
+    if failure == "hang":
+        slow.adapter.hang["fetch_positions"] = None
+    else:
+        fault = Fault.timeout() if failure == "timeout" else Fault.unavailable()
+        slow.fake.fail_next("fetch_positions", fault, times=10_000)
+    with capture_logs() as logs:
+        _send_frame(slow, snapshot, mark=side.beyond)
+
+        async def retried() -> bool:
+            return slow.ppm._symbols[SYMBOL].streak >= 3
+
+        await _until(retried)
+        assert slow.ppm.degraded(slow.world.account)
+        assert slow.fake.calls_to("set_position_protection") == []
+        assert slow.close_orders() == []
+        assert [e["reason"] for e in logs if e["event"] == "protection_degraded"] == ["position_unreadable"]
+
+        slow.adapter.release()
+        slow.fake.clear_faults()
+
+        async def recovered() -> bool:
+            return not slow.ppm.degraded(slow.world.account)
+
+        await _until(recovered)
+        await _settle_recheck(slow)
+
+    assert _logged(logs, "protection_recovered") == ["protection_recovered"]
+    assert len(slow.fake.calls_to("set_position_protection")) == int(vanished)
+    assert _stop(slow) == D(side.sl)
+    assert slow.close_orders() == []
+    assert await slow.bot_status() == "RUNNING"
+
+
+@_both_sides
+async def test_stale_frame_does_not_loosen_a_manually_tightened_stop(h: Harness, side: _Side) -> None:
+    """Після знятого кадру власник підтягнув SL на біржі: стоп не повертається до старого підтвердженого."""
+    snapshot = await _protected(h, side)
+    await h.fake.set_position_protection(
+        PositionProtection(symbol=SYMBOL, position_side=snapshot.side, stop_loss=D(side.tighter))
+    )
+    _send_frame(h, snapshot)
+    await _settle_recheck(h)
+
+    assert _stop(h) == D(side.tighter)
+    assert (await h.position()).sl_price == D(side.tighter)
+    assert len(h.fake.calls_to("set_position_protection")) == 1  # лише ручна зміна
+    assert not h.ppm.degraded(h.world.account)
+
+
+@_both_sides
+async def test_position_closed_between_the_frame_and_the_read(h: Harness, side: _Side) -> None:
+    snapshot = await _protected(h, side)
+    h.fake.close_position_externally(SYMBOL)
+    _send_frame(h, snapshot, mark=side.beyond)
+    await _settle_recheck(h)
+
+    row = await h.position()
+    assert row.status == "CLOSED"
+    assert row.realized_pnl is not None
+    assert h.fake.calls_to("set_position_protection") == []
+    assert h.close_orders() == []
+    assert await h.bot_status() == "RUNNING"
+    assert not h.ppm.degraded(h.world.account)
+
+
+@_both_sides
+async def test_opposite_side_in_the_fresh_read_sends_nothing(slow: Harness, side: _Side) -> None:
+    """Свіже читання показує протилежну сторону: наявна гілка — CRITICAL і звірка, без ордерів і постановки SL."""
+    snapshot = await _protected(slow, side)
+    slow.adapter.lagging_reads = [snapshot.model_copy(update={"side": side.opposite, "stop_loss": None})]
+    with capture_logs() as logs:
+        _send_frame(slow, snapshot, mark=side.beyond)
+        await _settle_recheck(slow)
+
+    assert [e["reason"] for e in logs if e["event"] == "protection_degraded"] == ["side_mismatch"]
+    assert slow.reconciles == ["position_side_mismatch"]
+    assert slow.fake.calls_to("set_position_protection") == []
+    assert slow.close_orders() == []
+    assert await slow.bot_status() == "RUNNING"
+    assert not slow.ppm.degraded(slow.world.account)  # наступне читання знову показує свою сторону і SL
+
+
+@_both_sides
+async def test_stale_frame_during_emergency_stop_sends_no_close(h: Harness, side: _Side) -> None:
+    from app.protection.emergency import request_emergency_stop
+
+    snapshot = await _protected(h, side)
+    await request_emergency_stop(h.world.sessions, account_id=h.world.account, trigger="UI", reason="test")
+    _send_frame(h, snapshot, mark=side.beyond)
+    await _settle_recheck(h)
+    assert h.close_orders() == []
+    assert h.fake.calls_to("set_position_protection") == []
+    assert await h.bot_status() == "RUNNING"
+
+
+async def test_frame_without_stop_after_a_failed_close_sends_no_new_close(h: Harness) -> None:
+    """Закриття вже не вдалося й запущено Emergency Stop: нові кадри без SL нових закриттів PPM не дають."""
+    snapshot = await _protected(h, _LONG)
+    h.fake.clear_position_protection(SYMBOL)
+    h.fake.set_price(SYMBOL, last=D("58500"), mark=D("58500"))
+    h.fake.fail_next("place_order", Fault.rejected(code="10001"), times=50)
+    _send_frame(h, snapshot)
+    await h.settle()
+    assert len(h.close_orders()) == 4
+    assert await h.emergency_run() is not None
+
+    reads = len(h.fake.calls_to("fetch_positions"))
+    _send_frame(h, snapshot, mark="58500")
+    _send_frame(h, snapshot, mark="58500")
+
+    async def checked() -> bool:
+        return len(h.fake.calls_to("fetch_positions")) >= reads + 3
+
+    await _until(checked)
+    assert len(h.close_orders()) == 4
+    assert h.ppm.degraded(h.world.account)
+
+
+@_both_sides
+async def test_fallback_stop_is_set_once_with_real_stream_frames(h: Harness, side: _Side) -> None:
+    """Наскрізно через потік фейку: вхід без нативного SL → fill і кадр позиції без SL; PPM ставить SL рівно раз."""
+    positions: list[ExchangePosition | None] = []
+
+    async def pump() -> None:
+        async for event in h.fake.subscribe_private_stream():
+            if isinstance(event, FillUpdate):
+                result = await ingest_fill(h.world.sessions, account_id=h.world.account, fill=event.fill, source="WS")
+                h.ppm.fill_recorded(account_id=h.world.account, fill=event.fill, result=result)
+            elif isinstance(event, PositionUpdate):
+                positions.append(event.position)
+                h.ppm.position_updated(account_id=h.world.account, update=event)
+
+    task = asyncio.create_task(pump())
+    try:
+
+        async def subscribed() -> bool:
+            return h.fake.stream_subscribers == 1
+
+        await _until(subscribed)
+        ref, permit = await created_order(
+            h.world, side=side.order, qty="0.010", reduce_only=False, sl=side.sl, tp=side.tp
+        )
+        ref = await begin_submission(h.world.sessions, ref, permit=permit)
+        assert ref.client_order_id is not None
+        with capture_logs() as logs:
+            await h.fake.place_order(
+                PlaceOrderRequest(
+                    symbol=SYMBOL,
+                    client_order_id=ref.client_order_id,
+                    side=Side(side.order),
+                    order_type=OrderType.MARKET,
+                    qty=D("0.010"),
+                    reduce_only=False,
+                ),
+                priority=RequestPriority.RECONCILE,
+            )
+
+            async def both_frames() -> bool:  # кадр fill (без SL) і кадр постановки SL
+                return len(positions) >= 2
+
+            await _until(both_frames)
+            await _settle_recheck(h)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert [None if p is None else p.stop_loss for p in positions] == [None, D(side.sl)]
+    [call] = h.fake.calls_to("set_position_protection")
+    assert protection_request(call).stop_loss == D(side.sl)
+    assert _criticals(logs) == []
+    assert "protection_frame_without_stop" in [e["event"] for e in logs]
+    assert (await h.position()).protection_status == "PROTECTED"
+    assert h.close_orders() == []
 
 
 async def test_leaving_the_degraded_state_is_logged_once(h: Harness) -> None:

@@ -38,6 +38,11 @@ WS і з дозавантаження — і кожен `PositionUpdate`), тр�
 застарілий кадр) — не записується, SL повертається до підтвердженого; розмір біржі ≠ розміру з fills →
 дозавантаження fills символу; не зійшлося — тригер звірки.
 
+Кадр WS **без SL** сам нічого не доводить: він міг бути знятий ще до підтвердження SL. Тому SL, mark-ціну, сторону й
+розмір бере свіже REST-читання (той самий `_check`): SL немає — «SL зник», як вище; не прочиталося — «захист
+погіршений» і повтор, без сліпої постановки SL; SL є — без деградації, але через `STOP_RECHECK_MS` від кадру ще одне
+читання, бо REST міг відставати від WS (рішення 0072).
+
 **Рух SL** (`tighten_stop_loss`) — лише в бік зменшення ризику (LONG — вгору, SHORT — вниз), перевірка до виклику
 біржі з поточним SL позиції біржі; ціну викликач округлює до `tickSize` у бік меншого ризику; підтвердженим вважається
 SL біржі, не гірший за цільовий. Під активним Emergency Stop — відмова (рішення 0031 п. 5). Невдача → «захист
@@ -117,6 +122,10 @@ SEND_MARGIN_MS: Final = 1_500
 # мережева частина дозавантаження fills): задача символу не тримає чергу довше, ніж треба, — позаду може стояти
 # fill нової позиції (рев'ю T4.3). Не вклалося — «не підтверджено» і повтор.
 CALL_BUDGET_MS: Final = 2_000
+# Кадр WS без SL, а REST-читання SL показує: кадр або застарів (знятий до постановки SL), або REST відстає від WS і SL
+# справді зник. Через стільки від кадру — одна повторна перевірка. Менше за найменший `protection_timeout_s` (3 с),
+# щоб зникнення SL, якого REST ще не бачив, не чекало звірки (рішення 0072).
+STOP_RECHECK_MS: Final = 2_000
 # Повтори примусового закриття новим ордером після першої відправки; далі — Emergency Stop (ТЗ §9.2 п. 2).
 CLOSE_RETRIES: Final = 3
 # Перекриття дозавантаження fills символу назад від початку позиції (як у супервізора потоку, Б1 §3).
@@ -127,6 +136,9 @@ MISMATCH_RECHECKS: Final = 3
 _TX_ATTEMPTS: Final = 3
 _RETRYABLE_SQLSTATES: Final = frozenset({"40P01", "40001", "23505"})
 _CLOSE_SIDE: Final = {"LONG": "SELL", "SHORT": "BUY"}
+# Причини `_check` після кадру без SL: одразу за кадром і відкладена.
+_FRAME_WITHOUT_STOP: Final = "frame_without_stop"
+_STOP_RECHECK: Final = "stop_recheck"
 
 
 class EquityRequester(Protocol):
@@ -213,6 +225,8 @@ class _Symbol:
     task: asyncio.Task[None] | None = None
     recheck: asyncio.Task[None] | None = None
     recheck_due_ms: int | None = None
+    # Кадр WS був без SL: не раніше цього часу SL має ще раз підтвердити REST-читання (`STOP_RECHECK_MS`).
+    stop_recheck_ms: int | None = None
     # SL, до якого PPM підтягує стоп, але біржа ще не підтвердила (рух не вдався, §9.4).
     pending_sl: Decimal | None = None
     mismatches: int = 0
@@ -559,7 +573,32 @@ class ProtectionManager:
             else:
                 await self._protect_new(symbol, current.id)
             return
+        if exchange.stop_loss is None:
+            # Кадр міг бути знятий ще до підтвердження SL: ні CRITICAL, ні постановки SL, ні закриття за його
+            # mark-ціною — усе вирішує свіже читання (рішення 0072).
+            state = self._symbols.setdefault(symbol, _Symbol())
+            now = now_ms()
+            # Прострочена мітка лишається від позиції, що закрилася до повторної перевірки: нову вона не скасовує.
+            if state.stop_recheck_ms is None or state.stop_recheck_ms <= now:
+                state.stop_recheck_ms = now + STOP_RECHECK_MS
+            await self._check(symbol, reason=_FRAME_WITHOUT_STOP)
+            return
         await self._verify(symbol, current, exchange)
+
+    def _after_stop_read(self, symbol: str, read: ExchangePosition, *, reason: str, read_at_ms: int) -> None:
+        """Кадр без SL: читання теж без SL — питання вирішено (далі `_restore`); SL є — лишається одна відкладена
+        перевірка через `STOP_RECHECK_MS` від кадру (REST може відставати від WS). Без деградації.
+
+        Відкладена перевірка на символ одна, раніша заміняє пізнішу, тож раніша перевірка з іншої причини планує
+        решту паузи знову: інакше вона могла б прочитати ще застарілий REST і скасувати потрібну."""
+        state = self._symbols.setdefault(symbol, _Symbol())
+        due = state.stop_recheck_ms
+        if due is None:
+            return
+        if read.stop_loss is None or reason == _STOP_RECHECK or read_at_ms >= due:
+            state.stop_recheck_ms = None
+            return
+        self._schedule_check(symbol, _STOP_RECHECK, delay_ms=max(due - now_ms(), 0))
 
     async def _check(self, symbol: str, *, reason: str) -> None:
         adopted = await self._adopt_entries(symbol)
@@ -572,7 +611,16 @@ class ProtectionManager:
         if current.protection_status == UNPROTECTED:
             await self._protect_new(symbol, current.id)
             return
+        read_at_ms = now_ms()
         read = await self._read(symbol, budget_ms=CALL_BUDGET_MS)
+        if reason in (_FRAME_WITHOUT_STOP, _STOP_RECHECK):
+            _LOG.info(
+                "protection_frame_without_stop",
+                account_id=str(self._account_id),
+                symbol=symbol,
+                check=reason,
+                outcome=_read_outcome(read, current.side),
+            )
         if isinstance(read, _Unknown):
             self._degrade(symbol, "position_unreadable")
             self._retry(symbol, "position_unreadable")
@@ -583,6 +631,7 @@ class ProtectionManager:
         if read.side.value != current.side:
             await self._side_mismatch(symbol, current, read)
             return
+        self._after_stop_read(symbol, read, reason=reason, read_at_ms=read_at_ms)
         await self._verify(symbol, current, read, adopted=adopted)
         _LOG.debug("protection_checked", account_id=str(self._account_id), symbol=symbol, reason=reason)
 
@@ -1322,6 +1371,17 @@ def _resolve(done: asyncio.Future[bool], value: bool) -> None:
     """Віддати результат `tighten_stop_loss`, якщо очікувач ще чекає (скасований — ігнор)."""
     if not done.done():
         done.set_result(value)
+
+
+def _read_outcome(read: _Read, side: str) -> str:
+    """Чим закінчилося читання після кадру без SL (для логу)."""
+    if isinstance(read, _Unknown):
+        return "unreadable"
+    if read is None:
+        return "flat"
+    if read.side.value != side:
+        return "side_mismatch"
+    return "stop_missing" if read.stop_loss is None else "stop_present"
 
 
 def _reduces_risk(side: str, *, current: Decimal, new: Decimal) -> bool:

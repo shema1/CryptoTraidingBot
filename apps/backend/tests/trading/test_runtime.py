@@ -559,10 +559,10 @@ async def test_missing_trade_permission_does_not_stop_the_stop_loss_and_the_time
             calls = exchange.calls_to("set_position_protection")
             return [cast(PositionProtection, call.args["request"]).stop_loss for call in calls]
 
-        # Кадр позиції після fill знято ще до SL: PPM обробляє його вже після підтвердження, на мить іде в `degraded`
-        # і ставить той самий SL знову. Тому перевіряється стан і значення SL, а не кількість викликів.
+        # Кадр позиції після fill знято ще до SL, а PPM обробляє його вже після підтвердження: свіже читання показує SL,
+        # тож другої постановки немає (T4.10, рішення 0072).
         await _until(protected, "PPM поставив і підтвердив SL")
-        assert set(stop_losses()) == {Decimal("55000")}
+        assert stop_losses() == [Decimal("55000")]
 
         async def key_refused() -> bool:
             return await _key_result(world, account) == "TRADE_PERMISSION_MISSING"
@@ -585,7 +585,7 @@ async def test_missing_trade_permission_does_not_stop_the_stop_loss_and_the_time
             return await _exchange_position(world, account) is None
 
         await _until(flat, "time-stop закрив позицію")
-        assert set(stop_losses()) == {Decimal("55000")}
+        assert stop_losses() == [Decimal("55000")]
         assert (await world.status(bot))[0] == "STARTING"
     async with world.sessions() as session:
         exits = (
