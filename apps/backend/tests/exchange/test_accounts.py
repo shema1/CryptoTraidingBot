@@ -25,6 +25,7 @@ from app.core.config import Settings
 from app.exchange import accounts as accounts_module
 from app.exchange.accounts import (
     UNVERIFIABLE_CONFIRM_ACTION,
+    SourceFactory,
     TradingBlock,
     account_trading_block,
     bybit_source_factory,
@@ -37,10 +38,14 @@ from app.exchange.accounts import (
 from app.exchange.bybit import ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
 from app.exchange.errors import ExchangeTimeout, MalformedResponse
-from app.exchange.key_check import ApiKeyInfo, key_fingerprint
+from app.exchange.key_check import ApiKeyInfo, ApiKeyInfoSource, key_fingerprint
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import AccountRateLimiter, ProcessRole, RateLimiter
 from tests.exchange.factories import FAKE_NOW_MS
+from tests.exchange.test_bybit_private import _open
+from tests.exchange.test_bybit_public import _ok
+from tests.exchange.test_key_check import API_KEY as BODY_API_KEY
+from tests.exchange.test_key_check import _key_body, _key_handler
 
 KEY = "AAkeyForAccountsTest1"
 SECRET = "AAsecretForAccountsTest0123456789"  # noqa: S105 — вигаданий рядок
@@ -408,8 +413,11 @@ async def test_new_permission_on_the_same_key_needs_a_new_confirmation(
 
 
 def test_confirmation_target_ignores_order_and_empty_categories() -> None:
-    base = {"key_fingerprint": "sha256:00", "reason": "r", "permissions": {"A": ["x", "y"], "B": []}}
-    same = {"key_fingerprint": "sha256:00", "reason": "r", "permissions": {"A": ["y", "x"], "C": []}}
+    # `read_only: False` пише кожна справжня перевірка з переліком дозволів; без нього `target` — `None` (T3.13).
+    common = {"key_fingerprint": "sha256:00", "reason": "r", "read_only": False}
+    base = {**common, "permissions": {"A": ["x", "y"], "B": []}}
+    same = {**common, "permissions": {"A": ["y", "x"], "C": []}}
+    assert confirmation_target(base, 1) is not None
     assert confirmation_target(base, 1) == confirmation_target(same, 1)
     assert confirmation_target({**base, "reason": "other"}, 1) != confirmation_target(base, 1)
     assert confirmation_target({**base, "permissions": {"A": ["x"]}}, 1) != confirmation_target(base, 1)
@@ -425,7 +433,8 @@ def test_confirmation_target_depends_on_read_only() -> None:
     assert confirmation_target({**unknown, "read_only": True}, 1) is None
     target = confirmation_target(write, 1)
     assert target is not None
-    assert target != confirmation_target(unknown, 1)
+    # Ознака входить у відбиток: запис, даний до T3.13, не діє.
+    assert target != _target_before_t3_13(unknown)
     # Порядок і порожні категорії на відбиток не впливають і з цією ознакою; час перевірки — теж.
     assert confirmation_target({**write, "permissions": {"C": [], "A": ["y", "x"]}}, 2) == target
     # Одноразове підтвердження (біржа не повернула ні дозволів, ні ознаки) лишається.
@@ -545,6 +554,150 @@ async def test_read_only_key_switched_to_write_without_positions_is_never_admitt
     assert statuses[0].block == TradingBlock.KEY_CHECK
     await _confirm(conn, account, await _target(conn, account))
     assert await _block(conn, account, settings, since=FAKE_NOW_MS + 1_000) == TradingBlock.KEY_CHECK
+
+
+# Зіпсована відповідь `query-api` через справжній парсер адаптера: факти, які біржа однозначно повідомила, не губляться.
+
+
+def _adapter_factory(clock: FakeClock, body: dict[str, object]) -> SourceFactory:
+    """Справжній `BybitAdapter` з підставним HTTP: розбір → `check_key` → `confirmation_target` → допуск."""
+
+    @asynccontextmanager
+    async def factory(
+        account_id: uuid.UUID, mode: ExchangeMode, credentials: BybitCredentials
+    ) -> AsyncIterator[ApiKeyInfoSource]:
+        async with _open(clock, _key_handler(_ok(body))) as (adapter, _limiter, _private):
+            yield adapter
+
+    return factory
+
+
+_LISTED: dict[str, object] = {"ContractTrade": ["Order", "Position"], "Derivatives": ["DerivativesTrade"]}
+_BROKEN_FIELDS: list[tuple[str, dict[str, object]]] = [
+    ("ips-null", {"ips": None}),
+    ("ips-str", {"ips": "*"}),
+    ("deadline-str", {"deadlineDay": "3"}),
+    ("master-str", {"isMaster": "false"}),
+    ("uta-str", {"uta": "1"}),
+    ("expired-int", {"expiredAt": 0}),
+]
+_BROKEN_PERMISSIONS: list[tuple[str, dict[str, object]]] = [
+    ("category-null", {"permissions": {**_LISTED, "FiatP2P": None}}),
+    ("permissions-list", {"permissions": []}),
+    ("permissions-null", {"permissions": None}),
+]
+_BROKEN = _BROKEN_FIELDS + _BROKEN_PERMISSIONS
+
+
+def _assert_nothing_leaked(logs: object, details: dict[str, Any]) -> None:
+    text = repr(logs) + repr(details)
+    for value in (KEY, SECRET, BODY_API_KEY, "24617703", "24617000", "203.0.113.7"):
+        assert value not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", [item for _, item in _BROKEN], ids=[name for name, _ in _BROKEN])
+async def test_read_only_in_a_malformed_answer_is_still_read_only(
+    conn: AsyncConnection, fake_clock: FakeClock, broken: dict[str, object]
+) -> None:
+    """Рев'ю T3.13: `readOnly = 1` поруч із зіпсованим полем губився, і ключ можна було підтвердити одноразово."""
+    account = await _account(conn, host="r5")
+    settings = _settings("r5", **_demo_keys())
+    factory = _adapter_factory(fake_clock, _key_body(readOnly=1, **broken))
+    with capture_logs() as logs:
+        statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    assert (statuses[0].key_check_result, statuses[0].reason) == ("READ_ONLY", "read_only")
+    # Видно, що відповідь зіпсована.
+    assert statuses[0].warnings == ("malformed_response",)
+    assert statuses[0].block == TradingBlock.KEY_CHECK
+    row = await _row(conn, account)
+    details = dict(row.key_check_details or {})
+    assert details["read_only"] is True
+    assert confirmation_target(details, row.key_check_at_ms) is None
+    assert await _block(conn, account, settings) == TradingBlock.KEY_CHECK
+    assert await _listed(conn, account, settings) == TradingBlock.KEY_CHECK
+    _assert_nothing_leaked(logs, details)
+
+
+_WITHDRAW_BROKEN = [
+    (name, {"permissions": {**_LISTED, "Wallet": ["AccountTransfer", "Withdraw"]}, **item})
+    for name, item in _BROKEN_FIELDS
+] + [
+    ("category-null", {"permissions": {"FiatP2P": None, "Wallet": ["AccountTransfer", "Withdraw"]}}),
+    ("item-int", {"permissions": {"Wallet": [1, "Withdraw"]}}),
+    ("not-a-list", {"permissions": {"Wallet": "Withdraw"}}),
+    ("not-an-object", {"permissions": ["Withdraw"]}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_only", [0, 1, "1"], ids=["write", "read-only", "flag-broken"])
+@pytest.mark.parametrize("broken", [item for _, item in _WITHDRAW_BROKEN], ids=[name for name, _ in _WITHDRAW_BROKEN])
+async def test_withdraw_in_a_malformed_answer_is_still_withdraw(
+    conn: AsyncConnection, fake_clock: FakeClock, broken: dict[str, object], read_only: object
+) -> None:
+    """Видиме право виводу важливіше за все інше, хоч би що ще було зіпсоване; підтвердження його не знімає."""
+    account = await _account(conn, host="r6")
+    settings = _settings("r6", **_demo_keys())
+    factory = _adapter_factory(fake_clock, _key_body(readOnly=read_only, **broken))
+    with capture_logs() as logs:
+        statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    assert (statuses[0].key_check_result, statuses[0].reason) == ("WITHDRAW_ENABLED", "withdraw_permission")
+    assert statuses[0].warnings == ("malformed_response",)
+    critical = [entry["event"] for entry in logs if entry["log_level"] == "critical"]
+    assert critical == ["key_withdraw_enabled"]
+    details = dict((await _row(conn, account)).key_check_details or {})
+    target = await _target(conn, account)
+    if target is not None:
+        await _confirm(conn, account, target)
+    assert await _block(conn, account, settings) == TradingBlock.KEY_CHECK
+    assert await _listed(conn, account, settings) == TradingBlock.KEY_CHECK
+    _assert_nothing_leaked(logs, details)
+
+
+_STILL_UNKNOWN = [(f"write-{name}", {"readOnly": 0, **item}) for name, item in _BROKEN] + [
+    ("flag-2", {"readOnly": 2}),
+    ("flag-str", {"readOnly": "1"}),
+    ("flag-bool", {"readOnly": True}),
+    ("flag-null", {"readOnly": None}),
+    ("flag-and-field", {"readOnly": "1", "ips": None}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [item for _, item in _STILL_UNKNOWN], ids=[name for name, _ in _STILL_UNKNOWN])
+async def test_malformed_answer_without_known_facts_stays_one_time_unverifiable(
+    conn: AsyncConnection, fake_clock: FakeClock, body: dict[str, object]
+) -> None:
+    """Ключ на запис або зіпсована сама ознака — як і було: `UNVERIFIABLE`, підтвердження до наступної перевірки."""
+    account = await _account(conn, host="r7")
+    settings = _settings("r7", **_demo_keys())
+    factory = _adapter_factory(fake_clock, _key_body(**body))
+    with capture_logs() as logs:
+        statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    assert (statuses[0].key_check_result, statuses[0].reason) == ("UNVERIFIABLE", "malformed_response")
+    details = dict((await _row(conn, account)).key_check_details or {})
+    assert details == {
+        "reason": "malformed_response",
+        "warnings": [],
+        "key_fingerprint": key_fingerprint(SecretStr(KEY)),
+    }
+    _assert_nothing_leaked(logs, details)
+    assert await _block(conn, account, settings) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    await _confirm(conn, account, await _target(conn, account))
+    assert await _block(conn, account, settings) is None
+    fake_clock.advance(1_000)
+    statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    assert statuses[0].block == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+
+
+@pytest.mark.parametrize("read_only", [None, 0, 1, "false", "true"], ids=repr)
+def test_permission_list_without_an_explicit_write_flag_cannot_be_confirmed(read_only: object) -> None:
+    """Перелік дозволів є, а «ключ на запис» прямо не сказано — підтвердити не можна (fail-closed)."""
+    listed = {"key_fingerprint": "sha256:00", "reason": "r", "permissions": {"A": ["x"]}}
+    assert confirmation_target({**listed, "read_only": read_only}, 1) is None
+    assert confirmation_target(listed, 1) is None
+    assert confirmation_target({**listed, "read_only": False}, 1) is not None
 
 
 @pytest.mark.asyncio
@@ -692,7 +845,13 @@ def test_without_a_permission_list_the_confirmation_is_one_time() -> None:
     details = {"key_fingerprint": "sha256:00", "reason": "malformed_response", "warnings": []}
     assert confirmation_target(details, 1) != confirmation_target(details, 2)
     assert confirmation_target(details, None) is None
-    with_permissions = {**details, "reason": "unknown_permission:A.x", "permissions": {"A": ["x"]}}
+    with_permissions = {
+        **details,
+        "reason": "unknown_permission:A.x",
+        "read_only": False,
+        "permissions": {"A": ["x"]},
+    }
+    assert confirmation_target(with_permissions, 1) is not None
     assert confirmation_target(with_permissions, 1) == confirmation_target(with_permissions, 2)
 
 

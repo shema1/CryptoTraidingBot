@@ -350,9 +350,10 @@ def confirmation_target(details: dict[str, Any] | None, checked_at_ms: int | Non
     нове підтвердження (рішення 0032). Якщо біржа не повернула переліку дозволів (`malformed_response`,
     `endpoint_unavailable`, `rejected:…`), увімкнений пізніше Withdraw не змінив би `target`, тому підтвердження
     **одноразове**: до відбитка входить час цієї перевірки, і після кожної нової перевірки (перезапуску) його треба дати
-    знову. Ознака «лише читання» тоді теж невідома (`null`) — її людина перевіряє в кабінеті.
-    `None` — підтвердити не можна, і жоден запис не діє: ключ лише на читання (T3.13), у результаті немає відбитка ключа
-    (або часу перевірки для одноразового підтвердження).
+    знову. Ознаки «лише читання» в такому рядку немає (видиме в зіпсованій відповіді «лише читання» — це вже
+    `READ_ONLY`), тож її людина перевіряє в кабінеті.
+    `None` — підтвердити не можна, і жоден запис не діє: ключ лише на читання (T3.13); перелік дозволів є, а
+    `read_only` не рівно `False`; немає відбитка ключа (або часу перевірки для одноразового підтвердження).
     """
     if details is None:
         return None
@@ -365,6 +366,8 @@ def confirmation_target(details: dict[str, Any] | None, checked_at_ms: int | Non
     raw = details.get("permissions")
     scope: dict[str, Any] = {"reason": details.get("reason"), "read_only": read_only}
     if isinstance(raw, dict):
+        if read_only is not False:
+            return None
         permissions: dict[str, list[str]] = {}
         for category, items in raw.items():
             values = sorted(str(item) for item in items) if isinstance(items, list) else [repr(items)]

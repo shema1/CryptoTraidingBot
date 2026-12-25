@@ -55,6 +55,8 @@ async def _account(
     if result is not None:
         details = {
             "reason": "unknown_permission:FiatP2P.FiatP2POrder",
+            # Як пише справжня перевірка: з переліком дозволів завжди є й ознака (T3.13, без неї — відмова).
+            "read_only": False,
             "permissions": {"FiatP2P": ["FiatP2POrder"]},
             "warnings": [],
             "key_fingerprint": fingerprint or key_fingerprint(SecretStr(KEY)),

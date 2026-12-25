@@ -97,6 +97,7 @@ ExchangeError
 │   │   ├── PrivateStreamLost     приватний WS втрачено
 │   │   └── PublicStreamLost      публічний WS свічок втрачено (T5.2)
 │   └── MalformedResponse         відповідь не вдалося нормалізувати
+│       └── MalformedKeyInfo(read_only, withdraw)  лише `query-api`: зіпсоване поле, але відомі ознаки збережено (T3.13)
 ├── RateLimited(retry_after_ms, ip_ban, ip_limit)
 ├── DuplicateClientOrderId        ордер з цим clientOrderId УЖЕ є на біржі — НЕ відмова
 ├── RequestRejected(code, reason) біржа точно не виконала запит
@@ -643,7 +644,12 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   `CHECK_FAILED`. Попередження, які самі не блокують:
   `master_account_key`, `no_ip_whitelist`, `expires_soon` (≤ `EXPIRY_WARNING_DAYS` = 7 днів), `no_trade_permission`
   (бракує торгового дозволу, а результат уже `WITHDRAW_ENABLED` чи ключ лише на читання), `unknown_permission:…`
-  (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING` чи `READ_ONLY`).
+  (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING` чи `READ_ONLY`), `malformed_response` (нижче).
+- **Зіпсована відповідь не губить того, що біржа однозначно повідомила** (T3.13): нерозбірне поле дає
+  `MalformedKeyInfo` з ознаками `read_only` і `withdraw`. `Withdraw` серед значень `permissions` будь-якої форми →
+  `WITHDRAW_ENABLED`, інакше `readOnly = 1` → `READ_ONLY`; в обох випадках попередження `malformed_response`, а в
+  `key_check_details` — `read_only` без переліку дозволів. Решта (ключ на запис або зіпсоване саме `readOnly`) —
+  `UNVERIFIABLE` (`malformed_response`).
 - **Допуск ботів** (`account_trading_block(session, account_id, *, settings, checked_since_ms)`, етап 5 / T4.4; та
   сама функція `_block` у `key_statuses` і в стартовому статусі): `None` лише якщо акаунт цього комп'ютера, набір
   ключів режиму, перевірку зроблено **цим** процесом (`key_check_at_ms ≥ checked_since_ms`), перевірено саме ключ із
@@ -661,13 +667,13 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   Запис `audit_log`: `keys.unverifiable_confirmed`, `actor = cli` (`UNVERIFIABLE_CONFIRM_ACTOR`; запис іншого
   `actor` не діє), `confirmed = true`, `target` = `confirmation_target(details, key_check_at_ms)` — відбиток ключа + відбиток
   причини, ознаки «лише читання» (`read_only`) й непорожніх дозволів (порядок і порожні категорії не впливають). Новий
-  ключ, новий дозвіл, інша ознака чи інша причина — нове підтвердження. `read_only = true` → `None`: підтвердити не
-  можна, і жоден запис не діє, навіть для рядка `UNVERIFIABLE`, записаного до T3.13 (CLI відмовляє як за рядка без
-  відбитка ключа: перезапустити бекенд). Без переліку дозволів від біржі (`malformed_response`, `endpoint_unavailable`,
+  ключ, новий дозвіл, інша ознака чи інша причина — нове підтвердження. `read_only = true` або перелік
+  дозволів без `read_only = false` → `None`: підтвердити не можна, і жоден запис не діє, навіть для рядка
+  `UNVERIFIABLE`, записаного до T3.13 (CLI відмовляє як за рядка без відбитка ключа: перезапустити бекенд). Без переліку дозволів від біржі (`malformed_response`, `endpoint_unavailable`,
   `rejected:…`) підтвердження одноразове: у `target` входить `key_check_at_ms`, тож після наступної перевірки
-  його треба дати знову. Ознака «лише читання» тоді теж невідома, і код її не перевірить: людина звіряє в кабінеті, що
-  ключ має «Читання і запис», «Ордери» й «Позиції» (runbook `getting-started.md`). Діє одразу, без перезапуску; не відкликається (замінити ключ). Що дію пише лише CLI,
-  перевіряє `tests/test_guard_hook.py`.
+  його треба дати знову. «Лише читання» біржа тоді не показала, і код цього не перевірить:
+  людина звіряє в кабінеті, що ключ має «Читання і запис», «Ордери» й «Позиції» (runbook `getting-started.md`). Діє
+  одразу, без перезапуску; не відкликається (замінити ключ). Що дію пише лише CLI, перевіряє `tests/test_guard_hook.py`.
 - **Статус** — `GET /system/keys` (`key_statuses`, без ключів і відбитка; `app/api/README.md`).
 - **Перевірено на Testnet і Demo** (2026-11-19, `tests/exchange/test_key_check_network.py`): `query-api` доступний
   в обох режимах; відповідь містить і порожні категорії (Demo — менший перелік); ключі ботів мають

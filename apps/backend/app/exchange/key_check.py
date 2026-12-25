@@ -5,8 +5,9 @@
 одного з `TRADE_PERMISSIONS` — `TRADE_PERMISSION_MISSING` (вхід міг би пройти, а SL — ні). Правило fail-closed: `OK`
 дає лише відповідь, у якій ключ не лише на читання, є всі торгові дозволи, а кожен непорожній дозвіл — з відомого
 безпечного переліку `SAFE_PERMISSIONS`. Невідомий дозвіл, незрозуміла відповідь чи маршрут, якого немає, —
-`UNVERIFIABLE` (боти режиму стоять до ручного підтвердження людиною, `app/exchange/accounts.py`). Збій мережі чи
-сервера — `CHECK_FAILED` (не «ок» і не «вивід»: перевірку можна повторити).
+`UNVERIFIABLE` (боти режиму стоять до ручного підтвердження людиною, `app/exchange/accounts.py`). Якщо в незрозумілій
+відповіді все ж видно право виводу чи «лише читання», — `WITHDRAW_ENABLED` / `READ_ONLY`. Збій мережі чи сервера —
+`CHECK_FAILED` (не «ок» і не «вивід»: перевірку можна повторити).
 
 Модуль чистий: не читає `Settings`, не пише в БД. Ключа не зберігає й не логує; у `details` — лише білий список полів
 відповіді (без `apiKey`, `userID`, IP-адрес). `key_fingerprint` — короткий sha256 публічної частини ключа (не
@@ -29,6 +30,7 @@ from app.exchange.errors import (
     AdapterConfigError,
     ExchangeAuthError,
     ExchangeError,
+    MalformedKeyInfo,
     MalformedResponse,
     RequestRejected,
 )
@@ -65,6 +67,8 @@ SAFE_PERMISSIONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
     }
 )
 WITHDRAW_PERMISSION: Final = "Withdraw"
+# Причина `UNVERIFIABLE`, а за відомих із зіпсованої відповіді `WITHDRAW_ENABLED` / `READ_ONLY` — попередження.
+MALFORMED_RESPONSE: Final = "malformed_response"
 # Дозволи, без яких бот не торгує й не захищає позицію USDT-perpetual на UTA — потрібні **усі**. Перевірено на Testnet
 # (2026-11-20, T3.9, `experiments/key_permission_pairs.py`, рішення 0032): у кабінеті Bybit окремої галочки
 # `DerivativesTrade` немає — ключ, створений лише з «Контракт: Ордери, Позиції», біржа повертає з
@@ -175,6 +179,21 @@ def failed(result: KeyCheckResult, reason: str) -> KeyCheckOutcome:
     return KeyCheckOutcome(result=result, reason=reason, details={"reason": reason, "warnings": []})
 
 
+def _classify_malformed(info: MalformedKeyInfo) -> KeyCheckOutcome:
+    """Зіпсована відповідь: видиме право виводу чи «лише читання» не губиться — `UNVERIFIABLE` людина могла б
+    підтвердити (T3.13). Порядок той самий: вивід → лише читання. Що відповідь зіпсована, видно в попередженні.
+    Інакше — `UNVERIFIABLE` без переліку дозволів (підтвердження одноразове)."""
+    if info.withdraw:
+        result, reason = KeyCheckResult.WITHDRAW_ENABLED, "withdraw_permission"
+    elif info.read_only is True:
+        result, reason = KeyCheckResult.READ_ONLY, "read_only"
+    else:
+        return failed(KeyCheckResult.UNVERIFIABLE, MALFORMED_RESPONSE)
+    warnings = (MALFORMED_RESPONSE,)
+    details: dict[str, Any] = {"read_only": info.read_only, "warnings": list(warnings), "reason": reason}
+    return KeyCheckOutcome(result=result, reason=reason, warnings=warnings, details=details)
+
+
 async def check_key(source: ApiKeyInfoSource | None) -> KeyCheckOutcome:
     """Запитати дозволи і класифікувати. `None` — ключа немає (без мережі).
 
@@ -187,8 +206,10 @@ async def check_key(source: ApiKeyInfoSource | None) -> KeyCheckOutcome:
         info = await source.fetch_api_key_info()
     except ExchangeAuthError:
         return failed(KeyCheckResult.KEY_INVALID, "auth_failed")
+    except MalformedKeyInfo as exc:
+        return _classify_malformed(exc)
     except MalformedResponse:
-        return failed(KeyCheckResult.UNVERIFIABLE, "malformed_response")
+        return failed(KeyCheckResult.UNVERIFIABLE, MALFORMED_RESPONSE)
     except AdapterConfigError:
         return failed(KeyCheckResult.UNVERIFIABLE, "endpoint_unavailable")
     except RequestRejected as exc:

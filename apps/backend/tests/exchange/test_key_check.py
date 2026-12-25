@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import traceback
 from collections.abc import Mapping
 from itertools import combinations
 
@@ -20,6 +21,7 @@ from app.exchange.errors import (
     ExchangeAuthError,
     ExchangeTimeout,
     ExchangeUnavailable,
+    MalformedKeyInfo,
     MalformedResponse,
     RateLimited,
     RequestRejected,
@@ -181,6 +183,35 @@ async def test_malformed_key_info_is_not_guessed(fake_clock: FakeClock, override
     async with _open(fake_clock, _key_handler(_ok(_key_body(**overrides)))) as (adapter, _limiter, _private):
         with pytest.raises(MalformedResponse):
             await adapter.fetch_api_key_info()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("overrides", "read_only", "withdraw"),
+    [
+        ({"readOnly": 1, "ips": None}, True, False),
+        ({"readOnly": 0, "ips": None}, False, False),
+        ({"readOnly": "1"}, None, False),
+        ({"readOnly": 0, "permissions": {"Wallet": [1, "Withdraw"]}}, False, True),
+        ({"readOnly": None, "permissions": {"Wallet": ["Withdraw"]}}, None, True),
+        # Лише значення: назва категорії — не дозвіл.
+        ({"readOnly": 0, "permissions": {"Withdraw": None}}, False, False),
+    ],
+    ids=["read-only", "write", "flag-broken", "withdraw", "withdraw-and-flag", "category-name"],
+)
+async def test_malformed_key_info_keeps_known_facts_without_the_answer(
+    fake_clock: FakeClock, overrides: dict[str, object], read_only: bool | None, withdraw: bool
+) -> None:
+    """T3.13: виняток несе лише дві ознаки — ні ключа, ні UID, ні IP, ні іншого вмісту відповіді."""
+    async with _open(fake_clock, _key_handler(_ok(_key_body(**overrides)))) as (adapter, _limiter, _private):
+        with pytest.raises(MalformedKeyInfo) as caught:
+            await adapter.fetch_api_key_info()
+    error = caught.value
+    assert (error.read_only, error.withdraw) == (read_only, withdraw)
+    assert set(vars(error)) == {"read_only", "withdraw"}
+    text = "".join(traceback.format_exception(error)) + repr(error) + repr(error.__cause__)
+    for value in (API_KEY, "24617703", "24617000", "13770661", "203.0.113.7"):
+        assert value not in text
 
 
 @pytest.mark.asyncio

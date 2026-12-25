@@ -19,6 +19,7 @@ from app.exchange.errors import (
     ExchangeTimeout,
     ExchangeUnavailable,
     InsufficientMargin,
+    MalformedKeyInfo,
     MalformedResponse,
     OrderNotActive,
     OrderRejected,
@@ -42,6 +43,7 @@ from app.exchange.errors import (
         (PrivateStreamLost, ExchangeUnavailable),
         (PublicStreamLost, ExchangeUnavailable),
         (MalformedResponse, ExchangeOutcomeUnknown),
+        (MalformedKeyInfo, MalformedResponse),
         (RateLimited, ExchangeError),
         (DuplicateClientOrderId, ExchangeError),
         (RequestRejected, ExchangeError),
@@ -140,6 +142,7 @@ NOT_REJECTIONS: list[BaseException] = [
     PrivateStreamLost("x"),
     PublicStreamLost("x"),
     MalformedResponse("x"),
+    MalformedKeyInfo("x", read_only=True, withdraw=False),
     RateLimited(retry_after_ms=1_000),
     # T3.11: IP-бан і 10018 для `place_order` — теж `SUBMISSION_UNKNOWN`, не відмова.
     RateLimited("ip banned", ip_ban=True),

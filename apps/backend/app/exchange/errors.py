@@ -70,6 +70,17 @@ class MalformedResponse(ExchangeOutcomeUnknown):
     """Відповідь біржі не вдалося нормалізувати в доменні типи. Запит міг виконатися — результат невідомий."""
 
 
+class MalformedKeyInfo(MalformedResponse):
+    """Відповідь про дозволи ключа (`query-api`) не розібрано повністю, але те, що біржа однозначно повідомила, відоме
+    (T3.13): інакше через одне зіпсоване поле губилися б `readOnly = 1` і право виводу. Лише ознаки, без вмісту
+    відповіді. `read_only=None` — сама ознака незрозуміла; `withdraw=True` — у `permissions` видно право виводу."""
+
+    def __init__(self, message: str, *, read_only: bool | None, withdraw: bool) -> None:
+        super().__init__(message)
+        self.read_only = read_only
+        self.withdraw = withdraw
+
+
 class RateLimited(ExchangeError):
     """Перевищено ліміт запитів.
 

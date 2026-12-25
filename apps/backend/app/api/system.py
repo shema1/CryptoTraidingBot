@@ -107,7 +107,8 @@ class AccountKeyCheck(ApiModel):
     warnings: list[str]
     """Попередження, які самі не блокують: `no_ip_whitelist`, `expires_soon`, `master_account_key`,
     `no_trade_permission` (бракує торгового дозволу, а результат уже `WITHDRAW_ENABLED` чи ключ лише на читання),
-    `unknown_permission:…` (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING` чи `READ_ONLY`)."""
+    `unknown_permission:…` (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING` чи `READ_ONLY`),
+    `malformed_response` (відповідь біржі зіпсована, але `WITHDRAW_ENABLED` чи `READ_ONLY` з неї видно)."""
     unverifiable_confirmed: bool
     """`UNVERIFIABLE` підтверджено людиною для ключа й дозволів останньої перевірки (за відбитком у БД; якщо ключ
     у `.env` з того часу замінили, `trading_block` = `KEY_NOT_CHECKED`); підтверджує лише людина з терміналу."""

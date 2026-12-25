@@ -91,12 +91,13 @@ from app.exchange.errors import (
     ExchangeOutcomeUnknown,
     ExchangeTimeout,
     ExchangeUnavailable,
+    MalformedKeyInfo,
     MalformedResponse,
     PrivateStreamLost,
     RateLimited,
     RequestRejected,
 )
-from app.exchange.key_check import ApiKeyInfo
+from app.exchange.key_check import WITHDRAW_PERMISSION, ApiKeyInfo
 from app.exchange.rate_limit import (
     FIXED_METHOD_PRIORITY as _FIXED_PRIORITY,
 )
@@ -1371,8 +1372,10 @@ class BybitAdapter:
     async def fetch_api_key_info(self) -> ApiKeyInfo:
         """Дозволи ключа, яким підписано запит (`GET /v5/user/query-api`, ТЗ §14, T3.6). Пріоритет — звірка.
 
-        Повертає лише білий список полів (без `apiKey`, `userID`, IP). Незрозуміла відповідь — `MalformedResponse`:
-        `app/exchange/key_check.py` трактує її як `UNVERIFIABLE`, а не як «права виводу немає».
+        Повертає лише білий список полів (без `apiKey`, `userID`, IP). Незрозуміла відповідь — `MalformedResponse`
+        (зіпсоване поле — `MalformedKeyInfo` з відомими ознаками): `app/exchange/key_check.py` трактує її як
+        `UNVERIFIABLE`, а не як «права виводу немає»; видиме право виводу чи «лише читання» — як `WITHDRAW_ENABLED` /
+        `READ_ONLY`.
         """
         body = await self._private_read(
             path=PATH_API_KEY_INFO, params={}, priority=RequestPriority.RECONCILE, group=EndpointGroup.API_KEY_INFO
@@ -3000,8 +3003,31 @@ def _parse_transaction(row: dict[str, object]) -> AccountTransaction:
 
 
 def _parse_api_key_info(result: dict[str, object]) -> ApiKeyInfo:
-    read_only = result.get("readOnly")
-    if type(read_only) is not int or read_only not in (0, 1):
+    """Розбір `query-api`. Будь-яке зіпсоване поле — `MalformedKeyInfo` з тим, що біржа все ж однозначно повідомила."""
+    read_only = _read_only_flag(result)
+    try:
+        return _strict_api_key_info(result, read_only)
+    except MalformedResponse as exc:
+        withdraw = _mentions_withdraw(result.get("permissions"))
+        raise MalformedKeyInfo(str(exc), read_only=read_only, withdraw=withdraw) from exc
+
+
+def _read_only_flag(result: dict[str, object]) -> bool | None:
+    raw = result.get("readOnly")
+    return raw == 1 if type(raw) is int and raw in (0, 1) else None
+
+
+def _mentions_withdraw(raw: object) -> bool:
+    """Чи є `Withdraw` серед значень `permissions` будь-якої форми (назви категорій не рахуються)."""
+    if type(raw) is dict:
+        return any(_mentions_withdraw(value) for value in raw.values())
+    if type(raw) is list:
+        return any(_mentions_withdraw(value) for value in raw)
+    return raw == WITHDRAW_PERMISSION
+
+
+def _strict_api_key_info(result: dict[str, object], read_only: bool | None) -> ApiKeyInfo:
+    if read_only is None:
         raise MalformedResponse("bybit: readOnly не є 0 або 1")
     raw_permissions = _obj(result, "permissions")
     permissions: dict[str, tuple[str, ...]] = {}
@@ -3023,7 +3049,7 @@ def _parse_api_key_info(result: dict[str, object]) -> ApiKeyInfo:
     # `note` — довільна назва ключа від власника; не впливає на рішення, тож нерядок просто ігнорується.
     note = result.get("note")
     return ApiKeyInfo(
-        read_only=read_only == 1,
+        read_only=read_only,
         permissions=MappingProxyType(permissions),
         ip_bound=any(ip not in ("", "*") for ip in cast("list[str]", ips)),
         is_master=is_master,
