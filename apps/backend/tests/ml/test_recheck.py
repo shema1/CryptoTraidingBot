@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 from sqlalchemy import func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
+from sqlalchemy.orm.attributes import set_committed_value
 from structlog.testing import capture_logs
 
 import app
@@ -477,6 +478,34 @@ async def test_a_rule_only_trial_with_foreign_reports_is_a_mismatch(conn: AsyncC
         assert outcome.causes == (CAUSE_UNKNOWN,), name
 
 
+async def test_every_part_of_the_row_is_compared(conn: AsyncConnection) -> None:
+    """Чужий ряд для DSR/PBO чи рецепт при чесних звітах фолдів: видно саме змінене поле."""
+    candles, split = _short_market()
+    await _store(conn, candles)
+    sessions = _sessions(conn)
+    inputs = await _load(sessions, split)
+    changes: dict[str, Callable[[ExperimentTrial], dict[str, Any]]] = {
+        "oos_results": lambda row: {"oos_results": [*row.oos_results[:-1], "0.5"]},
+        "oos_entry_ms": lambda row: {"oos_entry_ms": [*row.oos_entry_ms[:-1], row.oos_entry_ms[-1] + HOUR_MS]},
+        "params.note": lambda row: {"params": {**row.params, "note": 1}},
+        "metrics.folds": lambda row: {"metrics": {**row.metrics, "folds": row.metrics["folds"][:-1]}},
+    }
+    _experiment, honest = await _rule_only(sessions, inputs, split, settings=_WIDE)
+    for number, (field, change) in enumerate(changes.items(), start=2):
+        async with sessions() as session, session.begin():
+            row = await session.get(ExperimentTrial, honest)
+            assert row is not None
+            columns = {column.name: getattr(row, column.name) for column in ExperimentTrial.__table__.columns}
+            del columns["id"]
+            copied = ExperimentTrial(**{**columns, "trial_no": number, **change(row)})
+            session.add(copied)
+            await session.flush()
+            trial_id = copied.id
+        outcome = await recheck_trial(sessions, trial_id)
+        assert outcome.mismatched == (field,)
+        assert outcome.proof is None
+
+
 async def test_a_meta_trial_with_foreign_reports_is_a_mismatch(conn: AsyncConnection) -> None:
     """Звіти правила без фільтра і стресу вирішують G1, тож підміна кожного з них має бути видна."""
     books, split = _three_fold_setup()
@@ -533,11 +562,34 @@ async def test_a_meta_trial_with_foreign_reports_is_a_mismatch(conn: AsyncConnec
                 folds=(*honest[:-1], last.model_copy(update={"meta": meta})),
             )
             ids[name] = trial.trial_id
-    assert (await recheck_trial(sessions, ids.pop(""))).matched
+    source = ids.pop("")
+    assert (await recheck_trial(sessions, source)).matched
     for name, trial_id in ids.items():
         outcome = await recheck_trial(sessions, trial_id)
         assert not outcome.matched, name
         assert all(field.startswith(f"metrics.folds.meta.{name}") for field in outcome.mismatched), outcome.mismatched
+
+    async def with_quality(number: int, change: Callable[[dict[str, Any]], dict[str, Any]]) -> int:
+        """Копія чесної спроби з іншою діагностикою ймовірностей у фолдах."""
+        async with sessions() as session, session.begin():
+            row = await session.get(ExperimentTrial, source)
+            assert row is not None
+            columns = {column.name: getattr(row, column.name) for column in ExperimentTrial.__table__.columns}
+            del columns["id"]
+            assert any("model_quality" in block for block in row.metrics["folds"])
+            folds = [change(dict(block)) for block in row.metrics["folds"]]
+            copied = ExperimentTrial(**{**columns, "trial_no": number, "metrics": {**row.metrics, "folds": folds}})
+            session.add(copied)
+            await session.flush()
+            return copied.id
+
+    # Спроба до рішення 0066 діагностики не має: це не чужий звіт. Записана діагностика звіряється, як решта.
+    old = await with_quality(90, lambda block: {key: item for key, item in block.items() if key != "model_quality"})
+    assert (await recheck_trial(sessions, old)).matched
+    changed = await with_quality(91, lambda block: {**block, "model_quality": {"auc": "0.9"}})
+    outcome = await recheck_trial(sessions, changed)
+    assert outcome.mismatched
+    assert all(field.startswith("metrics.folds.model_quality") for field in outcome.mismatched), outcome.mismatched
 
 
 # --- Чого не перераховують -------------------------------------------------------------------------------------------
@@ -701,6 +753,20 @@ async def test_opening_needs_the_proof_of_this_very_row(conn: AsyncConnection) -
         experiment.params = {**original, "note": "змінено"}
     with pytest.raises(ValueError, match=f"{HOLDOUT_BLOCK_RECHECK}.*змінився"):
         await _open(sessions, experiment_id, trial_id, model, proof)
+    # Сесія прочитала рядок ще до зміни: звіряється свіжий, а не той, що в її пам'яті.
+    async with sessions() as session:
+        experiment = await session.get(Experiment, experiment_id)
+        assert experiment is not None
+        set_committed_value(experiment, "params", original)
+        with pytest.raises(ValueError, match=f"{HOLDOUT_BLOCK_RECHECK}.*змінився"):
+            await statistics.open_holdout_after_gate(
+                session,
+                experiment_id=experiment_id,
+                trial_id=trial_id,
+                model_version=model,
+                proof=proof,
+                thresholds=_LOOSE,
+            )
     async with sessions() as session, session.begin():
         experiment = await session.get(Experiment, experiment_id)
         assert experiment is not None
