@@ -62,6 +62,7 @@ from app.ml.validation import (
     target_payload,
 )
 from app.risk.costs import CostModel
+from tests.ml.holdout_proofs import recheck_record
 from tests.ml.test_artifacts import (
     backtest_report,
     extra_losers,
@@ -274,6 +275,59 @@ async def test_an_admission_without_its_data_hash_gives_no_candidate_and_no_retr
             await promote_to_candidate(session, model_version=candidate, oos_trades=_oos_trades(world))
         with pytest.raises(ArtifactError, match="data_hash"):
             await retrain_registered_recipe(session, (), validation_version=world.evidence, root=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [None, {}, {"trial_sha256": None}, {"trial_sha256": "0" * 64, "rechecked_at_ms": 1}],
+    ids=["missing", "empty", "null-hash", "foreign-hash"],
+)
+async def test_an_opening_without_its_recheck_gives_no_admission_and_no_candidate(  # type: ignore[no-untyped-def]
+    conn: AsyncConnection, tmp_path, record: dict[str, Any] | None
+) -> None:
+    """Відкриття без перерахунку (старий код, запис у БД напряму) чи з чужим хешем (рішення 0074)."""
+    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+        world = await _world(session, tmp_path, version="lgbm-meta-2026-12-25-001", g1={"recheck": record})
+        with pytest.raises(ArtifactError, match="перерахунк"):
+            await _refused_admission(session, world)
+        # Навіть із записаним успішним допуском `CANDIDATE` не виникає.
+        await _admit(session, world)
+        candidate = await _candidate(session, tmp_path, world, version="lgbm-meta-2026-12-25-002", dirty=False)
+        with pytest.raises(ArtifactError, match="перерахунк"):
+            await promote_to_candidate(session, model_version=candidate, oos_trades=_oos_trades(world))
+
+
+async def test_a_journal_changed_after_the_opening_gives_no_admission_and_no_candidate(  # type: ignore[no-untyped-def]
+    conn: AsyncConnection, tmp_path
+) -> None:
+    """`experiments.params` змінили після відкриття: hold-out перевіряв би не той рецепт, що пройшов перерахунок."""
+    async with AsyncSession(bind=conn, expire_on_commit=False) as session:
+        world = await _world(session, tmp_path, version="lgbm-meta-2026-12-25-011")
+        params = (
+            await session.execute(select(Experiment.params).where(Experiment.id == world.experiment_id))
+        ).scalar_one()
+        # Без зміни журналу ці перевірки пройдено: допуск спиняється вже на налаштуваннях і рядах.
+        with pytest.raises(ArtifactError) as before:
+            await _refused_admission(session, world)
+        assert "перерахунк" not in str(before.value)
+        await _admit(session, world)
+        candidate = await _candidate(session, tmp_path, world, version="lgbm-meta-2026-12-25-012", dirty=False)
+        change = update(Experiment).where(Experiment.id == world.experiment_id)
+        # `conn`, а не сесія: рядок у пам'яті сесії лишається старим, і звіряти треба свіжий.
+        await conn.execute(change.values(params={**params, "note": "змінено"}))
+        with pytest.raises(ArtifactError, match="перерахунк"):
+            await promote_to_candidate(session, model_version=candidate, oos_trades=_oos_trades(world))
+        await conn.execute(
+            update(HoldoutOpening)
+            .where(HoldoutOpening.id == world.opening_id)
+            .values(result=HoldoutOpening.result.op("-")("admission"))
+        )
+        with pytest.raises(ArtifactError, match="перерахунк"):
+            await _refused_admission(session, world)
+        await conn.execute(change.values(params=params))
+        await _admit(session, world)
+        meta = await promote_to_candidate(session, model_version=candidate, oos_trades=_oos_trades(world))
+        assert meta["status"] == "CANDIDATE"
 
 
 async def test_loosened_g1_does_not_give_a_candidate(conn: AsyncConnection, tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -903,6 +957,7 @@ async def _candidate(session: AsyncSession, root: Path, world: World, *, version
 async def _open(session: AsyncSession, world: World, *, result: dict[str, Any] | None = None) -> int:
     payload = dict(_G1 if result is None else result)
     payload["trial_id"] = world.trial_id
+    payload.setdefault("recheck", await recheck_record(session, world.trial_id))
     opening = await _open_holdout(
         session,
         research_line=world.symbol,

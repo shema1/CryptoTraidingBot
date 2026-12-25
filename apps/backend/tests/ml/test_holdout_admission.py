@@ -57,6 +57,7 @@ from app.ml.validation import (
 )
 from app.risk.costs import CostModel
 from app.risk.limits import RiskLimits
+from tests.ml.holdout_proofs import recheck_record
 from tests.ml.test_artifacts import isotonic_calibrator, random_booster, trade, walk_forward_trades
 from tests.ml.test_direct_admission import TARGET as DIRECT_TARGET
 from tests.ml.test_direct_admission import _direct_trial
@@ -275,7 +276,7 @@ async def _meta_world(
         holdout_to_ms=split.holdout_to_ms,
         experiment_id=experiment_id,
         model_version=evidence,
-        result={**_G1, **(g1 or {}), "trial_id": trial_id},
+        result={**_G1, "recheck": await recheck_record(session, trial_id), **(g1 or {}), "trial_id": trial_id},
     )
     return World(
         books=books,
@@ -551,7 +552,7 @@ async def _second_opening(session: AsyncSession, world: World, *, version: str |
         holdout_to_ms=world.split.holdout_to_ms,
         experiment_id=world.experiment_id,
         model_version=world.version if version is None else version,
-        result={**_G1, "trial_id": world.trial_id},
+        result={**_G1, "trial_id": world.trial_id, "recheck": await recheck_record(session, world.trial_id)},
     )
     return opened.opening_id
 
@@ -731,7 +732,7 @@ async def _direct_world(
         holdout_to_ms=split.holdout_to_ms,
         experiment_id=experiment_id,
         model_version=evidence,
-        result={**_G1, "trial_id": trial_id},
+        result={**_G1, "trial_id": trial_id, "recheck": await recheck_record(session, trial_id)},
     )
     return World(
         books=books,

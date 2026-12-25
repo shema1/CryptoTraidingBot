@@ -30,6 +30,12 @@ async def proof_for(
     )
 
 
+async def recheck_record(session: AsyncSession, trial_id: int) -> dict[str, object]:
+    """`result.recheck`, як його пише справжнє відкриття: для тестів, що пишуть відкриття в обхід G1."""
+    proof = await proof_for(session, trial_id)
+    return {"trial_sha256": proof.trial_sha256, "rechecked_at_ms": proof.rechecked_at_ms}
+
+
 async def open_holdout_after_gate(
     session: AsyncSession,
     *,

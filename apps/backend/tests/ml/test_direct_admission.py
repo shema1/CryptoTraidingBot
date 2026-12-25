@@ -78,7 +78,7 @@ from app.ml.validation import (
     target_payload,
 )
 from app.risk.limits import RiskLimits
-from tests.ml.holdout_proofs import open_holdout_after_gate
+from tests.ml.holdout_proofs import open_holdout_after_gate, recheck_record
 from tests.ml.test_artifacts import (
     backtest_report,
     holdout_trades,
@@ -348,7 +348,7 @@ async def test_direct_model_reaches_candidate_only_through_its_holdout_and_never
             holdout_to_ms=split.holdout_to_ms,
             experiment_id=experiment_id,
             model_version=evidence,
-            result={**_G1, "trial_id": trial_id},
+            result={**_G1, "trial_id": trial_id, "recheck": await recheck_record(session, trial_id)},
         )
         report = backtest_report(holdout_trades(start=split.holdout_from_ms), seed=SEED).model_copy(
             update={"symbol": BTC}

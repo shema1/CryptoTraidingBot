@@ -101,6 +101,7 @@ from app.ml.models import (
     ModelArtifact,
     is_mechanical,
 )
+from app.ml.recheck_proof import trial_sha256
 from app.ml.statistics import (
     DEFAULT_BOOTSTRAP_REPLICATES,
     DSR_MIN,
@@ -1092,7 +1093,8 @@ async def record_holdout_admission(
 
     Перевірки до розрахунку (будь-яка відмова нічого не пише):
 
-    - відкриття, модель допуску і спроба G1 (`_admission_context`);
+    - відкриття, модель допуску і спроба G1 (`_admission_context`), і те, що рядки експерименту й спроби — ті самі,
+      які пройшли перерахунок перед відкриттям (`result.recheck.trial_sha256`, рішення 0074);
     - налаштування бектесту з журналу експерименту (`params.backtest`) — ліміти live за замовчуванням (крім
       `min_equity_usd` і `max_notional_per_symbol_usd`, які не мають обмежувати торгівлю), витрати не дешевші за
       базову модель (`_require_live_settings`);
@@ -1238,6 +1240,8 @@ async def promote_to_candidate(
     trial = await _g1_trial(session, opening, result)
     if admission.get("trial_id") != trial.id:
         raise ArtifactError("допуск не цієї спроби G1")
+    # Ще раз після допуску: між ним і переходом журнал міг змінитись (рішення 0074).
+    _require_rechecked_trial(result, await _experiment(session, opening.experiment_id), trial)
     trades = tuple(oos_trades)
     _corridor_trades_match(trades, trial, admission)
     seed = int(meta["reproducibility"]["seed"])
@@ -1713,10 +1717,25 @@ async def _g1_trial(session: AsyncSession, opening: HoldoutOpening, result: Mapp
     trial_id = result.get("trial_id")
     if type(trial_id) is not int:
         raise ArtifactError("у відкритті немає спроби G1")
-    trial = await session.get(ExperimentTrial, trial_id)
+    trial = await session.get(ExperimentTrial, trial_id, populate_existing=True)
     if trial is None or trial.experiment_id != opening.experiment_id:
         raise ArtifactError("спроба G1 не цього експерименту")
     return trial
+
+
+def _require_rechecked_trial(result: Mapping[str, Any], experiment: Experiment, trial: ExperimentTrial) -> None:
+    """Відкриття спирається на перерахунок саме цих рядків журналу (рішення 0074).
+
+    Запису `result.recheck` немає (відкрито старим кодом чи в обхід `open_holdout_after_gate`) або експеримент чи
+    спроба відтоді змінились — відмова: hold-out перевіряв би не той рецепт, що пройшов перерахунок і G1. Законно ці
+    рядки не змінюються: відкриття пише на експерименті лише `n_trials_line`, `dsr`, `pbo`, яких у хеші немає.
+    """
+    record = result.get("recheck")
+    stored = record.get("trial_sha256") if isinstance(record, Mapping) else None
+    if type(stored) is not str or not stored:
+        raise ArtifactError("у відкритті немає перерахунку спроби (`result.recheck`, рішення 0074)")
+    if stored != trial_sha256(experiment, trial):
+        raise ArtifactError("експеримент чи спроба змінились після перерахунку, на якому відкрито hold-out")
 
 
 def _recipe_matches_trial(meta: Mapping[str, Any], trial: ExperimentTrial) -> None:
@@ -1830,6 +1849,7 @@ async def _admission_context(session: AsyncSession, opening_id: int, *, for_upda
     trial = await _g1_trial(session, opening, result)
     _recipe_matches_trial(evidence.metadata_json, trial)
     await _refuse_second_chance(session, opening, evidence.model_version, trial.id)
+    _require_rechecked_trial(result, experiment, trial)
     return _AdmissionContext(
         opening=opening, result=result, evidence=evidence, experiment=experiment, split=split, trial=trial
     )
