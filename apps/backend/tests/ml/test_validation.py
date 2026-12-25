@@ -11,6 +11,7 @@ from hypothesis import strategies as st
 
 from app.data.gaps import GapRange
 from app.exchange.types import PositionSide
+from app.ml.artifacts import _lgbm_payload
 from app.ml.features import (
     HOUR_MS,
     SOURCE_LIQUIDATIONS,
@@ -19,6 +20,7 @@ from app.ml.features import (
     SymbolData,
     compute_features,
 )
+from app.ml.meta_model import lgbm_journal_params
 from app.ml.trade_sim import (
     DirectClass,
     DirectSample,
@@ -45,6 +47,7 @@ from app.ml.validation import (
     _opening_no,
     _sealed_holdout,
     build_split,
+    early_stopping_problem,
     guard_sample_weights,
     holdout_bounds,
     is_holdout_row,
@@ -628,3 +631,34 @@ def test_default_research_settings_can_open_the_holdout() -> None:
         maintenance_margin_rate=research.DEFAULT_MAINTENANCE_MARGIN_RATE,
     )
     assert live_limit_problem(settings) is None
+
+
+_LGBM = _lgbm_payload(lgbm_journal_params())
+_CAP = _LGBM["n_estimators"]
+
+
+@pytest.mark.parametrize(
+    ("params", "blocked"),
+    [
+        ({}, False),
+        ({"lgbm": _LGBM}, False),
+        ({"lgbm": _LGBM, "best_iteration": None}, False),
+        ({"lgbm": _LGBM, "best_iteration": [_CAP, _CAP, _CAP]}, False),
+        ({"lgbm": _LGBM, "best_iteration": [_CAP, _CAP - 1, _CAP]}, True),
+        # Однакове у всіх фолдах, але не те число, з яким учитиметься модель допуску.
+        ({"lgbm": _LGBM, "best_iteration": [40, 40]}, True),
+        # Зіпсований запис: невідомо, скільки дерев бачив G1.
+        ({"lgbm": _LGBM, "best_iteration": []}, True),
+        ({"lgbm": _LGBM, "best_iteration": _CAP}, True),
+        ({"lgbm": _LGBM, "best_iteration": [_CAP, None]}, True),
+        ({"lgbm": _LGBM, "best_iteration": [_CAP, str(_CAP)]}, True),
+        ({"lgbm": _LGBM, "best_iteration": [float(_CAP)]}, True),
+        ({"lgbm": {**_LGBM, "n_estimators": 1}, "best_iteration": [True]}, True),
+        ({"best_iteration": [_CAP]}, True),
+        ({"lgbm": {"num_leaves": 31}, "best_iteration": [_CAP]}, True),
+    ],
+)
+def test_early_stopping_is_a_problem_unless_every_fold_used_the_recipe_trees(
+    params: dict[str, Any], blocked: bool
+) -> None:
+    assert (early_stopping_problem(params) is not None) is blocked

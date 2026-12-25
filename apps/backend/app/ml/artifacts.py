@@ -127,6 +127,7 @@ from app.ml.validation import (
     backtest_from_payload,
     cheaper_costs,
     costs_payload,
+    early_stopping_problem,
     is_holdout_row,
     live_limit_problem,
     split_from_payload,
@@ -1759,11 +1760,10 @@ def _recipe_matches_trial(meta: Mapping[str, Any], trial: ExperimentTrial) -> No
         raise ArtifactError("рецепт LightGBM спроби G1 не читається") from exc
     if normalized != recipe_lgbm:
         raise ArtifactError("рецепт LightGBM моделі допуску не той, що в спробі G1")
-    best = params.get("best_iteration")
-    if best is not None and (not isinstance(best, list) or any(item != normalized["n_estimators"] for item in best)):
-        # Фолди спроби вчились з ранньою зупинкою, кожен своє число дерев. Яке з них брати для моделі
-        # на всіх даних — рішення методології (T2.12); поки fail-closed.
-        raise ArtifactError("рецепт з ранньою зупинкою: число дерев для перенавчання ще не визначене (T2.12)")
+    problem = early_stopping_problem({**params, "lgbm": normalized})
+    if problem is not None:
+        # Другий рубіж: відкриття з таким рецептом уже відмовило (`HOLDOUT_BLOCK_TREES`, рішення 0074).
+        raise ArtifactError(problem)
 
 
 async def _refuse_second_chance(

@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ml.backtest import BacktestReport, BacktestTrade
 from app.ml.decision import ENTRY_EVALUATION_PAST_FOLDS, ENTRY_RULE_WARMUP_FOLDS
 from app.ml.features import HOUR_MS
-from app.ml.models import LABEL_TYPES, Experiment, ExperimentTrial, ModelArtifact, TrialInvalidation
+from app.ml.models import LABEL_TYPES, Experiment, ExperimentTrial, HoldoutOpening, ModelArtifact, TrialInvalidation
 from app.ml.score_quality import FoldQuality, fold_quality_from_metrics
 from app.ml.strategy import DERIVATIVE_CANDIDATES, is_reference_baseline
 from app.ml.validation import (
@@ -50,6 +50,7 @@ from app.ml.validation import (
     backtest_from_payload,
     cheaper_costs,
     costs_from_payload,
+    early_stopping_problem,
     is_current_backtest,
     live_limit_problem,
 )
@@ -968,6 +969,7 @@ class _G1:
     unfiltered_total_net: Decimal | None
     scored_unfiltered_total_net: Decimal | None
     decision: GateDecision
+    journal_max_trial_id: int
 
 
 async def _evaluate_g1(
@@ -1083,6 +1085,7 @@ async def _evaluate_g1(
         unfiltered_total_net=unfiltered_total_net,
         scored_unfiltered_total_net=scored_unfiltered_total_net,
         decision=decision,
+        journal_max_trial_id=max(row.id for row in rows),
     )
 
 
@@ -1159,12 +1162,18 @@ HOLDOUT_BLOCK_TIMEFRAME = "HOLDOUT_BLOCK_TIMEFRAME"
 HOLDOUT_BLOCK_BACKTEST = "HOLDOUT_BLOCK_BACKTEST"
 HOLDOUT_BLOCK_LIMITS = "HOLDOUT_BLOCK_LIMITS"
 HOLDOUT_BLOCK_COSTS = "HOLDOUT_BLOCK_COSTS"
+# Перевірки самої спроби (рішення 0074): рання зупинка; кандидат, записаний після першого відкриття цього вікна.
+HOLDOUT_BLOCK_TREES = "HOLDOUT_BLOCK_TREES"
+HOLDOUT_BLOCK_REOPEN = "HOLDOUT_BLOCK_REOPEN"
 
 
-async def holdout_blockers(session: AsyncSession, experiment_id: str) -> tuple[str, ...]:
-    """Коди перевірок, з якими `open_holdout_after_gate` відмовить до G1. Нічого не пише й не блокує.
+async def holdout_blockers(
+    session: AsyncSession, experiment_id: str, *, trial_id: int | None = None
+) -> tuple[str, ...]:
+    """Коди перевірок, з якими `open_holdout_after_gate` відмовить, хоч G1 і пройдено. Нічого не пише й не блокує.
 
     Порожньо — ці перевірки відкриття не зупинять (G1, ліміт відкриттів і модель допуску перевіряються окремо).
+    Із `trial_id` — ще й перевірки самої спроби: рання зупинка й порядок другого відкриття (рішення 0074).
     """
     blockers: list[str] = []
     for code, check in (
@@ -1178,6 +1187,15 @@ async def holdout_blockers(session: AsyncSession, experiment_id: str) -> tuple[s
             await check(session, experiment_id)
         except ValueError:
             blockers.append(code)
+    if trial_id is not None:
+        for code, trial_check in (
+            (HOLDOUT_BLOCK_TREES, _require_recipe_trees),
+            (HOLDOUT_BLOCK_REOPEN, _require_known_before_first_opening),
+        ):
+            try:
+                await trial_check(session, experiment_id, trial_id)
+            except ValueError:
+                blockers.append(code)
     return tuple(blockers)
 
 
@@ -1224,6 +1242,10 @@ async def open_holdout_after_gate(
     Ліміти бектесту (`params.backtest`) чи витрати (`params.costs`), з якими допуск гарантовано відмовить, — теж
     `ValueError` до розрахунку, з кодом `HOLDOUT_BLOCK_LIMITS` / `HOLDOUT_BLOCK_COSTS` у тексті (рішення 0067):
     ставка нижча за `CostModel()`, ліміти не live за замовчуванням, запису немає або він зіпсований.
+    Спроба з ранньою зупинкою (рішення 0074) — `ValueError` з кодом `HOLDOUT_BLOCK_TREES` до розрахунку.
+    Вікно, що перетинається з уже відкритим будь-якою лінією, — лише для спроби, записаної в журнал до першого
+    такого відкриття, і не тією самою спробою чи моделлю: інакше `ValueError` з кодом `HOLDOUT_BLOCK_REOPEN` без
+    запису. Порядок — за `id` спроб: перше відкриття пише найбільший із них (`result.journal_max_trial_id`).
     """
     if type(model_version) is not str or not model_version:
         raise ValueError("відкриття hold-out потребує model_version моделі допуску")
@@ -1233,6 +1255,7 @@ async def open_holdout_after_gate(
     await _require_current_backtest(session, experiment_id)
     await _require_live_limits(session, experiment_id)
     await _require_base_costs(session, experiment_id)
+    await _require_recipe_trees(session, experiment_id, trial_id)
     ev = await _evaluate_g1(
         session,
         experiment_id=experiment_id,
@@ -1250,6 +1273,8 @@ async def open_holdout_after_gate(
     scored_unfiltered_total_net = ev.scored_unfiltered_total_net
     if not decision.passed or dsr is None or pbo is None:
         raise GateRejected(decision)
+    # Під lock журналу, який узяв `_evaluate_g1`: між перевіркою й записом відкриття журнал і відкриття не зміняться.
+    await _require_known_before_first_opening(session, experiment.id, trial.id, model_version=model_version)
     opened = await _open_holdout(
         session,
         research_line=experiment.research_line,
@@ -1262,6 +1287,8 @@ async def open_holdout_after_gate(
             "passed": True,
             "trial_id": trial.id,
             "trial_no": trial.trial_no,
+            # Порядок другого відкриття (рішення 0074): пізніші спроби вже бачили результат цього вікна.
+            "journal_max_trial_id": ev.journal_max_trial_id,
             "n_trials_line": len(series),
             "dsr": dsr,
             # Рішення 0066: Sharpe і SR* — за добу, розкид — похибка оцінки `λ/(T−1)`, λ — `dsr_error_inflation`.
@@ -1673,6 +1700,66 @@ async def _require_base_costs(session: AsyncSession, experiment_id: str) -> None
             f"{HOLDOUT_BLOCK_COSTS}: hold-out не відкривається, витрати експерименту дешевші за базову модель: "
             f"{', '.join(cheaper)}"
         )
+
+
+async def _require_recipe_trees(session: AsyncSession, experiment_id: str, trial_id: int) -> None:
+    """Hold-out не відкривається спробою з ранньою зупинкою (рішення 0074; `early_stopping_problem`).
+
+    Допуск її відхилить гарантовано, а відкриття вже витратило б одне з двох. Шлях до допуску — підтверджувальна
+    спроба з одним числом дерев у всіх фолдах, що проходить G1 сама.
+    """
+    trial = await _candidate_trial(session, experiment_id, trial_id)
+    if trial is None:
+        return  # Чужу чи відсутню спробу відхиляє `_load_candidate` своєю помилкою.
+    problem = early_stopping_problem(trial.params)
+    if problem is not None:
+        raise ValueError(f"{HOLDOUT_BLOCK_TREES}: hold-out не відкривається: {problem}")
+
+
+async def _require_known_before_first_opening(
+    session: AsyncSession, experiment_id: str, trial_id: int, *, model_version: str | None = None
+) -> None:
+    """Повторне відкриття вікна — лише для спроби, записаної до першого його відкриття (рішення 0074).
+
+    Вікна порівнюються за перетином і для всіх ліній: частину тих самих свічок уже видно. Прапорець спроби
+    `holdout_opened` не годиться: він діє на всю лінію й заборонив би нове вікно після зсуву. Порядок — за `id`
+    спроб, а не за часом: годинник може піти назад. Відкриття без `journal_max_trial_id` — відмова. `model_version`
+    — модель нового відкриття; у перегляді її ще немає.
+    """
+    trial = await _candidate_trial(session, experiment_id, trial_id)
+    experiment = await session.get(Experiment, experiment_id)
+    stored = None if experiment is None else experiment.params.get("validation")
+    if trial is None or not isinstance(stored, Mapping):
+        return  # Відмовляють `_load_candidate` і `_evaluate_g1` своїми помилками.
+    stmt = (
+        select(HoldoutOpening)
+        .where(
+            HoldoutOpening.holdout_from_ms < int(stored["holdout_to_ms"]),
+            HoldoutOpening.holdout_to_ms > int(stored["holdout_from_ms"]),
+        )
+        .order_by(HoldoutOpening.id)
+    )
+    openings = list((await session.execute(stmt)).scalars())
+    if not openings:
+        return
+    if any((row.result or {}).get("trial_id") == trial.id for row in openings):
+        raise ValueError(f"{HOLDOUT_BLOCK_REOPEN}: цією спробою hold-out уже відкривали")
+    if model_version is not None and any(row.model_version == model_version for row in openings):
+        raise ValueError(f"{HOLDOUT_BLOCK_REOPEN}: цією моделлю hold-out уже відкривали")
+    last_known = (openings[0].result or {}).get("journal_max_trial_id")
+    if type(last_known) is not int:
+        raise ValueError(f"{HOLDOUT_BLOCK_REOPEN}: перше відкриття не записало, які спроби вже були в журналі")
+    if trial.id > last_known:
+        raise ValueError(
+            f"{HOLDOUT_BLOCK_REOPEN}: спробу записано після першого відкриття цього hold-out, потрібен новіший відрізок"
+        )
+
+
+async def _candidate_trial(session: AsyncSession, experiment_id: str, trial_id: int) -> ExperimentTrial | None:
+    if type(trial_id) is not int:
+        return None
+    trial = await session.get(ExperimentTrial, trial_id)
+    return trial if trial is not None and trial.experiment_id == experiment_id else None
 
 
 async def _check_model(session: AsyncSession, model_version: str, experiment: Experiment) -> None:

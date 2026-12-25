@@ -596,7 +596,7 @@ async def _summarize(
             trial_selection=selection,
         )
         return summary, view
-    verdict, stopped_at, reasons = await _after_g1(sessions, ctx, experiment, opening, states)
+    verdict, stopped_at, reasons = await _after_g1(sessions, ctx, experiment, trial, opening, states)
     earlier_failed = sorted(
         row.id
         for row in ctx.openings.get(experiment.id, [])
@@ -621,13 +621,14 @@ async def _after_g1(
     sessions: SessionFactory,
     ctx: _Context,
     experiment: Experiment,
+    trial: ExperimentTrial,
     opening: HoldoutOpening | None,
     states: dict[str, str],
 ) -> tuple[str, str | None, tuple[Reason, ...]]:
     """Етапи після пройденого G1. `states` доповнюється на місці."""
     if opening is None:
         async with sessions() as session:
-            blockers = await holdout_blockers(session, experiment.id)
+            blockers = await holdout_blockers(session, experiment.id, trial_id=trial.id)
         window = _holdout_window(experiment)
         if window is not None and ctx.segment_openings.get(window, 0) >= HOLDOUT_OPENING_LIMIT:
             blockers = (*blockers, REASON_HOLDOUT_EXHAUSTED)

@@ -692,6 +692,28 @@ def live_limit_problem(settings: BacktestSettings) -> str | None:
     return None
 
 
+def early_stopping_problem(params: Mapping[str, Any]) -> str | None:
+    """Чому рецепт спроби не можна перенавчити на всіх даних через ранню зупинку; `None` — можна (рішення 0074).
+
+    Спроба без `best_iteration` вчилась журнальним рецептом: число дерев одне. Із ним кожен фолд має взяти рівно
+    `lgbm.n_estimators` дерев: інакше число дерев моделі допуску не бачив жоден фолд G1. Порожній список, інший тип
+    чи рецепт без `n_estimators` — зіпсований запис і теж відмова. Одна перевірка для відкриття hold-out
+    (`statistics.open_holdout_after_gate`) і для допуску (`artifacts._recipe_matches_trial`).
+    """
+    best = params.get("best_iteration")
+    if best is None:
+        return None
+    lgbm = params.get("lgbm")
+    trees = lgbm.get("n_estimators") if isinstance(lgbm, Mapping) else None
+    if type(trees) is not int:
+        return "рецепт з ранньою зупинкою без n_estimators: запис спроби зіпсований"
+    if not isinstance(best, list) or not best or any(type(item) is not int for item in best):
+        return "рецепт з ранньою зупинкою: best_iteration спроби зіпсований"
+    if any(item != trees for item in best):
+        return "рецепт з ранньою зупинкою: фолди вчились різним числом дерев, не n_estimators (рішення 0074)"
+    return None
+
+
 def _stored_decimal(name: str, value: object) -> Decimal:
     if type(value) is not str:
         raise ValueError(f"{name} у журналі має бути рядком Decimal")

@@ -421,7 +421,8 @@ async def test_exhausted_segment_blocks_the_holdout(conn: AsyncConnection) -> No
                 opening_no=index + 1,
                 experiment_id=other,
                 model_version=version,
-                result={"trial_id": trial},
+                # Спроба `exp` записана раніше за обидва відкриття: порядок (рішення 0074) тут ні до чого.
+                result={"trial_id": trial, "journal_max_trial_id": trial},
             )
         )
     summary = await _summary(conn, exp, _gate())

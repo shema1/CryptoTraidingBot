@@ -126,6 +126,8 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "status.research.reason.HOLDOUT_BLOCK_BACKTEST",
       "status.research.reason.HOLDOUT_BLOCK_LIMITS",
       "status.research.reason.HOLDOUT_BLOCK_COSTS",
+      "status.research.reason.HOLDOUT_BLOCK_TREES",
+      "status.research.reason.HOLDOUT_BLOCK_REOPEN",
       "status.research.reason.HOLDOUT_HUMAN",
       "status.research.reason.ADMISSION_PENDING",
       "status.research.reason.CANDIDATE_PENDING",
