@@ -15,12 +15,12 @@ import {
 const riskPerTrade = "risk.risk_per_trade_pct";
 
 // Screen sources as text: a help id typed on a screen must exist in the help file (T6.12). Plain `.ts` modules
-// count too: command definitions and screen rules name help ids (T6.22).
-const screenSources = import.meta.glob<string>(["../**/*.tsx", "../**/*.ts", "!../**/*.test.ts"], {
-  query: "?raw",
-  import: "default",
-  eager: true,
-});
+// count too: command definitions and screen rules name help ids (T6.22). Not `catalog.ts`: it lists every id, so
+// with it in the scan "a screen names this id" would pass without reading a single screen.
+const screenSources = import.meta.glob<string>(
+  ["../**/*.tsx", "../**/*.ts", "!../**/*.test.ts", "!../help/catalog.ts"],
+  { query: "?raw", import: "default", eager: true },
+);
 
 function literalHelpIds(sources: Record<string, string>): string[] {
   const ids = new Set<string>();

@@ -5,7 +5,7 @@ import { sendCommand } from "../confirm/command";
 import type { UiError } from "../errors";
 import { commandAllowed, type CommandKind, type LinkState } from "../shell/link";
 import { apiError, SESSION, stubFetch } from "../testing/fakeApi";
-import { botActionRequest, botButtonsDisabled, type BotAction } from "./botControls";
+import { botActionRequest, botButtonsDisabled, botRowStale, type BotAction } from "./botControls";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -51,6 +51,27 @@ describe("bot buttons by status", () => {
     // Start and resume still follow the row: the backend checks them anyway.
     expect(enabled(bot("RUNNING"), { stale: true })).toEqual(["pause", "stop"]);
     expect(enabled(bot("RUNNING"), { stale: true, locked: true })).toEqual([]);
+  });
+
+  it("takes staleness from the source the row came from", () => {
+    const sources = { cardError: null, listError: null, health: "ok" as const };
+    expect(botRowStale({ ...sources, fromCard: true })).toBe(false);
+    expect(botRowStale({ ...sources, fromCard: false })).toBe(false);
+    expect(botRowStale({ ...sources, fromCard: true, cardError: "впало" })).toBe(true);
+    expect(botRowStale({ ...sources, fromCard: false, listError: "впало" })).toBe(true);
+    // The other source's failure says nothing about this row.
+    expect(botRowStale({ ...sources, fromCard: true, listError: "впало" })).toBe(false);
+    expect(botRowStale({ ...sources, fromCard: false, cardError: "впало" })).toBe(false);
+  });
+
+  it("keeps pause and stop once the backend is unreachable, before the card request has failed", () => {
+    // The card read still hangs: no error yet, and the old row says STOPPED.
+    const stale = botRowStale({ fromCard: true, cardError: null, listError: null, health: "unreachable" });
+    const allowed = (kind: CommandKind) => commandAllowed(kind, { health: "unreachable", socket: "closed" });
+
+    expect(stale).toBe(true);
+    expect(enabled(bot("STOPPED"), { stale, allowed })).toEqual(["pause", "stop"]);
+    expect(enabled(bot("PAUSED", ["MANUAL"]), { stale, allowed })).toEqual(["pause", "stop"]);
   });
 
   it("blocks start and resume on a bad link and keeps pause and stop", () => {

@@ -20,7 +20,7 @@ import { ModeChip } from "../ui/ModeChip";
 import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
 import { Word, wordFor } from "../ui/Word";
-import { botActionRequest, botButtonsDisabled, type BotAction } from "./botControls";
+import { botActionRequest, botButtonsDisabled, botRowStale, type BotAction } from "./botControls";
 
 type Bot = Schemas["BotOut"];
 type BotCard = Schemas["BotCard"];
@@ -87,7 +87,7 @@ export function Bots({ session, onUnauthorized }: Props) {
   const [pendingTarget, setPendingTarget] = useState("");
   // What a command (or the form check) answered; the lists keep their own failures.
   const [error, setError] = useState<UiError | null>(null);
-  const { allowed } = useShell();
+  const { allowed, link } = useShell();
   const [notice, setNotice] = useState<string | null>(null);
   const commands = useConfirmedCommands(session, onUnauthorized, (text) => {
     setNotice(null);
@@ -250,8 +250,12 @@ export function Bots({ session, onUnauthorized }: Props) {
     });
   }
 
-  // The source `bot` came from: its failed re-read makes the status on screen a guess.
-  const botStale = (bot === card ? cardSource.error : botList.error) !== null;
+  const botStale = botRowStale({
+    fromCard: bot === card,
+    cardError: cardSource.error,
+    listError: botList.error,
+    health: link.health,
+  });
   const disabled = bot === null ? null : botButtonsDisabled(bot, { locked, stale: botStale, allowed });
 
   return (

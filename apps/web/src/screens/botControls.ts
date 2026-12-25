@@ -1,7 +1,8 @@
 // Start, pause, resume and stop of a bot: what each button sends and when it is disabled. Every rule lives in the
 // backend; a button only hides what the row already rules out.
 import type { Schemas } from "../api/client";
-import type { CommandKind } from "../shell/link";
+import type { UiError } from "../errors";
+import type { CommandKind, Health } from "../shell/link";
 
 export type BotAction = "start" | "pause" | "resume" | "stop";
 
@@ -13,7 +14,23 @@ export function botActionRequest(botId: string, action: BotAction) {
   } as const;
 }
 
-// true = the button is disabled. `stale`: the row's source failed to re-read it. A stale row never disables pause
+// Whether the status on screen is a guess: the source the row came from (the card or the list) failed to re-read it,
+// or the backend is already unreachable while that read still hangs.
+export function botRowStale({
+  fromCard,
+  cardError,
+  listError,
+  health,
+}: {
+  fromCard: boolean;
+  cardError: UiError | null;
+  listError: UiError | null;
+  health: Health;
+}): boolean {
+  return health === "unreachable" || (fromCard ? cardError : listError) !== null;
+}
+
+// true = the button is disabled. `stale`: see `botRowStale`. A stale row never disables pause
 // or stop (b3-ui.md, M6): the request goes out and the backend answers.
 export function botButtonsDisabled(
   bot: Pick<Schemas["BotOut"], "status" | "model_version" | "pause_reasons">,
