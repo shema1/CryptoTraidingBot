@@ -36,7 +36,7 @@ from app.exchange.types import (
     new_client_order_id,
 )
 from app.exchange.types import Position as ExchangePosition
-from app.protection.manager import STOP_RECHECK_MS
+from app.protection.manager import _STOP_RECHECK, STOP_RECHECK_MS, _CheckJob
 from app.trading.fills import ingest_fill
 from app.trading.order_state import begin_submission
 from tests.db.dbutil import make_engine
@@ -616,6 +616,168 @@ async def test_stop_recheck_works_for_the_next_position_of_the_symbol(slow: Harn
     assert STOP_RECHECK_MS <= call.ts_ms - sent_at <= TIMEOUT_MS
     assert _stop(slow) == D("59000")
     assert slow.reconciles == []
+
+
+@_both_sides
+async def test_stop_vanishing_soon_after_a_stale_frame_is_found(slow: Harness, side: _Side) -> None:
+    """Застарілий кадр у T0; SL справді зникає у T0 + 1,9 с, приходить другий кадр, а REST ще відстає. Перевірка, що
+    лишилася від першого кадру (T0 + 2 с), теж бачить старий SL — другий кадр має отримати свою повну паузу."""
+    snapshot = await _protected(slow, side)
+    released = asyncio.Event()
+    slow.sleep.held = {STOP_RECHECK_MS: released}
+    _send_frame(slow, snapshot)
+    await slow.settle()
+    slow.clock.advance(1_900)
+    slow.fake.clear_position_protection(SYMBOL)
+    slow.adapter.lagging_reads = [snapshot, snapshot]
+    vanished_at = slow.clock.now_ms()
+    with capture_logs() as logs:
+        _send_frame(slow, snapshot)
+        await slow.settle()
+        released.set()
+        await _settle_recheck(slow)
+
+    [call] = slow.fake.calls_to("set_position_protection")
+    assert protection_request(call).stop_loss == D(side.sl)
+    assert STOP_RECHECK_MS <= call.ts_ms - vanished_at <= TIMEOUT_MS
+    assert _criticals(logs) == ["protection_degraded"]
+    assert _stop(slow) == D(side.sl)
+    assert slow.ppm._symbols[SYMBOL].stop_recheck_ms is None
+    assert slow.reconciles == []
+
+
+async def test_an_old_recheck_does_not_settle_a_newer_frame(slow: Harness) -> None:
+    """Повторна перевірка старого кадру вже стояла в черзі за новішим кадром, і REST ще відстає: пауза новішого кадру
+    лишається чинною, навіть коли його відкладену перевірку заміняє раніша."""
+    snapshot = await _protected(slow, _LONG)
+    slow.fake.clear_position_protection(SYMBOL)
+    slow.adapter.lagging_reads = [snapshot, snapshot, snapshot]
+    released = asyncio.Event()
+    slow.sleep.held = {250: released, STOP_RECHECK_MS: released}
+    sent_at = slow.clock.now_ms()
+    _send_frame(slow, snapshot)
+    slow.ppm._enqueue(SYMBOL, _CheckJob(_STOP_RECHECK))
+    await slow.settle()
+    slow.ppm._schedule_check(SYMBOL, "backfill_recorded", delay_ms=250)
+    released.set()
+    await _settle_recheck(slow)
+
+    [call] = slow.fake.calls_to("set_position_protection")
+    assert STOP_RECHECK_MS <= call.ts_ms - sent_at <= TIMEOUT_MS
+    assert slow.reconciles == []
+
+
+async def test_next_position_does_not_inherit_the_stop_recheck(h: Harness) -> None:
+    """Позиція закрилась між кадром і читанням; нова позиція символу відкрита ще до кінця паузи — чужої перевірки SL
+    вона не отримує."""
+    first = await _protected(h, _LONG)
+    h.fake.close_position_externally(SYMBOL)
+    await h.ingest_new_fills(notify=False)
+    _send_frame(h, first)
+    await _settle_recheck(h)
+    assert (await h.position()).status == "CLOSED"
+    assert h.ppm._symbols[SYMBOL].stop_recheck_ms is None
+
+    h.clock.advance(100)
+    await _protected(h, _LONG)
+    with capture_logs() as logs:
+        h.ppm.check_symbol(SYMBOL, reason="test")
+        await _settle_recheck(h)
+    assert _logged(logs, "protection_frame_without_stop") == []
+
+
+@_both_sides
+async def test_stop_recheck_pause_counts_from_the_frame(slow: Harness, side: _Side) -> None:
+    """Перше читання тривало 1,5 с: до повторної перевірки лишається 0,5 с, а не повні 2 с."""
+    snapshot = await _protected(slow, side)
+    slow.fake.clear_position_protection(SYMBOL)
+    slow.adapter.lagging_reads = [snapshot]
+    slow.adapter.during_read = lambda: slow.clock.advance(1_500)
+    sent_at = slow.clock.now_ms()
+    _send_frame(slow, snapshot)
+    await _settle_recheck(slow)
+
+    [call] = slow.fake.calls_to("set_position_protection")
+    assert call.ts_ms - sent_at == STOP_RECHECK_MS
+    assert slow.sleep.slept.count(500) == 1
+
+
+@_both_sides
+async def test_frame_without_stop_and_a_loosened_stop_in_the_read(h: Harness, side: _Side) -> None:
+    """Кадр без SL, а читання показує SL далі за підтверджений: діє наявна гілка — повернення до підтвердженого, не
+    закриття."""
+    snapshot = await _protected(h, side)
+    looser = {"BUY": "57000", "SELL": "63000"}[side.order]
+    await h.fake.set_position_protection(
+        PositionProtection(symbol=SYMBOL, position_side=snapshot.side, stop_loss=D(looser))
+    )
+    with capture_logs() as logs:
+        _send_frame(h, snapshot, mark=side.beyond)
+        await _settle_recheck(h)
+
+    assert [e["reason"] for e in logs if e["event"] == "protection_degraded"] == ["stop_loss_loosened"]
+    _, restore = h.fake.calls_to("set_position_protection")  # перший виклик — саме віддалення
+    assert protection_request(restore).stop_loss == D(side.sl)
+    assert (await h.position()).sl_price == D(side.sl)
+    assert _stop(h) == D(side.sl)
+    assert h.close_orders() == []
+    assert not h.ppm.degraded(h.world.account)
+
+
+async def test_size_mismatch_does_not_lose_the_stop_recheck(slow: Harness) -> None:
+    """Кадр без SL і розмір, що не збігається з fills: швидкі повтори розбіжності читають REST, який ще відстає, але
+    зникнення SL усе одно знайдено за паузою кадру."""
+    await _protected(slow, _LONG)
+    slow.fake.place_external_order(
+        symbol=SYMBOL, side=Side.BUY, qty=D("0.005"), price=D("60000"), client_order_id="manual-1"
+    )
+    slow.fake.fill_order(client_order_id="manual-1")
+    snapshot = slow.exchange_position()
+    assert snapshot is not None
+    assert snapshot.qty == D("0.015")
+    slow.fake.clear_position_protection(SYMBOL)
+    # Повтори розбіжності — через 250, 750 і 1750 мс від кадру, усі до кінця паузи. Решта паузи після кожного читання
+    # (2000, 1750, 1250 мс) довша за повтор, тож він її заміняє: у стенді вона не має закінчитися під час запиту до БД.
+    slow.adapter.lagging_reads = [snapshot] * 4
+    slow.sleep.held = dict.fromkeys((2_000, 1_750, 1_250), asyncio.Event())
+    sent_at = slow.clock.now_ms()
+    _send_frame(slow, snapshot)
+
+    async def restored() -> bool:
+        return _stop(slow) is not None
+
+    await _until(restored)
+    [call] = slow.fake.calls_to("set_position_protection")
+    assert protection_request(call).stop_loss == D("59000")
+    assert call.ts_ms - sent_at == STOP_RECHECK_MS
+    assert slow.close_orders() == []
+
+
+async def test_stop_recheck_survives_a_wall_clock_step_back(slow: Harness) -> None:
+    """Системний годинник відступив на годину: повторна перевірка не чекає годину й не повторюється без кінця."""
+    snapshot = await _protected(slow, _LONG)
+    slow.fake.clear_position_protection(SYMBOL)
+    slow.adapter.lagging_reads = [snapshot]
+    slow.adapter.during_read = lambda: slow.clock.jump_wall(-3_600_000)
+    started = slow.clock.monotonic_ms()
+    reads = len(slow.fake.calls_to("fetch_positions"))
+    _send_frame(slow, snapshot)
+    await _settle_recheck(slow)
+    assert _stop(slow) == D("59000")
+    assert slow.clock.monotonic_ms() - started <= TIMEOUT_MS
+    assert len(slow.fake.calls_to("fetch_positions")) == reads + 3  # кадр, повторна перевірка, підтвердження SL
+
+    # SL на місці, а годинник відступив уже після планування: одна зайва перевірка, далі — тиша.
+    released = asyncio.Event()
+    slow.sleep.held = {STOP_RECHECK_MS: released}
+    reads = len(slow.fake.calls_to("fetch_positions"))
+    _send_frame(slow, snapshot)
+    await slow.settle()
+    slow.clock.jump_wall(-3_600_000)
+    released.set()
+    await _settle_recheck(slow)
+    assert len(slow.fake.calls_to("fetch_positions")) == reads + 3
+    assert slow.ppm._symbols[SYMBOL].stop_recheck_ms is None
 
 
 async def test_several_stale_frames_give_one_deferred_check(h: Harness) -> None:

@@ -40,8 +40,8 @@ WS і з дозавантаження — і кожен `PositionUpdate`), тр�
 
 Кадр WS **без SL** сам нічого не доводить: він міг бути знятий ще до підтвердження SL. Тому SL, mark-ціну, сторону й
 розмір бере свіже REST-читання (той самий `_check`): SL немає — «SL зник», як вище; не прочиталося — «захист
-погіршений» і повтор, без сліпої постановки SL; SL є — без деградації, але через `STOP_RECHECK_MS` від кадру ще одне
-читання, бо REST міг відставати від WS (рішення 0072).
+погіршений» і повтор, без сліпої постановки SL; SL є — без деградації, але через `STOP_RECHECK_MS` від останнього
+такого кадру ще одне читання, бо REST міг відставати від WS (рішення 0072).
 
 **Рух SL** (`tighten_stop_loss`) — лише в бік зменшення ризику (LONG — вгору, SHORT — вниз), перевірка до виклику
 біржі з поточним SL позиції біржі; ціну викликач округлює до `tickSize` у бік меншого ризику; підтвердженим вважається
@@ -225,7 +225,7 @@ class _Symbol:
     task: asyncio.Task[None] | None = None
     recheck: asyncio.Task[None] | None = None
     recheck_due_ms: int | None = None
-    # Кадр WS був без SL: не раніше цього часу SL має ще раз підтвердити REST-читання (`STOP_RECHECK_MS`).
+    # Останній кадр WS без SL + `STOP_RECHECK_MS`: SL має підтвердити REST-читання, почате не раніше цього часу.
     stop_recheck_ms: int | None = None
     # SL, до якого PPM підтягує стоп, але біржа ще не підтвердила (рух не вдався, §9.4).
     pending_sl: Decimal | None = None
@@ -576,29 +576,28 @@ class ProtectionManager:
         if exchange.stop_loss is None:
             # Кадр міг бути знятий ще до підтвердження SL: ні CRITICAL, ні постановки SL, ні закриття за його
             # mark-ціною — усе вирішує свіже читання (рішення 0072).
-            state = self._symbols.setdefault(symbol, _Symbol())
-            now = now_ms()
-            # Прострочена мітка лишається від позиції, що закрилася до повторної перевірки: нову вона не скасовує.
-            if state.stop_recheck_ms is None or state.stop_recheck_ms <= now:
-                state.stop_recheck_ms = now + STOP_RECHECK_MS
+            # Кожен такий кадр починає паузу заново: SL міг зникнути саме перед ним.
+            self._symbols.setdefault(symbol, _Symbol()).stop_recheck_ms = now_ms() + STOP_RECHECK_MS
             await self._check(symbol, reason=_FRAME_WITHOUT_STOP)
             return
         await self._verify(symbol, current, exchange)
 
-    def _after_stop_read(self, symbol: str, read: ExchangePosition, *, reason: str, read_at_ms: int) -> None:
-        """Кадр без SL: читання теж без SL — питання вирішено (далі `_restore`); SL є — лишається одна відкладена
-        перевірка через `STOP_RECHECK_MS` від кадру (REST може відставати від WS). Без деградації.
+    def _after_stop_read(self, symbol: str, read: ExchangePosition, *, read_at_ms: int) -> None:
+        """Кадр без SL: читання теж без SL — питання вирішено (далі `_restore`); SL є — потрібне ще одне читання, почате
+        не раніше ніж через `STOP_RECHECK_MS` від останнього такого кадру (REST може відставати від WS). Без деградації.
 
-        Відкладена перевірка на символ одна, раніша заміняє пізнішу, тож раніша перевірка з іншої причини планує
-        решту паузи знову: інакше вона могла б прочитати ще застарілий REST і скасувати потрібну."""
+        Відкладена перевірка на символ одна, раніша заміняє пізнішу, тож будь-яка перевірка до кінця паузи планує її
+        решту знову: інакше вона могла б прочитати ще застарілий REST і скасувати потрібну. `min` — системний годинник
+        відступив назад: пауза починається від цього читання, а не триває стільки, на скільки він відступив."""
         state = self._symbols.setdefault(symbol, _Symbol())
         due = state.stop_recheck_ms
         if due is None:
             return
-        if read.stop_loss is None or reason == _STOP_RECHECK or read_at_ms >= due:
+        if read.stop_loss is None or read_at_ms >= due:
             state.stop_recheck_ms = None
             return
-        self._schedule_check(symbol, _STOP_RECHECK, delay_ms=max(due - now_ms(), 0))
+        state.stop_recheck_ms = due = min(due, read_at_ms + STOP_RECHECK_MS)
+        self._schedule_check(symbol, _STOP_RECHECK, delay_ms=min(max(due - now_ms(), 0), STOP_RECHECK_MS))
 
     async def _check(self, symbol: str, *, reason: str) -> None:
         adopted = await self._adopt_entries(symbol)
@@ -631,7 +630,7 @@ class ProtectionManager:
         if read.side.value != current.side:
             await self._side_mismatch(symbol, current, read)
             return
-        self._after_stop_read(symbol, read, reason=reason, read_at_ms=read_at_ms)
+        self._after_stop_read(symbol, read, read_at_ms=read_at_ms)
         await self._verify(symbol, current, read, adopted=adopted)
         _LOG.debug("protection_checked", account_id=str(self._account_id), symbol=symbol, reason=reason)
 
@@ -1068,6 +1067,7 @@ class ProtectionManager:
     async def _after_close(self, symbol: str, change: PositionChange) -> None:
         state = self._symbols.setdefault(symbol, _Symbol())
         state.pending_sl = None
+        state.stop_recheck_ms = None
         state.mismatches = 0
         self._close_failed.discard(change.position_id)
         self._recovered(symbol)

@@ -48,15 +48,18 @@ class VirtualSleep:
     def __init__(self, clock: FakeClock) -> None:
         self.clock = clock
         self.slept: list[int] = []
-        # Паузи цієї тривалості не закінчуються, доки тест не відпустить подію.
+        # Паузи цієї тривалості не закінчуються, доки тест не відпустить подію. Час, який тест додав, поки вони тривали,
+        # у них зараховано: пауза закінчується через `ms` від свого початку (за монотонним годинником), а не пізніше.
         self.held: dict[int, asyncio.Event] = {}
 
     async def __call__(self, ms: int) -> None:
+        ends_at = self.clock.monotonic_ms() + ms
         for _ in range(self.YIELDS + max(ms, 0) // self.MS_PER_TICK):
             await asyncio.sleep(0)
         if ms in self.held:
             await self.held[ms].wait()
-        if ms > 0:
+            self.clock.advance(max(ends_at - self.clock.monotonic_ms(), 0))
+        elif ms > 0:
             self.clock.advance(ms)
         self.slept.append(ms)
 
@@ -75,6 +78,8 @@ class HangingAdapter:
         self.flip_side_reads = 0
         # Наступні читання позиції повернуть ці знімки замість поточного стану (REST відстає від WS).
         self.lagging_reads: list[Position] = []
+        # Викликається раз — посеред наступного читання позиції (напр. рух годинника за повільної біржі).
+        self.during_read: Callable[[], None] | None = None
         # Умовні ордери, які «біржа» додає до `fetch_open_orders` (залишкові TP/SL, ручні).
         self.extra_open_orders: list[Order] = []
 
@@ -99,6 +104,9 @@ class HangingAdapter:
         for _ in range(self.read_latency_ticks):
             await asyncio.sleep(0)
         positions = await self._fake.fetch_positions(priority=priority, symbols=symbols)
+        if self.during_read is not None:
+            hook, self.during_read = self.during_read, None
+            hook()
         if self.lagging_reads:
             return [self.lagging_reads.pop(0)]
         if self.flip_side_reads and positions:
