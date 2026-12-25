@@ -34,63 +34,92 @@ const INITIAL: ShellData = {
   alertsFresh: false,
 };
 
+// A slow old answer must not overwrite a newer one (a poll or a socket event).
+export type ShellOrder = { sequence: number; newest: { health: number; accounts: number; alerts: number } };
+
+export function newShellOrder(): ShellOrder {
+  return { sequence: 0, newest: { health: 0, accounts: 0, alerts: 0 } };
+}
+
+type PollSink = {
+  stopped: () => boolean;
+  patch: (part: Partial<ShellData>) => void;
+  onUnauthorized: () => void;
+};
+
+// One round of the three header reads. A failed read marks its part as not fresh; what it showed stays.
+export function pollShell(session: Session, order: ShellOrder, sink: PollSink): Promise<void> {
+  const read = <T>(
+    key: keyof ShellOrder["newest"],
+    request: Promise<T>,
+    ok: (value: T) => Partial<ShellData>,
+    failed: Partial<ShellData>,
+  ) => {
+    order.sequence += 1;
+    const mine = order.sequence;
+    const current = () => {
+      if (sink.stopped() || mine < order.newest[key]) return false;
+      order.newest[key] = mine;
+      return true;
+    };
+    return request
+      .then((value) => {
+        if (current()) sink.patch(ok(value));
+      })
+      .catch((caught: unknown) => {
+        if (!current()) return;
+        if (caught instanceof ApiCallError && caught.status === 401) {
+          sink.onUnauthorized();
+          return;
+        }
+        sink.patch(failed);
+      });
+  };
+
+  const health = read(
+    "health",
+    apiHealth(session),
+    (body) => ({ health: body.status, checks: body.checks, answeredAtMs: Date.now() }),
+    { health: "unreachable", checks: null },
+  );
+  const accounts = read(
+    "accounts",
+    apiGet<Schemas["RiskStatusList"]>(session, "/risk/status"),
+    (body) => ({ accounts: body.accounts, accountsFresh: true }),
+    { accountsFresh: false },
+  );
+  const alerts = read(
+    "alerts",
+    apiGet<Schemas["AlertsResponse"]>(session, "/system/alerts"),
+    (body) => ({ alerts: body.alerts, alertsFresh: true }),
+    { alertsFresh: false },
+  );
+  return Promise.all([health, accounts, alerts]).then(() => undefined);
+}
+
+// A live `alerts` event; `null` for a payload that cannot be read (the last known list stays).
+export function alertsEvent(order: ShellOrder, payload: unknown): Partial<ShellData> | null {
+  const alerts = readAlerts(payload);
+  if (alerts === null) return null;
+  order.sequence += 1;
+  order.newest.alerts = order.sequence;
+  return { alerts, alertsFresh: true };
+}
+
 export function useShellData(session: Session, onUnauthorized: () => void, tick: number): ShellData {
   const [data, setData] = useState<ShellData>(INITIAL);
-  // A slow old answer must not overwrite a newer one (a poll or a socket event).
-  const newest = useRef({ health: 0, accounts: 0, alerts: 0 });
-  const sequence = useRef(0);
+  const order = useRef(newShellOrder());
 
   // Polling; `tick` asks for an immediate reload after a command.
   useEffect(() => {
     let stop = false;
 
-    const read = <T>(
-      key: keyof typeof newest.current,
-      request: Promise<T>,
-      ok: (value: T) => Partial<ShellData>,
-      failed: Partial<ShellData>,
-    ) => {
-      sequence.current += 1;
-      const mine = sequence.current;
-      const current = () => {
-        if (stop || mine < newest.current[key]) return false;
-        newest.current[key] = mine;
-        return true;
-      };
-      void request
-        .then((value) => {
-          if (current()) setData((previous) => ({ ...previous, ...ok(value) }));
-        })
-        .catch((caught: unknown) => {
-          if (!current()) return;
-          if (caught instanceof ApiCallError && caught.status === 401) {
-            onUnauthorized();
-            return;
-          }
-          setData((previous) => ({ ...previous, ...failed }));
-        });
-    };
-
-    const load = () => {
-      read(
-        "health",
-        apiHealth(session),
-        (body) => ({ health: body.status, checks: body.checks, answeredAtMs: Date.now() }),
-        { health: "unreachable", checks: null },
-      );
-      read(
-        "accounts",
-        apiGet<Schemas["RiskStatusList"]>(session, "/risk/status"),
-        (body) => ({ accounts: body.accounts, accountsFresh: true }),
-        { accountsFresh: false },
-      );
-      read(
-        "alerts",
-        apiGet<Schemas["AlertsResponse"]>(session, "/system/alerts"),
-        (body) => ({ alerts: body.alerts, alertsFresh: true }),
-        { alertsFresh: false },
-      );
-    };
+    const load = () =>
+      void pollShell(session, order.current, {
+        stopped: () => stop,
+        patch: (part) => setData((previous) => ({ ...previous, ...part })),
+        onUnauthorized,
+      });
 
     load();
     const timer = window.setInterval(load, POLL_MS);
@@ -108,11 +137,8 @@ export function useShellData(session: Session, onUnauthorized: () => void, tick:
       ["alerts"],
       (channel, payload) => {
         if (channel !== "alerts") return;
-        const alerts = readAlerts(payload);
-        if (alerts === null) return;
-        sequence.current += 1;
-        newest.current.alerts = sequence.current;
-        setData((previous) => ({ ...previous, alerts, alertsFresh: true }));
+        const part = alertsEvent(order.current, payload);
+        if (part !== null) setData((previous) => ({ ...previous, ...part }));
       },
       () => {
         if (!stop) onUnauthorized();

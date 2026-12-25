@@ -17,6 +17,7 @@ import { RiskScreen } from "../screens/Risk";
 import { Studio } from "../screens/Studio";
 import { ScreenBoundary } from "../ui/ScreenBoundary";
 import { Time } from "../ui/Time";
+import { linkBanner } from "./chips";
 import { ShellContext, type ShellValue } from "./context";
 import { Header } from "./Header";
 import { commandAllowed, type LinkState } from "./link";
@@ -123,7 +124,8 @@ export function Shell({ session, onLeave }: { session: Session; onLeave: () => v
 }
 
 function LinkBanner({ data }: { data: ShellData }) {
-  if (data.health === "unreachable") {
+  const kind = linkBanner(data);
+  if (kind === "unreachable") {
     return (
       <div className="banner banner--error banner--wide" role="alert">
         <strong>Немає зв'язку з бекендом.</strong>{" "}
@@ -137,7 +139,7 @@ function LinkBanner({ data }: { data: ShellData }) {
       </div>
     );
   }
-  if (data.health === "degraded") {
+  if (kind === "degraded") {
     const reasons = [
       data.checks?.instance_lock === false ? "втрачено блокування одного екземпляра" : "",
       data.checks?.database === false ? "база даних недоступна" : "",
@@ -150,7 +152,7 @@ function LinkBanner({ data }: { data: ShellData }) {
       </div>
     );
   }
-  if (data.health === "ok" && data.socket === "closed") {
+  if (kind === "socket_closed") {
     return (
       <div className="banner banner--warn banner--wide" role="status">
         Живі оновлення обірвано: екрани оновлюються опитуванням. Команди, що збільшують ризик або запускають роботу,

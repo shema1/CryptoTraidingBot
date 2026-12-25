@@ -17,6 +17,17 @@ export type Polled<T> = {
 
 type State<T> = { load: unknown; data: T | null; error: UiError | null };
 
+// After a failed read the last answer of the same source stays, marked by the error; another source's is dropped.
+export function afterFailure<T>(previous: State<T>, load: unknown, error: UiError): State<T> {
+  return { load, data: previous.load === load ? previous.data : null, error };
+}
+
+// What a screen says about one source (ui/States.tsx): old data after a failure is "stale", never shown as current.
+export function sourceNotice(data: unknown, error: UiError | null): "loading" | "no_data" | "stale" | null {
+  if (error === null) return data === null ? "loading" : null;
+  return data === null ? "no_data" : "stale";
+}
+
 // `load` must be stable (useCallback): a new function is a new source, and the old answer is dropped.
 // `tick` asks for an immediate reload of the same source. `intervalMs: null` loads once per source and tick.
 export function usePolled<T>(
@@ -51,7 +62,7 @@ export function usePolled<T>(
             return;
           }
           const error = asError(caught, fallback);
-          setState((previous) => ({ load, data: previous.load === load ? previous.data : null, error }));
+          setState((previous) => afterFailure(previous, load, error));
         });
     };
     read();

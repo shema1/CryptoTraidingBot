@@ -17,6 +17,7 @@ import { ModeChip } from "../ui/ModeChip";
 import { Empty, Loading, Running, SourceState } from "../ui/States";
 import { Time } from "../ui/Time";
 import { Word } from "../ui/Word";
+import { saveLimitsCommand } from "./protection/limitsCommand";
 import { AccountSelect, useRiskStatus, useSelectedAccount, type Risk } from "./protection/shared";
 
 type Limits = Schemas["RiskLimitsOut"];
@@ -142,18 +143,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       setError(body);
       return;
     }
-    commands.send<Schemas["RiskConfigSaved"]>({
-      // What the confirmation does: tightening never reaches the dialog.
-      command: "loosen_limits",
-      method: "PUT",
-      path: `/risk/accounts/${row.account_id}/config`,
-      body,
-      title: `Зберегти ліміти: ${row.account_name}`,
-      confirmTitle: `Послабити ліміти: ${row.account_name}`,
-      helpId: "action.loosen_limits",
-      facts: [`Акаунт: ${row.account_name} (${row.mode})`],
-      done: (saved) => changed(`${row.account_name}: ${savedText(saved)}`, true),
-    });
+    commands.send(saveLimitsCommand(row, body, (saved) => changed(`${row.account_name}: ${savedText(saved)}`, true)));
   }
 
   function anchors(row: Risk, command: "release_halt" | "reset_anchors") {

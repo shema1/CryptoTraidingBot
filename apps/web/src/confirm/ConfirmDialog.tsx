@@ -3,14 +3,13 @@
 // not empty; the token lives only in this dialog and is wiped after a try.
 import { useEffect, useId, useRef, useState } from "react";
 
-import { ApiCallError, confirmationDemand } from "../api/client";
-import { asError, type UiError } from "../errors";
+import type { UiError } from "../errors";
 import { FieldHelp } from "../help/FieldHelp";
 import { HelpExample } from "../help/HelpExample";
 import { helpEntries, resolveFieldHelp } from "../help/resolve";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
-import { normalizePhrase, type ConfirmPrompt } from "./command";
+import { confirmFailure, confirmHeaders, confirmReady, submitOnce, type ConfirmPrompt } from "./command";
 
 type Props = {
   prompt: ConfirmPrompt;
@@ -29,9 +28,8 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
   const [localError, setLocalError] = useState<UiError | null>(null);
   const [pending, setPending] = useState(false);
   const sent = useRef(false);
-  const phraseReady = normalizePhrase(typed) === normalizePhrase(phrase);
   const allowed = useShell().allowed(prompt.command);
-  const ready = phraseReady && token.trim() !== "" && !pending && allowed;
+  const ready = confirmReady({ typed, phrase, token, pending, allowed });
 
   useEffect(() => {
     phraseRef.current?.focus();
@@ -48,36 +46,32 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
   }, [onClose, pending]);
 
   function submit() {
-    if (!ready || sent.current) return;
-    sent.current = true;
-    setPending(true);
-    setLocalError(null);
-    void prompt
-      .run({
-        "X-Confirm-Token": token.trim(),
-        "X-Confirm-Phrase": encodeURIComponent(normalizePhrase(typed)),
-      })
-      .then(() => onClose())
-      .catch((caught: unknown) => {
-        sent.current = false;
+    if (!ready) return;
+    void submitOnce(sent, () => prompt.run(confirmHeaders(typed, token)), {
+      start: () => {
+        setPending(true);
+        setLocalError(null);
+      },
+      done: () => onClose(),
+      failed: (caught) => {
         setToken("");
-        if (caught instanceof ApiCallError && caught.status === 401) {
+        const failure = confirmFailure(caught, phrase);
+        if (failure.kind === "unauthorized") {
           onUnauthorized();
           return;
         }
-        // The bot changed between the two requests: the backend names the phrase for its fresh state.
-        const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
-        if (demand !== null && normalizePhrase(demand.phrase) !== normalizePhrase(phrase)) {
-          setPhrase(demand.phrase);
-          setFields(demand.fields);
+        if (failure.kind === "new_phrase") {
+          setPhrase(failure.phrase);
+          setFields(failure.fields);
           setTyped("");
           setLocalError("Стан змінився, тож фраза тепер інша. Перевірте дані й введіть нову фразу.");
           phraseRef.current?.focus();
           return;
         }
-        setLocalError(asError(caught, "Запит не виконано"));
-      })
-      .finally(() => setPending(false));
+        setLocalError(failure.error);
+      },
+      settled: () => setPending(false),
+    });
   }
 
   return (

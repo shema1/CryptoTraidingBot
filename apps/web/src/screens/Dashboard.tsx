@@ -16,6 +16,7 @@ import { ModeChip } from "../ui/ModeChip";
 import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
 import { Word, wordFor } from "../ui/Word";
+import { heartbeatState } from "./heartbeat";
 
 // Reasons the DELETE endpoint accepts. MANUAL is a different command; the rest exit on their own.
 const RELEASABLE_PAUSE_REASONS = new Set(["DRIFT", "MODEL_UNDERPERFORMS", "UNKNOWN_POSITION", "FOREIGN_HOST_ORDERS"]);
@@ -267,10 +268,8 @@ export function Dashboard({ session, onUnauthorized }: Props) {
 function HeartbeatCard({ source }: { source: Polled<Heartbeat> }) {
   const unreachable = useShell().link.health === "unreachable";
   const heartbeat = source.data;
-  const stale = source.error !== null || unreachable;
-  const liveness = stale
-    ? { label: "Не вдалося перевірити, чи живий цикл", help: "status.heartbeat.unknown" }
-    : livenessState(heartbeat?.problems ?? null);
+  const liveness = heartbeatState(heartbeat?.problems ?? null, { failed: source.error !== null, unreachable });
+  const stale = liveness.stale;
   return (
     <article className="card">
       <h2>
@@ -302,12 +301,6 @@ function HeartbeatCard({ source }: { source: Polled<Heartbeat> }) {
       ) : null}
     </article>
   );
-}
-
-function livenessState(problems: string[] | null): { label: string; help: string } {
-  if (problems === null) return { label: "Живість невідома", help: "status.heartbeat.unknown" };
-  if (problems.length === 0) return { label: "Цикл живий", help: "status.heartbeat.alive" };
-  return { label: "Цикл не живий", help: "metric.heartbeat" };
 }
 
 function DelayCard({ source }: { source: Polled<Delay> }) {

@@ -20,6 +20,7 @@ import { ModeChip } from "../ui/ModeChip";
 import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
 import { Word, wordFor } from "../ui/Word";
+import { botActionRequest, botButtonsDisabled, type BotAction } from "./botControls";
 
 type Bot = Schemas["BotOut"];
 type BotCard = Schemas["BotCard"];
@@ -176,12 +177,9 @@ export function Bots({ session, onUnauthorized }: Props) {
   const accountName = (id: string) => accounts.find((row) => row.id === id)?.name ?? id;
   const locked = commands.locked;
 
-  function botCommand(target: Bot, action: "start" | "pause" | "resume" | "stop", label: string, helpId: string) {
-    const path = `/bots/${encodeURIComponent(target.id)}/${action}`;
+  function botCommand(target: Bot, action: BotAction, label: string, helpId: string) {
     commands.send<Bot>({
-      command: `${action}_bot`,
-      method: "POST",
-      path,
+      ...botActionRequest(target.id, action),
       title: `${label}: ${target.symbol} (${target.mode})`,
       // Display only: the dialog opens when the backend asks, whatever the mode.
       helpId: action === "start" && target.mode === "live" ? "action.start_live" : helpId,
@@ -251,6 +249,10 @@ export function Bots({ session, onUnauthorized }: Props) {
       done: (order) => applyOrder(order, `Тестовий вхід ${target.symbol}`),
     });
   }
+
+  // The source `bot` came from: its failed re-read makes the status on screen a guess.
+  const botStale = (bot === card ? cardSource.error : botList.error) !== null;
+  const disabled = bot === null ? null : botButtonsDisabled(bot, { locked, stale: botStale, allowed });
 
   return (
     <div className="stack">
@@ -433,7 +435,7 @@ export function Bots({ session, onUnauthorized }: Props) {
         </div>
       </section>
 
-      {bot !== null ? (
+      {bot !== null && disabled !== null ? (
         <section className="card">
           <h2>
             {bot.symbol} <ModeChip mode={bot.mode} /> <Word id={botStatusHelp(bot.status)} code={bot.status} />
@@ -473,7 +475,7 @@ export function Bots({ session, onUnauthorized }: Props) {
           <div className="row-controls">
             <button
               type="button"
-              disabled={locked || !allowed("start_bot") || bot.status !== "STOPPED" || bot.model_version === null}
+              disabled={disabled.start}
               onClick={() => botCommand(bot, "start", "Старт", "action.start_bot")}
             >
               Старт
@@ -481,7 +483,7 @@ export function Bots({ session, onUnauthorized }: Props) {
             <FieldHelp id="action.start_bot" />
             <button
               type="button"
-              disabled={locked || bot.status === "STOPPED" || bot.pause_reasons.includes("MANUAL")}
+              disabled={disabled.pause}
               onClick={() => botCommand(bot, "pause", "Пауза", "action.pause_bot")}
             >
               Пауза
@@ -489,7 +491,7 @@ export function Bots({ session, onUnauthorized }: Props) {
             <FieldHelp id="action.pause_bot" />
             <button
               type="button"
-              disabled={locked || !allowed("resume_bot") || !bot.pause_reasons.includes("MANUAL")}
+              disabled={disabled.resume}
               onClick={() => botCommand(bot, "resume", "Продовжити", "action.resume_bot")}
             >
               Продовжити
@@ -497,7 +499,7 @@ export function Bots({ session, onUnauthorized }: Props) {
             <FieldHelp id="action.resume_bot" />
             <button
               type="button"
-              disabled={locked || bot.status === "STOPPED"}
+              disabled={disabled.stop}
               onClick={() => botCommand(bot, "stop", "Зупинити", "action.stop_bot")}
             >
               Зупинити

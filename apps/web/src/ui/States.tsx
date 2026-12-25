@@ -2,6 +2,7 @@
 // or after a failure a screen shows Loading or the error, never "there is nothing" (b3-ui.md, M5).
 import type { ReactNode } from "react";
 
+import { sourceNotice } from "../api/usePolled";
 import type { UiError } from "../errors";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "./ErrorBanner";
@@ -27,12 +28,14 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 // With no link at all the banner under the header already says why; each section then only marks its data.
 export function SourceState({ data, error }: { data: unknown; error: UiError | null }) {
   const unreachable = useShell().link.health === "unreachable";
-  if (error === null) return data === null ? <Loading /> : null;
+  const notice = sourceNotice(data, error);
+  if (notice === null) return null;
+  if (notice === "loading") return <Loading />;
   return (
     <>
       {unreachable ? null : <ErrorBanner error={error} />}
       <p className="banner banner--warn" role="status">
-        {data === null
+        {notice === "no_data"
           ? "Не вдалося перевірити: даних немає."
           : "Не вдалося оновити: нижче — останні отримані дані, вони можуть бути застарілими."}
       </p>

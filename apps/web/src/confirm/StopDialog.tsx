@@ -3,13 +3,15 @@
 // stop only lowers risk. It is never disabled by the state of the link (M6).
 import { useEffect, useId, useRef, useState } from "react";
 
-import { ApiCallError, apiSend, type Schemas, type Session } from "../api/client";
+import { ApiCallError, type Session } from "../api/client";
 import { asError, type UiError } from "../errors";
 import { FieldHelp } from "../help/FieldHelp";
 import { HelpExample } from "../help/HelpExample";
 import { resolveFieldHelp } from "../help/resolve";
 import type { Account } from "../shell/useShellData";
 import { ErrorBanner } from "../ui/ErrorBanner";
+import { submitOnce } from "./command";
+import { sendStop } from "./stop";
 
 type Props = {
   session: Session;
@@ -46,38 +48,25 @@ export function StopDialog({ session, accounts, initialScope, onClose, onDone, o
     return () => document.removeEventListener("keydown", onKey);
   }, [onClose, pending]);
 
-  async function send(): Promise<string> {
-    if (scope === "all") {
-      const body = await apiSend<Schemas["EmergencyStopAllResult"]>(session, "POST", "/system/emergency-stop");
-      return allStoppedText(body);
-    }
-    const body = await apiSend<Schemas["EmergencyStopStarted"]>(
-      session,
-      "POST",
-      `/system/accounts/${encodeURIComponent(scope)}/emergency-stop`,
-    );
-    return startedText(body, chosen?.account_name ?? scope);
-  }
-
   function submit() {
-    if (sent.current) return;
-    sent.current = true;
-    setPending(true);
-    setError(null);
-    void send()
-      .then((text) => {
+    void submitOnce(sent, () => sendStop(session, scope, chosen?.account_name ?? scope), {
+      start: () => {
+        setPending(true);
+        setError(null);
+      },
+      done: (text) => {
         onDone(text);
         onClose();
-      })
-      .catch((caught: unknown) => {
-        sent.current = false;
+      },
+      failed: (caught) => {
         if (caught instanceof ApiCallError && caught.status === 401) {
           onUnauthorized();
           return;
         }
         setError(asError(caught, "Запит не виконано"));
-      })
-      .finally(() => setPending(false));
+      },
+      settled: () => setPending(false),
+    });
   }
 
   return (
@@ -125,18 +114,4 @@ export function StopDialog({ session, accounts, initialScope, onClose, onDone, o
       </div>
     </div>
   );
-}
-
-function startedText(body: Schemas["EmergencyStopStarted"], name: string): string {
-  const tail = body.unattended
-    ? " Процес цей акаунт не веде: позиції закрийте на біржі."
-    : " Протокол продовжить сам.";
-  return `Emergency Stop для ${name} записано.${tail}`;
-}
-
-function allStoppedText(body: Schemas["EmergencyStopAllResult"]): string {
-  const failed = body.failed.length === 0 ? "" : ` Не записано: ${body.failed.length}.`;
-  const alone =
-    body.unattended.length === 0 ? "" : ` Без задачі протоколу: ${body.unattended.length} — закрийте позиції на біржі.`;
-  return `Зупинку записано для ${body.started.length} акаунтів.${failed}${alone}`;
 }
