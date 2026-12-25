@@ -40,7 +40,7 @@ from app.ml.research_cycle import (
     iteration_one_from_journal,
     run_derivatives_research,
 )
-from app.ml.statistics import fold_outcome_from_report, open_holdout_after_gate
+from app.ml.statistics import fold_outcome_from_report
 from app.ml.strategy import (
     ALWAYS_FLAT,
     BREAKOUT,
@@ -74,6 +74,7 @@ from app.ml.validation import (
 )
 from app.risk.costs import CostModel, FundingEvent
 from tests.db.factories import make_model
+from tests.ml.holdout_proofs import open_holdout_after_gate
 from tests.ml.test_meta import _EQUITY, _MARGIN, _SEED, BTC, ETH, _wide_limits, _zero_costs
 from tests.ml.test_research_cycle import _TARGET, _cycle, _sessions, _symbols, _two_fold_setup
 from tests.risk.conftest import instrument

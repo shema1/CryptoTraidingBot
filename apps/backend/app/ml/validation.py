@@ -1022,6 +1022,64 @@ async def holdout_was_opened(session: AsyncSession, experiment_id: str) -> bool:
     return int((await session.execute(stmt)).scalar_one()) > 0
 
 
+@dataclass(frozen=True, slots=True)
+class TrialResults:
+    """Результати фолдів спроби у вигляді, в якому вони лежать у журналі. Спільне для запису й перерахунку (0074)."""
+
+    folds: list[dict[str, Any]]
+    oos_results: list[str]
+    oos_entry_ms: list[int]
+    any_last_stop: bool
+    any_both_reached_tp: bool
+
+
+def trial_results(
+    folds: Sequence[FoldRecord],
+    *,
+    split: ResearchSplit,
+    symbols: Sequence[str],
+    seed: int,
+    research_line: str,
+    label_type: str,
+) -> TrialResults:
+    """Перевірити звіти фолдів і скласти з них JSON журналу. Нічого не пише."""
+    if len(folds) > len(split.folds):
+        raise ValueError("фолдів більше, ніж у розбивці")
+    checked: list[dict[str, Any]] = []
+    series: list[str] = []
+    entries: list[int] = []
+    any_last = False
+    any_both = False
+    for index, record in enumerate(folds):
+        block, fold_r, fold_entries, last, both = _fold_block(
+            record,
+            split=split,
+            fold_index=index,
+            symbols=list(symbols),
+            seed=seed,
+            research_line=research_line,
+            label_type=label_type,
+        )
+        checked.append(_jsonable(block, path=f"metrics.folds[{index}]"))
+        series.extend(fold_r)
+        entries.extend(fold_entries)
+        any_last = any_last or last
+        any_both = any_both or both
+    return TrialResults(
+        folds=checked,
+        oos_results=series,
+        oos_entry_ms=entries,
+        any_last_stop=any_last,
+        any_both_reached_tp=any_both,
+    )
+
+
+def trial_params_json(params: Mapping[str, Any]) -> dict[str, Any]:
+    """`params` спроби у вигляді журналу: Decimal — рядком, float заборонений."""
+    stored: dict[str, Any] = _jsonable(dict(params), path="params")
+    return stored
+
+
 async def record_trial(
     session: AsyncSession,
     *,
@@ -1049,29 +1107,14 @@ async def record_trial(
         raise SplitLeakError("розбивка спроби не збігається з експериментом")
     if state == "COMPLETE" and len(folds) != len(split.folds):
         raise ValueError("COMPLETE записує кожен фолд")
-    if len(folds) > len(split.folds):
-        raise ValueError("фолдів більше, ніж у розбивці")
-    symbols = list(experiment.symbols)
-    checked: list[dict[str, Any]] = []
-    series: list[str] = []
-    entries: list[int] = []
-    any_last = False
-    any_both = False
-    for index, record in enumerate(folds):
-        block, fold_r, fold_entries, last, both = _fold_block(
-            record,
-            split=split,
-            fold_index=index,
-            symbols=symbols,
-            seed=experiment.seed,
-            research_line=experiment.research_line,
-            label_type=experiment.label_type,
-        )
-        checked.append(block)
-        series.extend(fold_r)
-        entries.extend(fold_entries)
-        any_last = any_last or last
-        any_both = any_both or both
+    results = trial_results(
+        folds,
+        split=split,
+        symbols=experiment.symbols,
+        seed=experiment.seed,
+        research_line=experiment.research_line,
+        label_type=experiment.label_type,
+    )
     line_no = await line_trial_count(session, experiment.research_line) + 1
     trial_no = await _next_trial_no(session, experiment_id)
     opened = await holdout_was_opened(session, experiment_id)
@@ -1081,13 +1124,13 @@ async def record_trial(
             **stamp,
             "line_trial_no": line_no,
             "holdout_opened": opened,
-            "any_last_stop": any_last,
-            "any_both_reached_tp": any_both,
-            "folds": checked,
+            "any_last_stop": results.any_last_stop,
+            "any_both_reached_tp": results.any_both_reached_tp,
+            "folds": results.folds,
         },
         path="metrics",
     )
-    trial_params = _jsonable(dict(params), path="params")
+    trial_params = trial_params_json(params)
     async with session.begin_nested():
         inserted = await session.execute(
             insert(ExperimentTrial)
@@ -1096,8 +1139,8 @@ async def record_trial(
                 trial_no=trial_no,
                 state=state,
                 params=trial_params,
-                oos_results=series,
-                oos_entry_ms=entries,
+                oos_results=results.oos_results,
+                oos_entry_ms=results.oos_entry_ms,
                 metrics=metrics,
                 created_at_ms=now_ms(),
             )

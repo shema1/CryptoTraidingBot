@@ -66,7 +66,6 @@ from app.ml.statistics import (
     GateThresholds,
     entry_rule_evaluated,
     fold_outcomes_from_metrics,
-    open_holdout_after_gate,
     preview_gate_g1,
 )
 from app.ml.strategy import BREAKOUT, PrimarySelection, StrategyComparison, SymbolHistory
@@ -82,6 +81,7 @@ from app.ml.validation import (
 )
 from app.risk.costs import CostModel
 from tests.db.factories import make_model
+from tests.ml.holdout_proofs import open_holdout_after_gate
 from tests.ml.test_meta import (
     _EQUITY,
     _MARGIN,

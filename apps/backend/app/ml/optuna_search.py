@@ -115,6 +115,8 @@ OPTUNA_META_STAGE: str = "meta_model"
 SPREAD_PENALTY: Decimal = Decimal(1)
 _EXCHANGE: str = EXCHANGE
 _TIMEFRAME: str = "1h"
+# Межа часу `_load_rows` за замовчуванням: усі ряди (найбільший BIGINT).
+_NO_CUT: int = 2**63 - 1
 _INSTRUMENT_MODE: str = RESEARCH_INSTRUMENTS_MODE
 _ACTIVE: tuple[str, ...] = ("QUEUED", "RUNNING")
 _MONEY_KEYS: tuple[str, ...] = (
@@ -1048,15 +1050,17 @@ def _match_experiment(
 
 
 async def _load_rows(
-    session: AsyncSession, symbols: Sequence[str], *, order_flow: bool = False
+    session: AsyncSession, symbols: Sequence[str], *, order_flow: bool = False, before_ms: int = _NO_CUT
 ) -> tuple[_SymbolRows, ...]:
+    """Ряди символів з БД. `before_ms` — лише раніші за нього: перерахунок спроби не читає hold-out (рішення 0074)."""
     loaded: list[_SymbolRows] = []
     for symbol in symbols:
-        candles = await _candle_rows(session, symbol)
+        candles = await _candle_rows(session, symbol, before_ms)
         if not candles:
             raise OptunaDataError("немає свічок для символу задачі")
         start = candles[0][0].open_time_ms
-        end = candles[-1][0].open_time_ms + HOUR_MS
+        # Прогалина впритул до межі зрізу — теж дані до нього, хоч остання свічка й раніша.
+        end = candles[-1][0].open_time_ms + HOUR_MS if before_ms == _NO_CUT else before_ms
         gaps = await load_feature_gaps(session, exchange=_EXCHANGE, symbol=symbol, start_ms=start, end_ms=end)
         flow: tuple[OrderFlowBar, ...] = ()
         if order_flow:
@@ -1069,12 +1073,12 @@ async def _load_rows(
                 symbol=symbol,
                 candles=tuple(candles),
                 instrument=await _instrument(session, symbol),
-                marks=tuple(await _mark_candles(session, symbol)),
-                payments=await _funding_payments(session, symbol),
-                open_interest=await _timed(session, OpenInterest, OpenInterest.open_interest, symbol),
-                premium=await _timed(session, PremiumIndex, PremiumIndex.close, symbol),
-                long_short=await _long_short(session, symbol),
-                liquidations=await _liquidations(session, symbol),
+                marks=tuple(await _mark_candles(session, symbol, before_ms)),
+                payments=await _funding_payments(session, symbol, before_ms),
+                open_interest=await _timed(session, OpenInterest, OpenInterest.open_interest, symbol, before_ms),
+                premium=await _timed(session, PremiumIndex, PremiumIndex.close, symbol, before_ms),
+                long_short=await _long_short(session, symbol, before_ms),
+                liquidations=await _liquidations(session, symbol, before_ms),
                 gaps=gaps,
                 order_flow=flow,
             )
@@ -1141,12 +1145,17 @@ def _assemble(
     return tuple(histories), features
 
 
-async def _candle_rows(session: AsyncSession, symbol: str) -> list[tuple[SimCandle, Decimal]]:
+async def _candle_rows(session: AsyncSession, symbol: str, before_ms: int) -> list[tuple[SimCandle, Decimal]]:
     """Свічки 1h одним запитом: ціни для симулятора і обсяг для фіч."""
     rows = (
         await session.scalars(
             select(Candle)
-            .where(Candle.exchange == _EXCHANGE, Candle.symbol == symbol, Candle.timeframe == _TIMEFRAME)
+            .where(
+                Candle.exchange == _EXCHANGE,
+                Candle.symbol == symbol,
+                Candle.timeframe == _TIMEFRAME,
+                Candle.open_time_ms < before_ms,
+            )
             .order_by(Candle.open_time_ms)
         )
     ).all()
@@ -1176,7 +1185,7 @@ async def _instrument(session: AsyncSession, symbol: str) -> Instrument:
     )
 
 
-async def _mark_candles(session: AsyncSession, symbol: str) -> list[SimCandle]:
+async def _mark_candles(session: AsyncSession, symbol: str, before_ms: int) -> list[SimCandle]:
     rows = (
         await session.scalars(
             select(MarkIndexCandle)
@@ -1185,6 +1194,7 @@ async def _mark_candles(session: AsyncSession, symbol: str) -> list[SimCandle]:
                 MarkIndexCandle.symbol == symbol,
                 MarkIndexCandle.price_type == "mark",
                 MarkIndexCandle.interval == _TIMEFRAME,
+                MarkIndexCandle.ts_ms < before_ms,
             )
             .order_by(MarkIndexCandle.ts_ms)
         )
@@ -1202,11 +1212,15 @@ def _aligned_marks(candles: Sequence[SimCandle], marks: Sequence[SimCandle]) -> 
     return tuple(marks)
 
 
-async def _funding_payments(session: AsyncSession, symbol: str) -> tuple[tuple[int, Decimal], ...]:
+async def _funding_payments(session: AsyncSession, symbol: str, before_ms: int) -> tuple[tuple[int, Decimal], ...]:
     rows = (
         await session.scalars(
             select(FundingRate)
-            .where(FundingRate.exchange == _EXCHANGE, FundingRate.symbol == symbol)
+            .where(
+                FundingRate.exchange == _EXCHANGE,
+                FundingRate.symbol == symbol,
+                FundingRate.funding_time_ms < before_ms,
+            )
             .order_by(FundingRate.funding_time_ms)
         )
     ).all()
@@ -1278,18 +1292,23 @@ def _feature_bar(bar: SimCandle, volume: Decimal) -> CandleBar:
     )
 
 
-async def _timed(session: AsyncSession, model: Any, column: Any, symbol: str) -> tuple[TimedValue, ...]:
+async def _timed(session: AsyncSession, model: Any, column: Any, symbol: str, before_ms: int) -> tuple[TimedValue, ...]:
     rows = (
         await session.scalars(
             select(model)
-            .where(model.exchange == _EXCHANGE, model.symbol == symbol, model.interval == _TIMEFRAME)
+            .where(
+                model.exchange == _EXCHANGE,
+                model.symbol == symbol,
+                model.interval == _TIMEFRAME,
+                model.ts_ms < before_ms,
+            )
             .order_by(model.ts_ms)
         )
     ).all()
     return tuple(TimedValue(row.ts_ms, float(getattr(row, column.key))) for row in rows)
 
 
-async def _long_short(session: AsyncSession, symbol: str) -> tuple[LongShortPoint, ...]:
+async def _long_short(session: AsyncSession, symbol: str, before_ms: int) -> tuple[LongShortPoint, ...]:
     rows = (
         await session.scalars(
             select(LongShortRatio)
@@ -1297,6 +1316,7 @@ async def _long_short(session: AsyncSession, symbol: str) -> tuple[LongShortPoin
                 LongShortRatio.exchange == _EXCHANGE,
                 LongShortRatio.symbol == symbol,
                 LongShortRatio.interval == _TIMEFRAME,
+                LongShortRatio.ts_ms < before_ms,
             )
             .order_by(LongShortRatio.ts_ms)
         )
@@ -1304,7 +1324,7 @@ async def _long_short(session: AsyncSession, symbol: str) -> tuple[LongShortPoin
     return tuple(LongShortPoint(row.ts_ms, float(row.buy_ratio), float(row.sell_ratio)) for row in rows)
 
 
-async def _liquidations(session: AsyncSession, symbol: str) -> tuple[LiquidationBar, ...]:
+async def _liquidations(session: AsyncSession, symbol: str, before_ms: int) -> tuple[LiquidationBar, ...]:
     rows = (
         await session.scalars(
             select(LiquidationsHourly)
@@ -1312,6 +1332,7 @@ async def _liquidations(session: AsyncSession, symbol: str) -> tuple[Liquidation
                 LiquidationsHourly.exchange == _EXCHANGE,
                 LiquidationsHourly.symbol == symbol,
                 LiquidationsHourly.interval == _TIMEFRAME,
+                LiquidationsHourly.ts_ms < before_ms,
             )
             .order_by(LiquidationsHourly.ts_ms)
         )

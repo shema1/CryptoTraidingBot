@@ -256,8 +256,8 @@ async def test_four_hour_experiment_is_journaled_as_4h_and_never_opens_the_holdo
     from sqlalchemy.ext.asyncio import AsyncSession
 
     from app.ml.models import Experiment, HoldoutOpening
-    from app.ml.statistics import open_holdout_after_gate
     from app.ml.validation import create_experiment
+    from tests.ml.holdout_proofs import open_holdout_after_gate
 
     _books, _feature, split = _four_hour_setup()
     async with AsyncSession(bind=conn) as session:  # type: ignore[call-overload, arg-type]

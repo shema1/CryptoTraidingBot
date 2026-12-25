@@ -30,7 +30,6 @@ from app.ml.statistics import (
     daily_returns,
     deflated_sharpe,
     holdout_blockers,
-    open_holdout_after_gate,
     preview_gate_g1,
     trial_series_from_journal,
 )
@@ -57,6 +56,7 @@ from app.ml.validation import (
 from app.risk.costs import CostModel
 from app.risk.limits import RiskLimits
 from tests.db.factories import make_audit, make_model
+from tests.ml.holdout_proofs import open_holdout_after_gate
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 

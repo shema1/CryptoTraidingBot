@@ -37,7 +37,6 @@ from app.ml.statistics import (
     evaluate_gate,
     fold_outcomes_from_metrics,
     holdout_blockers,
-    open_holdout_after_gate,
 )
 from app.ml.strategy import (
     ALWAYS_FLAT,
@@ -55,6 +54,7 @@ from app.ml.validation import ResearchSplit, backtest_payload, build_split, cost
 from app.risk.costs import CostModel, FundingEvent
 from app.risk.limits import RiskLimits
 from tests.db.factories import make_model
+from tests.ml.holdout_proofs import open_holdout_after_gate
 from tests.risk.conftest import instrument, limits
 
 BTC = "BTC/USDT:USDT"

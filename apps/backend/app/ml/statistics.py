@@ -35,6 +35,7 @@ from app.ml.backtest import BacktestReport, BacktestTrade
 from app.ml.decision import ENTRY_EVALUATION_PAST_FOLDS, ENTRY_RULE_WARMUP_FOLDS
 from app.ml.features import HOUR_MS
 from app.ml.models import LABEL_TYPES, Experiment, ExperimentTrial, HoldoutOpening, ModelArtifact, TrialInvalidation
+from app.ml.recheck_proof import RecheckProof, trial_sha256
 from app.ml.score_quality import FoldQuality, fold_quality_from_metrics
 from app.ml.strategy import DERIVATIVE_CANDIDATES, is_reference_baseline
 from app.ml.validation import (
@@ -1165,6 +1166,8 @@ HOLDOUT_BLOCK_COSTS = "HOLDOUT_BLOCK_COSTS"
 # Перевірки самої спроби (рішення 0074): рання зупинка; кандидат, записаний після першого відкриття цього вікна.
 HOLDOUT_BLOCK_TREES = "HOLDOUT_BLOCK_TREES"
 HOLDOUT_BLOCK_REOPEN = "HOLDOUT_BLOCK_REOPEN"
+# Доказ перерахунку (рішення 0074). У `holdout_blockers` його немає: перерахунок робить людина перед самим відкриттям.
+HOLDOUT_BLOCK_RECHECK = "HOLDOUT_BLOCK_RECHECK"
 
 
 async def holdout_blockers(
@@ -1205,10 +1208,14 @@ async def open_holdout_after_gate(
     experiment_id: str,
     trial_id: int,
     model_version: str,
-    stress: Sequence[FoldOutcome] | None = None,
+    proof: RecheckProof,
     thresholds: GateThresholds | None = None,
 ) -> RecordedOpening:
     """Відкрити hold-out експерименту, лише якщо ця COMPLETE-спроба пройшла Gate G1.
+
+    `proof` — доказ, що перерахунок спроби з даних БД щойно збігся з журналом (`recheck.recheck_trial`, рішення 0074).
+    Чужий доказ або рядок, що відтоді змінився, — `ValueError` з кодом `HOLDOUT_BLOCK_RECHECK` без запису; звірка — під
+    lock журналу. Обходу немає. Людина відкриває через `recheck.open_holdout_after_recheck`.
 
     DSR і PBO перераховуються з поточного журналу. DSR — з добового ряду кандидата, N — усі спроби (рішення 0066).
     PBO — за часом на walk-forward кандидата, з пропусками; рядок журналу без часу угод — відмова. Запис відкриття
@@ -1225,11 +1232,11 @@ async def open_holdout_after_gate(
     цього експерименту, а спроба — `result.trial_id` того відкриття.
     Зсув hold-out сюди не входить: його робить `create_experiment` з новішим вікном.
     Для `meta` обидва правила без фільтра і стрес G1 рахує зі звітів бектесту, які `record_trial` перевірив
-    і поклав у `metrics` фолду (`meta`, рішення 0017). Стрес викликача можна не передавати; переданий
-    має збігатися із записаним. Звітів немає або стрес інший — `G1_FILTER` / `G1_STRESS`, без запису.
-    Для `direct` стрес рахується зі звітів `metrics.folds[].direct` (T2.13), як для `meta`; переданий
-    викликачем має збігатися з ними (рішення 0022: допуск і статуси direct — T2.11-розширення).
-    Для `rule_only` стрес передає викликач; без нього — `G1_STRESS`.
+    і поклав у `metrics` фолду (`meta`, рішення 0017). Звітів немає або стрес доказу інший — `G1_FILTER` /
+    `G1_STRESS`, без запису.
+    Для `direct` стрес рахується зі звітів `metrics.folds[].direct` (T2.13), як для `meta` (рішення 0022: допуск і
+    статуси direct — T2.11-розширення).
+    Для `rule_only` стресу в журналі немає: його бере з доказу, де він порахований перерахунком, а не викликачем.
     `model_version` обов'язкова: `None` у `_evaluate_g1` означає перегляд без перевірки моделі, тож
     відкриття без неї відмовляє (`ValueError`) до будь-якого розрахунку.
     Експеримент без поточної семантики бектесту (`params.backtest.semantics`, рішення 0056) теж відмовляє
@@ -1249,6 +1256,8 @@ async def open_holdout_after_gate(
     """
     if type(model_version) is not str or not model_version:
         raise ValueError("відкриття hold-out потребує model_version моделі допуску")
+    if type(proof) is not RecheckProof:
+        raise ValueError(f"{HOLDOUT_BLOCK_RECHECK}: hold-out не відкривається без перерахунку спроби")
     await _require_not_derivatives_research(session, experiment_id)
     await _require_not_order_flow_research(session, experiment_id)
     await _require_one_hour_line_experiment(session, experiment_id)
@@ -1256,12 +1265,13 @@ async def open_holdout_after_gate(
     await _require_live_limits(session, experiment_id)
     await _require_base_costs(session, experiment_id)
     await _require_recipe_trees(session, experiment_id, trial_id)
+    await _require_recheck_proof(session, experiment_id, trial_id, proof)
     ev = await _evaluate_g1(
         session,
         experiment_id=experiment_id,
         trial_id=trial_id,
         model_version=model_version,
-        stress=stress,
+        stress=proof.stress,
         thresholds=thresholds,
     )
     experiment, trial, stored, series = ev.experiment, ev.trial, ev.stored, ev.series
@@ -1289,6 +1299,8 @@ async def open_holdout_after_gate(
             "trial_no": trial.trial_no,
             # Порядок другого відкриття (рішення 0074): пізніші спроби вже бачили результат цього вікна.
             "journal_max_trial_id": ev.journal_max_trial_id,
+            # Перерахунок, на підставі якого відкрито: коли він збігся і з яким саме рядком спроби.
+            "recheck": {"trial_sha256": proof.trial_sha256, "rechecked_at_ms": proof.rechecked_at_ms},
             "n_trials_line": len(series),
             "dsr": dsr,
             # Рішення 0066: Sharpe і SR* — за добу, розкид — похибка оцінки `λ/(T−1)`, λ — `dsr_error_inflation`.
@@ -1714,6 +1726,24 @@ async def _require_recipe_trees(session: AsyncSession, experiment_id: str, trial
     problem = early_stopping_problem(trial.params)
     if problem is not None:
         raise ValueError(f"{HOLDOUT_BLOCK_TREES}: hold-out не відкривається: {problem}")
+
+
+async def _require_recheck_proof(session: AsyncSession, experiment_id: str, trial_id: int, proof: RecheckProof) -> None:
+    """Доказ — саме цієї спроби, і її рядок відтоді не змінився (рішення 0074).
+
+    Спершу lock журналу, потім свіже читання рядків: G1 нижче рахується з тих самих об'єктів, що звірені тут.
+    """
+    await _lock_journal(session)
+    trial = await _candidate_trial(session, experiment_id, trial_id)
+    experiment = await session.get(Experiment, experiment_id)
+    if trial is None or experiment is None:
+        return  # Чужу чи відсутню спробу відхиляє `_load_candidate` своєю помилкою.
+    await session.refresh(trial)
+    await session.refresh(experiment)
+    if proof.trial_id != trial.id:
+        raise ValueError(f"{HOLDOUT_BLOCK_RECHECK}: доказ перерахунку іншої спроби")
+    if proof.trial_sha256 != trial_sha256(experiment, trial):
+        raise ValueError(f"{HOLDOUT_BLOCK_RECHECK}: рядок спроби змінився після перерахунку")
 
 
 async def _require_known_before_first_opening(

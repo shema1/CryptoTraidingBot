@@ -43,12 +43,13 @@ from app.ml.artifacts import (
 from app.ml.features import feature_columns
 from app.ml.models import MODEL_MECHANICAL, ModelArtifact, is_mechanical
 from app.ml.research_summary import journal_header
-from app.ml.statistics import GateThresholds, open_holdout_after_gate, preview_gate_g1
+from app.ml.statistics import GateThresholds, preview_gate_g1
 from app.ml.strategy import BREAKOUT, DERIVATIVE_CANDIDATES, EMA_CROSS, StrategySpec
 from app.ml.trade_sim import TargetParams
 from app.risk.costs import CostModel
 from app.trading.models import Bot
 from tests.db.factories import make_account, make_audit, make_bot, make_mechanical_model, make_model, model_values
+from tests.ml.holdout_proofs import open_holdout_after_gate
 from tests.ml.test_artifacts import _metadata
 from tests.ml.test_gate_g1 import _model, _split, _strong_and_junk
 

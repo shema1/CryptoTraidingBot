@@ -63,7 +63,7 @@ from app.ml.direct_model import (
 from app.ml.features import HOUR_MS, feature_columns, feature_schema_hash
 from app.ml.meta_model import _grant_holdout, lgbm_journal_params
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening, ModelArtifact
-from app.ml.statistics import HOLDOUT_BLOCK_COSTS, GateRejected, open_holdout_after_gate
+from app.ml.statistics import HOLDOUT_BLOCK_COSTS, GateRejected
 from app.ml.strategy import BREAKOUT
 from app.ml.trade_sim import TargetParams
 from app.ml.validation import (
@@ -78,6 +78,7 @@ from app.ml.validation import (
     target_payload,
 )
 from app.risk.limits import RiskLimits
+from tests.ml.holdout_proofs import open_holdout_after_gate
 from tests.ml.test_artifacts import (
     backtest_report,
     holdout_trades,

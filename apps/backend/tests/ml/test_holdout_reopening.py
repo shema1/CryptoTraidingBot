@@ -17,7 +17,6 @@ from app.ml.statistics import (
     HOLDOUT_BLOCK_TREES,
     GateThresholds,
     holdout_blockers,
-    open_holdout_after_gate,
 )
 from app.ml.validation import (
     RecordedOpening,
@@ -26,6 +25,7 @@ from app.ml.validation import (
     build_split,
     record_trial,
 )
+from tests.ml.holdout_proofs import open_holdout_after_gate
 from tests.ml.test_gate_g1 import BTC, ETH, HOUR, _candidate, _line, _model, _paths, _records, _split, _strong_and_junk
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]

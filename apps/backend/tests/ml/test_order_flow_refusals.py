@@ -27,12 +27,12 @@ from app.ml.features import (
 )
 from app.ml.meta_model import _feature_series, fit_frozen_meta, lgbm_journal_params
 from app.ml.models import HoldoutOpening
-from app.ml.statistics import open_holdout_after_gate
 from app.ml.strategy import BREAKOUT, EMA_CROSS, SymbolHistory
 from app.ml.trade_sim import TargetParams
 from app.ml.validation import ORDER_FLOW_STAGES, create_experiment
 from app.risk.costs import CostModel
 from app.trading.bot_data import model_data_sources
+from tests.ml.holdout_proofs import open_holdout_after_gate
 from tests.ml.test_artifacts import _metadata, learning_books, zero_costs
 from tests.ml.test_direct_model import _three_folds
 from tests.ml.test_research_cycle import _sessions, _two_fold_setup
