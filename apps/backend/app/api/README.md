@@ -34,7 +34,7 @@
 | `create_app(ctx)`, `LocalApi` | `app.py` | застосунок FastAPI з middleware безпеки і OpenAPI, що описує токен і `Idempotency-Key`; без `API_TOKEN` → `ValueError` |
 | `dump_openapi()`, `schema_context()`, `python -m app.api.schema_export` | `schema_export.py` | OpenAPI JSON на stdout без сервера і без `.env` (джерело `npm run gen:api`, T6.4). Фіктивний bearer лише щоб `create_app` прийняв контекст; у схемі його немає |
 | `ApiContext`, `LockState`, `HeartbeatView`, `DbPing`, `context(request)`, `db_sessions(request)` | `context.py` | що API отримує від процесу: `settings`, lock, ping БД, сховище ключів, `AuditWriter`, `instance_id`, час старту, `trading` і `alerts` (нижче), `heartbeat` (час останнього ping або `None`), `hub` (`ChannelHub`, T6.3), `sessions` (фабрика сесій БД; `None` → `db_sessions` дає 503 `DATABASE_UNAVAILABLE`) і `model_loader` (завантаження артефакту моделі для команд бота; підміна — лише в тестах) |
-| `TradingControl`, `AlertsControl`, `require_assembled_adapter` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1, T6.2): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled`, `process_started_at_ms`, `liveness_problems` (порожньо — цикл живий), `adapter` (зібраний акаунт, інакше `KeyError`) і `emergency_waker` (задача Emergency Stop або `None`). У процесі — `TradingRuntime` і `AlertCenter`, які `app/__main__.py` передає в `serve_api(trading=, alerts=, heartbeat=)`. `None` — їх немає: ендпоінти, яким потрібен процес, відповідають 503 `TRADING_UNAVAILABLE`; heartbeat без процесу лишає `problems: null` |
+| `TradingControl`, `AlertsControl`, `require_assembled_adapter` | `control.py` | порти до торгового процесу й центру сповіщень (T6.1, T6.2): API бачить лише ці протоколи. `TradingControl`: `request_reconcile`, `assembled`, `process_started_at_ms`, `liveness_problems` (порожньо — цикл живий), `ready`, `clock_block_reasons`, `protection_degraded`, `reconcile_confirmed` (T6.17, для «Потребує уваги»), `adapter` (зібраний акаунт, інакше `KeyError`) і `emergency_waker` (задача Emergency Stop або `None`). У процесі — `TradingRuntime` і `AlertCenter`, які `app/__main__.py` передає в `serve_api(trading=, alerts=, heartbeat=)`. `None` — їх немає: ендпоінти, яким потрібен процес, відповідають 503 `TRADING_UNAVAILABLE`; heartbeat без процесу лишає `problems: null` |
 | `require_instance_lock` | `context.py` | залежність для ендпоінтів, що збільшують експозицію: lock втрачено → 503 `INSTANCE_LOCK_LOST` |
 | `LocalOriginGuard`, `BearerAuth`, `allowed_hosts(port)`, `is_cors_preflight`, `header_values` | `security.py` | ASGI-middleware `Host`/`Origin` (403) і токена (401) |
 | `WS_PROTOCOL`, `WS_AUTH_PREFIX`, `ws_token_protocol`, `websocket_auth_reason`, `redact_websocket_token`, `bearer_status` | `security.py` | токен WebSocket підпротоколом; у відповіді handshake його немає (рішення 0055) |
@@ -55,6 +55,7 @@
 | `DataDelayResponse`, `DataDelayItem`, `candle_delay_ms`, `load_data_delay` | `freshness.py` | `GET /system/data-delay`: відставання останньої закритої свічки торгового символу (`1h`) і кожного бота |
 | `router`, `EmergencyStopStarted`, `EmergencyStopAllResult`, `EmergencyReleased`, `EmergencyReleaseAllResult` | `emergency.py` | запуск і вихід Emergency Stop (T6.2 3/4, розділ «Emergency Stop») |
 | `ReconcileRequested`, `AlertsResponse`, `AlertItem`, `AlertAcknowledged`, `RECONCILE_REASON` | `system.py` | `POST /system/accounts/{id}/reconcile`, `GET /system/alerts`, `POST /system/alerts/{id}/ack` (T6.1, розділи нижче) |
+| `AttentionResponse`, `AttentionItem`, `AttentionSource`, `AttentionAction`; `SPECS`, `SOURCES`, `FAIL_REASONS`; `Scope`, `MEMORY_READERS`, `DB_READERS` | `attention.py`; `attention_catalog.py`; `attention_sources.py` | `GET /system/attention` (T6.17, розділ нижче): збирання зі строками; каталог «код → важливість, довідка, дії» з наявних наборів; читачі джерел |
 | `KeysResponse`, `AccountKeyCheck`, `KEYS_DB_TIMEOUT_MS` | `system.py` | `GET /system/keys` — статус перевірки ключів (T3.6); читання БД ≤ 5000 мс |
 | `ProcessesResponse`, `ProcessOut`, `PROCESSES_DB_TIMEOUT_MS` | `system.py` | `GET /system/processes` (T6.18, b3-ui.md Е2): `backend` (сам торговий процес: `RUNNING`, поки тримає lock, інакше `UNKNOWN` `lock_not_held`; версія — `ApiContext.code_version`, визначена на старті API), `worker`, `collector` (`app/jobs/processes.py`: `RUNNING` / `NOT_RUNNING` / `UNKNOWN` з `reason`; версія й `job_kinds` — лише для `RUNNING`), `queued_unknown_kinds` — види в черзі, яких воркер не знає (`null`, якщо воркер не `RUNNING`). Лише читання БД ≤ 5000 мс, інакше 503 `DATABASE_UNAVAILABLE` |
 | `ApiContext.key_statuses` (`KeyStatusReader`) | `context.py` | читач стану ключів: у процесі — `app.exchange.accounts.key_statuses` з `HOST_ID` і межею `keys_checked_since_ms` (старт роботи процесу, `serve_api`); у тестах — фейк |
@@ -256,8 +257,46 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 входи заблоковані, доки звірка не підтвердить нове покоління; після цього боти повертаються в попередній стан (ТЗ §6.1,
 §11). 202 `{"account_id", "requested": true}` — тригер прийнято; результат звірки видно в статусах ботів і в логах.
 Акаунт, якого процес не зібрав, — 409 `ACCOUNT_NOT_ASSEMBLED`, нічого не змінюється. Дія лише зменшує ризик, тому не
-потребує підтвердження людини і `require_instance_lock`; запис — лог `api_reconcile_requested` (з `idempotency_key`),
-`audit_log` не пишеться. Потрібні токен і `Idempotency-Key`.
+потребує підтвердження людини і `require_instance_lock`; запис — лог `api_reconcile_requested` (з `idempotency_key`) і
+`audit_log` `account.reconcile` (T6.17, рішення власника П7) після прийнятого запиту. Повтор того самого
+`Idempotency-Key` другого рядка не дає, 409 і 503 — жодного. Збій запису аудиту — помилка в лозі, а не відмова: звірку
+вже запущено, і вона лише блокує входи. Потрібні токен і `Idempotency-Key`.
+
+## `GET /system/attention` (T6.17, рішення 0075)
+
+Що потребує уваги, одним запитом: пункти «код → важливість → об'єкт → дії» і стан **кожного** джерела. Лише читає; біржу
+не викликає. Відповідає 200 і тоді, коли БД чи торговий процес недоступні: такі джерела мають `checked: false` і
+`reason` (`FAIL_REASONS`), решта відповідає. `all_clear` — лише коли всі джерела перевірено, пунктів немає і є хоча б
+один акаунт. Акаунтів у БД немає — `no_accounts: true`. Тексти — у `help.uk.json` за `help_id` (`label`, `short`,
+`action`).
+
+| Джерело | Пункти |
+| --- | --- |
+| `protection` | захист зібраного акаунта погіршений (пам'ять PPM) — навіть коли в БД позиція `PROTECTED` |
+| `positions` | відкриті позиції не `PROTECTED`; виконаний вхід без позиції (`unlinked_entries`) |
+| `orders` | `SUBMISSION_UNKNOWN`; `SUBMITTING`, старший за поріг |
+| `risk` | `RESTRICTED`, `HALTED`, активний Emergency Stop, немає `system_state`, ліміти не читаються (`load_risk_limits`) |
+| `bots` | `ERROR`, причини пауз, `EMERGENCY_STOP` без активного запуску, задовгі `STARTING` і `RECONCILING`; у `STOPPED` — лише `UNKNOWN_POSITION` і `FOREIGN_HOST_ORDERS` |
+| `entry_blocks` | звірку не підтверджено чи застаріла, знімок капіталу застарів, правила пари (`entry_block`) — пороги `RiskGate` |
+| `entry_gaps` | прогалини, що блокують наступний вхід бота (`blocking_entry_gap`) |
+| `keys` | `trading_block` свого акаунта; чужий Live — «керує інший комп'ютер»; свій Live без `HEARTBEAT_URL` |
+| `liveness` | `liveness_problems`, ping не доходить, lock процесу втрачено |
+| `clock` | причини блоку годинника (`ClockBlockReason`) |
+| `processes` | воркер (`WARNING`) чи колектор (`INFO`) не працює або стан невідомий; у черзі задача, якої воркер не знає |
+| `data_delay` | свічок ряду бота немає або вони запізнюються (`candles_late`) |
+| `jobs` | `FAILED` за останню добу, згруповані за видом і помилкою |
+| `alerts` | активні CRITICAL центру сповіщень, разом із підтвердженими |
+
+- **Свої акаунти** — один фільтр (`Scope.own`, `allowed_host_id = HOST_ID`). `HOST_ID` не задано — джерела акаунтів
+  `host_id_missing`, а не «порожньо».
+- **Час:** джерела з пам'яті читаються першими й без БД. На БД — `SOURCE_DB_TIMEOUT_MS` на джерело й
+  `ATTENTION_DB_TIMEOUT_MS` разом. Перевірено наживо: штатно медіана 33 мс, за завислої БД — 5,0 с.
+- **Невідомий код** — `CRITICAL` зі спільним `help_id` `status.attention.unknown`, а не пропуск.
+- **Межі, про які треба пам'ятати.** У `text` пунктів `alerts` бувають суми (той самий текст віддає `/system/alerts`,
+  секрети замасковано). Блоку входів за живим тикером агрегат не бачить: `RiskGate` перевіряє його лише в мить входу.
+  Після «Підтвердити» пункт `alerts` може зникнути, а сам стан тримають інші джерела. Без `TELEGRAM_*` центру немає:
+  `alerts` — `unavailable`, тож `all_clear` не буває. Розкладу рутини серед джерел ще немає.
+  > Заплановано: T6.20
 
 ## `GET /system/alerts` і `POST /system/alerts/{alert_id}/ack` (T6.1)
 
@@ -666,4 +705,5 @@ idempotency_key, request, result) -> id` додає запис у **сесію �
 | T6.2 | `[x]` | Небезпечні дії з підтвердженням людини (рішення 0054): Live-старт, pending-модель, зняття причин, послаблення лімітів, approve, позначка спроби, Emergency Stop, вихід, `HALTED`, якорі, тестовий вхід і закриття позиції |
 | T6.3 | `[~]` | WebSocket UI: частина 1/2 — `/ws`, токен підпротоколом (рішення 0055), backpressure. Частина 2 — джерела каналів |
 | T6.13 | `[~]` | ML Studio: частина 1/2 — дослідження з вердиктом (`/models/research…`), кеш і розрахунок поза циклом подій; частина 2/2 — UI |
+| T6.17 | `[x]` | `GET /system/attention`, `audit_log` ручної звірки (рішення 0075) |
 | T6.9 | `[x]` | ML Studio: `POST /jobs/optuna`, `POST /jobs/{id}/resume`, журнал експериментів і фолдів, `GET /models/{version}/slippage` |

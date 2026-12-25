@@ -36,7 +36,7 @@ T5.16 шле WARNING на кожному старті. Для релізу це 
 | без `HEARTBEAT_URL` | є не тестовий (Live чи невідомий режим) | warning | WARNING одразу |
 | без `HEARTBEAT_URL` | лише Demo/Testnet | info | нічого |
 
-Тестові режими — іменована константа `TEST_ACCOUNT_MODES` (`demo`, `testnet`) у `app/trading/runtime.py`;
+Тестові режими — іменована константа `TEST_ACCOUNT_MODES` (`demo`, `testnet`) у `app/exchange/accounts.py`;
 невідомий режим чужого акаунта рахується як не тестовий (fail-closed). Причина liveness `no_own_accounts`, коди своїх
 відхилених акаунтів (`account_key_set_mismatch:<id>`, `account_unknown_mode:<id>`, CRITICAL завжди — рішення власника
 1 з T5.16) і info `account_skipped_foreign_host` не змінюються. У записі — поля `non_test_accounts` (скільки чужих не
