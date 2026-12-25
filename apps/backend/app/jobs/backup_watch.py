@@ -41,7 +41,7 @@ REASON_NEVER: Final = "never"
 REASON_NOT_CONFIGURED: Final = "not_configured"
 
 _HINTS: Final = {
-    REASON_STALE: "щоденна копія не виконується: перевірте розклад і logs/backup/ (docs/runbooks/backup-restore.md)",
+    REASON_STALE: "щоденна копія не виконується або в ній бракує файлів моделі: `python -m app.jobs.backup status`",
     REASON_FUTURE: "час останньої копії в майбутньому: перевірте годинник комп'ютера і зробіть нову копію",
     REASON_NEVER: "вдалої копії в цю теку ще не записано: виконайте `python -m app.jobs.backup dump`",
     REASON_NOT_CONFIGURED: "BACKUP_DIR порожній: копій БД немає зовсім (docs/runbooks/backup-restore.md)",
