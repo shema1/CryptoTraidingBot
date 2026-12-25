@@ -108,6 +108,12 @@ export function objectName({ source, code, object: { name } }: AttentionItem): s
   return name;
 }
 
+// The advice only says "restart the trading process": the start command alone does not replace a running process
+// (exit code 10). The whole order is one help entry, `action.restart_process`, shown next to such an advice.
+export function needsRestartOrder(action: string | undefined): boolean {
+  return action !== undefined && /[Пп]ерезапустіть торговий процес/.test(action);
+}
+
 function label(id: string, code: string): string {
   return helpEntries[id]?.label ?? code;
 }

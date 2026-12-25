@@ -501,6 +501,8 @@ def test_broken_liveness_probe_is_an_item_without_the_exception_text(world: Worl
     body = world.get()
     assert _codes(body) == [("liveness", "liveness_check_failed")]
     assert "secret-host" not in body["raw"]
+    # Клас винятку — не назва об'єкта: на екрані він нічого не каже.
+    assert body["items"][0]["object"]["name"] is None
 
 
 def test_lost_instance_lock_is_critical_even_with_a_hung_database(world: World) -> None:

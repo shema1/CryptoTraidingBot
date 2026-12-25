@@ -32,7 +32,7 @@ from app.trading.liveness import LIVENESS_CODES
 from app.trading.models import BOT_STATUSES, PAUSE_REASONS, PROTECTION_STATUSES
 from app.trading.runtime import _PROCESS_LOOPS, _SUPERVISED_TASKS
 
-START_COMMAND = "cd apps/backend && uv run python -m app)"
+START_COMMAND = "«cd apps/backend && uv run python -m app»"
 HELP_FILE = Path(__file__).resolve().parents[3] / "web" / "src" / "help" / "help.uk.json"
 HELP: dict[str, dict[str, Any]] = json.loads(HELP_FILE.read_text(encoding="utf-8"))
 
@@ -94,15 +94,44 @@ def test_screen_named_in_the_advice_of_a_risk_status_is_its_button() -> None:
     assert "«Ризики»" in HELP["status.risk.HALTED"]["action"]
 
 
-def test_restart_advice_names_the_process_and_its_command() -> None:
-    """«Бот» — лише рядок екрана «Боти»; перезапускають торговий процес, і порада каже чим."""
+def test_restart_advice_names_the_process_and_the_order_is_in_one_entry() -> None:
+    """«Бот» — лише рядок екрана «Боти»; перезапускають торговий процес. Команда запуску сама старий процес не
+    зупиняє (код 10), тож у порадах її немає: повний порядок — `action.restart_process`, його показує пункт."""
     texts = {f"{help_id}.{name}": str(entry.get(name, "")) for help_id, entry in HELP.items() for name in entry}
     # Кнопка «Запустити» бота на екрані «Боти» — інша річ.
     assert [key for key, value in texts.items() if "ерезапустіть бота" in value] == []
     advice = {spec.help_id: HELP[spec.help_id]["action"] for spec in SPECS.values()}
     restart = {help_id: value for help_id, value in advice.items() if "ерезапустіть торговий процес" in value}
     assert len(restart) > 25
-    assert [help_id for help_id, value in restart.items() if START_COMMAND not in value] == []
+    assert [key for key, value in texts.items() if START_COMMAND in value] == ["action.restart_process.long"]
+    order = HELP["action.restart_process"]["long"]
+    assert order.index("Ctrl+C") < order.index(START_COMMAND)
+
+
+def test_restart_order_names_real_files_and_commands() -> None:
+    order = HELP["action.restart_process"]["long"]
+    root = HELP_FILE.parents[4]
+    assert (root / "docs/runbooks/autostart.md").is_file()
+    assert "docs/runbooks/autostart.md" in order
+    for script in ("scripts/macos/launch_agents.sh", "scripts/wsl/systemd_units.sh"):
+        assert f"{script} install-backend" in order
+        assert "    install-backend)" in (root / script).read_text(encoding="utf-8")
+
+
+def test_advice_after_a_partly_finished_exit_from_emergency_stop_does_not_hurry_to_close() -> None:
+    """Подія — CRITICAL («Терміново»), а бот угод не відкриває: порада не має штовхати до повторної зупинки, що
+    закриває всі позиції акаунта. Що робити з ботом, каже спокійний пункт за станом."""
+    advice = HELP["status.event.emergency_release_bot_not_stopped"]["action"]
+    assert "«Підтвердити»" in advice
+    assert "зупиніть" not in advice
+    assert HELP["status.attention.EMERGENCY_STOP_LEFT"]["label"] in advice
+
+
+@pytest.mark.parametrize("code", ["RECONCILE_NOT_CONFIRMED", "RECONCILE_STALE"])
+def test_reconcile_advice_ends_with_a_restart(code: str) -> None:
+    """Блок входів після падіння задачі чи збою захисту не знімається до рестарту (`AccountStream.block_entries`)."""
+    assert "Не зникає за кілька хвилин" in HELP[f"status.attention.{code}"]["action"]
+    assert "ерезапустіть торговий процес" in HELP[f"status.attention.{code}"]["action"]
 
 
 def test_every_part_of_the_process_has_a_name() -> None:

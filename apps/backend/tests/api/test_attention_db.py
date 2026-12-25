@@ -11,6 +11,7 @@ import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -40,13 +41,14 @@ from app.risk.models import EquitySnapshot, SystemState
 from app.risk.models import RiskConfig as RiskConfigRow
 from app.risk.reasons import RiskReason
 from app.trading.corridor import has_unevaluated_trades
-from app.trading.models import OrderEvent, Position
+from app.trading.model_swap import ModelSwap
+from app.trading.models import ORDER_STATES, BotModelSwap, OrderEvent, Position
 from tests.api.fakes import AUTH, BASE_URL, FakeAlerts, FakeKeyStatuses, FakeTrading, make_app, make_settings
 from tests.api.test_risk_db import BASE
 from tests.db.dbutil import owner_begin
 from tests.db.factories import make_account, make_bot, make_order, position_values
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL
-from tests.risk.gate_world import World, build_world, force_bot, gate_engine, instrument_upsert
+from tests.risk.gate_world import World, build_world, force_bot, gate_engine, insert_model, instrument_upsert
 
 __all__ = ["gate_engine"]
 
@@ -64,6 +66,8 @@ class Stand:
     trading: FakeTrading
     settings: dict[str, Any]
     alerts: Any = field(default_factory=FakeAlerts)
+    # Торговий процес стартував давно: недавній старт — окремий випадок.
+    started_ms: int = FAKE_NOW_MS - 10 * 24 * HOUR
 
     async def get(self) -> dict[str, Any]:
         # Транзакції лише для читання (М8): будь-який запис зробив би джерело `db_error`.
@@ -74,6 +78,7 @@ class Stand:
             trading=self.trading,
             alerts=self.alerts,
             key_statuses=FakeKeyStatuses(),
+            started_ms=self.started_ms,
         )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL) as client:
             response = await client.get("/system/attention", headers=AUTH)
@@ -494,6 +499,123 @@ async def test_entry_that_outlived_its_timeout(stand: Stand, state: str, age_ms:
         await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
         await conn.execute(text("UPDATE orders SET state = :s WHERE id = :id"), {"s": state, "id": order})
     assert await _critical(stand, "orders") == ([("ENTRY_NOT_CANCELLED", "CRITICAL")] if stuck else [])
+
+
+@pytest.mark.parametrize("reduce_only", [False, True], ids=["entry", "exit"])
+@pytest.mark.parametrize("state", ["OPEN", "PARTIALLY_FILLED", "PENDING_CANCEL"])
+async def test_every_live_state_of_an_entry_counts_from_its_creation_without_an_open_event(
+    stand: Stand, state: str, reduce_only: bool
+) -> None:
+    """Події `OPEN` немає — відлік від створення ордера. Вихід (`reduce_only`) тайм-ауту входу не має."""
+    world = stand.world
+    signal = await world.signal(entry_ms=FAKE_NOW_MS - 5 * HOUR)
+    limit = make_settings().entry_timeout_s * 1000 + SETTLE_GRACE_MS
+    async with world.engine.begin() as conn:
+        order = await make_order(conn, world.account, "demo", world.bot, signal_id=signal, state="OPEN")
+    for created, stuck in ((FAKE_NOW_MS - limit, False), (FAKE_NOW_MS - limit - 1, True)):
+        async with owner_begin(world.engine) as conn:
+            await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
+            await conn.execute(
+                text("UPDATE orders SET state = :s, created_at_ms = :c, reduce_only = :r WHERE id = :id"),
+                {"s": state, "c": created, "r": reduce_only, "id": order},
+            )
+        expected = [("ENTRY_NOT_CANCELLED", "CRITICAL")] if stuck and not reduce_only else []
+        assert await _critical(stand, "orders") == expected
+
+
+# ------------------------------------------------------------------ заміна моделі, що не застосовується
+
+
+SWAP = ("MODEL_SWAP_OVERDUE", "WARNING")
+
+
+async def _pending(world: World, requested_ms: int) -> None:
+    """Людина призначила боту іншу модель (`bot_control._write_swap`: рядок запиту й pending)."""
+    async with world.engine.begin() as conn:
+        target = await insert_model(conn)
+        await conn.execute(
+            insert(BotModelSwap).values(
+                bot_id=world.bot,
+                account_id=world.account,
+                mode=world.mode,
+                kind="SET",
+                model_version=target,
+                from_model_version=world.model,
+                requested_at_ms=requested_ms,
+            )
+        )
+    await force_bot(world.engine, world.bot, pending_model_version=target)
+
+
+@pytest.mark.parametrize("event", ["model_swap_failed", "model_swap_stuck"])
+async def test_swap_that_does_not_happen_stays_after_its_alert_is_forgotten(
+    stand: Stand, fake_clock: FakeClock, event: str
+) -> None:
+    await _pending(stand.world, FAKE_NOW_MS - 10 * HOUR)
+    await _after_forgotten_alert(stand, fake_clock, event)
+    body = await stand.get()
+    item = next(i for i in body["items"] if i["source"] == "bots")
+    assert (item["code"], item["severity"]) == SWAP
+    assert (item["object"]["symbol"], item["since_ms"]) == (SYMBOL, FAKE_NOW_MS - 10 * HOUR)
+    assert body["all_clear"] is False
+
+
+@pytest.mark.parametrize(("late_ms", "overdue"), [(0, False), (SETTLE_GRACE_MS, False), (SETTLE_GRACE_MS + 1, True)])
+@pytest.mark.parametrize("requested_ms", [FAKE_NOW_MS - 2 * HOUR, FAKE_NOW_MS - HOUR - 1], ids=["on_close", "before"])
+async def test_swap_has_two_candle_closes_before_it_is_an_item(
+    stand: Stand, fake_clock: FakeClock, requested_ms: int, late_ms: int, overdue: bool
+) -> None:
+    """Заміна йде на закритті свічки: перша межа після запиту може відкластися штатно, друга — вже ні."""
+    await _pending(stand.world, requested_ms)
+    fake_clock.advance(late_ms)
+    assert await _critical(stand, "bots") == ([SWAP] if overdue else [])
+
+
+async def test_swap_waits_from_the_last_closed_trade_and_from_the_start_of_the_process(stand: Stand) -> None:
+    """Під позицією модель не міняють, а без процесу міняти нікому: обидва випадки штатні."""
+    world = stand.world
+    await _pending(world, FAKE_NOW_MS - 10 * HOUR)
+    assert await _critical(stand, "bots") == [SWAP]
+    stand.started_ms = FAKE_NOW_MS - HOUR
+    assert await _critical(stand, "bots") == []
+    stand.started_ms = FAKE_NOW_MS - 10 * HOUR
+    await _closed_trade(world, FAKE_NOW_MS - HOUR)
+    assert await _critical(stand, "bots") == []
+
+
+@pytest.mark.parametrize("status", ["RUNNING", "PAUSED", "STARTING", "RECONCILING", "ERROR", "EMERGENCY_STOP"])
+async def test_swap_is_expected_only_from_a_working_bot(stand: Stand, status: str) -> None:
+    await _pending(stand.world, FAKE_NOW_MS - 10 * HOUR)
+    reasons = ["MANUAL"] if status == "PAUSED" else []
+    await force_bot(stand.world.engine, stand.world.bot, status=status, pause_reasons=reasons)
+    assert (SWAP in await _critical(stand, "bots")) is (status in ("RUNNING", "PAUSED"))
+
+
+@pytest.mark.parametrize("state", [None, *ORDER_STATES])
+@pytest.mark.parametrize("reduce_only", [False, True], ids=["entry", "exit"])
+@pytest.mark.parametrize("filled", ["0", "0.010"])
+async def test_parity_with_what_the_swap_procedure_waits_for(
+    stand: Stand, state: str | None, reduce_only: bool, filled: str
+) -> None:
+    """Що відкладає процедуру (`ModelSwap._db_blocker`), те гасить і пункт. `None` — відкрита позиція."""
+    world = stand.world
+    await _pending(world, FAKE_NOW_MS - 10 * HOUR)
+    if state is None:
+        await _position(world)
+    else:
+        signal = await world.signal(entry_ms=FAKE_NOW_MS - 5 * HOUR)
+        async with world.engine.begin() as conn:
+            order = await make_order(conn, world.account, "demo", world.bot, signal_id=signal, state="OPEN")
+        async with owner_begin(world.engine) as conn:
+            await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
+            await conn.execute(
+                text("UPDATE orders SET state = :s, reduce_only = :r, filled_qty = :f WHERE id = :id"),
+                {"s": state, "r": reduce_only, "f": Decimal(filled), "id": order},
+            )
+    procedure: Any = SimpleNamespace(_bot_id=world.bot)
+    async with world.sessions() as session:
+        blocker = await ModelSwap._db_blocker(procedure, session, allow_cancellable=False)
+    assert (SWAP in await _critical(stand, "bots")) is (blocker is None)
 
 
 async def test_stale_reconcile_with_a_position_of_a_stopped_bot(stand: Stand) -> None:

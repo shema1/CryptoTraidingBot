@@ -20,6 +20,7 @@ from app.api.audit import AuditWriter
 from app.api.confirm_guard import ConfirmationGuard
 from app.api.context import ApiContext, HeartbeatView
 from app.api.idempotency import IdempotencyRecord, IdempotencyStatus, IdempotencyStore, StoredResponse
+from app.core.clock import now_ms
 from app.core.config import Settings
 from app.core.instance_lock import InstanceLockLost
 from app.exchange.accounts import AccountKeyStatus
@@ -293,6 +294,7 @@ def make_app(
     sessions: async_sessionmaker[AsyncSession] | None = None,
     model_loader: ModelLoader | None = None,
     confirm_guard: ConfirmationGuard | None = None,
+    started_ms: int | None = None,
 ) -> FastAPI:
     settings = settings or make_settings()
     ctx = ApiContext(
@@ -309,6 +311,7 @@ def make_app(
         sessions=sessions,
         model_loader=model_loader or load_registered_model,
         confirm_guard=confirm_guard or ConfirmationGuard(),
+        started_ms=now_ms() if started_ms is None else started_ms,
     )
     app = create_app(ctx)
     routes = Routes()

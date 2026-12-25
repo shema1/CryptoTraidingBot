@@ -36,7 +36,9 @@ from app.api.attention_catalog import (
     HEARTBEAT_NOT_STARTED,
     HEARTBEAT_UNREACHABLE,
     LIVE_WITHOUT_HEARTBEAT,
+    LIVENESS_CHECK_FAILED,
     LOCK_NOT_HELD,
+    MODEL_SWAP_OVERDUE,
     PROTECTION_DEGRADED,
     QUEUED_UNKNOWN_KIND,
     RECONCILE_NOT_CONFIRMED,
@@ -77,7 +79,7 @@ from app.risk.models import EquitySnapshot, SystemState
 from app.trading.bot_data import stores_candles
 from app.trading.corridor import CORRIDOR_PENDING, has_unevaluated_trades
 from app.trading.liveness import BOT_CANDLE_MARGIN_MS, BOT_START_LIMIT_MS
-from app.trading.models import ORDER_TERMINAL_STATES, Bot, Order, OrderEvent, Position
+from app.trading.models import ORDER_TERMINAL_STATES, Bot, BotModelSwap, Order, OrderEvent, Position
 from app.trading.time_stop import scan_time_stops
 
 # Та сама біржа кешу інструментів, свічок і прогалин, що в gate (ТЗ §15): поки лише Bybit.
@@ -280,6 +282,8 @@ def refine_liveness(scope: Scope, items: list[Found]) -> list[Found]:
 def _liveness_item(problem: str) -> Found:
     code, _, rest = problem.partition(":")
     subject = _uuid(rest.rpartition(":")[2])
+    if code == LIVENESS_CHECK_FAILED:  # `rest` — клас винятку, а не об'єкт
+        return Found(code, "process", "backend")
     if code == "bot_stalled":
         return Found(code, "bot", rest, bot_id=subject)
     if subject is not None:
@@ -464,6 +468,7 @@ class BotRow:
     pause_reasons: tuple[str, ...]
     model_version: str | None
     updated_at_ms: int
+    pending_model_version: str | None = None
 
 
 async def _own_bots(session: AsyncSession, own: Mapping[uuid.UUID, Account]) -> list[BotRow]:
@@ -479,6 +484,7 @@ async def _own_bots(session: AsyncSession, own: Mapping[uuid.UUID, Account]) -> 
                 Bot.pause_reasons,
                 Bot.model_version,
                 Bot.updated_at_ms,
+                Bot.pending_model_version,
             )
             .where(Bot.account_id.in_(list(own)))
             .order_by(Bot.symbol, Bot.id)
@@ -495,6 +501,7 @@ async def _own_bots(session: AsyncSession, own: Mapping[uuid.UUID, Account]) -> 
             tuple(row.pause_reasons),
             row.model_version,
             row.updated_at_ms,
+            row.pending_model_version,
         )
         for row in rows
     ]
@@ -529,11 +536,43 @@ def bot_items(
     return items + [found(reason) for reason in bot.pause_reasons]
 
 
+async def _swap_overdue(session: AsyncSession, bot: BotRow, *, now_ms: int, started_ms: int) -> Found | None:
+    """Призначену модель не застосовано, хоча вже було коли (`model_swap_failed`, `model_swap_stuck` — раз на серію).
+
+    `MODEL_SWAP` іде на закритті свічки бота без позиції й ордерів. Умови в БД — ті самі, що відкладають процедуру
+    (`ModelSwap._db_blocker`, однаковість — тест). Відлік — від найпізнішого із запиту людини, закриття останньої
+    угоди й старту цього процесу (без процесу міняти нікому); пункт — після двох закритих свічок і `SETTLE_GRACE_MS`.
+    """
+    if bot.pending_model_version is None or bot.status not in ("RUNNING", "PAUSED"):
+        return None
+    in_position = select(Position.id).where(Position.bot_id == bot.id, Position.status == "OPEN")
+    in_flight = select(Order.id).where(
+        Order.bot_id == bot.id,
+        Order.state.not_in(ORDER_TERMINAL_STATES)
+        | (Order.reduce_only.is_(False) & (Order.filled_qty > 0) & Order.position_id.is_(None)),
+    )
+    if await session.scalar(select(in_position.exists() | in_flight.exists())):
+        return None
+    requested = await session.scalar(
+        select(func.max(BotModelSwap.requested_at_ms)).where(BotModelSwap.bot_id == bot.id)
+    )
+    closed = await session.scalar(select(func.max(Position.closed_at_ms)).where(Position.bot_id == bot.id))
+    bar = _duration_ms(bot.timeframe)
+    if bar is not None:  # інакше межу не порахувати: краще зайвий пункт, ніж мовчання
+        since = max(started_ms, requested or 0, closed or 0)
+        if now_ms <= (since // bar + 2) * bar + SETTLE_GRACE_MS:
+            return None
+    return Found(MODEL_SWAP_OVERDUE, "bot", str(bot.id), bot.account_id, None, bot.symbol, requested)
+
+
 async def read_bots(scope: Scope) -> list[Found]:
     async with scope.session() as session:
         states = await _states(session, scope.own)
         bots = await _own_bots(session, scope.own)
-    items: list[Found] = []
+        swaps = [
+            await _swap_overdue(session, bot, now_ms=scope.now_ms, started_ms=scope.ctx.started_ms) for bot in bots
+        ]
+    items: list[Found] = [swap for swap in swaps if swap is not None]
     for bot in bots:
         state = states.get(bot.account_id)
         items += bot_items(

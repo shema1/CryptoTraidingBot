@@ -2,11 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { POLL_MS } from "../api/usePolled";
+import { helpEntries } from "../help/resolve";
 import {
   ageMs,
   countBySeverity,
   FRESH_MS,
   moment,
+  needsRestartOrder,
   objectName,
   verdict,
   watchAge,
@@ -103,6 +105,23 @@ describe("needs attention: names of objects", () => {
     [named("bots", null), null],
   ])("shows words, not codes (%#)", (row, expected) => {
     expect(objectName(row)).toBe(expected);
+  });
+});
+
+describe("needs attention: how to restart the process", () => {
+  const advice = Object.values(helpEntries).flatMap(({ action }) => (action === undefined ? [] : [action]));
+
+  it("is offered next to every advice to restart the trading process", () => {
+    // Any wording: a new one that `needsRestartOrder` does not know fails here.
+    const restart = advice.filter((text) => /ерезапус/.test(text) && /торгов\S+ процес/.test(text));
+    expect(restart.length).toBeGreaterThan(25);
+    expect(restart.filter((text) => !needsRestartOrder(text))).toEqual([]);
+  });
+
+  it("is not offered for the worker or an advice without a restart", () => {
+    expect(needsRestartOrder("Перезапустіть воркер на новому коді.")).toBe(false);
+    expect(needsRestartOrder("Натисніть «Звірити».")).toBe(false);
+    expect(needsRestartOrder(undefined)).toBe(false);
   });
 });
 

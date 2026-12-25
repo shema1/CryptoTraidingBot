@@ -602,7 +602,8 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
     // `tests/api/test_attention_help.py` fails when a code has no `label`, `short` and `action`.
     title: "Потребує уваги",
     ids: [
-      "action.reconcile", "status.attention.unknown", "status.attention.PROTECTION_DEGRADED",
+      "action.reconcile", "action.restart_process", "status.attention.MODEL_SWAP_OVERDUE",
+      "status.attention.unknown", "status.attention.PROTECTION_DEGRADED",
       "status.attention.ENTRY_WITHOUT_POSITION", "status.attention.SUBMITTING_STUCK", "status.attention.EMERGENCY_STOP",
       "status.attention.EMERGENCY_STOP_LEFT", "status.attention.RISK_CONFIG", "status.attention.SYSTEM_STATE_MISSING",
       "status.attention.STARTING_SLOW", "status.attention.RECONCILING_SLOW", "status.attention.RECONCILE_NOT_CONFIRMED",

@@ -105,6 +105,7 @@ TIME_STOP_OVERDUE: Final = "TIME_STOP_OVERDUE"
 TIME_STOP_UNKNOWN: Final = "TIME_STOP_UNKNOWN"
 ENTRY_NOT_CANCELLED: Final = "ENTRY_NOT_CANCELLED"
 EMERGENCY_STOP: Final = "EMERGENCY_STOP"
+MODEL_SWAP_OVERDUE: Final = "MODEL_SWAP_OVERDUE"
 RISK_CONFIG: Final = "RISK_CONFIG"
 RISK_CONFIG_INVALID: Final = "RISK_CONFIG_INVALID"
 SYSTEM_STATE_MISSING: Final = "SYSTEM_STATE_MISSING"
@@ -206,6 +207,7 @@ SPECS: Final[Mapping[SpecKey, Spec]] = {
     ("bots", "STARTING"): Spec("WARNING", f"{_OWN}.STARTING_SLOW", (_open("bots"),)),
     ("bots", "RECONCILING"): Spec("WARNING", f"{_OWN}.RECONCILING_SLOW", (_RECONCILE, _open("bots"))),
     **{("bots", reason): _pause(reason) for reason in PAUSE_REASONS},
+    **_rows("bots", (MODEL_SWAP_OVERDUE,), _OWN, "WARNING", _open("bots")),
     **_rows("entry_blocks", (RECONCILE_NOT_CONFIRMED, RECONCILE_STALE), _OWN, "WARNING", _RECONCILE),
     **_rows("entry_blocks", (EQUITY_SNAPSHOT_STALE,), _OWN, "WARNING", _open("risk")),
     **_rows("entry_blocks", (CORRIDOR_PENDING,), _OWN, "WARNING", _open("bots")),

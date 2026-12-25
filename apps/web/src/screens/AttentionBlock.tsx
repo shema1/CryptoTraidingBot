@@ -17,6 +17,7 @@ import {
   ageMs,
   countBySeverity,
   moment,
+  needsRestartOrder,
   objectName,
   SEVERITY_LABELS,
   verdict,
@@ -162,6 +163,12 @@ function Item({ item, commands, onRelease, onDone }: { item: AttentionItem } & P
       {action !== undefined ? (
         <p>
           <strong>Що зробити:</strong> {action}
+          {needsRestartOrder(action) ? (
+            <>
+              {" "}
+              Як перезапустити: <FieldHelp id="action.restart_process" />
+            </>
+          ) : null}
         </p>
       ) : null}
       {item.actions.length > 0 ? (
