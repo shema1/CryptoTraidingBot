@@ -50,13 +50,14 @@ from app.trading.candle_feed import CandleSource, ClosedCandle
 from app.trading.entry_timeout import EntryTimeouts
 from app.trading.fills import backfill_fills, ingest_fill
 from app.trading.model_swap import ModelSwap
-from app.trading.models import DecisionLog, Order, OrderEvent, Position, Signal
+from app.trading.models import Bot, DecisionLog, Order, OrderEvent, Position, Signal
 from app.trading.models import Fill as Fill_
 from app.trading.slippage import SLIPPAGE_SERIES, slippage_atr
 from app.trading.submission import SubmissionPolicy
 from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 from tests.db.factories import fill_values, order_values, position_values, signal_values
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL
+from tests.funding_interval import funding_interval
 from tests.risk.gate_world import COLUMNS, HOST, PRICE, World, build_world, gate_engine, instrument_upsert
 
 __all__ = ["gate_engine", "migrated_db", "owner_db", "test_db_lock", "test_db_url"]
@@ -662,6 +663,56 @@ async def test_refusals_before_the_gate_expire_the_signal(harness: Harness, case
     assert signal.status == "EXPIRED_UNEXECUTED"
     assert await harness.journal() == [("SIGNAL", "ENTER", None), ("SIGNAL", "EXPIRED_UNEXECUTED", expected)]
     assert harness.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["demo", "testnet", "live"])
+@pytest.mark.parametrize(
+    ("cached", "quoted", "stage", "reason", "source", "actual"),
+    [
+        (240, 240, "SIGNAL", "INSTRUMENT_BLOCKED", "cache", 240),
+        (None, 480, "SIGNAL", "INSTRUMENT_BLOCKED", "cache", None),
+        (480, 60, "RISK", "RISK_INSTRUMENT", "ticker", 60),
+        (480, None, "RISK", "RISK_INSTRUMENT", "ticker", None),
+    ],
+    ids=["cache-240", "cache-null", "ticker-60", "ticker-broken"],
+)
+async def test_unsupported_funding_interval_expires_the_signal_without_an_order(
+    gate_engine: AsyncEngine,
+    fake_clock: FakeClock,
+    mode: str,
+    cached: int | None,
+    quoted: int | None,
+    stage: str,
+    reason: str,
+    source: str,
+    actual: int | None,
+) -> None:
+    """T2.31: кеш відсікає вхід до gate, свіже котирування — у gate. Однаково в усіх режимах, бот не на паузі."""
+    world = await build_world(gate_engine, mode=mode, model_status="APPROVED" if mode == "live" else "CANDIDATE")
+    fake_clock.set_now(T + 300)
+    harness = Harness(world, fake_clock)
+    async with funding_interval(gate_engine, world.fake, cached=cached, quoted=quoted, mode=mode):
+        await harness.loop().on_candle(_candle())
+    [signal] = await harness.signals()
+    assert signal.status == "EXPIRED_UNEXECUTED"
+    journal = await harness.journal()
+    assert reason in {code for logged, _decision, code in journal if logged == stage}
+    assert harness.calls == []  # ні `set_leverage`, ні `place_order`
+    assert await harness.entries() == []
+    async with world.sessions() as session:
+        stmt = select(DecisionLog.details).where(
+            DecisionLog.bot_id == world.bot, DecisionLog.stage == stage, DecisionLog.reason_code == reason
+        )
+        [details] = (await session.scalars(stmt)).all()
+        status = await session.scalar(select(Bot.status).where(Bot.id == world.bot))
+    assert details is not None
+    assert (details["block"], details["source"], details["funding_interval_min"]) == (
+        "INSTRUMENT_FUNDING_INTERVAL",
+        source,
+        actual,
+    )
+    assert status == "RUNNING"
 
 
 async def _closed_trade(harness: Harness, *, r: str, corridor: Any, closed_at_ms: int = T - 5 * HOUR) -> uuid.UUID:

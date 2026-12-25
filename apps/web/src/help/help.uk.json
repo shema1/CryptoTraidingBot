@@ -1901,7 +1901,7 @@
   },
   "status.decision.reason.RISK_INSTRUMENT": {
     "label": "Інструмент недоступний",
-    "short": "Інструмент не торгується або його дані застарілі.",
+    "short": "Інструмент не торгується, його дані застарілі або funding платиться не раз на 8 годин.",
     "level": "tooltip"
   },
   "status.decision.reason.RISK_UNPROTECTED": {
@@ -1996,7 +1996,7 @@
   },
   "status.decision.reason.INSTRUMENT_BLOCKED": {
     "label": "Інструмент недоступний",
-    "short": "Інструмент не торгується або його дані застарілі.",
+    "short": "Інструмент не торгується, його дані застарілі або funding платиться не раз на 8 годин.",
     "level": "tooltip"
   },
   "status.decision.reason.MAX_HOLD_BARS_INVALID": {

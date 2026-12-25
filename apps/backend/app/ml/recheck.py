@@ -167,9 +167,12 @@ async def recheck_trial(sessions: SessionFactory, trial_id: int) -> RecheckOutco
     try:
         await session.execute(text("SET TRANSACTION READ ONLY"))
         task = await _load_task(session, trial_id)
-        rows = await _load_rows(session, task.symbols, before_ms=task.split.holdout_from_ms)
+        rows = await _load_rows(
+            session, task.symbols, trading_symbol=task.trading_symbol, before_ms=task.split.holdout_from_ms
+        )
     except OptunaDataError as exc:
-        raise RecheckRefused(RECHECK_FAILED, f"даних спроби в БД немає: {exc}") from exc
+        # Сюди ж — інтервал funding торгового символу не 8 год або невідомий (рішення 0073): live за ним не ввійде.
+        raise RecheckRefused(RECHECK_FAILED, f"дані БД для перерахунку непридатні: {exc}") from exc
     finally:
         await session.rollback()
         await session.close()

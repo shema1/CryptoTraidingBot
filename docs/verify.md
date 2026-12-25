@@ -128,6 +128,22 @@ uv run python -m app          # у фоні
 | Порожній журнал | код 13, `order_flow_columns_data_missing`, «експерименту exp-0005 у журналі немає» |
 | Журнал і свічки є | код 0; вікно 2021-10-15 00:00 — 2022-10-07 00:00 UTC, 67 244 рядки, пари — як у рішенні 0060; у `experiment_trials` рядків не додалось |
 
+### Інтервал funding у кеші інструментів
+
+Передумова: БД на `0023` з рядками `instruments` режимів `demo` і `testnet` (свіжий `updated_at_ms`) і кількома закритими
+свічками 1h для BTC та ETH. Біржа — лише публічні GET без ключів; для Testnet — `InstrumentCache` з `BybitAdapter` на
+`PUBLIC_HOSTS[TESTNET]` в окремому скрипті.
+
+| Дія | Очікувано |
+|---|---|
+| `alembic upgrade head` | рядки й `tick_size` ті самі, `updated_at_ms = 0`, `funding_interval_min` порожній |
+| `_load_rows` (BTC — торговий, ETH — навчальний) до знімка | `OptunaDataError`: інтервал funding торгового символу невідомий |
+| `refresh_if_due` на Testnet двічі | перший робить знімок, другий — `None`; символи не з 480 хв мають warning `instrument_funding_interval`, `entry_block` — `INSTRUMENT_FUNDING_INTERVAL`, `fetch_ticker` дає те саме значення |
+| `funding_interval_min = NULL` у свіжому рядку, `refresh_if_due` | `None` (знімка немає), `entry_block` — `INSTRUMENT_FUNDING_INTERVAL` |
+| Задача `refresh_instruments` і `python -m app.jobs.worker` | `DONE`, у `demo` є інтервали; `_load_rows` повертає дані |
+| BTC у `demo` 240, потім 480 з ETH 240 | відмова з «кожні 240 хв»; потім дані є, для ETH — warning `research_funding_interval_unsupported` |
+| `funding_interval_min = 0` | відмова CHECK `ck_instruments_funding_interval_min_positive` |
+
 ### Веб: вхід
 
 | Дія | Очікувано |

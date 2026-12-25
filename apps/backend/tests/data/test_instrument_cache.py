@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -13,6 +13,7 @@ from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 from sqlalchemy.sql.dml import Update
+from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
 from app.exchange.errors import ExchangeTimeout
@@ -41,7 +42,9 @@ def _sessions(conn: AsyncConnection) -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
 
 
-def _rules(*, status: str = "Trading", tick: str = "0.1", symbol: str = SYMBOL) -> Instrument:
+def _rules(
+    *, status: str = "Trading", tick: str = "0.1", symbol: str = SYMBOL, funding: int | None = 480
+) -> Instrument:
     return Instrument(
         symbol=symbol,
         tick_size=Decimal(tick),
@@ -52,6 +55,7 @@ def _rules(*, status: str = "Trading", tick: str = "0.1", symbol: str = SYMBOL) 
         max_leverage=Decimal("100"),
         launch_time_ms=LAUNCH_MS,
         status=status,
+        funding_interval_min=funding,
     )
 
 
@@ -219,6 +223,101 @@ async def test_daily_refresh_waits_24h_and_a_failed_fetch_keeps_the_cache(
     assert due is not None
     assert due.reason == "scheduled"
     assert (await _stored(conn))[0] == "PreLaunch"
+
+
+async def _interval(conn: AsyncConnection, symbol: str = SYMBOL) -> int | None:
+    return (
+        await conn.execute(
+            select(StoredInstrument.funding_interval_min).where(
+                StoredInstrument.mode == "demo", StoredInstrument.symbol == symbol
+            )
+        )
+    ).scalar_one()
+
+
+def _interval_warnings(logs: Sequence[Mapping[str, Any]]) -> list[tuple[str, Any, Any]]:
+    return [
+        (log["symbol"], log["previous_min"], log["funding_interval_min"])
+        for log in logs
+        if log["event"] == "instrument_funding_interval" and log["log_level"] == "warning"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_funding_interval_follows_the_exchange_and_every_change_is_warned(conn: AsyncConnection) -> None:
+    """T2.31: 480 → 240 → 480 → NULL → 480. Інтервал не ставить і не знімає паузи: блок живе лише в `entry_block`."""
+    account = await make_account(conn)
+    bot = await make_bot(conn, account, status="RUNNING")
+    steps: list[int | None] = [480, 240, 480, None, 480, 480]
+    cache = _cache(conn, _Source([[_rules(funding=step)] for step in steps]))
+    seen: list[int | None] = []
+    warned: list[list[tuple[str, Any, Any]]] = []
+    for _step in steps:
+        with capture_logs() as logs:
+            result = await cache.refresh(reason="startup")
+        assert result.pauses == ()
+        seen.append(await _interval(conn))
+        warned.append(_interval_warnings(logs))
+    assert seen == steps
+    assert warned == [
+        [],
+        [(SYMBOL, 480, 240)],
+        [(SYMBOL, 240, 480)],
+        [(SYMBOL, 480, None)],
+        [],
+        [],
+    ]
+    assert (await _bot_state(conn, bot))[:2] == ("RUNNING", [])
+
+
+@pytest.mark.asyncio
+async def test_untracked_symbols_do_not_flood_the_log(conn: AsyncConnection) -> None:
+    source = _Source([[_rules(funding=240), _rules(symbol="DOGE/USDT:USDT", funding=60)]])
+    with capture_logs() as logs:
+        await _cache(conn, source).refresh(reason="startup")
+    assert _interval_warnings(logs) == [(SYMBOL, None, 240)]
+    assert await _interval(conn, "DOGE/USDT:USDT") == 60
+
+
+@pytest.mark.asyncio
+async def test_unknown_interval_does_not_ask_for_a_snapshot_every_tick(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    """Стійкий NULL — не «застаріло»: повторний знімок лише за віком, інакше повний знімок щотіку (30 с)."""
+    source = _Source([[_rules(funding=None)]])
+    cache = _cache(conn, source)
+    await cache.refresh(reason="startup")
+    for _tick in range(3):
+        fake_clock.advance(30_000)
+        assert await cache.refresh_if_due() is None
+    assert len(source.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_rows_reset_by_the_migration_are_refetched_and_keep_their_rules_until_then(
+    conn: AsyncConnection,
+) -> None:
+    """Стан після міграції 0024: рядок і `tick_size` на місці, `updated_at_ms = 0`, інтервал невідомий."""
+    source = _Source([[_rules()], [_rules()]])
+    cache = _cache(conn, source)
+    await cache.refresh(reason="startup")
+    await conn.execute(update(StoredInstrument).values(updated_at_ms=0, funding_interval_min=None))
+    assert await _stored(conn) == ("Trading", Decimal("0.1"), LAUNCH_MS)
+    due = await cache.refresh_if_due()
+    assert due is not None
+    assert due.reason == "scheduled"
+    assert await _interval(conn) == 480
+    assert await cache.refresh_if_due() is None
+
+
+@pytest.mark.asyncio
+async def test_duplicate_symbols_that_disagree_only_on_the_interval_are_stored_as_unknown(
+    conn: AsyncConnection,
+) -> None:
+    await _cache(conn, _Source([[_rules(), _rules(funding=240)]])).refresh(reason="startup")
+    assert await _interval(conn) is None
+    with pytest.raises(ValueError, match="суперечливі"):
+        await _cache(conn, _Source([[_rules(), _rules(tick="0.5")]])).refresh(reason="startup")
 
 
 @pytest.mark.asyncio

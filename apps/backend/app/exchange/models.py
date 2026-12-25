@@ -6,7 +6,7 @@ import uuid
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import CheckConstraint, PrimaryKeyConstraint, Text, UniqueConstraint, text
+from sqlalchemy import CheckConstraint, Integer, PrimaryKeyConstraint, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import MODES, Base, CreatedMs, Money, TimeMs, enum_check, symbol_check
@@ -88,6 +88,7 @@ class Instrument(Base):
         CheckConstraint("max_leverage >= 1", name="max_leverage_ge_1"),
         CheckConstraint("launch_time_ms >= 0", name="launch_time_ms_non_negative"),
         CheckConstraint("char_length(status) > 0", name="status_not_empty"),
+        CheckConstraint("funding_interval_min > 0", name="funding_interval_min_positive"),
     )
 
     exchange: Mapped[str] = mapped_column(Text)
@@ -104,4 +105,7 @@ class Instrument(Base):
     # Статус так, як його повертає біржа, або локальний `Absent`, якщо символ зник зі знімка.
     # Торгується лише `Trading` (`instruments.is_tradable`).
     status: Mapped[str] = mapped_column(Text)
+    # Інтервал виплат funding, хв (Bybit `fundingInterval`). NULL — невідомий: входи закриті, захист і закриття — ні
+    # (`instruments.entry_block`, T2.31, рішення 0073). Окремою ознакою «застаріло» NULL не є.
+    funding_interval_min: Mapped[int | None] = mapped_column(Integer)
     updated_at_ms: Mapped[TimeMs]

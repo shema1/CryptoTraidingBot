@@ -80,6 +80,7 @@ def _instrument_kwargs(**over: Any) -> dict[str, Any]:
         "max_leverage": D("100"),
         "launch_time_ms": 1_585_123_200_000,
         "status": "Trading",
+        "funding_interval_min": 480,
     }
     return {**base, **over}
 

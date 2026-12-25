@@ -45,6 +45,7 @@ INSTRUMENT = Instrument(
     max_leverage=Decimal("100"),
     launch_time_ms=LAUNCH_MS,
     status="Trading",
+    funding_interval_min=480,
 )
 
 OTHER_INSTRUMENT = Instrument(
@@ -57,6 +58,7 @@ OTHER_INSTRUMENT = Instrument(
     max_leverage=Decimal("50"),
     launch_time_ms=LAUNCH_MS,
     status="Trading",
+    funding_interval_min=480,
 )
 
 

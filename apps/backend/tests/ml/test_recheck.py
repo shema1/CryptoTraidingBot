@@ -215,7 +215,7 @@ async def _store(conn: AsyncConnection, candles: Sequence[SimCandle], *, no_inte
 async def _load(sessions: Sessions, split: ResearchSplit) -> Inputs:
     """Як у дослідженні: уся історія з БД, зріз по hold-out — у пам'яті."""
     async with sessions() as session:
-        rows = await _load_rows(session, (BTC,))
+        rows = await _load_rows(session, (BTC,), trading_symbol=BTC)
     return _assemble(rows, split.holdout_from_ms)
 
 
@@ -446,8 +446,8 @@ async def test_no_series_and_no_gap_of_the_recheck_reaches_the_holdout(
     await conn.execute(insert(DataGap).values(**gap, from_ms=cut - 2 * HOUR_MS, to_ms=cut + 5 * HOUR_MS))
     sessions = _sessions(conn)
     async with sessions() as session:
-        (whole,) = await _load_rows(session, (BTC,))
-        (seen,) = await _load_rows(session, (BTC,), before_ms=cut)
+        (whole,) = await _load_rows(session, (BTC,), trading_symbol=BTC)
+        (seen,) = await _load_rows(session, (BTC,), trading_symbol=BTC, before_ms=cut)
     assert all(cut in stamps(whole) for stamps in _SERIES.values()), "точки на межі в БД немає, перевіряти нема чого"
     assert {name: max(stamps(seen)) - cut for name, stamps in _SERIES.items()} == dict.fromkeys(_SERIES, -HOUR_MS)
     assert max(item.to_ms for item in whole.gaps[CANDLE_SOURCE]) > cut
@@ -794,6 +794,22 @@ async def test_unsupported_and_broken_trials_are_refused(
     assert "7.31" not in printed
     # Причина названа типом винятку, тож зв'язок із ним для людини не втрачено.
     assert "ValueError" in str(caught.value)
+
+
+async def test_a_trading_symbol_with_another_funding_interval_is_refused(conn: AsyncConnection) -> None:
+    """T2.31, рішення 0073: доказ для hold-out не видається символу, на якому live однаково не ввійде."""
+    candles, split = _short_market()
+    await _store(conn, candles)
+    sessions = _sessions(conn)
+    _experiment, trial_id = await _rule_only(sessions, await _load(sessions, split), split, settings=_WIDE)
+    for minutes, matches in ((240, False), (None, False), (480, True)):
+        await conn.execute(update(Instrument).values(funding_interval_min=minutes))
+        if matches:
+            assert (await recheck_trial(sessions, trial_id)).matched
+            continue
+        with pytest.raises(RecheckRefused, match="funding") as caught:
+            await recheck_trial(sessions, trial_id)
+        assert caught.value.code == RECHECK_FAILED
 
 
 # --- Доказ -----------------------------------------------------------------------------------------------------------

@@ -358,7 +358,9 @@ T3.2); правило біржі `server_time − recv_window ≤ timestamp < se
   `detected_at_ms`, `resolved_at_ms` (дані докачано й перевірено). Частковий `UNIQUE (source, exchange, symbol,
   timeframe, from_ms) WHERE resolved_at_ms IS NULL` (`uq_data_gaps_open`): відкрита прогалина не дублюється
   (рядок зберігає id і `detected_at_ms`, межі оновлюються, T1.5), а закрита не заважає зареєструвати нову.
-- `funding_rates` — PK `(exchange, symbol, funding_time_ms)`, `rate` (може бути від'ємним).
+- `funding_rates` — PK `(exchange, symbol, funding_time_ms)`, `rate` (може бути від'ємним). Рядки пишуться за тим часом
+  виплати, який дала біржа: крок між ними не завжди 8 год (`SOLUSDT` 2022-11-10…2022-12-20 платив кожні 2 год) і тут не
+  перевіряється. Поточний інтервал символу — `instruments.funding_interval_min` (T2.31, рішення 0073).
 - Деривативи — hypertables (chunk 30 днів, без compression), PK `(exchange, symbol, interval, ts_ms)`:
   `open_interest` (`open_interest ≥ 0`), `premium_index` (OHLC, можуть бути від'ємними; CHECK лише
   `high ≥ low`, `low ≤ close ≤ high`, `open` не обмежений — міграція 0004, рішення 0009), `long_short_ratio`

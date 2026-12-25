@@ -161,9 +161,9 @@ async def test_the_role_cannot_become_the_owner(conn: AsyncConnection, owner_db:
 
 
 async def test_migration_history_is_read_only(conn: AsyncConnection) -> None:
-    assert await names(conn, "SELECT version_num FROM alembic_version") == ["0023"]
-    await denied(conn, "UPDATE alembic_version SET version_num = '0022'")
-    await denied(conn, "INSERT INTO alembic_version VALUES ('0024')")
+    assert await names(conn, "SELECT version_num FROM alembic_version") == ["0024"]
+    await denied(conn, "UPDATE alembic_version SET version_num = '0023'")
+    await denied(conn, "INSERT INTO alembic_version VALUES ('0025')")
 
 
 # ------------------------------------------------------------------------------------------ hold-out

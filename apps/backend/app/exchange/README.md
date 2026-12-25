@@ -222,13 +222,17 @@ Demo зберігає ордери 7 днів (документація); `tradi
   відповідь, валить усю відповідь (`MalformedResponse`). Курсор Bybit приходить percent-encoded: адаптер декодує
   його один раз (`unquote`) у логічне значення, а клієнт кодує для URL. Розкодований курсор у URL розпадається на
   два параметри — Testnet відповідає retCode `10001` (перевірено 2026-10-29; на Testnet уже 911 linear-інструментів
-  при сторінці 1000).
+  при сторінці 1000). `fundingInterval` → `funding_interval_min`: дійсне лише ціле JSON від 1 до 1440 хв; усе інше
+  (немає, 0, рядок, bool, дріб) → `None` і один warning `bybit_funding_interval_unknown` на знімок (`count`, до 20
+  символів). Через це поле знімок не падає: решта правил і паузи інших символів мають працювати (T2.31).
 - `fetch_funding_history` — `[start_ms, end_ms)`, від старіших до новіших; від'ємна ставка допустима. Bybit віддає
   новіші спочатку і на повній сторінці (200) лишає саме їх, тож повна сторінка не вважається повною історією: вікно
   ділиться навпіл, доки сторінка не стане коротшою. Дві різні ставки на одну мітку — `MalformedResponse`.
 - `fetch_ticker` (T4.1) — `/v5/market/tickers` за символом: `bid1Price`, `ask1Price`, `lastPrice`, `markPrice`,
   `fundingRate`, `nextFundingTime`; `ts_ms` — `time` відповіді (власної мітки в рядку немає). Порожня або нульова
   ціна (Bybit віддає `""` при порожній книзі), `ask < bid`, не рівно один рядок символу — `MalformedResponse`.
+  `fundingIntervalHour` (рядок, цілі години) → `funding_interval_min`; нерозбірне чи відсутнє — `None` без винятку: цим
+  методом ціну бере IOC-закриття Emergency Stop, і воно не має залежати від funding (T2.31).
 - `fetch_risk_limit_tier1` (T4.1) — `/v5/market/risk-limit` за символом: рядок з `isLowestRisk = 1`, рівно один і з
   найменшим `riskLimitValue`; `maintenanceMargin` — частка, порожній `mmDeduction` тиру 1 — 0. Інакше —
   `MalformedResponse`. Поля обох методів звірено з mainnet і Testnet 2026-11-21 (`docs/bybit-assumptions.md`,
@@ -545,7 +549,8 @@ mainnet). Приватні (T3.2) — теж через `call`, у групі с
 - Ринок: `add_instrument(instrument, last_price=..., mark_price=...)`, `update_instrument`, `add_candles`,
   `add_funding_rates`, `set_price(symbol, last=..., mark=...)` (перевіряє тригери SL/TP), `set_quote(symbol, bid=...,
   ask=..., funding_rate=...)` і `set_risk_limit(tier)` для `fetch_ticker` / `fetch_risk_limit_tier1` (T4.1; без них
-  bid = ask = last, funding 0, тир 1 — `DEFAULT_RISK_LIMIT_VALUE` / `DEFAULT_MAINTENANCE_MARGIN_RATE`, deduction 0).
+  bid = ask = last, funding 0, тир 1 — `DEFAULT_RISK_LIMIT_VALUE` / `DEFAULT_MAINTENANCE_MARGIN_RATE`, deduction 0);
+  інтервал funding тікера — той, що в інструмента, `set_ticker_funding_interval(symbol, minutes | None)` підміняє (T2.31).
 - Виконання: MARKET і маркетабельний LIMIT — одразу за last (тейкер); немаркетабельний LIMIT GTC стоїть до
   `fill_order(...)` (мейкер) або скасування, немаркетабельний IOC/FOK — `CANCELED`. Свічки — лише закриті за часом
   біржі (`now_ms() + server_time_offset_ms`). Фільтри інструмента, SL/TP відносно ціни, спрощена маржа → `OrderRejected`/`InsufficientMargin`;
@@ -600,8 +605,16 @@ lock раніше за запис. Знімок, що почав читання 
 `instrument_not_trading` / `instrument_trading_resumed`. У Telegram — WARNING (`app/notify/`).
 
 `entry_block` для нового входу: немає рядка — `INSTRUMENT_UNKNOWN`; не `Trading` — `INSTRUMENT_NOT_TRADING`;
-`Trading` старший за 24 год або з майбутньою міткою — `INSTRUMENT_RULES_STALE`. Застарілість вхід блокує, але
-паузу не ставить (такої причини в ТЗ §6.1 немає). Захист і закриття цей код не читають.
+`Trading` старший за 24 год або з майбутньою міткою — `INSTRUMENT_RULES_STALE`; свіжий рядок, у якого
+`funding_interval_min` не `SUPPORTED_FUNDING_INTERVAL_MIN` (480 хв) або порожній, — `INSTRUMENT_FUNDING_INTERVAL`
+(T2.31, рішення 0073). Порядок кодів саме такий, правило однакове для Demo, Testnet і Live. Застарілість та інтервал
+вхід блокують, але паузу не ставлять (таких причин у ТЗ §6.1 немає). Захист і закриття цей код не читають.
+
+**Інтервал funding (T2.31).** Бектест, фіча funding і модель витрат рахують виплату раз на 8 год, тож інший інтервал
+робить оцінку угоди хибною. Кеш відстає до 24 год, а Bybit змінює інтервал без попередження, тому `RiskGate` звіряє ще й
+тікер, який і так читає перед входом. Порожнє значення застарілим рядок не робить: `refresh_if_due` не
+питає біржу щотіку. Warning `instrument_funding_interval` (`symbol`, `funding_interval_min`, `previous_min`,
+`entries_blocked`) — на кожному знімку, де відстежуваний символ має непідтримуване значення або значення змінилося.
 
 `round_entry_qty` округлює кількість вниз до `qtyStep`, за потреби ще вниз до `maxQty`, і повертає `0` з
 причиною `ZERO_AFTER_ROUND` / `BELOW_MIN_QTY` / `BELOW_MIN_NOTIONAL`, якщо лот або номінал не дотягують.
@@ -698,7 +711,9 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
 - `instruments` — кеш правил, PK `(exchange, mode, symbol)` (символ — канонічний CCXT) (на Testnet правила можуть відрізнятися): `tick_size`,
   `qty_step`, `min_qty` (> 0), `min_notional` (≥ 0), `max_qty`, `max_leverage` (≥ 1), `launch_time_ms` (≥ 0, мс UTC;
   міграція `0003` додає колонку і стирає старі рядки кешу — час лістингу вигадати не можна), `status` (як повертає
-  біржа, або локальний `Absent`, якщо символ зник із повного знімка; торгується лише `Trading`), `updated_at_ms`.
+  біржа, або локальний `Absent`, якщо символ зник із повного знімка; торгується лише `Trading`), `funding_interval_min`
+  (хв, > 0 або порожній; міграція `0024` додає колонку, рядків не стирає, а ставить їм `updated_at_ms = 0`, тож
+  торговий процес перечитує знімок при старті), `updated_at_ms`.
 
 Схема створюється міграцією `migrations/versions/0001_initial_schema.py`; `launch_time_ms` додає `0003_instrument_launch_time.py`. Обмеження й тригери перевіряють `tests/db/test_constraints.py`, `tests/db/test_guards.py` і `tests/db/test_migrations.py`.
 
@@ -758,6 +773,7 @@ kline і кожне зламане поле, підписка й відмова,
 | T1.2 | `[x]` | `rate_limit.py`: черга з пріоритетами, частка IP, backoff, заголовки Bybit |
 | T1.3 | `[x]` | `bybit.py`: `fetch_time`, свічки, інструменти, funding; `category=linear`; група `MARKET` |
 | T1.7 | `[x]` | кеш `instruments`, округлення qty/ціни, пауза `INSTRUMENT_NOT_TRADING`, початок скану свічок від `launchTime` |
+| T2.31 | `[x]` | інтервал funding у кеші й тікері, код `INSTRUMENT_FUNDING_INTERVAL` (рішення 0073). Захист і закриття за зіпсованого інтервалу — `tests/chaos/test_funding_interval_exits.py` |
 | T2.26 | `[~]` | `trade_archive.py`: публічний архів угод через чергу mainnet; `BybitAdapter.open_trade_archive_day` |
 | T1.10 | `[x]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора — за рішенням 0058 |
 | T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |

@@ -378,6 +378,8 @@ class FakeExchangeAdapter:
         # Котирування (T4.1): bid/ask (без запису — обидва = last), поточна ставка funding, тир 1 risk limit.
         self._book: dict[str, tuple[Decimal, Decimal]] = {}
         self._funding_now: dict[str, Decimal] = {}
+        # Інтервал funding котирування, якщо він розходиться з правилами інструмента (кеш відстав, поле зіпсоване).
+        self._ticker_interval: dict[str, int | None] = {}
         self._risk_tiers: dict[str, RiskLimitTier] = {}
 
         self._orders: dict[str, _OrderState] = {}
@@ -459,6 +461,11 @@ class FakeExchangeAdapter:
             if not isinstance(funding_rate, Decimal) or not funding_rate.is_finite():
                 raise ValueError("funding_rate має бути скінченний Decimal")
             self._funding_now[symbol] = funding_rate
+
+    def set_ticker_funding_interval(self, symbol: str, minutes: int | None) -> None:
+        """Інтервал funding у `fetch_ticker` окремо від правил інструмента; `None` — поле відсутнє або зіпсоване."""
+        self._instrument(symbol)
+        self._ticker_interval[symbol] = minutes
 
     def set_risk_limit(self, tier: RiskLimitTier) -> None:
         """Тир 1 risk limit символу для `fetch_risk_limit_tier1`."""
@@ -816,7 +823,7 @@ class FakeExchangeAdapter:
 
     async def fetch_ticker(self, *, priority: RequestPriority, symbol: str) -> Ticker:
         def action() -> Ticker:
-            self._known_symbol(symbol)
+            rules = self._known_symbol(symbol)
             last = self._last[symbol]
             bid, ask = self._book.get(symbol, (last, last))
             now = self._exchange_now()
@@ -828,6 +835,7 @@ class FakeExchangeAdapter:
                 mark=self._mark[symbol],
                 funding_rate=self._funding_now.get(symbol, _ZERO),
                 next_funding_time_ms=(now // _FUNDING_INTERVAL_MS + 1) * _FUNDING_INTERVAL_MS,
+                funding_interval_min=self._ticker_interval.get(symbol, rules.funding_interval_min),
                 ts_ms=now,
             )
 

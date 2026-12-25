@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import TypeVar
 
 import pytest
+from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
 from app.exchange.bybit import (
@@ -217,6 +218,9 @@ def _kline_body(opens: list[int], *, time_ms: int = SERVER, symbol: str = "BTCUS
     )
 
 
+_NO_FIELD = object()
+
+
 def _perp(
     *,
     symbol: str = "BTCUSDT",
@@ -229,6 +233,7 @@ def _perp(
     max_market: str = "500.000",
     status: str = "Trading",
     launch: str | None = "1585123200000",
+    funding: object = 480,
 ) -> dict[str, object]:
     row: dict[str, object] = {
         "symbol": symbol,
@@ -249,6 +254,8 @@ def _perp(
     }
     if launch is not None:
         row["launchTime"] = launch
+    if funding is not _NO_FIELD:
+        row["fundingInterval"] = funding
     return row
 
 
@@ -655,6 +662,70 @@ async def test_broken_perpetual_filter_fails_the_whole_instruments_response(fake
 @pytest.mark.asyncio
 async def test_instrument_without_launch_time_fails_the_response(fake_clock: FakeClock) -> None:
     async with _open(fake_clock, _only(_instruments([_perp(launch=None)]))) as (adapter, _, _client):
+        with pytest.raises(MalformedResponse):
+            await adapter.fetch_instruments()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw", "minutes"),
+    [
+        (480, 480),
+        (60, 60),
+        (240, 240),
+        (1, 1),
+        (1_440, 1_440),
+        (_NO_FIELD, None),
+        (None, None),
+        (0, None),
+        (-480, None),
+        (1_441, None),
+        (10**30, None),
+        ("480", None),
+        ("", None),
+        (True, None),
+        (480.0, None),
+        ([480], None),
+    ],
+    ids=lambda value: repr(value)[:12],
+)
+async def test_snapshot_funding_interval_is_an_int_or_unknown(
+    fake_clock: FakeClock, raw: object, minutes: int | None
+) -> None:
+    """T2.31: зіпсований інтервал не губить решту знімка (правила й статуси, з яких зводяться паузи)."""
+    rows = [_perp(funding=raw), _perp(symbol="ETHUSDT", base="ETH", status="PreLaunch")]
+    async with _open(fake_clock, _only(_instruments(rows))) as (adapter, _, _client):
+        with capture_logs() as logs:
+            instruments = await adapter.fetch_instruments()
+    assert [(item.symbol, item.funding_interval_min, item.status) for item in instruments] == [
+        (SYMBOL, minutes, "Trading"),
+        ("ETH/USDT:USDT", 480, "PreLaunch"),
+    ]
+    assert instruments[0].tick_size == Decimal("0.10")
+    warnings = [log for log in logs if log["event"] == "bybit_funding_interval_unknown"]
+    if minutes is None:
+        assert [(log["log_level"], log["count"], log["symbols"]) for log in warnings] == [("warning", 1, [SYMBOL])]
+    else:
+        assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_funding_intervals_give_one_warning_per_snapshot(fake_clock: FakeClock) -> None:
+    rows = [_perp(symbol=f"C{index}USDT", base=f"C{index}", funding=None) for index in range(50)]
+    async with _open(fake_clock, _only(_instruments(rows))) as (adapter, _, _client):
+        with capture_logs() as logs:
+            assert len(await adapter.fetch_instruments()) == 50
+    [warning] = [log for log in logs if log["event"] == "bybit_funding_interval_unknown"]
+    assert warning["count"] == 50
+    assert len(warning["symbols"]) == 20
+
+
+@pytest.mark.asyncio
+async def test_duplicate_rows_that_disagree_only_on_the_interval_make_it_unknown(fake_clock: FakeClock) -> None:
+    async with _open(fake_clock, _only(_instruments([_perp(), _perp(funding=240), _perp()]))) as (adapter, _, _c):
+        [btc] = await adapter.fetch_instruments()
+    assert btc.funding_interval_min is None
+    async with _open(fake_clock, _only(_instruments([_perp(), _perp(tick="0.20", funding=240)]))) as (adapter, _, _c):
         with pytest.raises(MalformedResponse):
             await adapter.fetch_instruments()
 

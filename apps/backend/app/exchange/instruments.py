@@ -13,6 +13,9 @@
 
 `entry_block` — чи можна рахувати новий вхід за цим рядком. Застарілі правила блокують вхід, але не ставлять
 паузу: окремої причини в ТЗ §6.1 немає. Паузу `INSTRUMENT_NOT_TRADING` ставить `apply_instrument_pauses`.
+Так само без паузи блокує інтервал funding, відмінний від 480 хв або невідомий (T2.31, рішення 0073): зміну
+відстежуваного символу видно в лозі як warning, а блок зникає сам, коли біржа повертає 8 год. Невідомий інтервал
+(NULL) повторного знімка не просить (`_rules_due`): інакше повний знімок ішов би щотіку.
 
 Початок скану свічок — `candle_scan_start_ms`: не раніше за `backfill_start_ms` і не раніше за першу точку
 сітки, що ≥ `launchTime` (година, що почалась до лістингу, діркою не є).
@@ -23,7 +26,7 @@ from __future__ import annotations
 import re
 import uuid
 import zlib
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Literal, Protocol
@@ -37,7 +40,7 @@ from app.core.db import MODES, SYMBOL_RE
 from app.core.logging import get_logger
 from app.exchange.models import EXCHANGES
 from app.exchange.models import Instrument as StoredInstrument
-from app.exchange.types import Instrument
+from app.exchange.types import Instrument, is_supported_funding_interval
 from app.trading.instrument_status import PauseChange, apply_instrument_pauses, log_instrument_pauses
 
 _LOG = get_logger("app.exchange")
@@ -81,6 +84,7 @@ _RULE_COLUMNS: Final[tuple[str, ...]] = (
     "max_leverage",
     "launch_time_ms",
     "status",
+    "funding_interval_min",
     "updated_at_ms",
 )
 
@@ -91,6 +95,7 @@ class InstrumentEntryBlock(StrEnum):
     NOT_TRADABLE = "INSTRUMENT_NOT_TRADING"
     STALE = "INSTRUMENT_RULES_STALE"
     MISSING = "INSTRUMENT_UNKNOWN"
+    FUNDING_INTERVAL = "INSTRUMENT_FUNDING_INTERVAL"
 
 
 class EmptyInstrumentSnapshot(Exception):
@@ -127,11 +132,15 @@ def is_instrument_refresh_rejection(code: str) -> bool:
     return code in INSTRUMENT_REFRESH_REJECTION_CODES
 
 
-def entry_block(*, status: str | None, updated_at_ms: int | None, now_ms_value: int) -> InstrumentEntryBlock | None:
-    """Блок нового входу за рядком кешу. `None` — правила свіжі й інструмент торгується.
+def entry_block(
+    *, status: str | None, updated_at_ms: int | None, funding_interval_min: int | None, now_ms_value: int
+) -> InstrumentEntryBlock | None:
+    """Блок нового входу за рядком кешу. `None` — правила свіжі, інструмент торгується, funding — кожні 8 год.
 
-    Немає рядка — `MISSING`. Не `Trading` — `NOT_TRADABLE` (навіть якщо рядок свіжий). Свіжий `Trading`,
-    але старший за добу або з міткою з майбутнього (годинник відкотився) — `STALE`.
+    Перша причина з переліку: немає рядка — `MISSING`; не `Trading` — `NOT_TRADABLE` (навіть якщо рядок свіжий);
+    старший за добу або з міткою з майбутнього (годинник відкотився) — `STALE`; інтервал funding не 480 хв або
+    невідомий (`None`) — `FUNDING_INTERVAL` (T2.31): витрати й фічі пораховано за 8 год. Режим і вид входу правило не
+    змінюють.
     """
     _require_ms("now_ms", now_ms_value)
     if (status is None) != (updated_at_ms is None):
@@ -142,6 +151,8 @@ def entry_block(*, status: str | None, updated_at_ms: int | None, now_ms_value: 
         return InstrumentEntryBlock.NOT_TRADABLE
     if updated_at_ms > now_ms_value or now_ms_value - updated_at_ms >= INSTRUMENT_MAX_AGE_MS:
         return InstrumentEntryBlock.STALE
+    if not is_supported_funding_interval(funding_interval_min):
+        return InstrumentEntryBlock.FUNDING_INTERVAL
     return None
 
 
@@ -275,7 +286,9 @@ class InstrumentCache:
         if requested is None and not found:
             raise EmptyInstrumentSnapshot("повний знімок інструментів порожній")
         current = now_ms()
+        watched = set(self._symbols).union(requested or ())
         async with session.begin():
+            previous = await _funding_intervals(session, exchange=self._exchange, mode=self._mode, symbols=watched)
             absent = await _store(
                 session,
                 exchange=self._exchange,
@@ -301,6 +314,7 @@ class InstrumentCache:
                 )
         if apply_pauses:
             log_instrument_pauses(pauses, mode=self._mode, tradable_by_symbol=tradable)
+        self._log_funding_intervals([item for item in found if item.symbol in watched], previous)
         _LOG.info(
             "instruments_refreshed",
             reason=reason,
@@ -311,6 +325,24 @@ class InstrumentCache:
             pauses=len(pauses),
         )
         return InstrumentSyncResult(reason=reason, upserted=len(found), absent=absent, pauses=pauses)
+
+    def _log_funding_intervals(self, watched: Sequence[Instrument], previous: Mapping[str, int | None]) -> None:
+        """Warning, коли інтервал funding відстежуваного символу не 480 хв або змінився від минулого знімка. Бот не
+        на паузі: входи закриває `entry_block`, і він відпускає їх сам, щойно інтервал знову 480."""
+        for item in watched:
+            before = previous.get(item.symbol)
+            changed = before is not None and before != item.funding_interval_min
+            supported = is_supported_funding_interval(item.funding_interval_min)
+            if changed or not supported:
+                _LOG.warning(
+                    "instrument_funding_interval",
+                    exchange=self._exchange,
+                    mode=self._mode,
+                    symbol=item.symbol,
+                    funding_interval_min=item.funding_interval_min,
+                    previous_min=before,
+                    entries_blocked=not supported,
+                )
 
     async def refresh_if_due(self) -> InstrumentSyncResult | None:
         """Повний знімок, якщо якогось символу з `symbols` немає або йому ≥ 24 год. Інакше `None`."""
@@ -351,9 +383,10 @@ def _unique(fetched: Sequence[Instrument]) -> tuple[Instrument, ...]:
         if type(item) is not Instrument:
             raise TypeError("fetch_instruments має повертати Instrument")
         previous = by_symbol.get(item.symbol)
-        if previous is not None and previous != item:
+        merged = item if previous is None else previous.merged_with(item)
+        if merged is None:
             raise ValueError(f"суперечливі правила {item.symbol}")
-        by_symbol[item.symbol] = item
+        by_symbol[item.symbol] = merged
     return tuple(by_symbol[key] for key in sorted(by_symbol))
 
 
@@ -430,8 +463,23 @@ def _row(item: Instrument, *, exchange: str, mode: str, now_ms_value: int) -> di
         "max_leverage": item.max_leverage,
         "launch_time_ms": item.launch_time_ms,
         "status": item.status,
+        "funding_interval_min": item.funding_interval_min,
         "updated_at_ms": now_ms_value,
     }
+
+
+async def _funding_intervals(
+    session: AsyncSession, *, exchange: str, mode: str, symbols: Collection[str]
+) -> dict[str, int | None]:
+    """Інтервали funding символів, які вже в кеші, — до запису нового знімка (для warning про зміну)."""
+    rows = await session.execute(
+        select(StoredInstrument.symbol, StoredInstrument.funding_interval_min).where(
+            StoredInstrument.exchange == exchange,
+            StoredInstrument.mode == mode,
+            StoredInstrument.symbol.in_(symbols),
+        )
+    )
+    return {row.symbol: row.funding_interval_min for row in rows}
 
 
 async def _rules_due(

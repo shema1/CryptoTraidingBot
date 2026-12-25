@@ -306,6 +306,26 @@ async def test_instrument_launch_time_cannot_be_negative(conn: AsyncConnection) 
     await expect_violation(conn, insert(Instrument).values(instrument), "ck_instruments_launch_time_ms_non_negative")
 
 
+@pytest.mark.parametrize("interval", [0, -480])
+async def test_instrument_funding_interval_is_positive_or_unknown(conn: AsyncConnection, interval: int) -> None:
+    instrument = {
+        "exchange": "bybit",
+        "mode": "demo",
+        "symbol": SYMBOL,
+        "tick_size": Decimal("0.1"),
+        "qty_step": Decimal("0.001"),
+        "min_qty": Decimal("0.001"),
+        "min_notional": Decimal(5),
+        "max_leverage": Decimal(100),
+        "launch_time_ms": T0,
+        "status": "Trading",
+        "updated_at_ms": T0,
+        "funding_interval_min": interval,
+    }
+    await expect_violation(conn, insert(Instrument).values(instrument), "ck_instruments_funding_interval_min_positive")
+    await conn.execute(insert(Instrument).values({**instrument, "funding_interval_min": None}))
+
+
 async def test_numeric_prefixed_symbol_is_valid(conn: AsyncConnection) -> None:
     account = await make_account(conn)
     await make_bot(conn, account, symbol="1000PEPE/USDT:USDT")

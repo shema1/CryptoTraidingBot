@@ -51,7 +51,7 @@ from app.data.models import (
 )
 from app.exchange.instruments import RESEARCH_INSTRUMENTS_MODE
 from app.exchange.models import Instrument as StoredInstrument
-from app.exchange.types import Instrument
+from app.exchange.types import SUPPORTED_FUNDING_INTERVAL_MIN, Instrument, is_supported_funding_interval
 from app.jobs.models import Job
 from app.ml.derivative_rules import DerivativeSeries
 from app.ml.features import (
@@ -469,7 +469,7 @@ async def load_optuna_inputs(sessions: SessionFactory, request: OptunaJobRequest
     target = TargetParams()
     stored: Mapping[str, Any] | None = None
     async with sessions() as session, session.begin():
-        rows = await _load_rows(session, request.symbols)
+        rows = await _load_rows(session, request.symbols, trading_symbol=request.trading_symbol)
         if request.experiment_id is not None:
             experiment = await _experiment(session, request.experiment_id)
             # Задача воркера вчить з витратами за замовчуванням, як і `run_optuna_search(costs=None)`.
@@ -558,7 +558,7 @@ async def load_research_inputs(
     if trading_symbol not in chosen or len(set(chosen)) != len(chosen):
         raise OptunaParamsError("торговий символ має бути серед символів дослідження, без дублів")
     async with sessions() as session, session.begin():
-        rows = await _load_rows(session, chosen, order_flow=order_flow)
+        rows = await _load_rows(session, chosen, trading_symbol=trading_symbol, order_flow=order_flow)
     return await asyncio.to_thread(
         _prepare_research,
         rows,
@@ -1050,7 +1050,12 @@ def _match_experiment(
 
 
 async def _load_rows(
-    session: AsyncSession, symbols: Sequence[str], *, order_flow: bool = False, before_ms: int = _NO_CUT
+    session: AsyncSession,
+    symbols: Sequence[str],
+    *,
+    trading_symbol: str,
+    order_flow: bool = False,
+    before_ms: int = _NO_CUT,
 ) -> tuple[_SymbolRows, ...]:
     """Ряди символів з БД. `before_ms` — лише раніші за нього: перерахунок спроби не читає hold-out (рішення 0074)."""
     loaded: list[_SymbolRows] = []
@@ -1058,6 +1063,8 @@ async def _load_rows(
         candles = await _candle_rows(session, symbol, before_ms)
         if not candles:
             raise OptunaDataError("немає свічок для символу задачі")
+        instrument = await _instrument(session, symbol)
+        _check_funding_interval(instrument, trading=symbol == trading_symbol)
         start = candles[0][0].open_time_ms
         # Прогалина впритул до межі зрізу — теж дані до нього, хоч остання свічка й раніша.
         end = candles[-1][0].open_time_ms + HOUR_MS if before_ms == _NO_CUT else before_ms
@@ -1072,7 +1079,7 @@ async def _load_rows(
             _SymbolRows(
                 symbol=symbol,
                 candles=tuple(candles),
-                instrument=await _instrument(session, symbol),
+                instrument=instrument,
                 marks=tuple(await _mark_candles(session, symbol, before_ms)),
                 payments=await _funding_payments(session, symbol, before_ms),
                 open_interest=await _timed(session, OpenInterest, OpenInterest.open_interest, symbol, before_ms),
@@ -1182,6 +1189,30 @@ async def _instrument(session: AsyncSession, symbol: str) -> Instrument:
         max_leverage=row.max_leverage,
         launch_time_ms=row.launch_time_ms,
         status=row.status,
+        funding_interval_min=row.funding_interval_min,
+    )
+
+
+def _check_funding_interval(instrument: Instrument, *, trading: bool) -> None:
+    """Витрати й фічі рахують funding кожні 8 год (T2.31, рішення 0073). Торговий символ з іншим або невідомим
+    інтервалом — відмова: live за ним однаково не ввійде. Навчальний — лише warning.
+
+    Лише поточний інтервал із кешу, а не `entry_block`: вік рядка дослідження не блокує. Відстань між виплатами
+    історії не перевіряється: SOLUSDT 2022-11-10…2022-12-20 платив кожні 2 год, і спроби журналу це вже врахували.
+    """
+    minutes = instrument.funding_interval_min
+    if is_supported_funding_interval(minutes):
+        return
+    if not trading:
+        _LOG.warning("research_funding_interval_unsupported", symbol=instrument.symbol, funding_interval_min=minutes)
+        return
+    if minutes is None:
+        raise OptunaDataError(
+            f"інтервал funding торгового символу {instrument.symbol} невідомий: кеш інструментів demo ще без нього"
+        )
+    raise OptunaDataError(
+        f"торговий символ {instrument.symbol} платить funding кожні {minutes} хв,"
+        f" а модель витрат рахує {SUPPORTED_FUNDING_INTERVAL_MIN} хв"
     )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.exchange import fake
 from app.exchange.instruments import (
     INSTRUMENT_MAX_AGE_MS,
     INSTRUMENT_REFRESH_REJECTION_CODES,
@@ -13,6 +14,8 @@ from app.exchange.instruments import (
     is_instrument_refresh_rejection,
     is_tradable,
 )
+from app.exchange.types import SUPPORTED_FUNDING_INTERVAL_MIN, is_supported_funding_interval
+from app.ml import backtest, derivative_rules, features
 
 HOUR = 3_600_000
 START = 1_577_836_800_000  # 2020-01-01T00:00:00Z, кратно 1h
@@ -33,20 +36,61 @@ def test_only_trading_status_is_tradable(status: str, tradable: bool) -> None:
     assert is_tradable(status) is tradable
 
 
+def _block(
+    status: str | None, updated_at_ms: int | None, now: int, *, interval: int | None = 480
+) -> InstrumentEntryBlock | None:
+    return entry_block(status=status, updated_at_ms=updated_at_ms, funding_interval_min=interval, now_ms_value=now)
+
+
 def test_entry_block_fails_closed() -> None:
     now = 10_000
-    assert entry_block(status=None, updated_at_ms=None, now_ms_value=now) is InstrumentEntryBlock.MISSING
-    assert entry_block(status="PreLaunch", updated_at_ms=now, now_ms_value=now) is InstrumentEntryBlock.NOT_TRADABLE
-    assert entry_block(status="Trading", updated_at_ms=now, now_ms_value=now) is None
-    assert (
-        entry_block(status="Trading", updated_at_ms=now - INSTRUMENT_MAX_AGE_MS, now_ms_value=now)
-        is InstrumentEntryBlock.STALE
-    )
-    assert entry_block(status="Trading", updated_at_ms=now - INSTRUMENT_MAX_AGE_MS + 1, now_ms_value=now) is None
+    assert _block(None, None, now) is InstrumentEntryBlock.MISSING
+    assert _block("PreLaunch", now, now) is InstrumentEntryBlock.NOT_TRADABLE
+    assert _block("Trading", now, now) is None
+    assert _block("Trading", now - INSTRUMENT_MAX_AGE_MS, now) is InstrumentEntryBlock.STALE
+    assert _block("Trading", now - INSTRUMENT_MAX_AGE_MS + 1, now) is None
     # Годинник відкотився: мітка з майбутнього нічого не підтверджує.
-    assert entry_block(status="Trading", updated_at_ms=now + 1, now_ms_value=now) is InstrumentEntryBlock.STALE
+    assert _block("Trading", now + 1, now) is InstrumentEntryBlock.STALE
     # Неторгованість важливіша за вік: причина паузи, а не «застаріло».
-    assert entry_block(status="Closed", updated_at_ms=0, now_ms_value=now) is InstrumentEntryBlock.NOT_TRADABLE
+    assert _block("Closed", 0, now) is InstrumentEntryBlock.NOT_TRADABLE
+
+
+@pytest.mark.parametrize("interval", [None, 60, 120, 240, 479, 481, 960, 1440])
+def test_only_an_eight_hour_funding_interval_lets_an_entry_through(interval: int | None) -> None:
+    """T2.31: модель витрат рахує виплату кожні 8 год, тож інший або невідомий інтервал — не вхід."""
+    now = 10 * INSTRUMENT_MAX_AGE_MS
+    assert str(InstrumentEntryBlock.FUNDING_INTERVAL) == "INSTRUMENT_FUNDING_INTERVAL"
+    assert _block("Trading", now, now, interval=interval) is InstrumentEntryBlock.FUNDING_INTERVAL
+    # Пріоритет кодів: немає рядка → не торгується → застаріло → інтервал.
+    assert _block(None, None, now, interval=interval) is InstrumentEntryBlock.MISSING
+    assert _block("Closed", now, now, interval=interval) is InstrumentEntryBlock.NOT_TRADABLE
+    assert _block("Closed", 0, now, interval=interval) is InstrumentEntryBlock.NOT_TRADABLE
+    assert _block("Trading", 0, now, interval=interval) is InstrumentEntryBlock.STALE
+
+
+def test_entry_block_has_no_default_for_the_funding_interval() -> None:
+    """Викликач, який не передав інтервал, — помилка, а не мовчазний дозвіл."""
+    with pytest.raises(TypeError, match="funding_interval_min"):
+        entry_block(status="Trading", updated_at_ms=1, now_ms_value=1)  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize(
+    ("value", "supported"), [(480, True), (None, False), (240, False), (0, False), (True, False), (480.0, False)]
+)
+def test_supported_interval_is_exactly_480_minutes(value: object, supported: bool) -> None:
+    assert SUPPORTED_FUNDING_INTERVAL_MIN == 480
+    assert is_supported_funding_interval(value) is supported
+
+
+def test_every_eight_hour_funding_constant_equals_the_supported_interval() -> None:
+    """Одна стала інтервалу: сітка бектесту, правил із деривативів і свіжість funding у фічах — ті самі 480 хв."""
+    used = (
+        backtest._FUNDING_INTERVAL_MS,
+        derivative_rules.FUNDING_GRID_MS,
+        features.FUNDING_MAX_STALE_MS,
+        fake._FUNDING_INTERVAL_MS,
+    )
+    assert set(used) == {SUPPORTED_FUNDING_INTERVAL_MIN * 60_000}
 
 
 def test_candle_scan_starts_at_the_first_bar_on_or_after_listing() -> None:

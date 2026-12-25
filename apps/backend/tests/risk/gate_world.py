@@ -80,7 +80,9 @@ def risk_limits(**overrides: Any) -> RiskLimits:
     return RiskLimits(**values)
 
 
-def instrument_upsert(mode: str, *, status: str, updated_at_ms: int, symbol: str = SYMBOL) -> Any:
+def instrument_upsert(
+    mode: str, *, status: str, updated_at_ms: int, symbol: str = SYMBOL, funding_interval_min: int | None = 480
+) -> Any:
     """Рядок кешу інструмента (спільний для тестів одного воркера: upsert, а не вставка)."""
     rules = INSTRUMENTS[symbol]
     values = {
@@ -95,14 +97,14 @@ def instrument_upsert(mode: str, *, status: str, updated_at_ms: int, symbol: str
         "max_leverage": rules.max_leverage,
         "launch_time_ms": rules.launch_time_ms,
         "status": status,
+        "funding_interval_min": funding_interval_min,
         "updated_at_ms": updated_at_ms,
     }
+    changing = {key: values[key] for key in ("status", "funding_interval_min", "updated_at_ms")}
     return (
         pg_insert(InstrumentRow)
         .values(values)
-        .on_conflict_do_update(
-            index_elements=["exchange", "mode", "symbol"], set_={"status": status, "updated_at_ms": updated_at_ms}
-        )
+        .on_conflict_do_update(index_elements=["exchange", "mode", "symbol"], set_=changing)
     )
 
 

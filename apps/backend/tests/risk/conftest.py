@@ -19,6 +19,7 @@ def instrument(**overrides: Decimal | str | int | None) -> Instrument:
         "max_leverage": Decimal("100"),
         "launch_time_ms": 0,
         "status": "Trading",
+        "funding_interval_min": 480,
     }
     data.update(overrides)
     return Instrument(**data)  # type: ignore[arg-type]

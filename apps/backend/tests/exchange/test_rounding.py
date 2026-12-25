@@ -43,6 +43,7 @@ def _instrument(
         max_leverage=Decimal("1"),
         launch_time_ms=0,
         status="Trading",
+        funding_interval_min=480,
     )
 
 

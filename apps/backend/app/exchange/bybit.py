@@ -47,7 +47,7 @@ import asyncio
 import contextlib
 import random
 import re
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -204,6 +204,11 @@ READ_BACKOFF_BASE_MS: Final = 200
 READ_BACKOFF_CAP_MS: Final = 2_000
 # `timeNano` — наносекунди рядком; довший рядок не є міткою часу.
 _NANO_DIGITS: Final = 21
+# Інтервал funding (T2.31): довший за добу не вважається даними; скільки символів назвати в підсумковому warning.
+FUNDING_INTERVAL_MAX_MIN: Final = 1_440
+_FUNDING_WARN_SYMBOLS: Final = 20
+# `fundingIntervalHour` тикера — рядок цілих годин (документація v5: лише цілі), без знаку, нулів попереду й дробу.
+_FUNDING_HOURS: Final = re.compile(r"[1-9][0-9]?")
 _DECIMAL_CHARS: Final = 100
 _MSG_CHARS: Final = 120
 # Рядок підпису, який Bybit може повернути в `retMsg` на невірний підпис (у ньому ключ API). У виняток не потрапляє.
@@ -505,7 +510,8 @@ class BybitAdapter:
         `symbols=None` — усі такі інструменти категорії; невідомий символ відсутній. Статус — як у біржі
         (без фільтра `status` Bybit віддає і `Trading`, і ще не відкриті). `launch_time_ms` — `launchTime`.
         `max_qty` — менший із `maxOrderQty`
-        і `maxMktOrderQty`, щоб ринковий ордер не перевищив біржовий максимум.
+        і `maxMktOrderQty`, щоб ринковий ордер не перевищив біржовий максимум. `funding_interval_min` —
+        `fundingInterval` (ціле, хв); непридатний — `None` і один warning на знімок, решта знімка дійсна (T2.31).
         Пріоритет `DATA`.
         """
         requested = _requested_symbols(symbols)
@@ -533,9 +539,10 @@ class BybitAdapter:
             cursor = nxt
         else:
             raise ExchangeUnavailable("bybit: забагато сторінок instruments")
-        if requested is None:
-            return [found[key] for key in sorted(found)]
-        return [found[key] for key in sorted(requested) if key in found]
+        wanted = found.keys() if requested is None else found.keys() & requested
+        instruments = [found[key] for key in sorted(wanted)]
+        _warn_unknown_funding(instruments)
+        return instruments
 
     async def fetch_candles(
         self,
@@ -674,6 +681,8 @@ class BybitAdapter:
         `fundingRate`, `nextFundingTime`. Власної мітки часу в рядку немає — `ts_ms` = `time` відповіді.
 
         Порожня ціна (Bybit віддає `""`, коли книга порожня) або рядок іншого символу — `MalformedResponse`.
+        `fundingIntervalHour` (рядок, цілі години) → `funding_interval_min`; відсутній чи зіпсований — `None`, а не
+        помилка: котируванням користується й закриття Emergency Stop (T2.31).
         Поля перевірено на mainnet і Testnet 2026-11-21 (T4.1, `docs/bybit-assumptions.md`, розділ 16).
         """
         exchange_id = _canonical_symbol(symbol)
@@ -697,6 +706,7 @@ class BybitAdapter:
                 mark=_decimal(row.get("markPrice"), what="markPrice"),
                 funding_rate=_decimal(row.get("fundingRate"), what="fundingRate"),
                 next_funding_time_ms=_ms(row.get("nextFundingTime"), what="nextFundingTime"),
+                funding_interval_min=_ticker_funding_interval_min(row.get("fundingIntervalHour")),
                 ts_ms=_envelope_time(body),
             )
         )
@@ -2219,9 +2229,32 @@ def _absorb_instruments(result: dict[str, object], found: dict[str, Instrument])
         if instrument is None:
             continue
         previous = found.get(instrument.symbol)
-        if previous is not None and previous != instrument:
+        merged = instrument if previous is None else previous.merged_with(instrument)
+        if merged is None:
             raise MalformedResponse(f"bybit: суперечливі правила {instrument.symbol}")
-        found[instrument.symbol] = instrument
+        found[instrument.symbol] = merged
+
+
+def _funding_interval_min(raw: object) -> int | None:
+    """`fundingInterval` інструмента: ціле число хвилин 1…1440. Решта — `None`, а не помилка: без цього поля знімок
+    правил і статусів має працювати далі (T2.31)."""
+    return raw if type(raw) is int and 1 <= raw <= FUNDING_INTERVAL_MAX_MIN else None
+
+
+def _ticker_funding_interval_min(raw: object) -> int | None:
+    """`fundingIntervalHour` котирування: рядок цілих годин 1…24 → хвилини. Решта — `None`: ціни потрібні закриттю
+    позицій (IOC Emergency Stop), тож котирування через це поле не падає ніколи (T2.31)."""
+    if type(raw) is not str or _FUNDING_HOURS.fullmatch(raw) is None:
+        return None
+    return _funding_interval_min(int(raw) * 60)
+
+
+def _warn_unknown_funding(instruments: Sequence[Instrument]) -> None:
+    unknown = [item.symbol for item in instruments if item.funding_interval_min is None]
+    if unknown:
+        _log.warning(
+            "bybit_funding_interval_unknown", count=len(unknown), symbols=sorted(unknown)[:_FUNDING_WARN_SYMBOLS]
+        )
 
 
 def _instrument_or_skip(row: object) -> Instrument | None:
@@ -2258,6 +2291,7 @@ def _instrument_or_skip(row: object) -> Instrument | None:
             max_leverage=_decimal(leverage.get("maxLeverage"), what="maxLeverage"),
             launch_time_ms=_ms(row.get("launchTime"), what="launchTime"),
             status=_text(row, "status"),
+            funding_interval_min=_funding_interval_min(row.get("fundingInterval")),
         )
     )
 

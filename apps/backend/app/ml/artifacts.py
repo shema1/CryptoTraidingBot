@@ -62,7 +62,7 @@ from app.api.models import AUDIT_ACTION_MODEL_APPROVE, AuditLog
 from app.core.clock import now_ms
 from app.core.db import MODES, SYMBOL_RE
 from app.core.logging import get_logger
-from app.exchange.types import PositionSide
+from app.exchange.types import Instrument, PositionSide
 from app.ml.backtest import BacktestReport, BacktestTrade, EntrySignal
 from app.ml.decision import (
     DecisionFit,
@@ -371,7 +371,8 @@ def hash_inputs(histories: Sequence[SymbolHistory], feature_data: Mapping[str, S
 
     Канонічний JSON (Decimal рядком, float — hex), символи за алфавітом. Рядок викликача не приймається.
     Історія без рядів деривативів (`derivatives is None`) хешується без цього ключа (`_history_payload`), ряди фіч без
-    годин потоку ордерів — без ключа `order_flow` (`_feature_payload`).
+    годин потоку ордерів — без ключа `order_flow` (`_feature_payload`). Інтервал funding інструмента не хешується
+    (`_canonical`, T2.31).
     """
     payload = {
         "histories": [_history_payload(history) for history in sorted(histories, key=lambda item: item.symbol)],
@@ -2538,8 +2539,14 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(scratch, path)
 
 
+# Інтервал funding (T2.31) — стан біржі на зараз, а не дані навчання: виплати входять у хеш самою історією funding.
+# З ним `data_hash` записаних моделей і спроб змінився б без зміни даних, і допуск із перенавчанням відмовили б.
+_HASH_SKIPPED_INSTRUMENT_FIELDS = frozenset({"funding_interval_min"})
+
+
 def _canonical(value: Any) -> Any:
-    """Значення для `data_hash`: лише JSON-типи, Decimal рядком, float — hex."""
+    """Значення для `data_hash`: лише JSON-типи, Decimal рядком, float — hex. Правила інструмента — без інтервалу
+    funding (`_HASH_SKIPPED_INSTRUMENT_FIELDS`)."""
     if isinstance(value, Enum):
         return _canonical(value.value)
     if value is None or type(value) is bool or type(value) is int or type(value) is str:
@@ -2551,7 +2558,8 @@ def _canonical(value: Any) -> Any:
     if isinstance(value, np.generic):
         return _canonical(value.item())
     if isinstance(value, BaseModel):
-        return {name: _canonical(getattr(value, name)) for name in type(value).model_fields}
+        skipped: frozenset[str] = _HASH_SKIPPED_INSTRUMENT_FIELDS if isinstance(value, Instrument) else frozenset()
+        return {name: _canonical(getattr(value, name)) for name in type(value).model_fields if name not in skipped}
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {field.name: _canonical(getattr(value, field.name)) for field in dataclasses.fields(value)}
     if isinstance(value, Mapping):

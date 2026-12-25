@@ -21,7 +21,7 @@ import re
 import uuid
 from decimal import Decimal
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Final
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -50,6 +50,17 @@ UnitRatio = Annotated[Decimal, Field(ge=0, le=1)]
 Symbol = Annotated[str, Field(pattern=SYMBOL_RE)]
 NonEmptyStr = Annotated[str, Field(min_length=1)]
 ClientOrderId = Annotated[str, Field(pattern=CLIENT_ORDER_ID_RE)]
+# Інтервал виплат funding, хвилини.
+FundingIntervalMin = Annotated[int, Field(gt=0)]
+
+# Єдиний інтервал funding, за яким можна входити (T2.31, рішення 0073): модель витрат, бектест і фічі рахують виплату
+# кожні 8 год. Рівність з їхніми сталими — `tests/exchange/test_instrument_rules.py`.
+SUPPORTED_FUNDING_INTERVAL_MIN: Final = 480
+
+
+def is_supported_funding_interval(minutes: object) -> bool:
+    """Чи дозволяє інтервал funding новий вхід. Невідомий (`None`) — ні."""
+    return type(minutes) is int and minutes == SUPPORTED_FUNDING_INTERVAL_MIN
 
 
 class _Model(BaseModel):
@@ -253,6 +264,10 @@ class Instrument(_Model):
     `status` — як повертає біржа. Торгується лише `Trading` (`app.exchange.instruments.is_tradable`): інший
     статус, включно з невідомим, нові входи не дозволяє. `launch_time_ms` — час лістингу, мс UTC (Bybit
     `launchTime`); початок скану прогалин свічок — не раніше за нього (T1.7).
+
+    `funding_interval_min` — інтервал виплат funding, хв; `None` — біржа його не віддала або віддала непридатним.
+    Його читають лише рішення про вхід і дослідження (`is_supported_funding_interval`): захист, закриття, звірка й
+    Emergency Stop від нього не залежать. Значення за замовчуванням немає навмисно (T2.31).
     """
 
     symbol: Symbol
@@ -264,12 +279,21 @@ class Instrument(_Model):
     max_leverage: Annotated[Decimal, Field(ge=1)]
     launch_time_ms: TimestampMs
     status: NonEmptyStr
+    funding_interval_min: FundingIntervalMin | None
 
     @model_validator(mode="after")
     def _consistent(self) -> Instrument:
         if self.max_qty is not None and self.max_qty < self.min_qty:
             raise ValueError("max_qty має бути ≥ min_qty")
         return self
+
+    def merged_with(self, other: Instrument) -> Instrument | None:
+        """Два рядки одного інструмента: однакові — цей самий; розходяться лише інтервалом funding — він невідомий
+        (`None`); розходяться іншими правилами — `None` замість інструмента (суперечність вирішує викликач)."""
+        if self == other:
+            return self
+        unknown = self.model_copy(update={"funding_interval_min": None})
+        return unknown if unknown == other.model_copy(update={"funding_interval_min": None}) else None
 
 
 class Order(_Model):
@@ -436,6 +460,8 @@ class Ticker(_Model):
     `bid` / `ask` — найкращі ціни книги, `last` — остання угода, `mark` — mark-ціна. `funding_rate` — поточна ставка
     наступного розрахунку (частка, зі знаком: «+» — лонги платять), `next_funding_time_ms` — його час. `ts_ms` — час
     біржі з тієї самої відповіді (у котирування Bybit власної мітки немає), а не локальний годинник.
+    `funding_interval_min` — поточний інтервал виплат, хв (`None` — невідомий): друга, свіжа звірка входу в `RiskGate`
+    (T2.31). На ціни він не впливає, тож закриття за котируванням (Emergency Stop) працює й без нього.
     """
 
     symbol: Symbol
@@ -445,6 +471,7 @@ class Ticker(_Model):
     mark: Price
     funding_rate: Decimal
     next_funding_time_ms: TimestampMs
+    funding_interval_min: FundingIntervalMin | None
     ts_ms: TimestampMs
 
     @model_validator(mode="after")

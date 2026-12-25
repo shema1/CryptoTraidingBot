@@ -89,6 +89,12 @@ TRIAL_ENTRY_SQL = (
 )
 TRIAL_ENTRY_CHECKS = ["ck_experiment_trials_oos_entry_ms_len", "ck_experiment_trials_oos_entry_ms_non_negative"]
 
+# 0024 (T2.31): CHECK колонки `instruments.funding_interval_min`, як його зберіг PostgreSQL.
+FUNDING_INTERVAL_0024_SQL = (
+    "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'ck_instruments_funding_interval_min_positive'"
+)
+FUNDING_INTERVAL_0024 = "CHECK ((funding_interval_min > 0))"
+
 # 0023 (T0.14): чи має `ctb_app` хоч якесь право на таблиці `orders` і чи закріплено `search_path` тригерних функцій.
 APP_ROLE_0023_SQL = "SELECT has_table_privilege('ctb_app', 'orders', 'SELECT, INSERT, UPDATE')"
 PINNED_0023_SQL = (
@@ -250,6 +256,12 @@ async def test_upgrade_downgrade_upgrade(owner_db: URL) -> None:
     assert await _functions(owner_db) >= FUNCTIONS
     assert await _premium_range_checks(owner_db) == PREMIUM_CHECKS_0004
     assert await _scalars(owner_db, TRIAL_ENTRY_SQL) == TRIAL_ENTRY_CHECKS
+
+    # 0024 (T2.31): інтервал funding у кеші інструментів. Відкат прибирає колонку разом із CHECK.
+    assert await _scalars(owner_db, FUNDING_INTERVAL_0024_SQL) == [FUNDING_INTERVAL_0024]
+    await run_alembic(owner_db, "downgrade", "-1")
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0023"]
+    assert await _scalars(owner_db, FUNDING_INTERVAL_0024_SQL) == []
 
     # 0023 (T0.14): права ролі застосунку й закріплений `search_path`. Відкат забирає обидва, а роль лишає: вона
     # спільна для всіх БД кластера.
@@ -479,7 +491,8 @@ async def test_upgrade_downgrade_upgrade(owner_db: URL) -> None:
         "order_flow_hourly",
         "process_status",
     }
-    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0023"]
+    assert await _scalars(owner_db, "SELECT version_num FROM alembic_version") == ["0024"]
+    assert await _scalars(owner_db, FUNDING_INTERVAL_0024_SQL) == [FUNDING_INTERVAL_0024]
     assert await _scalars(owner_db, APP_ROLE_0023_SQL) == [True]
     assert await _scalars(owner_db, PINNED_0023_SQL) == [True]
     engine = make_engine(owner_db)
@@ -582,6 +595,35 @@ async def test_downgrade_0022_resets_the_new_result_and_keeps_the_others(owner_d
             await conn.execute(_key_result(ids["TRADE_PERMISSION_MISSING"], "TRADE_PERMISSION_MISSING"))
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_upgrade_0024_keeps_every_rule_and_only_marks_rows_as_old(owner_db: URL) -> None:
+    """`tick_size` потрібен закриттю Emergency Stop, тож міграція рядків не видаляє: лише `updated_at_ms = 0`
+    (наступний `refresh_if_due` перечитає правила) і невідомий інтервал — входи закриті до знімка."""
+    columns = (
+        "mode, symbol, tick_size, qty_step, min_qty, min_notional, max_qty, max_leverage, launch_time_ms, status,"
+        " updated_at_ms"
+    )
+    symbols = "symbol IN ('MIGA/USDT:USDT', 'MIGB/USDT:USDT')"
+    await run_alembic(owner_db, "downgrade", "0023")
+    try:
+        await _execute(
+            owner_db,
+            f"INSERT INTO instruments (exchange, {columns}) VALUES"  # noqa: S608 — сталі тесту
+            " ('bybit', 'demo', 'MIGA/USDT:USDT', 0.1, 0.001, 0.001, 5, 100, 100, 1585123200000, 'Trading', 1700),"
+            " ('bybit', 'live', 'MIGB/USDT:USDT', 0.01, 0.1, 0.1, 5, NULL, 50, 1585123200001, 'Absent', 1800)",
+        )
+        before = await _rows(owner_db, f"SELECT {columns} FROM instruments WHERE {symbols} ORDER BY symbol")  # noqa: S608
+        assert len(before) == 2
+    finally:
+        await run_alembic(owner_db, "upgrade", "head")  # БД спільна для тестів воркера
+    after = await _rows(
+        owner_db,
+        f"SELECT {columns}, funding_interval_min FROM instruments WHERE {symbols} ORDER BY symbol",  # noqa: S608
+    )
+    assert after == [(*row[:-1], 0, None) for row in before]
+    await _execute(owner_db, f"DELETE FROM instruments WHERE {symbols}")  # noqa: S608
 
 
 def _key_result(account: uuid.UUID, result: str) -> Update:

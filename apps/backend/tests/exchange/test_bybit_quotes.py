@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+from typing import Final
 
 import pytest
 
@@ -81,11 +82,63 @@ async def test_ticker_parses_book_mark_and_funding_with_exchange_time(fake_clock
         mark=Decimal("57724.68"),
         funding_rate=Decimal("-0.00004681"),
         next_funding_time_ms=1795276800000,
+        funding_interval_min=480,
         ts_ms=SERVER,
     )
     assert client.calls == [(PATH_TICKERS, {"category": "linear", "symbol": "BTCUSDT"})]
     assert limiter.priorities == [RequestPriority.RECONCILE]
     assert limiter.groups == [EndpointGroup.MARKET]
+
+
+_ABSENT: Final = object()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw", "minutes"),
+    [
+        ("8", 480),
+        ("1", 60),
+        ("2", 120),
+        ("4", 240),
+        ("24", 1_440),
+        (_ABSENT, None),
+        (None, None),
+        ("", None),
+        ("0", None),
+        ("-8", None),
+        ("+8", None),
+        ("08", None),
+        ("8.0", None),
+        ("0.5", None),
+        (" 8", None),
+        ("8\n", None),
+        ("٨", None),  # цифра не ASCII
+        ("25", None),
+        ("480", None),
+        ("9" * 5_000, None),
+        ("abc", None),
+        (8, None),
+        (8.0, None),
+        (True, None),
+        (["8"], None),
+        ({"h": "8"}, None),
+    ],
+    ids=lambda value: repr(value)[:12],
+)
+async def test_ticker_funding_interval_never_breaks_the_quote(
+    fake_clock: FakeClock, raw: object, minutes: int | None
+) -> None:
+    """T2.31: ціни потрібні закриттю (IOC Emergency Stop), тож зіпсований інтервал — `None`, а не помилка."""
+    row = dict(_TICKER_ROW)
+    if raw is _ABSENT:
+        del row["fundingIntervalHour"]
+    else:
+        row["fundingIntervalHour"] = raw
+    async with _open(fake_clock, _handler(_tickers([row]))) as (adapter, _limiter, _client):
+        ticker = await adapter.fetch_ticker(priority=RequestPriority.PROTECTION, symbol=SYMBOL)
+    assert ticker.funding_interval_min == minutes
+    assert (ticker.bid, ticker.ask, ticker.mark) == (Decimal("57719.90"), Decimal("57720.00"), Decimal("57724.68"))
 
 
 @pytest.mark.asyncio

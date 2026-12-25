@@ -40,9 +40,9 @@
    правила; `ENTER` з позицією бота, відкритою зараз або ще на `open[t]` (закрита з `closed_at_ms ≥ t`, time-stop —
    і трохи раніше: `_held_at_open`, рішення 0056), чи з живим вхідним ордером (`POSITION_OPEN`), stale
    (`SIGNAL_STALE`), бот не `RUNNING` (`BOT_NOT_RUNNING`), закрита угода без оцінки коридору (`CORRIDOR_PENDING`),
-   годинник (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`), зламане налаштування
-   `bots.config["max_hold_bars"]` (`MAX_HOLD_BARS_INVALID`) — одразу `EXPIRED_UNEXECUTED` з другим рядком журналу;
-   інакше `NEW`.
+   годинник (`CLOCK_BLOCKED`), інструмент (`INSTRUMENT_BLOCKED`: `entry_block` за кешем, разом з інтервалом funding,
+   T2.31), зламане налаштування `bots.config["max_hold_bars"]` (`MAX_HOLD_BARS_INVALID`) — одразу
+   `EXPIRED_UNEXECUTED` з другим рядком журналу; інакше `NEW`.
    Сигнал несе `open[t]` (`reference_price`) і ATR(t-1) (`entry_atr`), `ENTER` — ще й
    `max_hold_bars` (`risk.limits.bot_max_hold_bars`: горизонт моделі, бот може лише скоротити; T5.3), який копіює
    позиція входу. `UNIQUE (bot_id, entry_candle_open_time_ms)`: рядок уже є — новий не вставляється, входу немає;
@@ -83,7 +83,7 @@ from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import ExchangeMode
 from app.exchange.errors import ExchangeError
-from app.exchange.instruments import entry_block
+from app.exchange.instruments import InstrumentEntryBlock, entry_block
 from app.exchange.models import Instrument as InstrumentRow
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import PositionSide, Timeframe
@@ -797,8 +797,15 @@ class BotLoop:
             block = entry_block(
                 status=None if row is None else row.status,
                 updated_at_ms=None if row is None else row.updated_at_ms,
+                funding_interval_min=None if row is None else row.funding_interval_min,
                 now_ms_value=current,
             )
+            if block is InstrumentEntryBlock.FUNDING_INTERVAL and row is not None:
+                return "INSTRUMENT_BLOCKED", {
+                    "block": str(block),
+                    "source": "cache",
+                    "funding_interval_min": row.funding_interval_min,
+                }
             if block is not None:
                 return "INSTRUMENT_BLOCKED", {"block": str(block)}
         return None

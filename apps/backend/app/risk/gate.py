@@ -27,7 +27,8 @@
    `data_gaps` символу у вікні фіч сигналу лише для рядів, які читає модель (`app/risk/entry_gaps.py`, T4.9): свічки —
    завжди на `[вхід − FEATURE_LOOKBACK_BARS год, вхід)`, дериватив моделі — у `derivative_window` своєї фічі;
    невідомий набір джерел моделі — усі ряди на повному вікні;
-2а. годинник (`ClockGuard.state(str(account_id)).entries_allowed`), правила інструмента (`entry_block`);
+2а. годинник (`ClockGuard.state(str(account_id)).entries_allowed`), правила інструмента (`entry_block`), інтервал
+   funding 480 хв і в кеші, і в свіжому котируванні (T2.31; `source` у деталях — `cache` чи `ticker`);
 3. немає `ENTRY_FILLED_UNPROTECTED`, «захист погіршений» (PPM, T4.3), виконаних входів бота без позиції і позицій
    біржі без SL на символах ботів акаунта;
 4. `risk_config` акаунта і знімок капіталу (пік, початок дня поточної доби UTC; гаманець біржі = гаманець знімка,
@@ -63,11 +64,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
-from app.exchange.instruments import entry_block
+from app.exchange.instruments import InstrumentEntryBlock, entry_block
 from app.exchange.models import ExchangeAccount
 from app.exchange.models import Instrument as InstrumentRow
 from app.exchange.rate_limit import RequestPriority
-from app.exchange.types import Instrument, Position, PositionSide, RiskLimitTier, Ticker, Timeframe
+from app.exchange.types import (
+    Instrument,
+    Position,
+    PositionSide,
+    RiskLimitTier,
+    Ticker,
+    Timeframe,
+    is_supported_funding_interval,
+)
 from app.ml.artifacts import (
     ArtifactError,
     InferenceBlocked,
@@ -222,6 +231,15 @@ class _Reject(Exception):
         self.reason = reason
         self.details: dict[str, Any] = {} if details is None else details
         self.signal_ok = signal_ok
+
+
+def _funding_interval_reject(source: str, minutes: int | None) -> _Reject:
+    details = {
+        "block": str(InstrumentEntryBlock.FUNDING_INTERVAL),
+        "source": source,
+        "funding_interval_min": minutes,
+    }
+    return _Reject(RiskReason.RISK_INSTRUMENT, details, signal_ok=True)
 
 
 class RiskGate:
@@ -506,7 +524,7 @@ class RiskGate:
         # ---- 2а
         if not self._clock.state(str(account_id)).entries_allowed:
             raise _Reject(RiskReason.RISK_CLOCK, signal_ok=True)
-        instrument = await self._instrument(session, bot.mode, bot.symbol, now)
+        instrument = await self._instrument(session, bot.mode, bot.symbol, now, market)
         # ---- 3
         await self._check_protection(session, market)
         # ---- 4
@@ -652,7 +670,7 @@ class RiskGate:
         state = await self._require_account(session, bot)
         if not self._clock.state(str(account_id)).entries_allowed:
             raise _Reject(RiskReason.RISK_CLOCK)
-        instrument = await self._instrument(session, bot.mode, bot.symbol, now)
+        instrument = await self._instrument(session, bot.mode, bot.symbol, now, market)
         await self._check_protection(session, market)
         config = await self._risk_config(session)
         snapshot = await self._snapshot(session, now)
@@ -800,15 +818,24 @@ class RiskGate:
             gap_id, source = found
             raise _Reject(RiskReason.RISK_DATA_GAP, {"data_gap_id": gap_id, "source": source}, signal_ok=True)
 
-    async def _instrument(self, session: AsyncSession, mode: str, symbol: str, now: int) -> Instrument:
+    async def _instrument(self, session: AsyncSession, mode: str, symbol: str, now: int, market: _Market) -> Instrument:
+        """Правила інструмента з кешу й свіжий інтервал funding з котирування (T2.31, рішення 0073).
+
+        Кеш оновлюється раз на добу, а біржа може змінити інтервал будь-коли, тож 480 хв вимагають обидва джерела."""
         row = await session.get(InstrumentRow, (_EXCHANGE, mode, symbol), populate_existing=True)
         block = entry_block(
             status=None if row is None else row.status,
             updated_at_ms=None if row is None else row.updated_at_ms,
+            funding_interval_min=None if row is None else row.funding_interval_min,
             now_ms_value=now,
         )
-        if block is not None or row is None:
+        if row is None or (block is not None and block is not InstrumentEntryBlock.FUNDING_INTERVAL):
             raise _Reject(RiskReason.RISK_INSTRUMENT, {"block": None if block is None else str(block)}, signal_ok=True)
+        if block is not None:
+            raise _funding_interval_reject("cache", row.funding_interval_min)
+        quoted = market.tickers[symbol].funding_interval_min
+        if not is_supported_funding_interval(quoted):
+            raise _funding_interval_reject("ticker", quoted)
         return Instrument(
             symbol=row.symbol,
             tick_size=row.tick_size,
@@ -819,6 +846,7 @@ class RiskGate:
             max_leverage=row.max_leverage,
             launch_time_ms=row.launch_time_ms,
             status=row.status,
+            funding_interval_min=row.funding_interval_min,
         )
 
     async def _check_protection(self, session: AsyncSession, market: _Market) -> None:
