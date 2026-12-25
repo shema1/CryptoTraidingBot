@@ -447,9 +447,8 @@ async def test_no_series_and_no_gap_of_the_recheck_reaches_the_holdout(
     async with sessions() as session:
         (whole,) = await _load_rows(session, (BTC,))
         (seen,) = await _load_rows(session, (BTC,), before_ms=cut)
-    for name, stamps in _SERIES.items():
-        assert cut in stamps(whole), f"{name}: точки на межі в БД немає, перевіряти нема чого"
-        assert max(stamps(seen)) == cut - HOUR_MS, name
+    assert all(cut in stamps(whole) for stamps in _SERIES.values()), "точки на межі в БД немає, перевіряти нема чого"
+    assert {name: max(stamps(seen)) - cut for name, stamps in _SERIES.items()} == dict.fromkeys(_SERIES, -HOUR_MS)
     assert max(item.to_ms for item in whole.gaps[CANDLE_SOURCE]) > cut
     _experiment, trial_id = await _rule_only(sessions, await _load(sessions, split), split, settings=_WIDE)
     repeat = recheck._repeat
