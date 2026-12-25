@@ -633,23 +633,25 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   пріоритет звірки), класифікація `classify_key_info`, запис `key_check_result`, `key_check_at_ms` і
   `key_check_details` (білий список полів + `key_fingerprint`, без ключа, UID та IP). Мережа — поза транзакціями.
   Збій одного акаунта не зупиняє інших; будь-який збій — не `OK`.
-- **Класифікація (fail-closed):** `Withdraw` у будь-якій категорії → `WITHDRAW_ENABLED` (CRITICAL `key_withdraw_enabled`);
-  ключ не лише на читання, якому бракує хоча б одного з `TRADE_PERMISSIONS` (`ContractTrade: Order`,
-  `ContractTrade: Position`, `Derivatives: DerivativesTrade`; T3.9, T3.12), → `TRADE_PERMISSION_MISSING`
-  (`missing_trade_permission:…` з усіма відсутніми); будь-який непорожній дозвіл поза `SAFE_PERMISSIONS` →
-  `UNVERIFIABLE` (`unknown_permission:…`); лише читання → `READ_ONLY`; інакше `OK`. Збій відповіді: auth →
+- **Класифікація (fail-closed, саме в цьому порядку):** `Withdraw` у будь-якій категорії → `WITHDRAW_ENABLED`
+  (CRITICAL `key_withdraw_enabled`); лише читання → `READ_ONLY`, за будь-яких інших дозволів (T3.13: `UNVERIFIABLE`
+  людина могла б підтвердити, а ключ потім перемкнули б у кабінеті на запис); бракує хоча б одного з
+  `TRADE_PERMISSIONS` (`ContractTrade: Order`, `ContractTrade: Position`, `Derivatives: DerivativesTrade`; T3.9,
+  T3.12) → `TRADE_PERMISSION_MISSING` (`missing_trade_permission:…` з усіма відсутніми); будь-який непорожній дозвіл
+  поза `SAFE_PERMISSIONS` → `UNVERIFIABLE` (`unknown_permission:…`); інакше `OK`. Збій відповіді: auth →
   `KEY_INVALID`, незрозуміла відповідь / маршрут недоступний / відмова → `UNVERIFIABLE`, мережа / 5xx / ліміт / інше →
   `CHECK_FAILED`. Попередження, які самі не блокують:
   `master_account_key`, `no_ip_whitelist`, `expires_soon` (≤ `EXPIRY_WARNING_DAYS` = 7 днів), `no_trade_permission`
   (бракує торгового дозволу, а результат уже `WITHDRAW_ENABLED` чи ключ лише на читання), `unknown_permission:…`
-  (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING`).
+  (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING` чи `READ_ONLY`).
 - **Допуск ботів** (`account_trading_block(session, account_id, *, settings, checked_since_ms)`, етап 5 / T4.4; та
   сама функція `_block` у `key_statuses` і в стартовому статусі): `None` лише якщо акаунт цього комп'ютера, набір
   ключів режиму, перевірку зроблено **цим** процесом (`key_check_at_ms ≥ checked_since_ms`), перевірено саме ключ із
   `.env` цього процесу (`current_key_fingerprint` = `key_check_details.key_fingerprint`) і результат `OK` або
-  `UNVERIFIABLE` з підтвердженням людини для цього ключа й набору дозволів. `WITHDRAW_ENABLED`, `READ_ONLY`,
+  `UNVERIFIABLE` з підтвердженням людини для цього ключа, набору дозволів і ознаки «лише читання». `WITHDRAW_ENABLED`,
   `KEY_INVALID`, `KEY_MISSING` знімає лише інший ключ і перезапуск; `TRADE_PERMISSION_MISSING` — галочки, додані в
-  кабінеті тому самому ключу, і перезапуск (підтвердження людини його не знімає); `CHECK_FAILED` — повторна перевірка
+  кабінеті тому самому ключу, і перезапуск; `READ_ONLY` — ключ із правом запису (інший або той самий, перемкнений у
+  кабінеті) і перезапуск. Підтвердження людини жодного з них не знімає. `CHECK_FAILED` — повторна перевірка
   (торговий процес повторює її сам, з backoff). Захист і закриття позицій від допуску не залежать (рішення 0043).
 - **Ручне підтвердження `UNVERIFIABLE`** — `python -m app.keys confirm --account <назва> --reason "…"` (`app/keys.py`):
   лише людиною з TTY і на комп'ютері акаунта (агентам заборонено hook-ом). Запит показує причину, непорожні дозволи,
@@ -658,10 +660,13 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
   результат, ключ, дозволи), поки людина відповідала: його перечитують `FOR UPDATE` в одній транзакції із записом.
   Запис `audit_log`: `keys.unverifiable_confirmed`, `actor = cli` (`UNVERIFIABLE_CONFIRM_ACTOR`; запис іншого
   `actor` не діє), `confirmed = true`, `target` = `confirmation_target(details, key_check_at_ms)` — відбиток ключа + відбиток
-  причини й непорожніх дозволів (порядок і порожні категорії не впливають). Новий ключ, новий дозвіл чи інша
-  причина — нове підтвердження. Без переліку дозволів від біржі (`malformed_response`, `endpoint_unavailable`,
+  причини, ознаки «лише читання» (`read_only`) й непорожніх дозволів (порядок і порожні категорії не впливають). Новий
+  ключ, новий дозвіл, інша ознака чи інша причина — нове підтвердження. `read_only = true` → `None`: підтвердити не
+  можна, і жоден запис не діє, навіть для рядка `UNVERIFIABLE`, записаного до T3.13 (CLI відмовляє як за рядка без
+  відбитка ключа: перезапустити бекенд). Без переліку дозволів від біржі (`malformed_response`, `endpoint_unavailable`,
   `rejected:…`) підтвердження одноразове: у `target` входить `key_check_at_ms`, тож після наступної перевірки
-  його треба дати знову. Діє одразу, без перезапуску; не відкликається (замінити ключ). Що дію пише лише CLI,
+  його треба дати знову. Ознака «лише читання» тоді теж невідома, і код її не перевірить: людина звіряє в кабінеті, що
+  ключ має «Читання і запис», «Ордери» й «Позиції» (runbook `getting-started.md`). Діє одразу, без перезапуску; не відкликається (замінити ключ). Що дію пише лише CLI,
   перевіряє `tests/test_guard_hook.py`.
 - **Статус** — `GET /system/keys` (`key_statuses`, без ключів і відбитка; `app/api/README.md`).
 - **Перевірено на Testnet і Demo** (2026-11-19, `tests/exchange/test_key_check_network.py`): `query-api` доступний

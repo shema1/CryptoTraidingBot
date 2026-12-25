@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -13,7 +15,7 @@ from typing import Any
 
 import pytest
 from pydantic import SecretStr
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -414,6 +416,135 @@ def test_confirmation_target_ignores_order_and_empty_categories() -> None:
     assert confirmation_target({**base, "key_fingerprint": "sha256:01"}, 1) != confirmation_target(base, 1)
     assert confirmation_target({"reason": "r"}, 1) is None
     assert confirmation_target(None, 1) is None
+
+
+def test_confirmation_target_depends_on_read_only() -> None:
+    """T3.13: ключ лише на читання підтвердити не можна, а ознака «лише читання» — частина того, що бачила людина."""
+    unknown = {"key_fingerprint": "sha256:00", "reason": "r", "permissions": {"A": ["x", "y"], "B": []}}
+    write = {**unknown, "read_only": False}
+    assert confirmation_target({**unknown, "read_only": True}, 1) is None
+    target = confirmation_target(write, 1)
+    assert target is not None
+    assert target != confirmation_target(unknown, 1)
+    # Порядок і порожні категорії на відбиток не впливають і з цією ознакою; час перевірки — теж.
+    assert confirmation_target({**write, "permissions": {"C": [], "A": ["y", "x"]}}, 2) == target
+    # Одноразове підтвердження (біржа не повернула ні дозволів, ні ознаки) лишається.
+    one_time = {"key_fingerprint": "sha256:00", "reason": "malformed_response"}
+    assert confirmation_target(one_time, 1) is not None
+    assert confirmation_target({**one_time, "read_only": True}, 1) is None
+
+
+# --- T3.13: ключ лише на читання не допускається й не підтверджується ---
+
+
+def _target_before_t3_13(details: dict[str, Any]) -> str:
+    """`confirmation_target`, як його рахував код до T3.13: без ознаки «лише читання»."""
+    permissions = {category: sorted(items) for category, items in details["permissions"].items() if items}
+    scope = {"reason": details["reason"], "permissions": dict(sorted(permissions.items()))}
+    encoded = json.dumps(scope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return f"{details['key_fingerprint']}/scope:{hashlib.sha256(encoded).hexdigest()[:16]}"
+
+
+async def _set_check(conn: AsyncConnection, account_id: uuid.UUID, *, result: str, details: dict[str, Any]) -> None:
+    await conn.execute(
+        update(ExchangeAccount)
+        .where(ExchangeAccount.id == account_id)
+        .values(key_check_result=result, key_check_details=details)
+    )
+
+
+@pytest.mark.asyncio
+async def test_confirmed_key_switched_to_read_only_is_blocked(conn: AsyncConnection, fake_clock: FakeClock) -> None:
+    """Підтверджений ключ на запис перемкнули на «лише читання»: після перезапуску допуску немає."""
+    account = await _account(conn, host="r1")
+    settings = _settings("r1", **_demo_keys())
+    await run_startup_key_checks(_sessions(conn), settings, source_factory=_Factory(_info(permissions=UNKNOWN)))
+    await _confirm(conn, account, await _target(conn, account))
+    assert await _block(conn, account, settings) is None
+    fake_clock.advance(1_000)
+    with capture_logs() as logs:
+        statuses = await run_startup_key_checks(
+            _sessions(conn), settings, source_factory=_Factory(_info(read_only=True, permissions=UNKNOWN))
+        )
+    assert statuses[0].key_check_result == "READ_ONLY"
+    assert statuses[0].block == TradingBlock.KEY_CHECK
+    assert statuses[0].unverifiable_confirmed is False
+    assert statuses[0].warnings == ("unknown_permission:FiatP2P.FiatP2POrder",)
+    assert [entry["reason"] for entry in logs if entry["event"] == "key_check_blocked"] == ["read_only"]
+    since = FAKE_NOW_MS + 1_000
+    assert await _block(conn, account, settings, since=since) == TradingBlock.KEY_CHECK
+    assert await _listed(conn, account, settings, since=since) == TradingBlock.KEY_CHECK
+
+
+@pytest.mark.asyncio
+async def test_confirmation_given_to_a_read_only_key_does_not_admit_it_after_switching_to_write(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    """Запис до T3.13 дали ключу лише на читання. Той самий ключ перемкнули на запис з тими самими дозволами: людина
+    цього стану не бачила, тож старий запис не діє, а нове підтвердження — діє."""
+    account = await _account(conn, host="r2")
+    settings = _settings("r2", **_demo_keys())
+    factory = _Factory(_info(permissions=UNKNOWN))
+    await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    details = (await _row(conn, account)).key_check_details
+    assert details is not None
+    await _confirm(conn, account, _target_before_t3_13(details))
+    assert await _block(conn, account, settings) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    assert await _listed(conn, account, settings) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    # Ключ на запис з незнайомим дозволом і далі підтверджується, і нова перевірка підтвердження не скидає.
+    await _confirm(conn, account, await _target(conn, account))
+    assert await _block(conn, account, settings) is None
+    fake_clock.advance(1_000)
+    statuses = await run_startup_key_checks(_sessions(conn), settings, source_factory=factory)
+    assert statuses[0].block is None
+    assert statuses[0].unverifiable_confirmed is True
+
+
+@pytest.mark.asyncio
+async def test_old_unverifiable_row_of_a_read_only_key_is_not_admitted(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    """Рядок, який записав код до T3.13 (`UNVERIFIABLE`, `read_only = true`), допуску не дає навіть із записом
+    підтвердження: друга межа, незалежна від `classify_key_info`."""
+    account = await _account(conn, host="r3")
+    settings = _settings("r3", **_demo_keys())
+    await run_startup_key_checks(
+        _sessions(conn), settings, source_factory=_Factory(_info(read_only=True, permissions=UNKNOWN))
+    )
+    details = dict((await _row(conn, account)).key_check_details or {})
+    details["reason"] = "unknown_permission:FiatP2P.FiatP2POrder"
+    assert details["read_only"] is True
+    await _set_check(conn, account, result="UNVERIFIABLE", details=details)
+    await _confirm(conn, account, _target_before_t3_13(details))
+    assert await _block(conn, account, settings) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    assert await _listed(conn, account, settings) == TradingBlock.UNVERIFIABLE_NOT_CONFIRMED
+    assert await _target(conn, account) is None
+
+
+@pytest.mark.asyncio
+async def test_read_only_key_switched_to_write_without_positions_is_never_admitted(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    """Сценарій задачі: лише читання з незнайомим дозволом → у кабінеті увімкнули запис без «Позицій» → перезапуск.
+    Допуску немає ні до, ні після перезапуску, і жодне підтвердження його не дає."""
+    account = await _account(conn, host="r4")
+    settings = _settings("r4", **_demo_keys())
+    no_position = {**NO_POSITION, "FiatP2P": ("FiatP2POrder",)}
+    await run_startup_key_checks(
+        _sessions(conn), settings, source_factory=_Factory(_info(read_only=True, permissions=no_position))
+    )
+    assert (await _row(conn, account)).key_check_result == "READ_ONLY"
+    assert await _target(conn, account) is None
+    # До перезапуску діє стара перевірка: ключ уже на запис, але допуску немає.
+    assert await _block(conn, account, settings) == TradingBlock.KEY_CHECK
+    fake_clock.advance(1_000)
+    statuses = await run_startup_key_checks(
+        _sessions(conn), settings, source_factory=_Factory(_info(permissions=no_position))
+    )
+    assert statuses[0].key_check_result == "TRADE_PERMISSION_MISSING"
+    assert statuses[0].block == TradingBlock.KEY_CHECK
+    await _confirm(conn, account, await _target(conn, account))
+    assert await _block(conn, account, settings, since=FAKE_NOW_MS + 1_000) == TradingBlock.KEY_CHECK
 
 
 @pytest.mark.asyncio

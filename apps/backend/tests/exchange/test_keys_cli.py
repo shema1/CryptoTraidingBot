@@ -206,6 +206,30 @@ async def test_missing_fingerprint_is_refused(conn: AsyncConnection) -> None:
 
 
 @pytest.mark.asyncio
+async def test_unverifiable_row_of_a_read_only_key_is_refused(conn: AsyncConnection) -> None:
+    """T3.13: рядок, записаний до зміни класифікації. Ключ лише на читання не підтверджується: ні запиту, ні запису."""
+    account_id, name = await _account(conn, host="kd")
+    details = dict((await _row(conn, account_id)).key_check_details or {})
+    await conn.execute(
+        update(ExchangeAccount)
+        .where(ExchangeAccount.id == account_id)
+        .values(key_check_details={**details, "read_only": True})
+    )
+    human = _Human(True)
+    # `confirmation_target` = `None`; порада та сама, що й без відбитка: перезапустити бекенд (стане `READ_ONLY`).
+    assert await _confirm(conn, _settings("kd"), name, human) is ConfirmOutcome.NO_FINGERPRINT
+    assert human.prompts == []
+    assert await _audit_rows(conn, account_id) == []
+    # Той самий ключ на запис — підтверджується, як і раніше.
+    await conn.execute(
+        update(ExchangeAccount)
+        .where(ExchangeAccount.id == account_id)
+        .values(key_check_details={**details, "read_only": False})
+    )
+    assert await _confirm(conn, _settings("kd"), name, human) is ConfirmOutcome.CONFIRMED
+
+
+@pytest.mark.asyncio
 async def test_human_decline_writes_nothing(conn: AsyncConnection) -> None:
     account_id, name = await _account(conn, host="k7")
     assert await _confirm(conn, _settings("k7"), name, _Human(False)) is ConfirmOutcome.NOT_CONFIRMED

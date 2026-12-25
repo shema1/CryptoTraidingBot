@@ -1,9 +1,10 @@
-"""Перевірка дозволів ключа API біржі при старті (ТЗ §14, рішення 0002 і 0032, T3.6, T3.12).
+"""Перевірка дозволів ключа API біржі при старті (ТЗ §14, рішення 0002 і 0032, T3.6, T3.12, T3.13).
 
 Ключ має право лише торгувати: **право виводу** (`Wallet: Withdraw` у `GET /v5/user/query-api`) → боти режиму не
-стартують. Бракує хоча б одного з `TRADE_PERMISSIONS` — теж: `TRADE_PERMISSION_MISSING` (вхід міг би пройти, а SL —
-ні). Правило fail-closed: `OK` дає лише відповідь, у якій є всі торгові дозволи, а кожен непорожній дозвіл — з
-відомого безпечного переліку `SAFE_PERMISSIONS`. Невідомий дозвіл, незрозуміла відповідь чи маршрут, якого немає, —
+стартують. Ключ лише на читання — теж, за будь-яких дозволів: `READ_ONLY` (ручно не підтверджується). Бракує хоча б
+одного з `TRADE_PERMISSIONS` — `TRADE_PERMISSION_MISSING` (вхід міг би пройти, а SL — ні). Правило fail-closed: `OK`
+дає лише відповідь, у якій ключ не лише на читання, є всі торгові дозволи, а кожен непорожній дозвіл — з відомого
+безпечного переліку `SAFE_PERMISSIONS`. Невідомий дозвіл, незрозуміла відповідь чи маршрут, якого немає, —
 `UNVERIFIABLE` (боти режиму стоять до ручного підтвердження людиною, `app/exchange/accounts.py`). Збій мережі чи
 сервера — `CHECK_FAILED` (не «ок» і не «вивід»: перевірку можна повторити).
 
@@ -43,7 +44,7 @@ class KeyCheckResult(StrEnum):
     KEY_MISSING = "KEY_MISSING"  # у `.env` немає ключа або секрету режиму, або набір не відповідає режиму
     UNVERIFIABLE = "UNVERIFIABLE"  # відповідь не дозволяє вирішити — лише ручне підтвердження
     KEY_INVALID = "KEY_INVALID"  # біржа не прийняла ключ (недійсний, прострочений, підпис, IP)
-    READ_ONLY = "READ_ONLY"  # ключ лише на читання — торгувати не може
+    READ_ONLY = "READ_ONLY"  # ключ лише на читання — торгувати не може, ручно не знімається
     TRADE_PERMISSION_MISSING = "TRADE_PERMISSION_MISSING"  # бракує дозволу з `TRADE_PERMISSIONS` — ручно не знімається
     CHECK_FAILED = "CHECK_FAILED"  # мережа / 5xx / ліміт — результат невідомий, перевірку повторити
 
@@ -116,11 +117,12 @@ class KeyCheckOutcome:
 
 
 def classify_key_info(info: ApiKeyInfo) -> KeyCheckOutcome:
-    """Рішення за відповіддю біржі. Порядок: вивід → брак торгових дозволів → невідомий дозвіл → лише читання → `OK`.
+    """Рішення за відповіддю біржі. Порядок: вивід → лише читання → брак торгових дозволів → невідомий дозвіл → `OK`.
 
-    Брак торгових дозволів — раніше за невідомий: `UNVERIFIABLE` людина може підтвердити, і ключ без «Позицій» пішов би
-    торгувати без біржового SL (T3.12). Ключа лише на читання це не стосується: він не торгує взагалі, тож для нього —
-    попередження `no_trade_permission`. Невідомий дозвіл за браком торгових не губиться — він теж у попередженнях.
+    `UNVERIFIABLE` людина може підтвердити, тому невідомий дозвіл — останній. Ключ без «Позицій» пішов би торгувати без
+    біржового SL (T3.12). Підтверджений ключ лише на читання — теж, щойно його перемкнуть у кабінеті на запис: перевірка
+    йде лише на старті (T3.13). Невідомий дозвіл за цих двох результатів не губиться — він у попередженнях; брак
+    торгових дозволів у ключа лише на читання — теж (`no_trade_permission`).
     """
     granted = [(category, item) for category, items in info.permissions.items() for item in items]
     unknown = [pair for pair in granted if pair[1] not in SAFE_PERMISSIONS.get(pair[0], frozenset())]
@@ -128,13 +130,13 @@ def classify_key_info(info: ApiKeyInfo) -> KeyCheckOutcome:
     missing = TRADE_PERMISSIONS.difference(granted)
     if any(item == WITHDRAW_PERMISSION for _category, item in granted):
         result, reason = KeyCheckResult.WITHDRAW_ENABLED, "withdraw_permission"
-    elif missing and not info.read_only:
+    elif info.read_only:
+        result, reason = KeyCheckResult.READ_ONLY, "read_only"
+    elif missing:
         result = KeyCheckResult.TRADE_PERMISSION_MISSING
         reason = _permission_reason("missing_trade_permission", missing)
     elif unknown:
         result, reason = KeyCheckResult.UNVERIFIABLE, unknown_reason
-    elif info.read_only:
-        result, reason = KeyCheckResult.READ_ONLY, "read_only"
     else:
         result, reason = KeyCheckResult.OK, "ok"
     warnings: list[str] = []
@@ -144,11 +146,10 @@ def classify_key_info(info: ApiKeyInfo) -> KeyCheckOutcome:
         warnings.append("no_ip_whitelist")
     if info.deadline_day is not None and 0 <= info.deadline_day <= EXPIRY_WARNING_DAYS:
         warnings.append("expires_soon")
-    if result is KeyCheckResult.TRADE_PERMISSION_MISSING:
-        if unknown:
-            warnings.append(unknown_reason)
-    elif missing:
+    if missing and result is not KeyCheckResult.TRADE_PERMISSION_MISSING:
         warnings.append("no_trade_permission")
+    if unknown and result in (KeyCheckResult.READ_ONLY, KeyCheckResult.TRADE_PERMISSION_MISSING):
+        warnings.append(unknown_reason)
     details: dict[str, Any] = {
         "read_only": info.read_only,
         "permissions": {category: list(items) for category, items in info.permissions.items()},

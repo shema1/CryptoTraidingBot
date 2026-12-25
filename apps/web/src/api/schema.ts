@@ -1231,7 +1231,7 @@ export interface components {
              * Warnings
              * @description Попередження, які самі не блокують: `no_ip_whitelist`, `expires_soon`, `master_account_key`,
              *     `no_trade_permission` (бракує торгового дозволу, а результат уже `WITHDRAW_ENABLED` чи ключ лише на читання),
-             *     `unknown_permission:…` (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING`).
+             *     `unknown_permission:…` (незнайомий дозвіл за результату `TRADE_PERMISSION_MISSING` чи `READ_ONLY`).
              */
             warnings: string[];
         };

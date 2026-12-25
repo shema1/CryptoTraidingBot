@@ -83,6 +83,7 @@ uv run python -m app          # у фоні
 | `GET /system/keys` після старту без ключа | `KEY_MISSING`, `reason: key_not_configured`, `trading_block: KEY_CHECK` |
 | Записати результат ключа без `ContractTrade: Position`, `GET /system/keys` | `TRADE_PERMISSION_MISSING`, `reason: missing_trade_permission:ContractTrade.Position`, `trading_block: KEY_CHECK` |
 | `POST /bots/{id}/start` за такого результату | 409 `COMMAND_REFUSED`, `reason: trading_blocked`, `block: KEY_CHECK`; бот лишається `STOPPED` |
+| Те саме з ключем лише на читання (`read_only=True`) і незнайомим дозволом | `READ_ONLY`, `reason: read_only`, `warnings` з `unknown_permission:…`, `trading_block: KEY_CHECK`; старт — 409 |
 
 ### Роль застосунку в БД
 

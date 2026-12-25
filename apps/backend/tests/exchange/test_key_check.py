@@ -357,26 +357,77 @@ def test_missing_trade_permission_outranks_an_unknown_one_and_names_it() -> None
     assert outcome.details["warnings"] == list(outcome.warnings)
 
 
+UNKNOWN_EXTRA: dict[str, tuple[str, ...]] = {"FiatP2P": ("FiatP2POrder",)}
+UNKNOWN_WARNING = "unknown_permission:FiatP2P.FiatP2POrder"
+
+
 @pytest.mark.parametrize(
-    ("extra", "result", "reason"),
+    ("permissions", "warnings"),
     [
-        ({}, KeyCheckResult.READ_ONLY, "read_only"),
-        (
-            {"FiatP2P": ("FiatP2POrder",)},
-            KeyCheckResult.UNVERIFIABLE,
-            "unknown_permission:FiatP2P.FiatP2POrder",
-        ),
+        (TRADE, ()),
+        ({**TRADE, **UNKNOWN_EXTRA}, (UNKNOWN_WARNING,)),
+        ({"ContractTrade": ("Order",)}, ("no_trade_permission",)),
+        ({"ContractTrade": ("Order",), **UNKNOWN_EXTRA}, ("no_trade_permission", UNKNOWN_WARNING)),
     ],
-    ids=["read-only", "read-only-unknown"],
+    ids=["read-only", "read-only-unknown", "read-only-no-trade", "read-only-no-trade-unknown"],
 )
-def test_read_only_key_keeps_its_result_and_warns_about_trade_permissions(
-    extra: dict[str, tuple[str, ...]], result: KeyCheckResult, reason: str
+def test_read_only_key_is_read_only_and_warns_about_the_rest(
+    permissions: dict[str, tuple[str, ...]], warnings: tuple[str, ...]
 ) -> None:
-    """Ключ лише на читання результату не змінює (T3.12); брак торгових дозволів видно в попередженні."""
-    outcome = classify_key_info(_info(read_only=True, permissions={"ContractTrade": ("Order",), **extra}))
-    assert outcome.result is result
-    assert outcome.reason == reason
-    assert outcome.warnings == ("no_trade_permission",)
+    """T3.13: «лише читання» важливіше за незнайомий дозвіл — `UNVERIFIABLE` людина могла б підтвердити. Брак торгових
+    дозволів і незнайомий дозвіл при цьому видно в попередженнях."""
+    outcome = classify_key_info(_info(read_only=True, permissions=permissions))
+    assert outcome.result is KeyCheckResult.READ_ONLY
+    assert outcome.reason == "read_only"
+    assert outcome.warnings == warnings
+    assert outcome.details["warnings"] == list(warnings)
+    assert outcome.details["reason"] == "read_only"
+    assert outcome.details["read_only"] is True
+
+
+def _trade_subsets() -> list[dict[str, tuple[str, ...]]]:
+    """Усі 8 підмножин трьох торгових дозволів як `permissions`."""
+    subsets: list[dict[str, tuple[str, ...]]] = []
+    for size in range(len(TRADE_PERMISSIONS) + 1):
+        for subset in combinations(sorted(TRADE_PERMISSIONS), size):
+            granted: dict[str, tuple[str, ...]] = {}
+            for category, item in subset:
+                granted[category] = (*granted.get(category, ()), item)
+            subsets.append(granted)
+    return subsets
+
+
+@pytest.mark.parametrize("extra", [{}, UNKNOWN_EXTRA], ids=["known", "unknown"])
+@pytest.mark.parametrize("trade", _trade_subsets(), ids=repr)
+def test_read_only_key_can_never_be_admitted_or_confirmed(
+    trade: dict[str, tuple[str, ...]], extra: dict[str, tuple[str, ...]]
+) -> None:
+    """T3.13: за будь-якого набору дозволів — `READ_ONLY`, ніколи `OK` чи `UNVERIFIABLE` (його підтверджує людина)."""
+    outcome = classify_key_info(_info(read_only=True, permissions={**trade, **extra}))
+    assert outcome.result is KeyCheckResult.READ_ONLY
+    # Право виводу важливіше: такий ключ — загроза навіть «лише на читання».
+    with_withdraw = {**trade, **extra, "Wallet": ("AccountTransfer", "Withdraw")}
+    outcome = classify_key_info(_info(read_only=True, permissions=with_withdraw))
+    assert outcome.result is KeyCheckResult.WITHDRAW_ENABLED
+
+
+@pytest.mark.parametrize("extra", [{}, UNKNOWN_EXTRA], ids=["known", "unknown"])
+@pytest.mark.parametrize("trade", _trade_subsets(), ids=repr)
+def test_order_for_a_key_with_write_access_is_unchanged(
+    trade: dict[str, tuple[str, ...]], extra: dict[str, tuple[str, ...]]
+) -> None:
+    """Ключ на запис — порядок T3.12: вивід → брак торгових дозволів → незнайомий дозвіл → `OK`."""
+    complete = sum(len(items) for items in trade.values()) == len(TRADE_PERMISSIONS)
+    if not complete:
+        expected = KeyCheckResult.TRADE_PERMISSION_MISSING
+    elif extra:
+        expected = KeyCheckResult.UNVERIFIABLE
+    else:
+        expected = KeyCheckResult.OK
+    assert classify_key_info(_info(read_only=False, permissions={**trade, **extra})).result is expected
+    with_withdraw = {**trade, **extra, "Wallet": ("Withdraw",)}
+    outcome = classify_key_info(_info(read_only=False, permissions=with_withdraw))
+    assert outcome.result is KeyCheckResult.WITHDRAW_ENABLED
 
 
 def test_no_incomplete_set_of_trade_permissions_can_be_admitted() -> None:
