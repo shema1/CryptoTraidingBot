@@ -14,6 +14,7 @@ describe("command availability (b3-ui.md, M6)", () => {
       "emergency_stop",
       "close_position",
       "ack_alert",
+      "reconcile",
       "pause_bot",
       "stop_bot",
       "clear_pending",

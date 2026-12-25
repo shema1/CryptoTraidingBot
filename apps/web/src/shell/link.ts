@@ -17,6 +17,8 @@ export const COMMANDS = {
   emergency_stop: "always",
   close_position: "always",
   ack_alert: "always",
+  // A manual reconcile only blocks entries until it confirms (T6.17).
+  reconcile: "always",
   pause_bot: "always",
   stop_bot: "always",
   clear_pending: "always",

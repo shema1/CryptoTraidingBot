@@ -16,6 +16,7 @@ import { ModeChip } from "../ui/ModeChip";
 import { Empty, Running, SourceState, Truncated } from "../ui/States";
 import { Time } from "../ui/Time";
 import { Word, wordFor } from "../ui/Word";
+import { AttentionBlock } from "./AttentionBlock";
 import { heartbeatState } from "./heartbeat";
 
 // Reasons the DELETE endpoint accepts. MANUAL is a different command; the rest exit on their own.
@@ -53,6 +54,7 @@ export function Dashboard({ session, onUnauthorized }: Props) {
   );
   const [commandError, setCommandError] = useState<UiError | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [attentionTick, setAttentionTick] = useState(0);
   const releaseAllowed = useShell().allowed("release_pause");
   const commands = useConfirmedCommands(session, onUnauthorized, (error) => {
     setNotice(null);
@@ -81,7 +83,7 @@ export function Dashboard({ session, onUnauthorized }: Props) {
 
   // The first request never carries confirm headers. Demo and Testnet finish here; when the backend asks for a
   // confirmation (Live), the shared dialog sends the phrase and token in a new request.
-  function releaseReason(bot: Bot, reason: string) {
+  function releaseReason(bot: Pick<Bot, "id" | "symbol" | "mode">, reason: string) {
     const word = wordFor(pauseHelp(reason), reason);
     commands.send<Bot>({
       command: "release_pause",
@@ -92,10 +94,15 @@ export function Dashboard({ session, onUnauthorized }: Props) {
       facts: [`Бот: ${bot.symbol} (${bot.mode})`, `Причина паузи: ${word} (${reason})`],
       done: (next) => {
         updateBots((listing) => ({ ...listing, items: merge(listing.items, next) }));
-        setNotice(`${bot.symbol}: причину «${word}» знято`);
-        setCommandError(null);
+        finished(`${bot.symbol}: причину «${word}» знято`);
       },
     });
+  }
+
+  function finished(text: string) {
+    setNotice(text);
+    setCommandError(null);
+    setAttentionTick((value) => value + 1);
   }
 
   const locked = commands.locked || !releaseAllowed;
@@ -109,6 +116,14 @@ export function Dashboard({ session, onUnauthorized }: Props) {
         </p>
       ) : null}
       <Running title={commands.running} />
+      <AttentionBlock
+        session={session}
+        onUnauthorized={onUnauthorized}
+        commands={commands}
+        onRelease={releaseReason}
+        onDone={finished}
+        tick={attentionTick}
+      />
       <section className="cards">
         <HeartbeatCard source={heartbeat} />
         <DelayCard source={delay} />
