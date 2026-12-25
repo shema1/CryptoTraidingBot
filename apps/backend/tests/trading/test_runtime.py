@@ -935,9 +935,10 @@ async def test_a_backoff_ending_during_shutdown_does_not_restart_the_task(world:
     runtime = world.runtime(_settings("demo"))
 
     def shutting_down(ms: int) -> None:
-        # Зупинка почалась посеред паузи нагляду. Лише після смерті потоку: повтор звірки (`RECONCILE_RETRY_BASE_MS`)
-        # спить ті самі 1000 мс і під навантаженням увімкнув би зупинку ще до `cancel()` — смерть тоді вже не смерть.
-        if ms == TASK_RESTART_BASE_MS and runtime.accounts[account].stream.entries_held:
+        # Зупинка почалась посеред паузи саме нагляду потоку. Тривалості замало: `guard_clock` щосекунди спить ті самі
+        # 1000 мс і міг увімкнути зупинку між блоком входів і пробудженням нагляду — смерть тоді не записана (T0.15).
+        if asyncio.current_task() is runtime.accounts[account].supervisors["stream"]:
+            assert ms == TASK_RESTART_BASE_MS
             runtime._stopping = True
 
     with capture_logs() as logs:
@@ -1019,8 +1020,16 @@ async def test_a_reconcile_task_dying_before_the_startup_settles_restarts_the_st
     world.prepare[account] = failing
     runtime = world.runtime(_settings("demo"))
     with capture_logs() as logs:
+
+        def failed_on_exchange() -> bool:
+            # Повтор через ще не підключений потік (`STREAM_NOT_CONNECTED`) не рахується: та спроба й не починалась.
+            return any(
+                entry["event"] == "startup_reconcile_retry_scheduled" and entry["failure"] == "EXPECTED"
+                for entry in logs
+            )
+
         async with _running(runtime):
-            await _until(lambda: _events(logs, "startup_reconcile_retry_scheduled") >= 1, "стартова повторюється")
+            await _until(failed_on_exchange, "стартова почалась, впала й повторюється")
             account_runtime = runtime.accounts[account]
             assert account_runtime.startup_settled is False
             first = account_runtime.tasks["reconcile"]
@@ -1028,10 +1037,13 @@ async def test_a_reconcile_task_dying_before_the_startup_settles_restarts_the_st
             await _until(lambda: account_runtime.tasks["reconcile"] is not first, "задачу звірок перезапущено")
             world.exchanges[account].clear_faults()
             await _until(_status_is(world, bot, "RUNNING"), "стартова пройшла після перезапуску")
-            assert account_runtime.startup_settled is True
+            # Бот стає `RUNNING` ще всередині стартової звірки, а `startup_settled` — після її повернення (T0.15).
+            await _until(lambda: account_runtime.startup_settled, "стартову позначено пройденою")
             await _until(lambda: _events(logs, "periodic_reconcile_started") >= 1, "далі — періодична")
-    starts = [entry["event"] for entry in logs if entry["event"].endswith("reconcile_started")]
+    events = [entry["event"] for entry in logs]
+    starts = [event for event in events if event.endswith("reconcile_started")]
     # Після перезапуску — знову стартова (кроки 3–8 ще не пройдено), періодична — лише після неї.
+    assert "startup_reconcile_started" in events[events.index("runtime_task_restarted") :]
     assert starts.count("startup_reconcile_started") >= 2
     assert starts.index("periodic_reconcile_started") > len(starts) - 1 - starts[::-1].index(
         "startup_reconcile_started"
