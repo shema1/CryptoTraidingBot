@@ -11,6 +11,7 @@ ExchangeError
 │   │   ├── PrivateStreamLost     приватний WS втрачено (ping/pong, `ws_stale_s`, обрив)
 │   │   └── PublicStreamLost      публічний WS свічок втрачено (те саме, T5.2)
 │   └── MalformedResponse         відповідь не вдалося розібрати
+│       └── MalformedKeyInfo      відповідь `query-api`: зіпсована, але несе вже прочитані ознаки ключа
 ├── RateLimited(retry_after_ms, ip_ban, ip_limit)   429 / 10006; ip_ban — 403 «access too frequent»; ip_limit — 10018
 ├── DuplicateClientOrderId        ордер з цим clientOrderId УЖЕ є на біржі — це НЕ відмова
 ├── RequestRejected               біржа точно не виконала запит (код і причина)
