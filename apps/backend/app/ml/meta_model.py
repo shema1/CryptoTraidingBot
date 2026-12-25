@@ -788,6 +788,11 @@ async def run_meta_experiment(
         limits=limits, initial_equity=initial_equity, maintenance_margin_rate=maintenance_margin_rate
     )
     symbols = tuple(history.symbol for history in _books(histories, trading_symbol))
+    # `fingerprint` імпортує `artifacts`, а той — цей модуль.
+    from app.ml.fingerprint import read_fingerprint
+
+    # До створення експерименту: рядки журналу з'являються вже з відбитком, а збій тут не лишає експерименту без спроб.
+    fingerprint = await read_fingerprint(histories, feature_data, split=split)
     experiment_id = await create_experiment(
         session,
         split=split,
@@ -827,6 +832,7 @@ async def run_meta_experiment(
             state="FAILED",
             params=failed,
             folds=(),
+            fingerprint=fingerprint,
         )
         exc.experiment_id = experiment_id
         raise
@@ -860,6 +866,7 @@ async def run_meta_experiment(
                 {**recipe, "stage": _META_STAGE, "role": "meta", "strategy": spec.metadata()}, exc
             ),
             folds=(),
+            fingerprint=fingerprint,
         )
         exc.add_note(f"experiment_id={experiment_id}")
         raise
@@ -870,6 +877,7 @@ async def run_meta_experiment(
         state="COMPLETE",
         params=recipe_run.params,
         folds=recipe_run.run.records,
+        fingerprint=fingerprint,
     )
     return MetaExperiment(
         experiment_id=experiment_id,

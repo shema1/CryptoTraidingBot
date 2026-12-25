@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.logging import get_logger
 from app.ml.direct_model import DirectExperiment, run_direct_experiment
 from app.ml.features import OrderFlowColumnsNotChosen, SymbolData
+from app.ml.fingerprint import read_fingerprint
 from app.ml.meta_model import MetaExperiment, run_meta_experiment
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
 from app.ml.optuna_search import run_optuna_study
@@ -196,6 +197,7 @@ async def run_iteration_one(
     """
     target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
     cost_model = costs if costs is not None else CostModel()
+    fingerprint = await read_fingerprint(histories, feature_data, split=split)
     comparison = await asyncio.to_thread(
         compare_strategies,
         histories,
@@ -233,6 +235,7 @@ async def run_iteration_one(
             session,
             experiment_id=comparison_experiment,
             comparison=comparison,
+            fingerprint=fingerprint,
         )
     # Спершу всі спроби, потім перегляди: інакше перше правило бачило б менше N і не мало б суперника в PBO,
     # а людина — оптимістичніший перегляд, ніж порахує саме відкриття.
@@ -700,6 +703,7 @@ async def run_derivatives_research(
         await _require_derivatives_allowed(
             session, split=split, trading_symbol=trading_symbol, target=target, costs=cost_model
         )
+    fingerprint = await read_fingerprint(histories, feature_data, split=split)
     comparison = await asyncio.to_thread(
         compare_strategies,
         histories,
@@ -736,7 +740,9 @@ async def run_derivatives_research(
             params={"stage": DERIVATIVES_CATALOG_STAGE, **common_params},
             seed=seed,
         )
-        catalog_trials = await record_strategy_comparison(session, experiment_id=catalog_id, comparison=comparison)
+        catalog_trials = await record_strategy_comparison(
+            session, experiment_id=catalog_id, comparison=comparison, fingerprint=fingerprint
+        )
     chosen = selection.chosen
     if chosen is None:
         return DerivativesReport(
@@ -781,6 +787,7 @@ async def run_derivatives_research(
             state="COMPLETE",
             params={"role": "rule_only", "strategy": chosen.metadata()},
             folds=variant.folds,
+            fingerprint=fingerprint,
         )
     async with sessions() as session:
         try:

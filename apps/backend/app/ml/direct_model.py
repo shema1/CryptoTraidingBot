@@ -55,6 +55,7 @@ from app.ml.decision import (
     past_fold_pool,
 )
 from app.ml.features import HOUR_MS, FeatureRows, SymbolData, compute_features, require_tradable_columns
+from app.ml.fingerprint import read_fingerprint
 from app.ml.meta_model import (
     HoldoutGrant,
     _as_probability,
@@ -406,6 +407,7 @@ async def run_direct_experiment(
         ),
     }
     symbols = tuple(history.symbol for history in _books(histories, trading_symbol))
+    fingerprint = await read_fingerprint(histories, feature_data, split=split)
     experiment_id = await create_experiment(
         session,
         split=split,
@@ -440,6 +442,7 @@ async def run_direct_experiment(
             state="FAILED",
             params={**recipe, "failed_at": "train", "error": f"{type(exc).__name__}: {exc}"},
             folds=(),
+            fingerprint=fingerprint,
         )
         if isinstance(exc, DirectTrainError):
             exc.experiment_id = experiment_id
@@ -461,6 +464,7 @@ async def run_direct_experiment(
             state="FAILED",
             params=entry_rule_failure(recipe, exc),
             folds=(),
+            fingerprint=fingerprint,
         )
         exc.add_note(f"experiment_id={experiment_id}")
         raise
@@ -471,6 +475,7 @@ async def run_direct_experiment(
         state="COMPLETE",
         params=direct_trial_params(run, evaluation),
         folds=evaluation.records,
+        fingerprint=fingerprint,
     )
     return DirectExperiment(experiment_id=experiment_id, trial=trial, run=run, evaluation=evaluation)
 

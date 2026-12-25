@@ -695,6 +695,7 @@ async def run_optuna_study(
     стадії `order_flow`, `research_cycle.run_order_flow_search`); тоді потік ордерів має покривати train кожного фолду.
     Продовження — лише експерименту тієї самої стадії. Інша стадія чи непокритий потік ордерів — відмова до БД.
     """
+    from app.ml.fingerprint import read_fingerprint
     from app.ml.meta_model import (
         META_MIN_PROBABILITY,
         MetaRun,
@@ -742,6 +743,8 @@ async def run_optuna_study(
     replayed = await _load_replay(sessions, created)
     if len(replayed) >= n_trials:
         return OptunaResult(experiment_id=created, trials_recorded=0, trials_total=len(replayed), stopped=False)
+    # Один на прогін: ряди пошуку не змінюються, а код процесу вже завантажений. Продовження пише свій.
+    fingerprint = await read_fingerprint(books, features, split=split)
     study = _study(seed, replayed, sampler=sampler, pruner=pruner)
     recorded = 0
     total_budget = n_trials
@@ -797,6 +800,7 @@ async def run_optuna_study(
             )
             await _write_trial(
                 sessions,
+                fingerprint=fingerprint,
                 experiment_id=created,
                 split=split,
                 state="FAILED",
@@ -811,6 +815,7 @@ async def run_optuna_study(
             if len(run.folds) < len(split.folds):
                 await _write_trial(
                     sessions,
+                    fingerprint=fingerprint,
                     experiment_id=created,
                     split=split,
                     state="PRUNED",
@@ -842,6 +847,7 @@ async def run_optuna_study(
                     )
                     await _write_trial(
                         sessions,
+                        fingerprint=fingerprint,
                         experiment_id=created,
                         split=split,
                         state="FAILED",
@@ -856,6 +862,7 @@ async def run_optuna_study(
                 score = steps[-1]
                 await _write_trial(
                     sessions,
+                    fingerprint=fingerprint,
                     experiment_id=created,
                     split=split,
                     state="COMPLETE",
@@ -1506,6 +1513,7 @@ async def _write_trial(
     steps: Sequence[Decimal],
     params: Mapping[str, Any],
     folds: Sequence[Any],
+    fingerprint: Mapping[str, Any],
 ) -> None:
     stored = dict(params)
     stored["optuna"] = {
@@ -1522,5 +1530,6 @@ async def _write_trial(
             state=state,
             params=stored,
             folds=folds,
+            fingerprint=fingerprint,
         )
     _LOG.info("optuna_trial", experiment_id=experiment_id, number=number, state=state)

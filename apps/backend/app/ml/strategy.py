@@ -845,11 +845,13 @@ async def record_strategy_comparison(
     *,
     experiment_id: str,
     comparison: StrategyComparison,
+    fingerprint: Mapping[str, Any] | None = None,
 ) -> tuple[RecordedTrial, ...]:
     """Записати кожне правило порівняння, і те, що `select_primary` відкинув. Стан — `COMPLETE`.
 
     Викликати після `create_experiment` з тією самою розбивкою і тим самим seed. Опорний бейзлайн
-    лишається в N; з PBO його прибирає `open_holdout_after_gate` за складом параметрів.
+    лишається в N; з PBO його прибирає `open_holdout_after_gate` за складом параметрів. `fingerprint` — один на
+    каталог: усі правила рахуються на тих самих рядах.
     """
     recorded: list[RecordedTrial] = []
     for variant in comparison.variants:
@@ -863,6 +865,7 @@ async def record_strategy_comparison(
                 state="COMPLETE",
                 params=variant.spec.trial_params(),
                 folds=variant.folds,
+                fingerprint=fingerprint,
             )
         )
     return tuple(recorded)

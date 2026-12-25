@@ -87,6 +87,10 @@ _OPENING_LIMIT = ("opening_no_max_2", "uq_holdout_openings_segment_opening_no")
 TradeCount = Callable[[int, int], int]
 
 
+# Ключ відбитка даних і середовища в `experiment_trials.metrics` (рішення 0074).
+FINGERPRINT_KEY = "fingerprint"
+
+
 class SplitLeakError(ValueError):
     """Рядок тесту, embargo або hold-out потрапив туди, де його не має бути."""
 
@@ -1026,13 +1030,15 @@ async def record_trial(
     state: str,
     params: Mapping[str, Any],
     folds: Sequence[FoldRecord] = (),
+    fingerprint: Mapping[str, Any] | None = None,
 ) -> RecordedTrial:
     """Дописати спробу. Невдала і обрізана теж збільшують лічильник лінії.
 
     `COMPLETE` містить кожен фолд. Інший стан — лише префікс фолдів, без пропусків:
     не можна залишити в журналі тільки вдалі відрізки. `oos_results` — R торгового символу
     в порядку фолдів і часу входу, рядком Decimal; `oos_entry_ms` — час входу кожного з них.
-    Hold-out у ряді немає.
+    Hold-out у ряді немає. `fingerprint` — відбиток даних і середовища (`fingerprint.trial_fingerprint`, рішення
+    0074); кожен запис спроби в застосунку його передає, без нього причина незбігу перерахунку — «невідомо».
     """
     if state not in TRIAL_STATES:
         raise ValueError("невідомий стан спроби")
@@ -1069,8 +1075,10 @@ async def record_trial(
     line_no = await line_trial_count(session, experiment.research_line) + 1
     trial_no = await _next_trial_no(session, experiment_id)
     opened = await holdout_was_opened(session, experiment_id)
+    stamp = {} if fingerprint is None else {FINGERPRINT_KEY: dict(fingerprint)}
     metrics = _jsonable(
         {
+            **stamp,
             "line_trial_no": line_no,
             "holdout_opened": opened,
             "any_last_stop": any_last,
