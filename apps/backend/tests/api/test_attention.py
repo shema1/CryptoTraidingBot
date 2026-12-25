@@ -17,6 +17,7 @@ from app.api.attention_catalog import SOURCES, SPECS, UNKNOWN_HELP_ID, spec_for
 from app.api.attention_sources import (
     DB_READERS,
     MEMORY_READERS,
+    SETTLE_GRACE_MS,
     Account,
     Accounts,
     BotRow,
@@ -27,6 +28,7 @@ from app.api.attention_sources import (
     equity_snapshot_stale,
 )
 from app.core.clock import FakeClock
+from app.core.config import CRITICAL_REPEAT_MIN_S
 from app.core.heartbeat import HEARTBEAT_ESCALATION_MS
 from app.exchange.accounts import AccountKeyStatus, TradingBlock
 from app.notify.center import QUIET_INTERVALS, ActiveAlert, Alert, AlertCenter, Severity
@@ -46,9 +48,11 @@ from tests.api.fakes import (
 
 HOST = "aa"
 HOUR = 3_600_000
+NOW = 1_767_225_600_000
 OWN = uuid.UUID("11111111-1111-4111-8111-111111111111")
 FOREIGN = uuid.UUID("22222222-2222-4222-8222-222222222222")
 BOT = uuid.UUID("33333333-3333-4333-8333-333333333333")
+URL = "https://hc-ping.com/00000000-0000-4000-8000-000000000000"
 READERS = {**MEMORY_READERS, **DB_READERS}
 
 
@@ -65,6 +69,7 @@ class World:
     trading: FakeTrading | None = field(default_factory=lambda: FakeTrading(assembled=frozenset({OWN})))
     alerts: Any = field(default_factory=FakeAlerts)
     heartbeat: HeartbeatStub | None = None
+    heartbeat_url: str | None = None
     lock: FakeLockState = field(default_factory=FakeLockState)
     keys: FakeKeyStatuses = field(default_factory=FakeKeyStatuses)
     host_id: str | None = HOST
@@ -82,7 +87,7 @@ class World:
 
     def get(self) -> dict[str, Any]:
         app = make_app(
-            settings=make_settings(host_id=self.host_id),
+            settings=make_settings(host_id=self.host_id, heartbeat_url=self.heartbeat_url),
             trading=self.trading,
             alerts=self.alerts,
             heartbeat=self.heartbeat,
@@ -282,6 +287,41 @@ def test_account_created_after_the_start_needs_a_restart(world: World) -> None:
     assert [(i["code"], i["severity"]) for i in body["items"]] == [("no_accounts", "WARNING")]
 
 
+@pytest.mark.parametrize(
+    ("foreign_mode", "own", "url", "severity"),
+    [
+        ("demo", False, None, "INFO"),
+        ("testnet", False, None, "INFO"),
+        ("live", False, None, "CRITICAL"),
+        ("demo", False, URL, "CRITICAL"),
+        # Свій акаунт, доданий після старту: процес ним не керує.
+        ("demo", True, None, "CRITICAL"),
+    ],
+)
+def test_no_own_accounts_is_quiet_only_on_a_development_machine(
+    world: World, foreign_mode: str, own: bool, url: str | None, severity: str
+) -> None:
+    """Рішення 0062: чужі тестові акаунти на машині без `HEARTBEAT_URL` — штатний стан."""
+    assert world.trading is not None
+    world.trading.problems = ("no_own_accounts",)
+    mine = {OWN: Account(OWN, "демо", "demo")} if own else {}
+    world.accounts = Accounts(known={FOREIGN: Account(FOREIGN, "чужий", foreign_mode), **mine}, own=mine, bots={})
+    world.heartbeat_url = url
+    world.heartbeat = None if url is None else HeartbeatStub(NOW)
+    items = [(i["code"], i["severity"]) for i in world.get()["items"] if i["code"] == "no_own_accounts"]
+    assert items == [("no_own_accounts", severity)]
+
+
+def test_no_own_accounts_stays_critical_when_accounts_were_not_read(world: World) -> None:
+    async def accounts(_scope: Scope) -> Accounts:
+        raise OperationalError("SELECT 1", {}, Exception("down"))
+
+    assert world.trading is not None
+    world.trading.problems = ("no_own_accounts",)
+    world.monkeypatch.setattr(attention, "load_accounts", accounts)
+    assert [(i["code"], i["severity"]) for i in world.get()["items"]] == [("no_own_accounts", "CRITICAL")]
+
+
 def test_without_host_id_account_sources_are_failed(monkeypatch: pytest.MonkeyPatch) -> None:
     async def accounts(_scope: Scope) -> Accounts:
         return Accounts(known={OWN: Account(OWN, "демо", "demo")}, own={}, bots={})
@@ -352,6 +392,11 @@ def test_key_block_shows_the_check_result_and_live_needs_a_heartbeat(real_keys: 
     assert "secret-reason" not in body["raw"]
     real_keys.heartbeat = HeartbeatStub()
     assert "LIVE_WITHOUT_HEARTBEAT" not in [i["code"] for i in real_keys.get()["items"]]
+    # Адресу задано, а задача не стартувала: порада «задайте `HEARTBEAT_URL`» була б хибною, є свій пункт.
+    real_keys.heartbeat, real_keys.heartbeat_url = None, URL
+    codes = [i["code"] for i in real_keys.get()["items"]]
+    assert "LIVE_WITHOUT_HEARTBEAT" not in codes
+    assert "HEARTBEAT_NOT_STARTED" in codes
 
 
 # ------------------------------------------------------------------ пам'ять процесу
@@ -418,9 +463,6 @@ def test_clock_reasons_common_to_the_process_are_one_item(world: World) -> None:
     assert [(i["code"], i["object"]["kind"]) for i in items] == [
         ("CLOCK_JUMP_UNRECONCILED", "account"),
         ("CLOCK_DRIFT", "system"),
-    ] or [(i["code"], i["object"]["kind"]) for i in items] == [
-        ("CLOCK_DRIFT", "system"),
-        ("CLOCK_JUMP_UNRECONCILED", "account"),
     ]
     jump = next(i for i in items if i["object"]["kind"] == "account")
     assert jump["actions"] == [{"kind": "reconcile", "screen": None, "target": str(OWN)}]
@@ -485,9 +527,21 @@ def test_heartbeat_silence_distinguishes_a_dead_loop_from_an_unreachable_service
     assert _codes(world.get()) == [("liveness", "no_accounts")]
 
 
-# ------------------------------------------------------------------ бот
+def test_heartbeat_that_did_not_start_is_an_item(world: World) -> None:
+    """`heartbeat_start_failed` пишеться раз на старті, а нагляду немає до перезапуску. URL у відповідь не входить."""
+    world.heartbeat_url = URL
+    body = world.get()
+    assert [(i["code"], i["severity"]) for i in body["items"]] == [("HEARTBEAT_NOT_STARTED", "CRITICAL")]
+    assert URL not in body["raw"]
+    world.heartbeat_url = None
+    assert world.get()["items"] == []
 
-NOW = 1_767_225_600_000
+
+def test_a_state_item_appears_before_an_acknowledged_alert_is_forgotten() -> None:
+    assert SETTLE_GRACE_MS < QUIET_INTERVALS * CRITICAL_REPEAT_MIN_S * 1000
+
+
+# ------------------------------------------------------------------ бот
 
 
 def _bot(status: str, *reasons: str, updated: int = NOW) -> BotRow:
@@ -545,6 +599,26 @@ def test_pause_severity_and_first_action(reason: str, severity: str, first: tupl
     spec = spec_for("bots", reason)
     assert spec.severity == severity
     assert (spec.actions[0].kind, spec.actions[0].screen) == first
+
+
+@pytest.mark.parametrize(
+    ("source", "code", "severity", "actions"),
+    [
+        # Вихід із `HALTED` — на «Ризики», а не на «Emergency Stop».
+        ("risk", "HALTED", "CRITICAL", [("open_screen", "risk")]),
+        ("risk", "EMERGENCY_STOP", "CRITICAL", [("open_screen", "stop")]),
+        # Екран «Ризики» зіпсованих лімітів не відкриє.
+        ("risk", "RISK_CONFIG_INVALID", "WARNING", []),
+        # Звірка живого процесу `SUBMITTING` не чіпає.
+        ("orders", "SUBMITTING", "CRITICAL", [("open_screen", "orders")]),
+        # Акаунт уже вийшов із зупинки, бот угод не відкриває.
+        ("bots", "EMERGENCY_STOP", "WARNING", [("open_screen", "stop"), ("open_screen", "bots")]),
+    ],
+)
+def test_severity_and_actions(source: Any, code: str, severity: str, actions: list[tuple[str, str]]) -> None:
+    spec = spec_for(source, code)
+    assert spec.severity == severity
+    assert [(action.kind, action.screen) for action in spec.actions] == actions
 
 
 # ------------------------------------------------------------------ затримка свічок

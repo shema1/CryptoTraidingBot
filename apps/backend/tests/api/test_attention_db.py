@@ -7,8 +7,9 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
@@ -19,6 +20,8 @@ from sqlalchemy import delete, insert, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
+from app.api.attention_sources import SETTLE_GRACE_MS
+from app.core.clock import FakeClock
 from app.core.code_version import CodeVersion
 from app.core.instance_lock import (
     COLLECTOR_APPLICATION_NAME_PREFIX,
@@ -31,12 +34,15 @@ from app.data.models import Candle, DataGap
 from app.exchange.models import ExchangeAccount
 from app.jobs.models import Job, ProcessStatus
 from app.jobs.processes import record_process_start
+from app.notify.center import QUIET_INTERVALS, Alert, AlertCenter, Severity
 from app.risk.gate import EntryRejection
 from app.risk.models import EquitySnapshot, SystemState
 from app.risk.models import RiskConfig as RiskConfigRow
 from app.risk.reasons import RiskReason
-from app.trading.models import Position
+from app.trading.corridor import has_unevaluated_trades
+from app.trading.models import OrderEvent, Position
 from tests.api.fakes import AUTH, BASE_URL, FakeAlerts, FakeKeyStatuses, FakeTrading, make_app, make_settings
+from tests.api.test_risk_db import BASE
 from tests.db.dbutil import owner_begin
 from tests.db.factories import make_account, make_bot, make_order, position_values
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL
@@ -57,6 +63,7 @@ class Stand:
     world: World
     trading: FakeTrading
     settings: dict[str, Any]
+    alerts: Any = field(default_factory=FakeAlerts)
 
     async def get(self) -> dict[str, Any]:
         # Транзакції лише для читання (М8): будь-який запис зробив би джерело `db_error`.
@@ -65,7 +72,7 @@ class Stand:
             settings=make_settings(**self.settings),
             sessions=async_sessionmaker(read_only, expire_on_commit=False),
             trading=self.trading,
-            alerts=FakeAlerts(),
+            alerts=self.alerts,
             key_statuses=FakeKeyStatuses(),
         )
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL) as client:
@@ -281,11 +288,23 @@ async def test_parity_corrupted_and_missing_risk_config(stand: Stand) -> None:
             update(RiskConfigRow).where(RiskConfigRow.account_id == world.account).values(params={"bogus": "1"})
         )
     assert await _rejection(world) is not None
-    assert await stand.codes() == [("risk", "RISK_CONFIG")]
+    assert await stand.codes() == [("risk", "RISK_CONFIG_INVALID")]
+    # Чому це окремий код без кнопки: екран «Ризики» такі ліміти ні покаже, ні перезапише (`app/api/risk.py`).
+    assert await _risk_config_statuses(world) == (500, 500)
     async with owner_begin(world.engine) as conn:
         await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
         await conn.execute(delete(RiskConfigRow).where(RiskConfigRow.account_id == world.account))
     assert await stand.codes() == [("risk", "RISK_CONFIG")]
+
+
+async def _risk_config_statuses(world: World) -> tuple[int, int]:
+    app = make_app(settings=make_settings(host_id=HOST), sessions=world.sessions)
+    path = f"/risk/accounts/{world.account}/config"
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+        read = await client.get(path, headers=AUTH)
+        saved = await client.put(path, headers={**AUTH, "Idempotency-Key": str(uuid.uuid4())}, json=BASE)
+    return read.status_code, saved.status_code
 
 
 async def test_missing_system_state_is_critical(stand: Stand) -> None:
@@ -346,6 +365,147 @@ async def test_unknown_and_stuck_submissions(stand: Stand) -> None:
         ("SUBMITTING", str(stuck)),
         ("SUBMISSION_UNKNOWN", str(unknown)),
     }
+
+
+# ------------------------------------------------------------------ стани, про які CRITICAL пишеться раз на серію
+
+
+async def _position(world: World, **values: Any) -> None:
+    async with world.engine.begin() as conn:
+        await conn.execute(insert(Position).values(position_values(world.bot, world.account, **values)))
+
+
+async def _after_forgotten_alert(stand: Stand, clock: FakeClock, event: str) -> None:
+    """CRITICAL події підтверджено, і він замовк: `active_critical` його вже не повертає (рев'ю GEN-253, п. A)."""
+    center = AlertCenter(_NoSender(), repeat_s=300)
+    alert_id = center.publish(Alert(Severity.CRITICAL, f"{event}|account_id={stand.world.account}", event))
+    assert alert_id is not None
+    assert center.acknowledge(alert_id)
+    clock.advance(QUIET_INTERVALS * 300_000)
+    assert center.active_critical() == ()
+    stand.alerts = center
+
+
+class _NoSender:
+    async def send_message(self, text: str, *, buttons: object = ()) -> int:
+        raise AssertionError("доставка тут не йде")
+
+
+async def _critical(stand: Stand, source: str) -> list[tuple[str, str]]:
+    return [(i["code"], i["severity"]) for i in (await stand.get())["items"] if i["source"] == source]
+
+
+async def test_overdue_position_stays_after_its_alert_is_acknowledged_and_forgotten(
+    stand: Stand, fake_clock: FakeClock
+) -> None:
+    """`time_stop_rejected` пишеться раз на серію, а позиція далі висить довше за `max_hold_bars`."""
+    await _position(stand.world, opened_at_ms=FAKE_NOW_MS - 5 * HOUR, max_hold_bars=3)
+    await _after_forgotten_alert(stand, fake_clock, "time_stop_rejected")
+    body = await stand.get()
+    item = next(i for i in body["items"] if i["source"] == "positions")
+    assert (item["code"], item["severity"], item["object"]["symbol"]) == ("TIME_STOP_OVERDUE", "CRITICAL", SYMBOL)
+    assert body["all_clear"] is False
+
+
+@pytest.mark.parametrize(("late_ms", "overdue"), [(0, False), (SETTLE_GRACE_MS - 1, False), (SETTLE_GRACE_MS, True)])
+async def test_normal_close_by_time_is_not_an_item(
+    stand: Stand, fake_clock: FakeClock, late_ms: int, overdue: bool
+) -> None:
+    """Виконавець закриває за секунди після межі: хвилину пункту немає, далі позиція справді прострочена."""
+    await _position(stand.world, opened_at_ms=FAKE_NOW_MS - 3 * HOUR, max_hold_bars=3)
+    fake_clock.advance(late_ms)
+    assert await _critical(stand, "positions") == ([("TIME_STOP_OVERDUE", "CRITICAL")] if overdue else [])
+
+
+async def test_fresh_position_with_a_time_limit_is_not_an_item(stand: Stand) -> None:
+    await _position(stand.world, opened_at_ms=FAKE_NOW_MS - 1, max_hold_bars=3)
+    assert await _critical(stand, "positions") == []
+
+
+async def test_position_whose_closing_time_cannot_be_computed(stand: Stand, fake_clock: FakeClock) -> None:
+    """`time_stop_check_failed`: свічка входу в майбутньому — межу не порахувати, позиція не закриється за часом."""
+    await _position(stand.world, opened_at_ms=FAKE_NOW_MS + 5 * HOUR, max_hold_bars=3)
+    await _after_forgotten_alert(stand, fake_clock, "time_stop_check_failed")
+    assert await _critical(stand, "positions") == [("TIME_STOP_UNKNOWN", "CRITICAL")]
+
+
+async def test_position_of_a_signal_without_a_time_limit(stand: Stand) -> None:
+    """`position_max_hold_bars_unknown`: у позиції із сигналом межі немає. Ручна позиція без сигналу — штатна."""
+    world = stand.world
+    await _position(world, max_hold_bars=None)
+    assert await _critical(stand, "positions") == []
+    signal = await world.signal(entry_ms=FAKE_NOW_MS - 5 * HOUR)
+    async with world.engine.begin() as conn:
+        await conn.execute(update(Position).where(Position.bot_id == world.bot).values(signal_id=signal))
+    assert await _critical(stand, "positions") == [("TIME_STOP_UNKNOWN", "CRITICAL")]
+
+
+async def _closed_trade(world: World, closed_at_ms: int) -> None:
+    signal = await world.signal(entry_ms=closed_at_ms - closed_at_ms % HOUR - 5 * HOUR)
+    await _position(
+        world,
+        status="CLOSED",
+        qty=Decimal(0),
+        signal_id=signal,
+        realized_pnl=Decimal(1),
+        opened_at_ms=closed_at_ms - HOUR,
+        closed_at_ms=closed_at_ms,
+    )
+
+
+async def test_closed_trade_that_is_not_evaluated_blocks_entries_and_is_an_item(
+    stand: Stand, fake_clock: FakeClock
+) -> None:
+    """`CORRIDOR_PENDING`: вхід заблоковано в циклі бота (`bot_loop._refusal`), решта джерел про це не знає."""
+    await _closed_trade(stand.world, FAKE_NOW_MS - HOUR - 1)
+    async with stand.world.sessions() as session:
+        assert await has_unevaluated_trades(session, stand.world.bot)
+    await _after_forgotten_alert(stand, fake_clock, "corridor_evaluation_failed")
+    # Поруч — застарілі звірка й знімок капіталу: годинник пішов уперед, а їх ніхто не оновив.
+    assert ("CORRIDOR_PENDING", "WARNING") in await _critical(stand, "entry_blocks")
+    await force_bot(stand.world.engine, stand.world.bot, status="STOPPED")
+    assert await _critical(stand, "entry_blocks") == []
+
+
+@pytest.mark.parametrize(("late_ms", "pending"), [(0, False), (SETTLE_GRACE_MS, False), (SETTLE_GRACE_MS + 1, True)])
+async def test_trade_waits_for_the_next_candle_without_an_item(
+    stand: Stand, fake_clock: FakeClock, late_ms: int, pending: bool
+) -> None:
+    """Оцінка йде на найближчій закритій свічці, тож до неї (і хвилину після) неоцінена угода — штатний стан."""
+    await _closed_trade(stand.world, FAKE_NOW_MS - HOUR + 1)
+    fake_clock.advance(late_ms)
+    assert (("CORRIDOR_PENDING", "WARNING") in await _critical(stand, "entry_blocks")) is pending
+
+
+@pytest.mark.parametrize(("state", "age_ms", "stuck"), [("OPEN", 0, False), ("OPEN", 1, True), ("CANCELED", 1, False)])
+async def test_entry_that_outlived_its_timeout(stand: Stand, state: str, age_ms: int, stuck: bool) -> None:
+    """`entry_timeout_cancel_escalated` — раз на ордер; ордер живий на біржі довше за тайм-аут входу."""
+    world = stand.world
+    signal = await world.signal(entry_ms=FAKE_NOW_MS - 5 * HOUR)
+    opened = FAKE_NOW_MS - make_settings().entry_timeout_s * 1000 - SETTLE_GRACE_MS - age_ms
+    async with world.engine.begin() as conn:
+        order = await make_order(conn, world.account, "demo", world.bot, signal_id=signal, state="OPEN")
+        await conn.execute(
+            insert(OrderEvent).values(
+                order_id=order, from_state="SUBMITTING", to_state="OPEN", source="REST", ts_ms=opened
+            )
+        )
+    async with owner_begin(world.engine) as conn:
+        await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
+        await conn.execute(text("UPDATE orders SET state = :s WHERE id = :id"), {"s": state, "id": order})
+    assert await _critical(stand, "orders") == ([("ENTRY_NOT_CANCELLED", "CRITICAL")] if stuck else [])
+
+
+async def test_stale_reconcile_with_a_position_of_a_stopped_bot(stand: Stand) -> None:
+    """`reconcile_escalated` — раз на серію: позиція є, звірки немає, а працюючих ботів на акаунті немає."""
+    world = stand.world
+    await force_bot(world.engine, world.bot, status="STOPPED")
+    await world.set_state(last_reconcile_at_ms=FAKE_NOW_MS - 60_001)
+    assert await _critical(stand, "entry_blocks") == []
+    async with owner_begin(world.engine) as conn:
+        await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
+        await conn.execute(insert(Position).values(position_values(world.bot, world.account)))
+    assert await _critical(stand, "entry_blocks") == [("RECONCILE_STALE", "WARNING")]
 
 
 # ------------------------------------------------------------------ чужі акаунти

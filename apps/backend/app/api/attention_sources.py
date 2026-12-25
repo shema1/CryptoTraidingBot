@@ -18,7 +18,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Final
 
 from sqlalchemy import func, select
@@ -29,9 +29,11 @@ from app.api.attention_catalog import (
     DATA_DELAY,
     DATA_MISSING,
     EMERGENCY_STOP,
+    ENTRY_NOT_CANCELLED,
     ENTRY_WITHOUT_POSITION,
     EQUITY_SNAPSHOT_STALE,
     HEARTBEAT_NOT_SENT,
+    HEARTBEAT_NOT_STARTED,
     HEARTBEAT_UNREACHABLE,
     LIVE_WITHOUT_HEARTBEAT,
     LOCK_NOT_HELD,
@@ -40,8 +42,11 @@ from app.api.attention_catalog import (
     RECONCILE_NOT_CONFIRMED,
     RECONCILE_STALE,
     RISK_CONFIG,
+    RISK_CONFIG_INVALID,
     STOPPED_BOT_REASONS,
     SYSTEM_STATE_MISSING,
+    TIME_STOP_OVERDUE,
+    TIME_STOP_UNKNOWN,
     WORKER_NOT_RUNNING,
     FailReason,
     Severity,
@@ -70,8 +75,10 @@ from app.risk.entry_gaps import blocking_entry_gap, entry_gap_windows
 from app.risk.equity import utc_day_start_ms
 from app.risk.models import EquitySnapshot, SystemState
 from app.trading.bot_data import stores_candles
+from app.trading.corridor import CORRIDOR_PENDING, has_unevaluated_trades
 from app.trading.liveness import BOT_CANDLE_MARGIN_MS, BOT_START_LIMIT_MS
-from app.trading.models import ORDER_TERMINAL_STATES, Bot, Order, Position
+from app.trading.models import ORDER_TERMINAL_STATES, Bot, Order, OrderEvent, Position
+from app.trading.time_stop import scan_time_stops
 
 # Та сама біржа кешу інструментів, свічок і прогалин, що в gate (ТЗ §15): поки лише Bybit.
 _EXCHANGE: Final = EXCHANGES[0]
@@ -79,6 +86,11 @@ _HOUR_MS: Final = Timeframe.H1.duration_ms
 # Причини годинника, спільні для всього процесу: один пункт, а не по одному на акаунт.
 _PROCESS_CLOCK_REASONS: Final = frozenset({str(ClockBlockReason.UNVERIFIED), str(ClockBlockReason.DRIFT)})
 NO_ACCOUNTS: Final = "no_accounts"
+_NO_OWN_ACCOUNTS: Final = "no_own_accounts"
+# Скільки штатна дія (закриття за часом, скасування входу, оцінка угоди) може тривати після своєї межі, не стаючи
+# пунктом. Менше за час, через який забувається підтверджений CRITICAL (`QUIET_INTERVALS` × найменший
+# `critical_repeat_s`): пункт за станом з'являється раніше, ніж зникає сповіщення.
+SETTLE_GRACE_MS: Final = 60_000
 
 
 class SourceFailed(Exception):
@@ -121,7 +133,7 @@ class Found:
     count: int = 1
     acknowledged: bool | None = None
     text: str | None = None
-    # Лише коли важливість залежить не від коду (процес колектора).
+    # Лише коли важливість залежить не від коду (процес колектора, машина розробки).
     severity: Severity | None = None
     bot_id: uuid.UUID | None = None
 
@@ -188,7 +200,8 @@ async def load_accounts(scope: Scope) -> Accounts:
 
 
 async def read_alerts(scope: Scope) -> list[Found]:
-    """Активні CRITICAL центру сповіщень. Це пам'ять про події, а не стан: стан тримають інші джерела."""
+    """Активні CRITICAL центру сповіщень. Це пам'ять про події, а не стан: підтверджене сповіщення, що мовчить,
+    зникає. Яке джерело тримає стан кожної події, що пишеться раз на серію, — таблиця в картці T6.17."""
     if scope.ctx.alerts is None:
         raise SourceFailed("unavailable")
     return [
@@ -235,6 +248,9 @@ async def read_liveness_items(scope: Scope) -> list[Found]:
     items = [_liveness_item(problem) for problem in problems]
     if not ctx.lock.held:
         items.append(Found(LOCK_NOT_HELD, "process", "backend"))
+    if ctx.heartbeat is None and ctx.settings.heartbeat_url is not None:
+        # Адресу задано, а задача не стартувала (`heartbeat_start_failed`): про зупинку процесу ніхто не повідомить.
+        items.append(Found(HEARTBEAT_NOT_STARTED, "system", "heartbeat"))
     if ctx.heartbeat is not None:
         last = ctx.heartbeat.last_delivered_at_ms
         since = ctx.started_ms if last is None else last
@@ -242,6 +258,22 @@ async def read_liveness_items(scope: Scope) -> list[Found]:
             # Цикл не живий — ping не надсилали; живий — надсилали, а сервіс не прийняв.
             code = HEARTBEAT_NOT_SENT if problems else HEARTBEAT_UNREACHABLE
             items.append(Found(code, "system", "heartbeat", since_ms=since))
+    return items
+
+
+def refine_liveness(scope: Scope, items: list[Found]) -> list[Found]:
+    """Уточнити пункти живості акаунтами з БД (читаються пізніше за пам'ять). Акаунтів не прочитано — без змін."""
+    accounts = scope.accounts
+    if accounts is None:
+        return items
+    if not accounts.known:
+        # Порожня БД — не проблема процесу; акаунт, доданий після старту, пункт лишає.
+        items = [item for item in items if item.code != NO_ACCOUNTS]
+    only_foreign_tests = not accounts.own and all(a.mode in TEST_ACCOUNT_MODES for a in accounts.known.values())
+    if scope.ctx.settings.heartbeat_url is None and only_foreign_tests:
+        # Машина розробки з чужими тестовими акаунтами (рішення 0062: сповіщення немає) — лише для відома. Свій акаунт,
+        # доданий після старту, лишає `CRITICAL`: процес ним не керує.
+        items = [replace(item, severity="INFO") if item.code == _NO_OWN_ACCOUNTS else item for item in items]
     return items
 
 
@@ -314,14 +346,62 @@ async def read_positions(scope: Scope) -> list[Found]:
             unlinked = unlinked_entries(account).with_only_columns(Order.id, Order.symbol, Order.updated_at_ms)
             for order_id, symbol, updated in (await session.execute(unlinked)).all():
                 items.append(Found(ENTRY_WITHOUT_POSITION, "order", str(order_id), account, None, symbol, updated))
+            items += await _time_stop_items(session, account, scope.now_ms)
     return items
 
 
+async def _time_stop_items(session: AsyncSession, account: uuid.UUID, now_ms: int) -> list[Found]:
+    """Позиції, які вже мали закритися за часом або чию межу не порахувати, — предикат виконавця time-stop
+    (`scan_time_stops`). Його CRITICAL пишеться раз на серію, а позиція далі відкрита (рішення 0075)."""
+
+    def found(code: str, position: Position) -> Found:
+        return Found(code, "position", str(position.id), account, None, position.symbol)
+
+    scan = await scan_time_stops(session, account, now=now_ms)
+    items = [found(TIME_STOP_UNKNOWN, position) for position, _error in scan.failed]
+    if scan.due:
+        # Штатне закриття теж починається після межі: пункт — коли вона минула давніше за `SETTLE_GRACE_MS`.
+        late = await scan_time_stops(session, account, now=now_ms - SETTLE_GRACE_MS)
+        items += [found(TIME_STOP_OVERDUE, position) for position in late.due]
+    # Позиція із сигналом завжди має межу; `NULL` — її не прочитали з моделі (`position_max_hold_bars_unknown`).
+    unlimited = await session.scalars(
+        select(Position).where(
+            Position.account_id == account,
+            Position.status == "OPEN",
+            Position.signal_id.is_not(None),
+            Position.max_hold_bars.is_(None),
+        )
+    )
+    return items + [found(TIME_STOP_UNKNOWN, position) for position in unlimited]
+
+
 async def read_orders(scope: Scope) -> list[Found]:
-    """`SUBMISSION_UNKNOWN` — одразу; `SUBMITTING` — довше за `unknown_escalation_s` (предикат періодичної звірки)."""
+    """`SUBMISSION_UNKNOWN` — одразу; `SUBMITTING` — довше за `unknown_escalation_s` (предикат періодичної звірки);
+    вхід бота, живий на біржі довше за `entry_timeout_s`, — правило `EntryTimeouts` (`app/trading/entry_timeout.py`)."""
     own = scope.own
-    cutoff = scope.now_ms - scope.ctx.settings.unknown_escalation_s * 1000
+    settings = scope.ctx.settings
+    cutoff = scope.now_ms - settings.unknown_escalation_s * 1000
+    entry_cutoff = scope.now_ms - settings.entry_timeout_s * 1000 - SETTLE_GRACE_MS
+    opened = (
+        select(func.min(OrderEvent.ts_ms))
+        .where(OrderEvent.order_id == Order.id, OrderEvent.to_state.in_(("OPEN", "PARTIALLY_FILLED")))
+        .correlate(Order)
+        .scalar_subquery()
+    )
     async with scope.session() as session:
+        entries = (
+            await session.execute(
+                select(
+                    Order.id, Order.account_id, Order.symbol, func.coalesce(opened, Order.created_at_ms).label("at")
+                ).where(
+                    Order.account_id.in_(list(own)),
+                    Order.bot_id.is_not(None),
+                    Order.reduce_only.is_(False),
+                    Order.state.in_(("OPEN", "PARTIALLY_FILLED", "PENDING_CANCEL")),
+                    func.coalesce(opened, Order.created_at_ms) < entry_cutoff,
+                )
+            )
+        ).all()
         rows = (
             await session.execute(
                 select(Order.id, Order.account_id, Order.symbol, Order.state, Order.updated_at_ms).where(
@@ -333,7 +413,12 @@ async def read_orders(scope: Scope) -> list[Found]:
                 )
             )
         ).all()
-    return [Found(row.state, "order", str(row.id), row.account_id, None, row.symbol, row.updated_at_ms) for row in rows]
+    items = [
+        Found(row.state, "order", str(row.id), row.account_id, None, row.symbol, row.updated_at_ms) for row in rows
+    ]
+    return items + [
+        Found(ENTRY_NOT_CANCELLED, "order", str(row.id), row.account_id, None, row.symbol, row.at) for row in entries
+    ]
 
 
 async def _states(session: AsyncSession, own: Mapping[uuid.UUID, Account]) -> dict[uuid.UUID, SystemState]:
@@ -356,8 +441,10 @@ async def read_risk(scope: Scope) -> list[Found]:
                     items.append(_account_item(state.risk_status, account, state.risk_status_changed_at_ms))
             try:
                 await load_risk_limits(session, account)
-            except (RiskConfigMissing, ValueError):  # зіпсовані `params` — `ValidationError`, як у gate
+            except RiskConfigMissing:
                 items.append(_account_item(RISK_CONFIG, account))
+            except ValueError:  # зіпсовані `params` — `ValidationError`, як у gate; екран «Ризики» їх не виправить
+                items.append(_account_item(RISK_CONFIG_INVALID, account))
     return items
 
 
@@ -460,19 +547,30 @@ async def read_bots(scope: Scope) -> list[Found]:
 
 
 async def read_entry_blocks(scope: Scope) -> list[Found]:
-    """Що ще закрило б входи працюючих ботів у gate: звірка, знімок капіталу, правила інструмента."""
+    """Що ще закрило б входи працюючих ботів: у gate — звірка, знімок капіталу, правила інструмента; у циклі бота —
+    неоцінена угода (`CORRIDOR_PENDING`). Звірка перевіряється й там, де ботів уже немає, а позиція ще відкрита."""
     trading, settings, now = scope.trading, scope.ctx.settings, scope.now_ms
     items: list[Found] = []
     async with scope.session() as session:
         bots = [bot for bot in await _own_bots(session, scope.own) if bot.status != "STOPPED"]
         states = await _states(session, scope.own)
-        for account in sorted({bot.account_id for bot in bots}):
+        with_bots = {bot.account_id for bot in bots}
+        with_positions = set(
+            await session.scalars(
+                select(Position.account_id)
+                .where(Position.account_id.in_(list(scope.own)), Position.status == "OPEN")
+                .distinct()
+            )
+        )
+        for account in sorted(with_bots | with_positions):
             state = states.get(account)
             last = None if state is None else state.last_reconcile_at_ms
             if account not in trading.assembled or not trading.reconcile_confirmed(account):
                 items.append(_account_item(RECONCILE_NOT_CONFIRMED, account))
             if reconcile_stale(last, now, settings.max_reconcile_age_s):
                 items.append(_account_item(RECONCILE_STALE, account, last))
+            if account not in with_bots:
+                continue  # знімок капіталу потрібен лише для нових входів
             snapshot = await session.scalar(
                 select(EquitySnapshot)
                 .where(EquitySnapshot.account_id == account)
@@ -483,6 +581,8 @@ async def read_entry_blocks(scope: Scope) -> list[Found]:
                 since = None if snapshot is None else snapshot.ts_ms
                 items.append(_account_item(EQUITY_SNAPSHOT_STALE, account, since))
         for bot in bots:
+            if await _corridor_pending(session, bot, now):
+                items.append(Found(CORRIDOR_PENDING, "bot", str(bot.id), bot.account_id, None, bot.symbol))
             row = await session.get(Instrument, (_EXCHANGE, bot.mode, bot.symbol))
             block = entry_block(
                 status=None if row is None else row.status,
@@ -493,6 +593,23 @@ async def read_entry_blocks(scope: Scope) -> list[Found]:
                 continue
             items.append(Found(str(block), "bot", str(bot.id), bot.account_id, None, bot.symbol))
     return items
+
+
+async def _corridor_pending(session: AsyncSession, bot: BotRow, now_ms: int) -> bool:
+    """Чи цикл бота відмовив би у вході з `CORRIDOR_PENDING`, хоча угоду вже мали оцінити.
+
+    Оцінка йде на першій закритій свічці після угоди, тож до неї (і ще `SETTLE_GRACE_MS`) неоцінена угода — штатний
+    стан. Досить останньої закритої позиції: поки є неоцінена угода, нових входів бот не робить. `ERROR` і
+    `EMERGENCY_STOP` — уже пункти самі, а свічок такий бот може не обробляти.
+    """
+    if bot.status in ("ERROR", "EMERGENCY_STOP") or not await has_unevaluated_trades(session, bot.id):
+        return False
+    closed = await session.scalar(select(func.max(Position.closed_at_ms)).where(Position.bot_id == bot.id))
+    bar = _duration_ms(bot.timeframe)
+    if closed is None or bar is None:
+        return True  # коли мали оцінити, не порахувати
+    next_close = -(-closed // bar) * bar
+    return now_ms > next_close + SETTLE_GRACE_MS
 
 
 def equity_snapshot_stale(snapshot: EquitySnapshot | None, now_ms: int, max_age_s: int) -> bool:
@@ -551,7 +668,8 @@ async def read_keys(scope: Scope) -> list[Found]:
             items.append(_account_item(str(status.key_check_result), account, status.key_check_at_ms))
         elif status.block is not None:
             items.append(_account_item(status.block.value, account))
-        if status.mode not in TEST_ACCOUNT_MODES and scope.ctx.heartbeat is None:
+        no_heartbeat = scope.ctx.heartbeat is None and scope.ctx.settings.heartbeat_url is None
+        if status.mode not in TEST_ACCOUNT_MODES and no_heartbeat:
             items.append(_account_item(LIVE_WITHOUT_HEARTBEAT, account))
     return items
 

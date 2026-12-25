@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any
 
@@ -140,6 +141,29 @@ class TestReconcileAudit:
         assert response.status_code == 202, response.text
         assert trading.requests == [(account, "api_request")]
         assert await api.audit("account.reconcile", account_id=account) == []
+
+    async def test_hung_database_delays_the_answer_but_not_the_reconcile(
+        self, api_factory: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """БД не впала, а зависла: звірку запущено до запису, а сам запис обриває `command_timeout` пулу."""
+        writing, timed_out = asyncio.Event(), asyncio.Event()
+
+        async def hung(self: AuditWriter, *_args: object, **_kwargs: object) -> int:
+            writing.set()
+            await timed_out.wait()
+            raise TimeoutError
+
+        monkeypatch.setattr(AuditWriter, "write", hung)
+        account = uuid.uuid4()
+        trading = FakeTrading(assembled=frozenset({account}))
+        api: Api = await api_factory(trading=trading)
+        call = asyncio.ensure_future(api.call("POST", f"/system/accounts/{account}/reconcile"))
+        await writing.wait()
+        assert trading.requests == [(account, "api_request")]
+        assert not call.done()
+        timed_out.set()
+        response = await call
+        assert response.status_code == 202, response.text
 
 
 class TestAlerts:

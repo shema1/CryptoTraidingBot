@@ -33,12 +33,12 @@ from app.api.attention_catalog import (
 from app.api.attention_sources import (
     DB_READERS,
     MEMORY_READERS,
-    NO_ACCOUNTS,
     Found,
     Reader,
     Scope,
     SourceFailed,
     load_accounts,
+    refine_liveness,
 )
 from app.api.base import ApiModel
 from app.api.context import ApiContext, context
@@ -176,9 +176,8 @@ async def collect(ctx: ApiContext) -> AttentionResponse:
         await read(source, reader, budget())
 
     no_accounts = scope.accounts is not None and not scope.accounts.known
-    if no_accounts and "liveness" in found:
-        # Порожня БД — не проблема процесу; акаунт, доданий після старту, пункт лишає.
-        found["liveness"] = [item for item in found["liveness"] if item.code != NO_ACCOUNTS]
+    if "liveness" in found:
+        found["liveness"] = refine_liveness(scope, found["liveness"])
     items = [_item(scope, source, item) for source, group in found.items() for item in group]
     items.sort(key=_order)
     return AttentionResponse(

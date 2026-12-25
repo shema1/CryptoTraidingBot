@@ -33,6 +33,7 @@ from app.notify.catalog import RULES
 from app.risk.gate import UNRESOLVED_STATES
 from app.risk.models import RISK_STATUSES
 from app.trading.bot_status import MANUAL_RELEASE_REASONS
+from app.trading.corridor import CORRIDOR_PENDING
 from app.trading.liveness import LIVENESS_CODES
 from app.trading.models import PAUSE_REASONS, PROTECTION_STATUSES
 
@@ -100,8 +101,12 @@ UNKNOWN_SPEC: Final = Spec("CRITICAL", UNKNOWN_HELP_ID)
 # Коди, яких немає в жодному наявному наборі.
 PROTECTION_DEGRADED: Final = "PROTECTION_DEGRADED"
 ENTRY_WITHOUT_POSITION: Final = "ENTRY_WITHOUT_POSITION"
+TIME_STOP_OVERDUE: Final = "TIME_STOP_OVERDUE"
+TIME_STOP_UNKNOWN: Final = "TIME_STOP_UNKNOWN"
+ENTRY_NOT_CANCELLED: Final = "ENTRY_NOT_CANCELLED"
 EMERGENCY_STOP: Final = "EMERGENCY_STOP"
 RISK_CONFIG: Final = "RISK_CONFIG"
+RISK_CONFIG_INVALID: Final = "RISK_CONFIG_INVALID"
 SYSTEM_STATE_MISSING: Final = "SYSTEM_STATE_MISSING"
 RECONCILE_NOT_CONFIRMED: Final = "RECONCILE_NOT_CONFIRMED"
 RECONCILE_STALE: Final = "RECONCILE_STALE"
@@ -110,6 +115,7 @@ LIVE_WITHOUT_HEARTBEAT: Final = "LIVE_WITHOUT_HEARTBEAT"
 LIVENESS_CHECK_FAILED: Final = "liveness_check_failed"
 HEARTBEAT_NOT_SENT: Final = "heartbeat_not_sent"
 HEARTBEAT_UNREACHABLE: Final = "heartbeat_unreachable"
+HEARTBEAT_NOT_STARTED: Final = "HEARTBEAT_NOT_STARTED"
 LOCK_NOT_HELD: Final = "lock_not_held"
 WORKER_NOT_RUNNING: Final = "WORKER_NOT_RUNNING"
 COLLECTOR_NOT_RUNNING: Final = "COLLECTOR_NOT_RUNNING"
@@ -157,12 +163,14 @@ def _liveness(code: str) -> Spec:
 def _risk(status: str) -> Spec:
     if status == "RESTRICTED":
         return Spec("WARNING", f"status.risk.{status}", (_open("risk"),))
-    return Spec("CRITICAL", f"status.risk.{status}", (_open("stop"),))
+    # Вихід із `HALTED` — на «Ризики»; активна аварійна зупинка — окремий пункт зі своїм екраном.
+    return Spec("CRITICAL", f"status.risk.{status}", (_open("risk"),))
 
 
 def _order(state: str) -> Spec:
     if state == "SUBMITTING":
-        return Spec("CRITICAL", "status.attention.SUBMITTING_STUCK", (_open("orders"), _RECONCILE))
+        # Без «Звірити»: звірка живого процесу такий ордер не чіпає (`periodic_submitting_stuck`), лише стартова.
+        return Spec("CRITICAL", "status.attention.SUBMITTING_STUCK", (_open("orders"),))
     return Spec("CRITICAL", f"status.{state}", (_RECONCILE, _open("orders")))
 
 
@@ -182,19 +190,25 @@ SPECS: Final[Mapping[SpecKey, Spec]] = {
         if code != "PROTECTED"
     },
     **_rows("positions", (ENTRY_WITHOUT_POSITION,), _OWN, "CRITICAL", _RECONCILE, _open("orders")),
+    **_rows("positions", (TIME_STOP_OVERDUE, TIME_STOP_UNKNOWN), _OWN, "CRITICAL", _open("positions")),
     **{("orders", state): _order(state) for state in UNRESOLVED_STATES},
+    **_rows("orders", (ENTRY_NOT_CANCELLED,), _OWN, "CRITICAL", _open("orders"), _RECONCILE),
     **_rows("risk", (EMERGENCY_STOP,), _OWN, "CRITICAL", _open("stop")),
     **{("risk", status): _risk(status) for status in RISK_STATUSES if status != "NORMAL"},
     **_rows("risk", (RISK_CONFIG,), _OWN, "WARNING", _open("risk")),
+    # Без кнопки: читання й збереження лімітів на екрані «Ризики» з таким рядком самі падають (`app/api/risk.py`).
+    **_rows("risk", (RISK_CONFIG_INVALID,), _OWN, "WARNING"),
     # Без рядка стану не видно й активної аварійної зупинки.
     **_rows("risk", (SYSTEM_STATE_MISSING,), _OWN, "CRITICAL"),
     ("bots", "ERROR"): Spec("CRITICAL", "status.ERROR", (_open("bots"),)),
-    ("bots", "EMERGENCY_STOP"): Spec("CRITICAL", f"{_OWN}.EMERGENCY_STOP_LEFT", (_open("stop"), _open("bots"))),
+    # Акаунт уже вийшов із зупинки, бот угод не відкриває: терміновості немає, а порада закриває всі позиції.
+    ("bots", "EMERGENCY_STOP"): Spec("WARNING", f"{_OWN}.EMERGENCY_STOP_LEFT", (_open("stop"), _open("bots"))),
     ("bots", "STARTING"): Spec("WARNING", f"{_OWN}.STARTING_SLOW", (_open("bots"),)),
     ("bots", "RECONCILING"): Spec("WARNING", f"{_OWN}.RECONCILING_SLOW", (_RECONCILE, _open("bots"))),
     **{("bots", reason): _pause(reason) for reason in PAUSE_REASONS},
     **_rows("entry_blocks", (RECONCILE_NOT_CONFIRMED, RECONCILE_STALE), _OWN, "WARNING", _RECONCILE),
     **_rows("entry_blocks", (EQUITY_SNAPSHOT_STALE,), _OWN, "WARNING", _open("risk")),
+    **_rows("entry_blocks", (CORRIDOR_PENDING,), _OWN, "WARNING", _open("bots")),
     **_rows("entry_blocks", InstrumentEntryBlock, "status.instrument", "WARNING", _open("bots")),
     **_rows("entry_gaps", GAP_SOURCES, "status.gap", "WARNING", _open("jobs")),
     **{
@@ -209,6 +223,7 @@ SPECS: Final[Mapping[SpecKey, Spec]] = {
     **{("liveness", code): _liveness(code) for code in (*LIVENESS_CODES, LIVENESS_CHECK_FAILED)},
     # Важливість — як у сповіщень тих самих подій (`app/core/heartbeat.py`).
     **_rows("liveness", (HEARTBEAT_NOT_SENT, HEARTBEAT_UNREACHABLE), "status.event", "CRITICAL"),
+    **_rows("liveness", (HEARTBEAT_NOT_STARTED,), _OWN, "CRITICAL"),
     **_rows("liveness", (LOCK_NOT_HELD,), "status.process.reason", "CRITICAL"),
     **_rows("clock", ClockBlockReason, "status.clock", "WARNING"),
     ("clock", str(ClockBlockReason.JUMP_UNRECONCILED)): Spec(
