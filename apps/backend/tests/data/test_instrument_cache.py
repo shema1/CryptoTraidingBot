@@ -23,8 +23,10 @@ from app.exchange.instruments import (
     INSTRUMENT_MAX_AGE_MS,
     EmptyInstrumentSnapshot,
     InstrumentCache,
+    InstrumentEntryBlock,
     InstrumentSource,
     InstrumentSyncResult,
+    entry_block,
 )
 from app.exchange.models import ExchangeAccount
 from app.exchange.models import Instrument as StoredInstrument
@@ -291,6 +293,42 @@ async def test_unknown_interval_does_not_ask_for_a_snapshot_every_tick(
         fake_clock.advance(30_000)
         assert await cache.refresh_if_due() is None
     assert len(source.calls) == 1
+
+
+async def _entry_block(conn: AsyncConnection, now_ms_value: int) -> InstrumentEntryBlock | None:
+    stmt = select(StoredInstrument.status, StoredInstrument.updated_at_ms, StoredInstrument.funding_interval_min).where(
+        StoredInstrument.mode == "demo", StoredInstrument.symbol == SYMBOL
+    )
+    row = (await conn.execute(stmt)).one()
+    return entry_block(
+        status=row.status,
+        updated_at_ms=row.updated_at_ms,
+        funding_interval_min=row.funding_interval_min,
+        now_ms_value=now_ms_value,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", [60, None], ids=["60", "field-missing-once"])
+async def test_the_block_outlives_the_return_to_eight_hours_until_the_next_snapshot(
+    conn: AsyncConnection, fake_clock: FakeClock, stale: int | None
+) -> None:
+    """Застарів сам кеш: біржа вже віддає 480, а блок тримається до знімка за віком (24 год) і зникає з ним."""
+    source = _Source([[_rules(funding=stale)], [_rules(funding=480)]])
+    cache = _cache(conn, source)
+    await cache.refresh(reason="startup")
+    started_ms = fake_clock.now_ms()
+    for age_ms in (30_000, INSTRUMENT_MAX_AGE_MS - 1):
+        fake_clock.set_now(started_ms + age_ms)
+        assert await cache.refresh_if_due() is None
+        assert await _interval(conn) == stale
+        assert await _entry_block(conn, fake_clock.now_ms()) is InstrumentEntryBlock.FUNDING_INTERVAL
+    assert len(source.calls) == 1
+    fake_clock.set_now(started_ms + INSTRUMENT_MAX_AGE_MS)
+    assert await cache.refresh_if_due() is not None
+    assert len(source.calls) == 2
+    assert await _interval(conn) == 480
+    assert await _entry_block(conn, fake_clock.now_ms()) is None
 
 
 @pytest.mark.asyncio

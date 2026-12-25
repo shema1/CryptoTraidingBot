@@ -175,7 +175,12 @@ async def test_emergency_stop_uses_a_row_the_migration_marked_as_old(
     await manual_position(env.fake)
     async with funding_interval(engine, env.fake, cached=cached, quoted=quoted):
         async with engine.begin() as conn:
-            await conn.execute(update(InstrumentRow).where(InstrumentRow.symbol == SYMBOL).values(updated_at_ms=0))
+            # Лише рядок `demo`: його `funding_interval` поверне свіжим, а рядки testnet/live спільні з іншими тестами.
+            await conn.execute(
+                update(InstrumentRow)
+                .where(InstrumentRow.mode == "demo", InstrumentRow.symbol == SYMBOL)
+                .values(updated_at_ms=0)
+            )
             await conn.execute(update(Bot).where(Bot.id == env.bot).values(status="PAUSED", pause_reasons=["MANUAL"]))
         await request_emergency_stop(env.sessions, account_id=env.account, trigger="UI", reason="test")
         env.fake.fail_next("place_order", Fault.rejected(), times=POLICY.max_attempts)

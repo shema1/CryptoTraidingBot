@@ -1420,6 +1420,25 @@ async def test_recovery_without_order_expires_when_stale_or_refused(harness: Har
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cached", "quoted", "reason"),
+    [(240, 240, "INSTRUMENT_BLOCKED"), (None, 480, "INSTRUMENT_BLOCKED"), (480, 60, "RISK_INSTRUMENT")],
+    ids=["cache-240", "cache-null", "ticker-60"],
+)
+async def test_recovery_of_a_fresh_signal_does_not_enter_with_an_unsupported_funding_interval(
+    harness: Harness, cached: int | None, quoted: int, reason: str
+) -> None:
+    """T2.31: падіння між сигналом і ордером не обходить блок — після рестарту свіжий сигнал згасає без входу."""
+    signal = await harness.world.signal(entry_ms=T, computed_at_ms=T + 200)
+    async with funding_interval(harness.world.engine, harness.world.fake, cached=cached, quoted=quoted):
+        await harness.loop().recover()
+    assert await _status(harness, signal) == "EXPIRED_UNEXECUTED"
+    assert (await harness.journal())[-1][2] == reason
+    assert harness.calls == []
+    assert await harness.entries() == []
+
+
+@pytest.mark.asyncio
 async def test_terminal_entry_is_closed_on_the_next_candle_before_a_new_signal(harness: Harness) -> None:
     loop = harness.loop()
     await loop.on_candle(_candle())

@@ -501,7 +501,9 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
         )
         return EXIT_ORDER_FLOW_REFUSED
     except OptunaDataError as exc:
-        _LOG.error("research_data_insufficient", error=str(exc), hint="python -m app.jobs.enqueue market-data")
+        _LOG.error(
+            "research_data_insufficient", error=str(exc), hint="docs/runbooks/getting-started.md, розділ 7, код 13"
+        )
         return EXIT_DATA
     except SplitLeakError as exc:
         # Розбивка не відтворює запечатаний hold-out лінії або create_experiment його відхилив. Раннер ріже дані по
