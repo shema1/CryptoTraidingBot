@@ -1,6 +1,7 @@
 """Вік останньої резервної копії: позначка успіху і перевірка в торговому процесі (ТЗ §12.2, T5.21, рішення 0071).
 
-`dump` після повної копії (БД і `models/`) пише позначку `<LOG_DIR>/backup/last-success-<POSTGRES_DB>.json`.
+`dump` після повної копії (БД і `models/` з файлами кожної моделі `APPROVED`) пише позначку
+`<LOG_DIR>/backup/last-success-<POSTGRES_DB>.json`.
 `BackupWatch` у торговому процесі читає лише її і **ніколи не звертається до `BACKUP_DIR`**: від'єднаний чи завислий
 диск копій підвісив би потік, який неможливо скасувати. Тому копію, стерту вже після запису, звідси не видно — про
 зниклий диск повідомить наступний `dump`.
@@ -31,6 +32,8 @@ CHECK_INTERVAL_MS: Final = 900_000
 # Повтор того самого стану. Центр сповіщень відкидає WARNING, не доставлене за годину, тож одного разу замало.
 REPEAT_MS: Final = 6 * 3_600_000
 MARK_FORMAT: Final = 1
+# Кінець 9999 року. Більше число в позначці — пошкоджений файл, а не час.
+MAX_CREATED_MS: Final = 253_402_300_799_999
 
 REASON_STALE: Final = "stale"
 REASON_FUTURE: Final = "future"
@@ -105,6 +108,7 @@ def check(settings: Settings) -> Finding | None:
         or data.get("format") != MARK_FORMAT
         or data.get("database") != settings.postgres_db
         or type(data.get("created_ms")) is not int
+        or not 0 <= data["created_ms"] <= MAX_CREATED_MS
     ):
         return Finding(REASON_NEVER, "mark_unreadable")
     # Порівнюються рядки налаштування, без звернення до самої теки.
@@ -135,10 +139,11 @@ class BackupWatch:
 
     async def step(self) -> None:
         try:
-            finding = await asyncio.to_thread(check, self._settings)
+            self._report(await asyncio.to_thread(check, self._settings))
         except Exception as exc:  # noqa: BLE001 — збій перевірки лише в лозі, наступна — за розкладом
             _LOG.error("backup_check_failed", error_type=type(exc).__name__)
-            return
+
+    def _report(self, finding: Finding | None) -> None:
         if finding is None:
             if self._reported is not None:
                 self._reported = None
@@ -147,8 +152,6 @@ class BackupWatch:
         now = monotonic_ms()
         if finding.reason == self._reported and now - self._reported_mono < REPEAT_MS:
             return
-        self._reported = finding.reason
-        self._reported_mono = now
         created_ms = finding.created_ms
         _LOG.warning(
             "backup_stale",
@@ -158,3 +161,6 @@ class BackupWatch:
             age_h=None if created_ms is None else round((now_ms() - created_ms) / 3_600_000, 1),
             hint=_HINTS[finding.reason],
         )
+        # Після запису: незаписане не вважається повідомленим і не мовчить `REPEAT_MS`.
+        self._reported = finding.reason
+        self._reported_mono = now

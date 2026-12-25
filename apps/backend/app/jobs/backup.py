@@ -9,12 +9,14 @@
   наступним запуском. Після дампу — архів `models/` (`model_backup.py`, рішення 0071), і маніфест переписується вже з
   ним. Збій архіву (код 21) дампу не чіпає: у маніфесті лишається `models: null`. Далі ротація: 7 щоденних (найновіша
   копія кожного з 7 останніх днів UTC) і 4 тижневі (кожного з 4 останніх тижнів ISO) — окремо серед усіх копій і серед
-  повних (з `models/`). Після невдалого дампу ротації немає. Останньою пишеться позначка успіху для торгового процесу
-  (`backup_watch.py`) — лише після повної копії.
-- `verify` — sha256 дампу й архіву та версія TimescaleDB, далі відновлення копії (найновішої або `--file`) у тимчасову
-  БД `<POSTGRES_DB>_restore_check` (`timescaledb_pre_restore()` → `pg_restore` → `timescaledb_post_restore()`) і звірка
-  кількості рядків кожної таблиці з маніфестом, прав ролі застосунку `ctb_app` (рішення 0069) і файлів моделей з
-  відновленими рядками `models` (брак для `APPROVED` — відмова, для решти — попередження). Тимчасова БД
+  повних. Повна — архів `models/` є і в ньому файли кожної моделі `APPROVED`. Щойно зроблена копія лишається завжди;
+  копії з часом у майбутньому місць не займають і не видаляються. Після невдалого дампу ротації немає. Останньою
+  пишеться позначка успіху для торгового процесу (`backup_watch.py`) — лише після повної копії й вдалої ротації.
+- `verify` — sha256 дампу й архіву та версія TimescaleDB, далі відновлення копії (найновішої не з майбутнього або
+  `--file`) у тимчасову БД `<POSTGRES_DB>_restore_check` (`timescaledb_pre_restore()` → `pg_restore` →
+  `timescaledb_post_restore()`) і звірка кількості рядків кожної таблиці з маніфестом, прав ролі застосунку `ctb_app`
+  (рішення 0069) і файлів моделей з відновленими рядками `models` (брак для `APPROVED` — відмова, для
+  решти — попередження). Тимчасова БД
   видаляється завжди, також після помилки: відновлена копія з ботами того самого акаунта не має лишатися поруч із
   робочою (advisory lock діє в межах БД, T0.6).
 - `status` — скільки копій, вік найновішої повної, обсяг і вільне місце на диску копій.
@@ -31,9 +33,10 @@
 
 Коди виходу: 0 — успіх; 1 — необроблений виняток; 2 — аргументи (argparse); 11 — БД недоступна; 15 — конфіг невалідний
 (немає `POSTGRES_PASSWORD` чи `BACKUP_DIR`); 20 — тека копій непридатна (немає, у репозиторії, той самий диск, мало
-місця, зайнята іншим запуском); 21 — копія не вдалася (`pg_dump`, Docker, тайм-аут) або дамп є, а `models/` — ні;
-22 — перевірка не пройшла; 23 — немає копії для перевірки; 24 — `status`: повної копії немає, вона старша за 26 год
-або її час у майбутньому.
+місця, зайнята іншим запуском); 21 — копія не вдалася (`pg_dump`, Docker, тайм-аут) або дамп є, а `models/` чи
+ротація — ні; 22 — перевірка не пройшла; 23 — немає копії для перевірки; 24 — `status`: повної копії не з майбутнього
+немає, вона старша за 26 год або в найновішій копії бракує файлів моделі `APPROVED`. Помилка диска посеред команди
+(`backup_io_failed`) — код самої команди: 21 `dump`, 22 `verify`, 20 `status`.
 """
 
 from __future__ import annotations
@@ -69,6 +72,7 @@ from app.jobs.model_backup import (
     ModelsError,
     check_archive,
     fetch_model_rows,
+    models_elsewhere,
     scan_models,
     write_archive,
 )
@@ -256,7 +260,7 @@ def _req_int(data: Mapping[str, Any], key: str) -> int:
 
 @dataclass(frozen=True, slots=True)
 class BackupEntry:
-    """`models_path` — архів, названий у маніфесті, є і має записаний розмір; інакше копія неповна."""
+    """`models_path` — архів, названий у маніфесті, є і має записаний розмір."""
 
     manifest: Manifest
     dump_path: Path
@@ -268,8 +272,15 @@ class BackupEntry:
         return self.manifest.created_ms
 
     @property
+    def approved_missing(self) -> int:
+        models = self.manifest.models
+        return 0 if models is None else models.approved_missing
+
+    @property
     def complete(self) -> bool:
-        return self.models_path is not None
+        """Повна копія — єдине визначення для ротації, `status` і позначки успіху: архів `models/` є і в ньому файли
+        кожної моделі `APPROVED`. Дамп БД неповної копії все одно придатний."""
+        return self.models_path is not None and self.approved_missing == 0
 
 
 # ---------------------------------------------------------------------------------------------------- ротація
@@ -392,8 +403,8 @@ def _manifest_re(database: str) -> re.Pattern[str]:
 
 def list_backups(directory: Path, database: str) -> list[BackupEntry]:
     """Завершені копії БД, найновіша перша. Нерозбірливий маніфест чи дамп іншого розміру — пропуск з попередженням
-    (такий файл не видаляється й ротацією: вона чіпає лише те, що розуміє). Без справного архіву `models/` копія
-    лишається в списку як неповна (`complete=False`): дамп БД у ній придатний."""
+    (такий файл не видаляється й ротацією: вона чіпає лише те, що розуміє). Неповна копія (`complete=False`) у списку
+    лишається: дамп БД у ній придатний."""
     pattern = _manifest_re(database)
     entries: list[BackupEntry] = []
     for manifest_path in sorted(directory.iterdir()):
@@ -443,24 +454,30 @@ def _models_path(directory: Path, manifest: Manifest) -> Path | None:
     return path
 
 
-def _approved_missing(entry: BackupEntry) -> bool:
-    models = entry.manifest.models
-    return models is not None and models.approved_missing > 0
+def not_from_future(entries: Sequence[BackupEntry], now: int) -> list[BackupEntry]:
+    """Копії, часу яких можна вірити. Решту зроблено з годинником, що забіг уперед: справжній їх вік невідомий."""
+    return [entry for entry in entries if age_problem(entry.created_ms, now) != REASON_FUTURE]
 
 
-def rotate(directory: Path, database: str) -> list[str]:
-    """Видаляє копії поза `select_kept`, порахованим двічі: серед усіх копій і серед повних (з архівом `models/`, у
-    якому є файли кожної моделі `APPROVED`). Лишається об'єднання: неповна копія не витісняє повної того самого дня, а
-    перша повна — старіших дампів БД.
+def rotate(directory: Path, database: str, *, keep_ms: int | None = None) -> list[str]:
+    """Видаляє копії поза `select_kept`, порахованим двічі: серед усіх копій і серед повних (`complete`). Лишається
+    об'єднання: неповна копія не витісняє повної того самого дня, а перша повна — старіших дампів БД.
+
+    `keep_ms` — щойно зроблена копія: вона лишається завжди, навіть якщо годинник перевели назад і є «пізніші». Копії з
+    майбутнього місць не займають і самі не видаляються, лише попередження: що з ними робити, вирішує людина.
 
     Спершу маніфест (копія перестає вважатися завершеною), потім дамп і архів."""
-    entries = list_backups(directory, database)
+    listed = list_backups(directory, database)
+    entries = not_from_future(listed, now_ms())
+    if len(entries) < len(listed):
+        future = [entry.dump_path.name for entry in listed if entry not in entries]
+        _LOG.warning("backup_from_future", count=len(future), files=future[:_STATUS_LIST_LIMIT])
     kept = select_kept([entry.created_ms for entry in entries]) | select_kept(
-        [entry.created_ms for entry in entries if entry.complete and not _approved_missing(entry)]
+        [entry.created_ms for entry in entries if entry.complete]
     )
     removed: list[str] = []
     for entry in entries:
-        if entry.created_ms in kept:
+        if entry.created_ms in kept or entry.created_ms == keep_ms:
             continue
         entry.manifest_path.unlink(missing_ok=True)
         entry.dump_path.unlink(missing_ok=True)
@@ -477,6 +494,15 @@ def remove_partials(directory: Path) -> list[str]:
         path.unlink(missing_ok=True)
         removed.append(path.name)
     return removed
+
+
+def _discard(partial: Path) -> None:
+    """Прибирає недописаний файл після збою. Не вдалося (диск зник) — першу причину це не підміняє: файл прибере
+    наступний запуск."""
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as exc:
+        _LOG.warning("backup_partial_not_removed", file=partial.name, error_type=type(exc).__name__)
 
 
 def sha256_file(path: Path) -> str:
@@ -718,8 +744,9 @@ async def _run(
 
 @dataclass(frozen=True, slots=True)
 class DumpResult:
-    """`models_error` — дамп БД збережено, а `models/` — ні. `models_incomplete` — моделі `APPROVED`, для яких архів не
-    має придатних файлів: `{версія: код}`."""
+    """`models_error` — дамп БД збережено, а `models/` — ні. `rotation_error` — старі копії не прибрано (диск зник або
+    лише для читання). `models_incomplete` — моделі `APPROVED`, для яких архів не має придатних файлів:
+    `{версія: код}`."""
 
     entry: BackupEntry
     removed: list[str]
@@ -727,6 +754,11 @@ class DumpResult:
     shrunk: dict[str, tuple[int, int]] = field(default_factory=dict)
     models_error: BackupError | None = None
     models_incomplete: dict[str, str] = field(default_factory=dict)
+    rotation_error: BackupError | None = None
+
+    @property
+    def errors(self) -> list[BackupError]:
+        return [error for error in (self.models_error, self.rotation_error) if error is not None]
 
 
 DiskFree = Callable[[Path], int]
@@ -751,8 +783,8 @@ async def run_dump(
         stale = remove_partials(target.path)
         if stale:
             _LOG.warning("backup_partials_removed", files=stale)
-        previous = list_backups(target.path, database)
         created_ms = now_ms()
+        previous = not_from_future(list_backups(target.path, database), created_ms)
         stem = backup_stem(database, created_ms)
         dump_path = target.path / f"{stem}.dump"
         partial = target.path / f"{stem}.dump{_PARTIAL_SUFFIX}"
@@ -773,11 +805,11 @@ async def run_dump(
                     out.flush()
                     os.fsync(out.fileno())
             except BaseException:
-                partial.unlink(missing_ok=True)
+                _discard(partial)
                 raise
         size = partial.stat().st_size
         if size == 0:
-            partial.unlink(missing_ok=True)
+            _discard(partial)
             raise BackupError("pg_dump_failed", EXIT_DUMP_FAILED, "порожній дамп")
         manifest = Manifest(
             database=database,
@@ -803,8 +835,14 @@ async def run_dump(
         except BackupError as exc:
             models_error = exc
         # І після збою архіву: інакше щоденні дампи заповнили б диск. Повні копії він не витісняє (`rotate`).
-        removed = rotate(target.path, database)
-    if models_error is None:
+        removed: list[str] = []
+        rotation_error: BackupError | None = None
+        try:
+            removed = rotate(target.path, database, keep_ms=created_ms)
+        except OSError as exc:
+            rotation_error = BackupError("rotation_failed", EXIT_DUMP_FAILED, type(exc).__name__)
+    # Після збою ротації диск міг зникнути разом із новою копією, тож позначки немає й тоді.
+    if entry.complete and rotation_error is None and dump_path.name not in removed:
         try:
             write_mark(settings, created_ms)
         except OSError as exc:
@@ -826,6 +864,7 @@ async def run_dump(
         _LOG.warning("backup_rows_decreased", tables={k: {"before": a, "now": b} for k, (a, b) in shrunk.items()})
     if incomplete:
         _LOG.warning("backup_models_incomplete", models=incomplete)
+    _warn_models_elsewhere(info.models)
     return DumpResult(
         entry=entry,
         removed=removed,
@@ -833,7 +872,21 @@ async def run_dump(
         shrunk=shrunk,
         models_error=models_error,
         models_incomplete=incomplete,
+        rotation_error=rotation_error,
     )
+
+
+def _warn_models_elsewhere(rows: Sequence[ModelRow]) -> None:
+    """Бот читає файли з теки, записаної в рядку БД, а копія робиться з `MODELS_DIR`: якщо це різні теки, після
+    відновлення файли треба розпакувати в записану (`docs/runbooks/backup-restore.md`)."""
+    elsewhere = models_elsewhere(MODELS_DIR, rows)
+    if elsewhere:
+        _LOG.warning(
+            "backup_models_elsewhere",
+            models_dir=str(MODELS_DIR),
+            count=len(elsewhere),
+            models=dict(list(elsewhere.items())[:_STATUS_LIST_LIMIT]),
+        )
 
 
 def _add_models(
@@ -872,7 +925,7 @@ def _add_models(
             _write_private(entry.manifest_path, manifest.to_json())
             _fsync_dir(archive.parent)
         finally:
-            partial.unlink(missing_ok=True)
+            _discard(partial)
     except ModelsError as exc:
         raise BackupError(exc.reason, EXIT_DUMP_FAILED, exc.detail) from None
     except (OSError, tarfile.TarError) as exc:
@@ -957,6 +1010,7 @@ async def run_verify(
             if expected.get(table) != restored.get(table)
         }
         raise BackupError("row_count_mismatch", EXIT_VERIFY_FAILED, json.dumps(diff, ensure_ascii=False)[:1000])
+    _warn_models_elsewhere(rows)
     _report_model_problems(entry, rows, problems)
     models = entry.manifest.models
     _LOG.info(
@@ -1020,11 +1074,15 @@ def _is_approved_problem(row: ModelRow, problems: Mapping[str, str]) -> bool:
 
 
 def _pick(directory: Path, database: str, file: Path | None) -> BackupEntry:
+    """Без `--file` — найновіша копія, час якої не в майбутньому: інакше одна хибно датована копія роками
+    перевірялася б замість справжніх."""
     entries = list_backups(directory, database)
     if file is None:
-        if not entries:
-            raise BackupError("no_backup", EXIT_NO_BACKUP, str(directory))
-        return entries[0]
+        usable = not_from_future(entries, now_ms())
+        if not usable:
+            detail = f"{directory}: усі копії ({len(entries)}) датовано майбутнім" if entries else str(directory)
+            raise BackupError("no_backup", EXIT_NO_BACKUP, detail)
+        return usable[0]
     wanted = file.resolve()
     for entry in entries:
         if entry.dump_path.resolve() == wanted or entry.manifest_path.resolve() == wanted:
@@ -1087,18 +1145,21 @@ async def _check_app_role(conn: asyncpg.Connection, entry: BackupEntry) -> None:
 
 @dataclass(frozen=True, slots=True)
 class StatusResult:
-    """`newest_age_ms` — вік найновішої **повної** копії (з `models/`), час якої не в майбутньому."""
+    """`newest_age_ms` — вік найновішої **повної** копії (`BackupEntry.complete`), час якої не в майбутньому.
+    `approved_missing` — скільком моделям `APPROVED` бракує файлів у найновішій копії взагалі. Більше нуля — теж
+    `stale`: `dump` завершується з кодом 0, тож інакше про нестачу до наступної перевірки не сказав би ніхто."""
 
     count: int
     newest_age_ms: int | None
     total_bytes: int
     free_bytes: int
     stale: bool
+    approved_missing: int = 0
 
 
 def _entry_bytes(entry: BackupEntry) -> int:
     models = entry.manifest.models
-    return entry.manifest.size_bytes + (models.size_bytes if models is not None and entry.complete else 0)
+    return entry.manifest.size_bytes + (models.size_bytes if models is not None and entry.models_path else 0)
 
 
 def run_status(settings: Settings, *, disk_free: DiskFree | None = None) -> StatusResult:
@@ -1108,17 +1169,17 @@ def run_status(settings: Settings, *, disk_free: DiskFree | None = None) -> Stat
     )
     entries = list_backups(target.path, database) if target.path.is_dir() else []
     now = now_ms()
-    # Копія з майбутнього (хибний годинник) не рахується: її справжній вік невідомий.
-    newest = next(
-        (entry for entry in entries if entry.complete and age_problem(entry.created_ms, now) != REASON_FUTURE), None
-    )
+    dated = not_from_future(entries, now)
+    newest = next((entry for entry in dated if entry.complete), None)
     newest_age = None if newest is None else now - newest.created_ms
+    approved_missing = dated[0].approved_missing if dated else 0
     result = StatusResult(
         count=len(entries),
         newest_age_ms=newest_age,
         total_bytes=sum(_entry_bytes(entry) for entry in entries),
         free_bytes=(disk_free or _disk_free)(target.root),
-        stale=newest is None or age_problem(newest.created_ms, now) is not None,
+        stale=newest is None or approved_missing > 0 or age_problem(newest.created_ms, now) is not None,
+        approved_missing=approved_missing,
     )
     log = _LOG.warning if result.stale else _LOG.info
     log(
@@ -1127,6 +1188,8 @@ def run_status(settings: Settings, *, disk_free: DiskFree | None = None) -> Stat
         same_disk=target.same_disk,
         count=result.count,
         incomplete=sum(not entry.complete for entry in entries),
+        approved_missing=approved_missing,
+        from_future=len(entries) - len(dated),
         newest=None if newest is None else newest.dump_path.name,
         newest_age_h=None if newest_age is None else round(newest_age / 3_600_000, 1),
         total_mb=round(result.total_bytes / 1024**2, 1),
@@ -1181,6 +1244,9 @@ def _dump_text(result: DumpResult) -> str | None:
     if error is not None:
         detail = f" ({error.detail[:500]})" if error.detail else ""
         parts.append(f"⚠️ Дамп БД збережено, models/ — ні: {error.reason}{detail}\nЛоги: logs/backup/")
+    if result.rotation_error is not None:
+        error = result.rotation_error
+        parts.append(f"⚠️ Старі копії не прибрано: {error.reason} ({error.detail}). Перевірте диск копій")
     if result.shrunk:
         lines = ", ".join(f"{table}: {a} → {b}" for table, (a, b) in result.shrunk.items())
         parts.append(f"⚠️ Резервна копія БД: менше рядків, ніж у попередній ({lines})")
@@ -1191,6 +1257,21 @@ def _dump_text(result: DumpResult) -> str | None:
 
 
 # ---------------------------------------------------------------------------------------------------- CLI
+
+_IO_EXIT_CODES: Final = {
+    COMMAND_DUMP: EXIT_DUMP_FAILED,
+    COMMAND_VERIFY: EXIT_VERIFY_FAILED,
+    COMMAND_STATUS: EXIT_BACKUP_DIR,
+}
+
+
+@contextlib.contextmanager
+def _io_errors(command: str) -> Iterator[None]:
+    """Диск копій може зникнути посеред будь-якого кроку: така помилка теж має код із переліку й сповіщення."""
+    try:
+        yield
+    except OSError as exc:
+        raise BackupError("backup_io_failed", _IO_EXIT_CODES[command], type(exc).__name__) from None
 
 
 async def run(
@@ -1204,16 +1285,18 @@ async def run(
     pg = tools if tools is not None else DockerPgTools()
     try:
         if command == COMMAND_DUMP:
-            dump = await run_dump(settings, pg)
-            error = dump.models_error
-            if error is not None:
-                _LOG.error("backup_models_failed", reason=error.reason, detail=error.detail[:_STDERR_TAIL])
+            with _io_errors(command):
+                dump = await run_dump(settings, pg)
+            for error in dump.errors:
+                event = "backup_models_failed" if error is dump.models_error else "backup_rotation_failed"
+                _LOG.error(event, reason=error.reason, detail=error.detail[:_STDERR_TAIL])
             text = _dump_text(dump)
             if text is not None:
                 await send_alert(settings, text, factory=alerts)
-            return EXIT_OK if error is None else error.exit_code
+            return dump.errors[0].exit_code if dump.errors else EXIT_OK
         if command == COMMAND_VERIFY:
-            verified = await run_verify(settings, pg, file=file)
+            with _io_errors(command):
+                verified = await run_verify(settings, pg, file=file)
             counts = verified.restored_counts
             count = verified.model_count
             await send_alert(
@@ -1224,7 +1307,8 @@ async def run(
                 factory=alerts,
             )
             return EXIT_OK
-        status = run_status(settings)
+        with _io_errors(command):
+            status = run_status(settings)
         return EXIT_STALE if status.stale else EXIT_OK
     except BackupError as exc:
         _LOG.error("backup_failed", command=command, reason=exc.reason, detail=exc.detail[:_STDERR_TAIL])

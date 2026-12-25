@@ -84,8 +84,16 @@ def test_mark_of_another_backup_dir_does_not_count(tmp_path: Path, fake_clock: A
 
 @pytest.mark.parametrize(
     "change",
-    [{"created_ms": "1"}, {"created_ms": True}, {"created_ms": None}, {"format": 2}, {"database": "other"}],
-    ids=["text", "bool", "null", "format", "database"],
+    [
+        {"created_ms": "1"},
+        {"created_ms": True},
+        {"created_ms": None},
+        {"created_ms": -1},
+        {"created_ms": 10**400},
+        {"format": 2},
+        {"database": "other"},
+    ],
+    ids=["text", "bool", "null", "negative", "huge", "format", "database"],
 )
 def test_damaged_mark_counts_as_never(tmp_path: Path, fake_clock: Any, change: dict[str, object]) -> None:
     fake_clock.set_now(NOW)
@@ -174,6 +182,25 @@ async def test_changed_reason_is_reported_at_once_and_recovery_is_logged(tmp_pat
     assert [entry["event"] for entry in logs].count("backup_fresh") == 1
     stale = next(entry for entry in logs if entry.get("reason") == "stale")
     assert (stale["newest_created_ms"], stale["age_h"]) == (NOW - 30 * HOUR_MS, 30.0)
+
+
+@pytest.mark.asyncio
+async def test_unusable_time_in_the_mark_does_not_end_the_watch(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    backup_watch.write_mark(settings, 10**400)
+    with capture_logs() as logs:
+        await BackupWatch(settings).step()
+    (entry,) = logs
+    assert (entry["event"], entry["reason"], entry["detail"]) == ("backup_stale", "never", "mark_unreadable")
+
+
+@pytest.mark.asyncio
+async def test_failed_report_does_not_end_the_watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Помилка не лише читання, а й складання самого запису не завершує задачі."""
+    monkeypatch.setattr(backup_watch, "check", lambda _: backup_watch.Finding("stale", created_ms=10**400))
+    with capture_logs() as logs:
+        await BackupWatch(_settings(tmp_path)).step()
+    assert [(entry["event"], entry["log_level"]) for entry in logs] == [("backup_check_failed", "error")]
 
 
 @pytest.mark.asyncio

@@ -294,14 +294,22 @@ async def test_a_copy_older_than_the_role_is_verified_with_a_warning(source: URL
     assert [e["alembic_revision"] for e in logs if e["event"] == "restore_app_role_not_in_backup"] == ["0022"]
 
 
-async def _add_rule_model(url: URL, models: Path, *, status: str, files: bool = True) -> str:
+async def _add_rule_model(
+    url: URL, models: Path, *, status: str, files: bool = True, directory: str | None = None
+) -> str:
     """`rule_only`: файлів моделі й хешів немає, є лише `model_metadata.json` (так само, як у затвердженої)."""
     engine = make_engine(url)
     try:
         async with engine.begin() as conn:
             overrides: dict[str, Any] = {"label_type": "rule_only", "algorithm": "rule", "artifact_path": None}
-            overrides["metadata_json"] = {"label_type": "rule_only", "status": status, "seed": 7}
             version = f"rule-{uuid.uuid4().hex[:8]}"
+            recorded = str(models / version) if directory is None else directory
+            overrides["metadata_json"] = {
+                "label_type": "rule_only",
+                "status": status,
+                "seed": 7,
+                "artifact_dir": recorded,
+            }
             if status == "APPROVED":
                 overrides["live_corridor"] = {"r": "1"}
                 overrides["confirmed_audit_id"] = await make_audit(conn, "model.approve", target=version)
@@ -329,6 +337,21 @@ async def test_verify_finds_the_files_of_the_approved_model(source: URL, tmp_pat
     assert (made.models_error, made.models_incomplete) == (None, {})
     assert verified.model_count == 1
     assert not _events(logs, "backup_models_incomplete")
+    assert not _events(logs, "backup_models_elsewhere")
+
+
+async def test_verify_warns_when_the_bot_reads_the_model_from_elsewhere(
+    source: URL, tmp_path: Path, models: Path
+) -> None:
+    """Файли в копії придатні, але бот шукатиме їх у теці, записаній у рядку БД."""
+    assert source.database is not None
+    version = await _add_rule_model(source, models, status="APPROVED", directory="/another/repo/models/x")
+    settings = _settings(source, tmp_path)
+    with capture_logs() as logs:
+        await backup.run_dump(settings, DockerPgTools())
+        await backup.run_verify(settings, DockerPgTools(), restore_name=f"{source.database}_rc")
+    warnings = _events(logs, "backup_models_elsewhere")
+    assert [entry["models"] for entry in warnings] == [{version: "/another/repo/models/x"}] * 2
 
 
 async def test_verify_fails_without_the_files_of_the_approved_model(source: URL, tmp_path: Path, models: Path) -> None:

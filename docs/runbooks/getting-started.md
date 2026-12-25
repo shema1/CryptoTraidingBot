@@ -249,7 +249,8 @@ Heartbeat надсилається, лише поки торговий цикл 
    `backup_created` і `restore_verified`.
 3. Розклад на Mac: `scripts/macos/launch_agents.sh install-backup` (копія щодня о 04:20, перевірка 1-го о 05:20);
    на WSL2 і нативній Ubuntu — `scripts/wsl/systemd_units.sh install-backup` ([`autostart.md`](autostart.md)).
-4. Стан копій — `uv run python -m app.jobs.backup status` (код 24 — найновіша повна копія старша за 26 год).
+4. Стан копій — `uv run python -m app.jobs.backup status` (код 24 — свіжої повної копії немає:
+   вона старша за 26 год або в останній бракує файлів моделі `APPROVED`).
 
 Збій копії чи перевірки приходить у Telegram (якщо його налаштовано). Коли повної копії немає понад 26 год, торговий
 процес надсилає WARNING `backup_stale`; без `BACKUP_DIR` — лише там, де задано `HEARTBEAT_URL` або live-ключ. Як

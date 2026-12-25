@@ -111,7 +111,9 @@ uv run python -m app          # у фоні
 | `python -m app.jobs.backup status` до першої копії | код 24, `count: 0` |
 | `dump`, потім `status` | код 0; у теці `.dump`, `.json`, `.models.tar.gz` з правами 0600 і позначка `logs/backup/last-success-<БД>.json` |
 | Модель `APPROVED` у БД і її файли, `dump`, `verify` | код 0, `restore_verified`, `model_count: 1` |
-| Та сама модель без файлів, `dump`, `verify` | `dump` — код 0 і `backup_models_incomplete`, справна копія того дня лишається; `verify` — код 22, `models_incomplete` |
+| Та сама модель без файлів, `dump`, `verify` | `dump` — код 0 і `backup_models_incomplete`, справна копія того дня лишається, позначка `last-success-…` не змінюється; `status` — код 24, `approved_missing: 1`; `verify` — код 22, `models_incomplete` |
+| У рядку моделі записано іншу теку, ніж `models/` копії, `dump`, `verify` | попередження `backup_models_elsewhere` з цією текою, коди не змінюються |
+| Копія з часом у майбутньому (маніфест і файли), `dump`, `verify`, `status` | її не видалено, `backup_from_future`; `verify` бере найновішу справжню; `status` — `from_future: 1` |
 | Теки `models/` немає, `dump` | код 21, `backup_models_failed`; дамп і маніфест на місці |
 | `python -m app` з `BACKUP_DIR` без копій, зачекати 15 хв | один warning `backup_stale` (`never`), API і торговий процес працюють далі |
 

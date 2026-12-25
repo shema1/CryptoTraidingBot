@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,26 @@ def test_archive_holds_only_model_files(models: Path, tmp_path: Path) -> None:
         assert {member.mode for member in tar.getmembers()} == {0o600}
         assert {(member.uname, member.gname) for member in tar.getmembers()} == {("", "")}
     assert model_backup.check_archive(target, [row]) == {}
+
+
+def test_models_read_from_another_dir_are_listed(models: Path, tmp_path: Path) -> None:
+    """Бот читає файли з теки, записаної в рядку БД, а не з `models/` репозиторію."""
+    link = tmp_path / "link"
+    link.symlink_to(models, target_is_directory=True)
+    rows = [
+        replace(_put_meta(models, "here"), directory=str(models / "here")),
+        replace(_put_meta(models, "linked"), directory=str(link / "linked")),
+        replace(_put_meta(models, "other"), directory="/another/repo/models/other"),
+        replace(_put_rule(models, "relative"), directory="models/relative"),
+        replace(_put_rule(models, "renamed"), directory=str(models / "here")),
+        _put_rule(models, "unknown"),
+    ]
+    assert model_backup.models_elsewhere(models, rows) == {
+        "other": "/another/repo/models/other",
+        "relative": "models/relative",
+        "renamed": str(models / "here"),
+        "unknown": None,
+    }
 
 
 def test_empty_models_dir_gives_an_empty_archive(models: Path, tmp_path: Path) -> None:

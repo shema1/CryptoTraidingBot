@@ -66,13 +66,14 @@ class ArchiveStats:
 
 @dataclass(frozen=True, slots=True)
 class ModelRow:
-    """Рядок таблиці `models`, з яким звіряється архів."""
+    """Рядок таблиці `models`, з яким звіряється архів. `directory` — записана тека файлів: звідти їх читає бот."""
 
     version: str
     status: str
     label_type: str
     artifact_sha256: str | None
     metadata: Mapping[str, Any]
+    directory: str | None = None
 
 
 # ---------------------------------------------------------------------------------------------------- запис
@@ -155,19 +156,51 @@ async def fetch_model_rows(conn: asyncpg.Connection) -> tuple[ModelRow, ...]:
     if not await conn.fetchval("SELECT to_regclass('public.models') IS NOT NULL"):
         return ()
     rows = await conn.fetch(
-        "SELECT model_version, status, label_type, artifact_sha256, metadata_json::text AS metadata"
+        "SELECT model_version, status, label_type, artifact_path, artifact_sha256, metadata_json::text AS metadata"
         " FROM public.models ORDER BY model_version"
     )
-    return tuple(
-        ModelRow(
-            version=row["model_version"],
-            status=row["status"],
-            label_type=row["label_type"],
-            artifact_sha256=row["artifact_sha256"],
-            metadata=_object(row["metadata"]) or {},
+    result: list[ModelRow] = []
+    for row in rows:
+        metadata = _object(row["metadata"]) or {}
+        result.append(
+            ModelRow(
+                version=row["model_version"],
+                status=row["status"],
+                label_type=row["label_type"],
+                artifact_sha256=row["artifact_sha256"],
+                metadata=metadata,
+                directory=_recorded_dir(row["artifact_path"], metadata),
+            )
         )
-        for row in rows
-    )
+    return tuple(result)
+
+
+def _recorded_dir(artifact_path: str | None, metadata: Mapping[str, Any]) -> str | None:
+    """Та сама тека, що й `app.ml.artifacts._directory_of`: у `rule_only` файлу моделі немає, є лише `artifact_dir`."""
+    if artifact_path is not None:
+        return str(Path(artifact_path).parent)
+    directory = metadata.get("artifact_dir")
+    return directory if isinstance(directory, str) else None
+
+
+def models_elsewhere(root: Path, rows: Sequence[ModelRow]) -> dict[str, str | None]:
+    """Моделі, чиї файли бот читає не з `<root>/<версія>`: `{версія: записана тека}`.
+
+    Архів робиться з `root`, а бот іде за шляхом із рядка БД (інший worktree, комп'ютер чи перенесений репозиторій),
+    тож файли з копії треба розпакувати саме туди. Відносний шлях залежить від теки запуску — теж «не звідси»."""
+    result: dict[str, str | None] = {}
+    for row in rows:
+        try:
+            same = (
+                row.directory is not None
+                and Path(row.directory).is_absolute()
+                and Path(row.directory).resolve() == (root / row.version).resolve()
+            )
+        except (OSError, RuntimeError, ValueError):  # петля посилань чи непридатний шлях
+            same = False
+        if not same:
+            result[row.version] = row.directory
+    return result
 
 
 @dataclass(slots=True)
@@ -179,8 +212,9 @@ class _Archived:
 def check_archive(path: Path, rows: Sequence[ModelRow]) -> dict[str, str]:
     """Моделі з БД, для яких архів не дає придатних файлів: `{версія: код}`. Порожньо — усі на місці.
 
-    Звіряється те саме, що `load_registered_model` на старті бота: незмінні метадані й хеші файлів. Чи завантажить
-    LightGBM сам файл, тут не перевіряється.
+    Звіряються незмінні метадані й хеші файлів — ті самі, що їх перевіряє `load_registered_model` на старті бота. Але
+    бот читає теку, записану в рядку БД, а не цей архів: чи це та сама `models/`, каже `models_elsewhere`. Чи
+    завантажить LightGBM сам файл, тут не перевіряється.
     """
     archived = _read_archive(path)
     problems: dict[str, str] = {}
