@@ -161,7 +161,8 @@ scripts/wsl/systemd_units.sh status
 - розклад копій: `dump` щодня о 04:20, `verify` першого числа о 05:20 за місцевим часом WSL. Запуск, пропущений
   через вимкнений ПК, виконується одразу після старту (`Persistent=true`);
 - `BACKUP_DIR` — на іншому фізичному диску, ніж volume БД, тобто `/mnt/<диск>/…`. `/mnt/c` не годиться, якщо
-  Windows і WSL на одному диску: перевірка `st_dev` цього не бачить (T5.9);
+  Windows і WSL на одному диску: перевірка `st_dev` цього не бачить (T5.9). Як перевірити фізичний диск —
+  [`backup-restore.md`](backup-restore.md), «Диск копій: кроки власника»;
 - логи процесів — `logs/<процес>/`, вивід systemd — `logs/systemd/`;
 - перевірити юніти: `systemd-analyze --user verify ~/.config/systemd/user/backend.service`.
 

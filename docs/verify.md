@@ -100,6 +100,21 @@ uv run python -m app          # у фоні
 | Новий volume: окремий compose-файл у тимчасовій теці (своя назва проєкту й порт, `tmpfs` замість volume, `infra/db/init` змонтовано), `COMPOSE_FILE=<файл> PGRO_PASSWORD=… bash scripts/check_db.sh` до і після міграцій | усі рядки `ok`; без `POSTGRES_APP_PASSWORD` ініціалізація завершується, а `check_db.sh` каже `ctb_app не входить` |
 | Від `ctb_app`: `ALTER TABLE audit_log DISABLE TRIGGER ALL`, `SET session_replication_role = replica` | `must be owner of table audit_log`, `permission denied to set parameter` |
 
+### Резервні копії
+
+Команди з `apps/backend`, до змінних вище додай `COMPOSE_PROJECT_NAME=ctb-test` (**обов'язково**: інакше `pg_dump`
+піде не в тестовий контейнер), `BACKUP_DIR=<тимчасова тека>` і `BACKUP_ALLOW_SAME_DISK=true`. У `models/` репозиторію
+нічого не клади: теку для моделей підміняй у процесі (`backup.MODELS_DIR`).
+
+| Дія | Очікувано |
+|---|---|
+| `python -m app.jobs.backup status` до першої копії | код 24, `count: 0` |
+| `dump`, потім `status` | код 0; у теці `.dump`, `.json`, `.models.tar.gz` з правами 0600 і позначка `logs/backup/last-success-<БД>.json` |
+| Модель `APPROVED` у БД і її файли, `dump`, `verify` | код 0, `restore_verified`, `model_count: 1` |
+| Та сама модель без файлів, `dump`, `verify` | `dump` — код 0 і `backup_models_incomplete`, справна копія того дня лишається; `verify` — код 22, `models_incomplete` |
+| Теки `models/` немає, `dump` | код 21, `backup_models_failed`; дамп і маніфест на місці |
+| `python -m app` з `BACKUP_DIR` без копій, зачекати 15 хв | один warning `backup_stale` (`never`), API і торговий процес працюють далі |
+
 ### Веб: вхід
 
 | Дія | Очікувано |

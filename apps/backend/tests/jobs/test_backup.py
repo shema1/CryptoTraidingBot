@@ -8,7 +8,9 @@ from __future__ import annotations
 import contextlib
 import json
 import stat
-from collections.abc import AsyncIterator, Mapping
+import tarfile
+from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any
@@ -16,10 +18,11 @@ from typing import IO, Any
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from structlog.testing import capture_logs
 
 from app.core.config import Settings
 from app.core.telegram import TelegramUnavailable
-from app.jobs import backup
+from app.jobs import backup, backup_watch, model_backup
 from app.jobs.backup import (
     EXIT_BACKUP_DIR,
     EXIT_CONFIG_INVALID,
@@ -32,8 +35,10 @@ from app.jobs.backup import (
     KEEP_WEEKLY,
     BackupError,
     Manifest,
+    ModelsArchive,
     SnapshotInfo,
 )
+from app.jobs.model_backup import ModelRow
 
 DAY_MS = 86_400_000
 HOUR_MS = 3_600_000
@@ -52,8 +57,19 @@ def _settings(root: Path | None, **overrides: Any) -> Settings:
         "telegram_bot_token": None,
         "telegram_chat_id": None,
     }
+    if root is not None:
+        values["log_dir"] = root.parent / "logs"  # `dump` пише сюди позначку успіху
     values.update(overrides)
     return Settings(_env_file=None, **values)
+
+
+@pytest.fixture(autouse=True)
+def models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Порожня `models/` тесту замість справжньої теки репозиторію."""
+    path = tmp_path / "models"
+    path.mkdir()
+    monkeypatch.setattr(backup, "MODELS_DIR", path)
+    return path
 
 
 def _day(ms: int) -> tuple[int, int, int]:
@@ -138,8 +154,35 @@ def _manifest(created_ms: int = NOW, **overrides: Any) -> Manifest:
 
 
 def test_manifest_round_trip() -> None:
-    manifest = _manifest()
-    assert Manifest.from_json(manifest.to_json()) == manifest
+    for manifest in (_manifest(), _manifest(models=_models_archive()), _manifest(models_recorded=False)):
+        assert Manifest.from_json(manifest.to_json()) == manifest
+
+
+def test_old_manifest_differs_from_a_failed_models_copy() -> None:
+    payload = json.loads(_manifest().to_json())
+    assert payload["models"] is None
+    del payload["models"]
+    old = Manifest.from_json(json.dumps(payload))
+    assert (old.models, old.models_recorded) == (None, False)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"file": "../escape.models.tar.gz"},
+        {"file": "ctb-20261203T042000Z.models.tar.gz"},
+        {"sha256": "sha256:" + "1" * 64},
+        {"size_bytes": True},
+        {"model_count": -1},
+        {"approved_missing": None},
+    ],
+    ids=["escape", "other-copy", "prefixed-sha", "bool-size", "negative-count", "no-approved"],
+)
+def test_manifest_rejects_bad_models_archive(change: dict[str, object]) -> None:
+    payload = json.loads(_manifest(models=_models_archive()).to_json())
+    payload["models"].update(change)
+    with pytest.raises(ValueError):  # noqa: PT011 — важливо лише, що відмова
+        Manifest.from_json(json.dumps(payload))
 
 
 @pytest.mark.parametrize(
@@ -213,6 +256,45 @@ def test_same_disk_with_the_flag_is_marked(tmp_path: Path) -> None:
     assert stat.S_IMODE(checked.path.stat().st_mode) == 0o700
 
 
+def test_docker_data_dir_is_a_reference_disk() -> None:
+    """На Ubuntu volume БД може лежати на іншому диску, ніж репозиторій: копії поруч із ним — той самий диск."""
+    defaults = backup.check_backup_dir.__kwdefaults__
+    assert defaults is not None
+    assert Path("/var/lib/docker") in defaults["reference_paths"]
+
+
+def test_unreadable_reference_is_skipped_with_a_warning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "bk"
+    root.mkdir()
+    hidden = tmp_path / "docker"
+    real = Path.stat
+
+    def fake_stat(self: Path, **kwargs: Any) -> Any:
+        if self == hidden:
+            raise PermissionError(13, "denied")
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    with capture_logs() as logs:
+        checked = backup.check_backup_dir(
+            root, DB, allow_same_disk=False, reference_paths=(hidden,), repo_root=tmp_path / "repo"
+        )
+    assert checked.same_disk is False
+    assert [entry["event"] for entry in logs] == ["backup_reference_unreadable"]
+
+
+def test_unreadable_backup_dir_has_its_own_reason(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = tmp_path / "bk"
+
+    def denied(self: Path) -> bool:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(Path, "is_dir", denied)
+    with pytest.raises(BackupError) as excinfo:
+        backup.check_backup_dir(root, DB, allow_same_disk=True, repo_root=tmp_path / "repo")
+    assert (excinfo.value.reason, excinfo.value.exit_code) == ("backup_dir_unreadable", EXIT_BACKUP_DIR)
+
+
 def test_other_device_is_not_same_disk(tmp_path: Path) -> None:
     root = tmp_path / "bk"
     root.mkdir()
@@ -245,8 +327,16 @@ def test_settings_backup_dir_must_be_absolute() -> None:
 # ------------------------------------------------------------------------------------------ список і ротація файлів
 
 
-def _put(directory: Path, created_ms: int, content: bytes = b"PGDM", **overrides: Any) -> Manifest:
-    manifest = _manifest(created_ms, size_bytes=len(content), **overrides)
+def _models_archive(created_ms: int = NOW, content: bytes = b"TGZ") -> ModelsArchive:
+    return ModelsArchive(f"{backup.backup_stem(DB, created_ms)}.models.tar.gz", len(content), "1" * 64, 1)
+
+
+def _put(directory: Path, created_ms: int, content: bytes = b"PGDM", *, full: bool = True, **over: Any) -> Manifest:
+    """Готова копія; `full` — разом з архівом `models/`."""
+    if full:
+        over.setdefault("models", _models_archive(created_ms))
+        (directory / _models_archive(created_ms).file).write_bytes(b"TGZ")
+    manifest = _manifest(created_ms, size_bytes=len(content), **over)
     (directory / manifest.dump_file).write_bytes(content)
     (directory / f"{backup.backup_stem(DB, created_ms)}.json").write_text(manifest.to_json(), encoding="utf-8")
     return manifest
@@ -276,8 +366,85 @@ def test_rotate_removes_both_files_of_old_backups(tmp_path: Path) -> None:
     assert len(removed) == 40 - len(entries)
     dumps = {path.name for path in tmp_path.glob("*.dump")}
     manifests = {path.name for path in tmp_path.glob("*.json")}
-    assert len(dumps) == len(manifests) == len(entries)
+    archives = {path.name for path in tmp_path.glob("*.models.tar.gz")}
+    assert len(dumps) == len(manifests) == len(archives) == len(entries)
     assert unknown.exists()
+
+
+def test_copy_without_its_models_archive_is_listed_as_incomplete(tmp_path: Path) -> None:
+    """Дамп БД придатний, тож копія не зникає зі списку (і ротація її бачить), але повною вона не є."""
+    _put(tmp_path, NOW)
+    lost = _put(tmp_path, NOW - DAY_MS)
+    resized = _put(tmp_path, NOW - 2 * DAY_MS)
+    assert lost.models is not None
+    assert resized.models is not None
+    (tmp_path / lost.models.file).unlink()
+    (tmp_path / resized.models.file).write_bytes(b"T")
+    _put(tmp_path, NOW - 3 * DAY_MS, full=False)
+    assert [entry.complete for entry in backup.list_backups(tmp_path, DB)] == [True, False, False, False]
+
+
+def test_incomplete_copies_do_not_push_out_the_complete_ones(tmp_path: Path) -> None:
+    """`models/` не копіюється вже місяць: остання повна копія лишається, хоча щодня є новіший дамп."""
+    for i in range(1, 30):
+        _put(tmp_path, NOW - i * DAY_MS, full=False)
+    _put(tmp_path, NOW - 40 * DAY_MS)
+    _put(tmp_path, NOW - 2 * DAY_MS - HOUR_MS)  # повна того самого дня, що й новіша неповна
+    backup.rotate(tmp_path, DB)
+    kept = {entry.created_ms for entry in backup.list_backups(tmp_path, DB) if entry.complete}
+    assert kept == {NOW - 40 * DAY_MS, NOW - 2 * DAY_MS - HOUR_MS}
+
+
+def test_archive_without_an_approved_model_does_not_push_out_the_good_copy(tmp_path: Path) -> None:
+    """`dump` з іншого worktree (там немає файлів затвердженої моделі) не стирає справної копії того самого дня."""
+    good = NOW - HOUR_MS
+    _put(tmp_path, good)
+    _put(tmp_path, NOW, models=replace(_models_archive(NOW), approved_missing=1))
+    backup.rotate(tmp_path, DB)
+    assert {entry.created_ms for entry in backup.list_backups(tmp_path, DB)} == {NOW, good}
+
+
+def test_first_complete_copy_keeps_the_older_database_dumps(tmp_path: Path) -> None:
+    old = [NOW - i * DAY_MS for i in range(1, 30)]
+    for ms in old:
+        _put(tmp_path, ms, full=False, models_recorded=False)
+    _put(tmp_path, NOW)
+    backup.rotate(tmp_path, DB)
+    assert {entry.created_ms for entry in backup.list_backups(tmp_path, DB)} == backup.select_kept([NOW, *old])
+
+
+@given(
+    created=st.lists(
+        st.tuples(st.integers(min_value=0, max_value=80 * 24), st.booleans()), min_size=1, max_size=60, unique=True
+    )
+)
+@settings(max_examples=100, deadline=None)
+def test_rotation_with_incomplete_copies_properties(
+    tmp_path_factory: pytest.TempPathFactory, created: list[tuple[int, bool]]
+) -> None:
+    directory = tmp_path_factory.mktemp("rotation")
+    copies = {NOW - hours * HOUR_MS: full for hours, full in created}
+    for ms, full in copies.items():
+        _put(directory, ms, full=full)
+    backup.rotate(directory, DB)
+    kept = {entry.created_ms: entry.complete for entry in backup.list_backups(directory, DB)}
+    assert max(copies) in kept
+    complete = [ms for ms, full in copies.items() if full]
+    assert backup.select_kept(complete) <= {ms for ms, full in kept.items() if full}
+    assert backup.select_kept(list(copies)) <= set(kept)
+    assert len(kept) <= 2 * (KEEP_DAILY + KEEP_WEEKLY)
+
+
+def test_rotation_removes_an_archive_the_manifest_does_not_know(tmp_path: Path) -> None:
+    """Живлення зникло між архівом і маніфестом: архів без згадки не лишається назавжди."""
+    for i in range(60):
+        _put(tmp_path, NOW - i * DAY_MS)
+    orphan = _put(tmp_path, NOW - 90 * DAY_MS, full=False)
+    archive = tmp_path / _models_archive(NOW - 90 * DAY_MS).file
+    archive.write_bytes(b"TGZ")
+    backup.rotate(tmp_path, DB)
+    assert not (tmp_path / orphan.dump_file).exists()
+    assert not archive.exists()
 
 
 # ---------------------------------------------------------------------------------------------------- dump
@@ -301,7 +468,9 @@ class FakeTools:
         self.restores.append(database)
 
 
-def _snapshot(counts: Mapping[str, int] = COUNTS, size: int = 10_000) -> backup.OpenSnapshot:
+def _snapshot(
+    counts: Mapping[str, int] = COUNTS, size: int = 10_000, models: tuple[ModelRow, ...] = ()
+) -> backup.OpenSnapshot:
     @contextlib.asynccontextmanager
     async def open_snapshot(_: Settings) -> AsyncIterator[SnapshotInfo]:
         yield SnapshotInfo(
@@ -311,6 +480,7 @@ def _snapshot(counts: Mapping[str, int] = COUNTS, size: int = 10_000) -> backup.
             alembic_revision="0017",
             row_counts=dict(counts),
             database_size_bytes=size,
+            models=models,
         )
 
     return open_snapshot
@@ -446,6 +616,166 @@ async def test_dump_refuses_same_disk_without_the_flag(same_disk_root: Path) -> 
     assert tools.dumps == []
 
 
+# ---------------------------------------------------------------------------------------------------- models/
+
+
+def _put_rule_model(models: Path, version: str = "rule-1", status: str = "APPROVED") -> ModelRow:
+    (models / version).mkdir()
+    metadata = {"model_version": version, "status": status}
+    (models / version / "model_metadata.json").write_text(json.dumps(metadata), encoding="utf-8")
+    return ModelRow(version, status, "rule_only", None, metadata)
+
+
+def _mark_reason(root: Path) -> str | None:
+    finding = backup_watch.check(_settings(root))
+    return None if finding is None else finding.reason
+
+
+@pytest.mark.asyncio
+async def test_dump_puts_models_next_to_the_database(root: Path, models: Path, fake_clock: Any) -> None:
+    fake_clock.set_now(NOW)
+    row = _put_rule_model(models)
+    result = await backup.run_dump(_settings(root), FakeTools(), snapshot=_snapshot(models=(row,)), disk_free=_plenty)
+    archive = result.entry.models_path
+    assert archive is not None
+    assert archive.name == "ctb-20261204T042000Z.models.tar.gz"
+    assert stat.S_IMODE(archive.stat().st_mode) == 0o600
+    recorded = result.entry.manifest.models
+    assert recorded is not None
+    assert (recorded.sha256, recorded.model_count) == (backup.sha256_file(archive), 1)
+    assert (result.models_error, result.models_incomplete) == (None, {})
+    assert backup.list_backups(archive.parent, DB) == [result.entry]
+    assert _mark_reason(root) is None
+
+
+def _fail_archive(error: Exception) -> Callable[..., Any]:
+    def write_archive(scan: model_backup.ModelsScan, target: Path) -> model_backup.ArchiveStats:
+        target.write_bytes(b"half")
+        raise error
+
+    return write_archive
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError(28, "No space left on device"), PermissionError(13, "denied"), tarfile.TarError("bug")],
+    ids=["no-space", "denied", "tar"],
+)
+@pytest.mark.asyncio
+async def test_failed_archive_keeps_the_dump_and_still_rotates(
+    root: Path, fake_clock: Any, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    directory = root / DB
+    directory.mkdir()
+    for i in range(1, 60):
+        _put(directory, NOW - i * DAY_MS, full=i == 50)
+    fake_clock.set_now(NOW)
+    monkeypatch.setattr(backup, "open_snapshot", _snapshot({**COUNTS, "public.candles": 10}))
+    monkeypatch.setattr(backup, "_disk_free", _plenty)
+    monkeypatch.setattr(backup, "write_archive", _fail_archive(error))
+    alerts = FakeAlerts()
+    code = await backup.run(_settings(root), backup.COMMAND_DUMP, tools=FakeTools(), alerts=lambda _: alerts)
+    assert code == EXIT_DUMP_FAILED
+    (text,) = alerts.sent
+    assert "Дамп БД збережено, models/ — ні: models_copy_failed" in text
+    assert "public.candles: 1000 → 10" in text  # попередження про дамп не губиться
+    entries = backup.list_backups(directory, DB)
+    assert entries[0].created_ms == NOW
+    assert (entries[0].manifest.models, entries[0].manifest.models_recorded) == (None, True)
+    assert len(entries) <= KEEP_DAILY + KEEP_WEEKLY + 1
+    assert [entry.created_ms for entry in entries if entry.complete] == [NOW - 50 * DAY_MS]
+    assert not list(directory.glob("*.partial"))
+    assert _mark_reason(root) == "never"
+
+
+@pytest.mark.asyncio
+async def test_power_loss_between_dump_and_archive_keeps_the_dump(
+    root: Path, fake_clock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_clock.set_now(NOW)
+    seen: list[backup.BackupEntry] = []
+
+    class PowerLossError(BaseException):
+        pass
+
+    def write_archive(scan: model_backup.ModelsScan, target: Path) -> model_backup.ArchiveStats:
+        # Стан диска в мить обриву: дамп уже завершена копія, архіву ще немає.
+        seen.extend(backup.list_backups(target.parent, DB))
+        raise PowerLossError
+
+    monkeypatch.setattr(backup, "write_archive", write_archive)
+    with pytest.raises(PowerLossError):
+        await backup.run_dump(_settings(root), FakeTools(), snapshot=_snapshot(), disk_free=_plenty)
+    (entry,) = seen
+    assert entry.dump_path.read_bytes() == b"PGDMP-fake"
+    assert (entry.complete, entry.manifest.models) == (False, None)
+    assert _mark_reason(root) == "never"
+
+
+@pytest.mark.asyncio
+async def test_models_never_fill_the_disk(root: Path, models: Path, fake_clock: Any) -> None:
+    """Місця вистачає на дамп, але не на `models/`: збій лише архіву, межа 5 ГіБ та сама."""
+    fake_clock.set_now(NOW)
+    _put_rule_model(models)
+    free = iter([100 * 1024**3, backup.MIN_FREE_AFTER_BYTES])
+    result = await backup.run_dump(_settings(root), FakeTools(), snapshot=_snapshot(), disk_free=lambda _: next(free))
+    assert result.models_error is not None
+    assert (result.models_error.reason, result.models_error.exit_code) == ("models_disk_full", EXIT_DUMP_FAILED)
+    assert not list((root / DB).glob("*.models.tar.gz*"))
+
+
+@pytest.mark.asyncio
+async def test_missing_models_dir_fails_only_the_archive(
+    root: Path, tmp_path: Path, fake_clock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_clock.set_now(NOW)
+    monkeypatch.setattr(backup, "MODELS_DIR", tmp_path / "no-such-dir")
+    result = await backup.run_dump(_settings(root), FakeTools(), snapshot=_snapshot(), disk_free=_plenty)
+    assert result.models_error is not None
+    assert result.models_error.reason == "models_dir_missing"
+    assert result.entry.dump_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_approved_model_from_another_worktree_is_reported_at_once(
+    root: Path, fake_clock: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_clock.set_now(NOW)
+    rows = (
+        ModelRow("elsewhere-1", "APPROVED", "meta", "sha256:x", {}),
+        ModelRow("draft-1", "CANDIDATE", "meta", "sha256:x", {}),
+    )
+    monkeypatch.setattr(backup, "open_snapshot", _snapshot(models=rows))
+    monkeypatch.setattr(backup, "_disk_free", _plenty)
+    alerts = FakeAlerts()
+    code = await backup.run(_settings(root), backup.COMMAND_DUMP, tools=FakeTools(), alerts=lambda _: alerts)
+    assert code == EXIT_OK
+    (text,) = alerts.sent
+    assert "elsewhere-1: metadata_missing" in text
+    assert "draft-1" not in text
+
+
+@pytest.mark.asyncio
+async def test_unwritten_mark_does_not_fail_the_copy(root: Path, fake_clock: Any) -> None:
+    fake_clock.set_now(NOW)
+    (root.parent / "logs").write_text("не тека", encoding="utf-8")
+    with capture_logs() as logs:
+        result = await backup.run_dump(_settings(root), FakeTools(), snapshot=_snapshot(), disk_free=_plenty)
+    assert (result.models_error, result.entry.complete) == (None, True)
+    assert "backup_mark_write_failed" in [entry["event"] for entry in logs]
+
+
+@pytest.mark.asyncio
+async def test_failed_dump_leaves_the_old_mark(root: Path, fake_clock: Any) -> None:
+    fake_clock.set_now(NOW)
+    await backup.run_dump(_settings(root), FakeTools(), snapshot=_snapshot(), disk_free=_plenty)
+    fake_clock.set_now(NOW + 27 * HOUR_MS)
+    failing = FakeTools(error=BackupError("pg_dump_failed", EXIT_DUMP_FAILED))
+    with pytest.raises(BackupError):
+        await backup.run_dump(_settings(root), failing, snapshot=_snapshot(), disk_free=_plenty)
+    assert _mark_reason(root) == "stale"
+
+
 # ---------------------------------------------------------------------------------------------------- verify
 
 
@@ -471,6 +801,28 @@ async def test_verify_rejects_corrupted_dump_before_touching_the_db(root: Path, 
     assert tools.restores == []
 
 
+@pytest.mark.parametrize(
+    ("damage", "reason"),
+    [
+        (lambda path: path.write_bytes(bytes([path.read_bytes()[0] ^ 0xFF]) + path.read_bytes()[1:]), "checksum"),
+        (lambda path: path.unlink(), "missing"),
+    ],
+    ids=["changed", "removed"],
+)
+@pytest.mark.asyncio
+async def test_verify_rejects_a_damaged_models_archive_before_touching_the_db(
+    root: Path, fake_clock: Any, damage: Callable[[Path], object], reason: str
+) -> None:
+    fake_clock.set_now(NOW)
+    made = await backup.run_dump(_settings(root), FakeTools(), snapshot=_snapshot(), disk_free=_plenty)
+    assert made.entry.models_path is not None
+    damage(made.entry.models_path)
+    with pytest.raises(BackupError) as excinfo:
+        await backup.run_verify(_settings(root, postgres_port=1), FakeTools())
+    expected = {"checksum": "models_checksum_mismatch", "missing": "models_archive_missing"}[reason]
+    assert (excinfo.value.reason, excinfo.value.exit_code) == (expected, EXIT_VERIFY_FAILED)
+
+
 @pytest.mark.asyncio
 async def test_verify_file_must_be_a_complete_backup(root: Path, fake_clock: Any) -> None:
     fake_clock.set_now(NOW)
@@ -493,6 +845,31 @@ def test_status_is_stale_without_fresh_backup(root: Path, fake_clock: Any) -> No
     assert (fresh.stale, fresh.count, fresh.newest_age_ms) == (False, 1, 25 * HOUR_MS)
     fake_clock.set_now(NOW + 2 * HOUR_MS)
     assert backup.run_status(_settings(root), disk_free=_plenty).stale is True
+
+
+@pytest.mark.parametrize("over", [{}, {"models_recorded": False}], ids=["models-failed", "before-t5.21"])
+def test_status_counts_only_copies_with_models(root: Path, fake_clock: Any, over: dict[str, Any]) -> None:
+    directory = root / DB
+    directory.mkdir()
+    fake_clock.set_now(NOW)
+    _put(directory, NOW - HOUR_MS, full=False, **over)
+    result = backup.run_status(_settings(root), disk_free=_plenty)
+    assert (result.stale, result.count, result.newest_age_ms) == (True, 1, None)
+    _put(directory, NOW - 2 * HOUR_MS)
+    result = backup.run_status(_settings(root), disk_free=_plenty)
+    assert (result.stale, result.newest_age_ms) == (False, 2 * HOUR_MS)
+
+
+def test_status_does_not_trust_a_copy_from_the_future(root: Path, fake_clock: Any) -> None:
+    """Раніше від'ємний вік рахувався свіжим, скільки б не минуло без копій."""
+    directory = root / DB
+    directory.mkdir()
+    fake_clock.set_now(NOW)
+    _put(directory, NOW + 2 * HOUR_MS)
+    assert backup.run_status(_settings(root), disk_free=_plenty).stale is True
+    _put(directory, NOW - HOUR_MS)
+    result = backup.run_status(_settings(root), disk_free=_plenty)
+    assert (result.stale, result.newest_age_ms) == (False, HOUR_MS)
 
 
 class FakeAlerts:

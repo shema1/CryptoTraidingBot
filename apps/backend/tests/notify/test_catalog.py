@@ -68,6 +68,8 @@ HANDED_OVER_WARNING = (
     "live_account_without_heartbeat",
     # T5.20 (рішення 0056): час закриття позиції в майбутньому — бот не входить, доки свічка його не мине.
     "bot_position_closed_in_future",
+    # T5.21: копії БД і models/ немає або вона старша за 26 год.
+    "backup_stale",
 )
 
 
@@ -91,6 +93,12 @@ def test_handed_over_warning_events_are_alerts(event: str) -> None:
     alert = alert_for("warning", fields(event, account_id=ACCOUNT, symbol="BTCUSDT"))
     assert alert is not None
     assert alert.severity is Severity.WARNING
+
+
+def test_backup_reasons_are_separate_alerts() -> None:
+    alerts = [alert_for("warning", fields("backup_stale", reason=reason)) for reason in ("never", "stale")]
+    keys = {alert.key for alert in alerts if alert is not None}
+    assert len(keys) == 2
 
 
 def test_catalog_names_exist_in_the_code() -> None:

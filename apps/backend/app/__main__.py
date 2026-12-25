@@ -8,8 +8,9 @@ single-instance lock (`app/core/instance_lock.py`) → робота під lock 
 (`app/trading/runtime.py`, T5.1): перевірка дозволів ключів (ТЗ §14, T3.6), акаунти цього комп'ютера з потоком,
 захистом, Emergency Stop і звірками; цикли ботів — T5.2. Сповіщення й команди Telegram (`app/notify/service.py`,
 T5.6) — якщо задано `TELEGRAM_*`: їхній збій торгівлю не зупиняє. Dead-man's switch (`app/core/heartbeat.py`, T5.7) —
-якщо задано `HEARTBEAT_URL`: ping лише поки торговий цикл живий. Лімітер REST торгового процесу (`RateLimiter`,
-роль `trading`) — один на всю роботу; черга UID — на акаунт (T3.8).
+якщо задано `HEARTBEAT_URL`: ping лише поки торговий цикл живий. Вік останньої резервної копії
+(`app/jobs/backup_watch.py`, T5.21) — лише сповіщення. Лімітер REST торгового процесу (`RateLimiter`, роль `trading`) —
+один на всю роботу; черга UID — на акаунт (T3.8).
 
 `--force-takeover` — лише людиною з інтерактивного терміналу після перевірки, що старий процес не працює:
 без TTY процес відмовляє ще до підключення до БД (прапорець у конфігу служби launchd/systemd вбивав би робочий
@@ -54,6 +55,7 @@ from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.core.tty import interactive_terminal as _interactive_terminal
 from app.core.tty import read_stdin_line as _read_stdin_line
 from app.exchange.rate_limit import ProcessRole, RateLimiter
+from app.jobs import backup_watch
 from app.notify.router import LogRouter
 from app.notify.service import STOP_BUDGET_MS, Notifications
 from app.notify.stop_all import EmergencyLookup
@@ -246,6 +248,9 @@ async def _work(settings: Settings, lock: InstanceLock, router: LogRouter) -> No
         heartbeat_task, heartbeat_view = _start_heartbeat(settings, runtime)
         if heartbeat_task is not None:
             tasks.append(heartbeat_task)  # зупиняється разом із роботою; її кінець роботу не завершує
+        backup_task = _start_backup_watch(settings)
+        if backup_task is not None:
+            tasks.append(backup_task)  # так само
         api = asyncio.create_task(
             serve_api(
                 settings,
@@ -322,6 +327,31 @@ def _start_heartbeat(settings: Settings, runtime: TradingRuntime) -> tuple[async
     except Exception as exc:  # noqa: BLE001 — fail-open лише для heartbeat: захист і торгівля важливіші
         _log.critical("heartbeat_start_failed", error_type=type(exc).__name__)
         return None, None
+
+
+def _start_backup_watch(settings: Settings) -> asyncio.Task[None] | None:
+    """Warning, коли свіжої резервної копії немає (T5.21). Лише сповіщення: збій запуску чи смерть задачі — у лозі."""
+    try:
+        if not backup_watch.enabled(settings):
+            _log.info("backup_watch_disabled", hint="BACKUP_DIR порожній: копій БД немає, і про це не нагадуємо")
+            return None
+        task = asyncio.create_task(backup_watch.BackupWatch(settings).run(), name="backup_watch")
+        task.add_done_callback(_backup_watch_done)
+        return task
+    except Exception as exc:  # noqa: BLE001 — fail-open лише для сповіщення: захист і торгівля важливіші
+        _log.error("backup_watch_start_failed", error_type=type(exc).__name__)
+        return None
+
+
+def _backup_watch_done(task: asyncio.Task[None]) -> None:
+    if task.cancelled():
+        return
+    error = task.exception()
+    _log.error(
+        "backup_watch_died",
+        error_type=None if error is None else type(error).__name__,
+        hint="про стару копію не нагадаємо до перезапуску процесу; торгівля й захист не зачеплені",
+    )
 
 
 def _ui_feed_done(task: asyncio.Task[None]) -> None:

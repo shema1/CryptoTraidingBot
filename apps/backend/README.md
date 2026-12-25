@@ -33,7 +33,7 @@ uv run python -m app.jobs.worker                  # воркер задач (bac
 uv run python -m app.data.collector               # колектор ліквідацій і деривативів; без торгових ключів і без API_TOKEN
 uv run python -m app.jobs.enqueue market-data     # поставити воркеру кеш інструментів і історію ринку (лише БД, без мережі)
 uv run python -m app.jobs.enqueue order-flow      # потік ордерів з архіву угод Bybit (лише БД; виконує воркер, ≈ 12–17 год)
-uv run python -m app.jobs.backup dump             # резервна копія БД у BACKUP_DIR (pg_dump у контейнері) + ротація 7+4
+uv run python -m app.jobs.backup dump             # резервна копія БД і models/ у BACKUP_DIR (pg_dump у контейнері) + ротація 7+4
 uv run python -m app.jobs.backup verify           # відновити найновішу копію в тимчасову БД і звірити кількості рядків
 uv run python -m app.jobs.backup status           # кількість і вік копій, місце на диску (код 24 — копія старша 26 год)
 uv run python -m app.keys confirm --account <назва> --reason "<що перевірено>"   # підтвердити ключ UNVERIFIABLE (лише з терміналу)
@@ -240,17 +240,20 @@ T5.9, ТЗ §12.2; модуль — `app/jobs/backup.py` (опис — [`app/job
 копій (`flock` файла `.lock`). Логи — `logs/backup/`.
 
 - `dump` — `pg_dump --format=custom` у контейнері (`docker compose exec -T timescaledb`) зі знімка, експортованого
-  `pg_export_snapshot()`; маніфест з точними кількостями рядків того самого знімка; ротація 7 щоденних + 4 тижневі.
-- `verify [--file ШЛЯХ]` — sha256, версія TimescaleDB, відновлення в `<POSTGRES_DB>_restore_check`
+  `pg_export_snapshot()`; маніфест з точними кількостями рядків того самого знімка; архів `models/` поруч
+  (рішення [0071](../../docs/decisions/0071-backup-models-and-staleness.md)); ротація 7 щоденних + 4 тижневі.
+- `verify [--file ШЛЯХ]` — sha256 дампу й архіву, версія TimescaleDB, відновлення в `<POSTGRES_DB>_restore_check`
   (`timescaledb_pre_restore` → `pg_restore --exit-on-error` → `timescaledb_post_restore`), звірка кількостей рядків
-  кожної таблиці й прав ролі `ctb_app`; тимчасова БД видаляється завжди.
-- `status` — копії, вік найновішої, місце на диску.
-- Невдалі `dump`/`verify`, зменшення свічок чи ордерів і вдалий `verify` — одне повідомлення в Telegram (якщо
-  `TELEGRAM_*` задані), без повторів.
+  кожної таблиці, прав ролі `ctb_app` і файлів моделей `APPROVED`; тимчасова БД видаляється завжди.
+- `status` — копії, вік найновішої повної (з `models/`), місце на диску.
+- Невдалі `dump`/`verify`, дамп без `models/`, брак файлів моделі `APPROVED`, зменшення свічок чи ордерів і вдалий
+  `verify` — одне повідомлення в Telegram (якщо `TELEGRAM_*` задані), без повторів.
+- Торговий процес (`python -m app`) попереджає `backup_stale`, якщо повної копії немає понад 26 год (T5.21).
 - Коди: 0 — успіх; 1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 15 — конфіг (немає
   `POSTGRES_PASSWORD` чи `BACKUP_DIR`, непідтримувана назва БД); 20 — тека копій непридатна (немає, у репозиторії,
-  той самий диск без `BACKUP_ALLOW_SAME_DISK`, мало місця, зайнята іншим запуском); 21 — копія не вдалась;
-  22 — перевірка не пройшла; 23 — немає копії; 24 — `status`: копій немає або найновіша старша за 26 год.
+  той самий диск без `BACKUP_ALLOW_SAME_DISK`, мало місця, зайнята іншим запуском); 21 — копія не вдалась
+  або дамп є, а `models/` — ні; 22 — перевірка не пройшла; 23 — немає копії; 24 — `status`: повної копії немає, вона
+  старша за 26 год або її час у майбутньому.
 - Розклад на macOS — `scripts/macos/launch_agents.sh install-backup` (`dump` щодня о 04:20, `verify` 1-го числа
   о 05:20, місцевий час); на Windows/WSL2 — таймери systemd `scripts/wsl/systemd_units.sh install-backup` (T5.10).
 

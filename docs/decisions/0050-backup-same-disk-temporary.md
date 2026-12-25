@@ -29,3 +29,6 @@
   пройде без прапорця. Власник обирає справді інший носій (USB/SSD, NAS).
 - **Зняти виняток** — перед Live (T8.1): `BACKUP_DIR` на іншому диску, `BACKUP_ALLOW_SAME_DISK` порожній або `false`,
   `python -m app.jobs.backup status` без `same_disk=true`.
+- **Стан (2026-12-25, T5.21, рішення [`0071`](0071-backup-models-and-staleness.md)):** виняток ще діє, з коду його не
+  прибрано: без нього комп'ютер з одним диском лишився б без копій. До порівняння `st_dev` додано `/var/lib/docker`.
+  Кроки власника — `docs/runbooks/backup-restore.md`, «Диск копій».

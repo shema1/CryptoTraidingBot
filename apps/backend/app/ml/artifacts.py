@@ -92,6 +92,9 @@ from app.ml.meta_model import (
     fit_frozen_meta,
 )
 from app.ml.models import (
+    CALIBRATOR_FILE as CALIBRATOR_FILE,
+)
+from app.ml.models import (
     LABEL_TYPES,
     MECHANICAL_KEY,
     MODEL_MECHANICAL,
@@ -99,7 +102,14 @@ from app.ml.models import (
     ExperimentTrial,
     HoldoutOpening,
     ModelArtifact,
+    immutable_metadata,
     is_mechanical,
+)
+from app.ml.models import (
+    METADATA_FILE as METADATA_FILE,
+)
+from app.ml.models import (
+    MODEL_FILE as MODEL_FILE,
 )
 from app.ml.recheck_proof import trial_sha256
 from app.ml.statistics import (
@@ -139,9 +149,6 @@ from app.risk.numbers import fixed_context, require_decimal
 
 SessionFactory = async_sessionmaker[AsyncSession]
 MarketField = Literal["symbol", "timeframe"]
-METADATA_FILE = "model_metadata.json"
-MODEL_FILE = "model.txt"
-CALIBRATOR_FILE = "calibrator.json"
 GIT_TIMEOUT_S = 10
 
 HOLDOUT_MIN_TRADES = 30
@@ -755,7 +762,7 @@ async def load_registered_model(session: AsyncSession, model_version: str) -> Lo
     row = await _model(session, model_version)
     loaded = await asyncio.to_thread(load_model, _directory_of(row))
     stored = dict(row.metadata_json)
-    if _immutable(loaded.metadata) != _immutable(stored):
+    if immutable_metadata(loaded.metadata) != immutable_metadata(stored):
         raise ArtifactError("model_metadata.json не збігається з БД")
     if stored.get("status") != row.status:
         raise ArtifactError("статус у metadata_json не збігається з рядком БД")
@@ -2529,20 +2536,6 @@ def _write_json(path: Path, payload: Mapping[str, Any]) -> None:
     scratch = path.with_name(f".{path.name}.tmp")
     scratch.write_text(text, encoding="utf-8")
     os.replace(scratch, path)
-
-
-# Поля, які змінює перехід статусу. Решта метаданих після реєстрації не змінюється.
-_MUTABLE_KEYS = frozenset({"status", "live_corridor", "n_trials_total", "metrics", "approval_audit_after_id"})
-
-
-def _immutable(metadata: Mapping[str, Any]) -> dict[str, Any]:
-    fixed = {key: value for key, value in metadata.items() if key not in _MUTABLE_KEYS}
-    reproducibility = fixed.get("reproducibility")
-    if isinstance(reproducibility, Mapping):
-        fixed["reproducibility"] = {
-            key: value for key, value in reproducibility.items() if key != "corridor_replicates"
-        }
-    return fixed
 
 
 def _canonical(value: Any) -> Any:

@@ -619,6 +619,72 @@ def test_heartbeat_is_off_without_url(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _REAL_START_HEARTBEAT(settings, None) == (None, None)  # type: ignore[arg-type]
 
 
+class FakeBackupWatch:
+    instances: ClassVar[list[FakeBackupWatch]] = []
+    run_error: ClassVar[BaseException | None] = None
+    init_error: ClassVar[BaseException | None] = None
+
+    def __init__(self, settings: Settings) -> None:
+        if FakeBackupWatch.init_error is not None:
+            raise FakeBackupWatch.init_error
+        self.stopped_before_release: bool | None = None
+        FakeBackupWatch.instances.append(self)
+
+    async def run(self) -> None:
+        if FakeBackupWatch.run_error is not None:
+            raise FakeBackupWatch.run_error
+        try:
+            await asyncio.Event().wait()
+        finally:
+            self.stopped_before_release = not FakeLock.instances[0].released
+
+
+@pytest.mark.parametrize(
+    ("init_error", "run_error", "logged"),
+    [
+        (None, None, []),
+        (None, RuntimeError("bug"), ["backup_watch_died"]),
+        (RuntimeError("bug"), None, ["backup_watch_start_failed"]),
+    ],
+    ids=["works", "dies", "does-not-start"],
+)
+def test_backup_watch_never_stops_the_trading_runtime(
+    fake_lock: type[FakeLock],
+    fake_runtime: type[FakeRuntime],
+    monkeypatch: pytest.MonkeyPatch,
+    init_error: BaseException | None,
+    run_error: BaseException | None,
+    logged: list[str],
+) -> None:
+    FakeBackupWatch.instances = []
+    FakeBackupWatch.init_error = init_error
+    FakeBackupWatch.run_error = run_error
+    alive_after: list[bool] = []
+
+    async def fake_serve_api(settings: Settings, lock: object, **kwargs: object) -> None:
+        await asyncio.sleep(0.02)
+        alive_after.append(not FakeRuntime.instances[0].cancelled)
+
+    errors: list[str] = []
+    monkeypatch.setattr(backend._log, "error", lambda event, **fields: errors.append(event))
+    # `_env` задає HEARTBEAT_URL, тож перевірка ввімкнена й без BACKUP_DIR.
+    monkeypatch.setattr(backend.backup_watch, "BackupWatch", FakeBackupWatch)
+    monkeypatch.setattr(backend, "serve_api", fake_serve_api)
+    monkeypatch.setattr(backend, "run_exclusive", _run_body)
+    assert backend.main([]) == backend.EXIT_OK
+    assert alive_after == [True]
+    assert errors == logged
+    if not logged:
+        (watch,) = FakeBackupWatch.instances
+        assert watch.stopped_before_release is True
+
+
+def test_backup_watch_is_off_on_a_development_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HEARTBEAT_URL", "BACKUP_DIR", "BYBIT_LIVE_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    assert backend._start_backup_watch(Settings(_env_file=None)) is None  # type: ignore[call-arg]
+
+
 def _reader(answer: str | BaseException) -> Callable[[], Coroutine[Any, Any, str]]:
     async def read_line() -> str:
         if isinstance(answer, BaseException):

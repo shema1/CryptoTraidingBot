@@ -45,6 +45,11 @@ MODEL_STATUSES: tuple[str, ...] = ("TRAINED", "CANDIDATE", "APPROVED", "RETIRED"
 # Незмінна позначка механічного артефакту в `model_metadata.json` / `metadata_json`. Лишається й після `RETIRED`.
 MECHANICAL_KEY: Final = "mechanical"
 LABEL_TYPES: tuple[str, ...] = ("meta", "direct", "rule_only")
+# Файли каталогу `models/<model_version>/` (пише `artifacts.py`). Тут, а не там: копії БД (`app/jobs/model_backup.py`)
+# потребують імен без імпорту LightGBM.
+METADATA_FILE: Final = "model_metadata.json"
+MODEL_FILE: Final = "model.txt"
+CALIBRATOR_FILE: Final = "calibrator.json"
 # Стан спроби Optuna/ітерації. Невдалі й обрізані спроби теж рахуються в загальну кількість (DSR).
 TRIAL_STATES: tuple[str, ...] = ("COMPLETE", "PRUNED", "FAILED")
 # Стеля відкриттів одного відрізка hold-out усіма лініями разом: CHECK `opening_no_max_2` (ТЗ §5А.10, рішення 0026).
@@ -54,6 +59,21 @@ HOLDOUT_OPENING_LIMIT: Final = 2
 def is_mechanical(metadata: Mapping[str, Any]) -> bool:
     """Чи несе артефакт позначку механічного. Будь-яке значення ключа — позначка: зіпсована теж не дає торгувати."""
     return MECHANICAL_KEY in metadata
+
+
+# Поля, які змінює перехід статусу. Решта метаданих після реєстрації не змінюється.
+_MUTABLE_KEYS: Final = frozenset({"status", "live_corridor", "n_trials_total", "metrics", "approval_audit_after_id"})
+
+
+def immutable_metadata(metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """Частина метаданих, яка в `model_metadata.json` і в рядку `models` має збігатися завжди."""
+    fixed = {key: value for key, value in metadata.items() if key not in _MUTABLE_KEYS}
+    reproducibility = fixed.get("reproducibility")
+    if isinstance(reproducibility, Mapping):
+        fixed["reproducibility"] = {
+            key: value for key, value in reproducibility.items() if key != "corridor_replicates"
+        }
+    return fixed
 
 
 class ModelArtifact(Base):

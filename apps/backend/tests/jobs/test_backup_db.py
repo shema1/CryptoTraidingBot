@@ -11,7 +11,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from decimal import Decimal
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 import asyncpg
 import pytest
@@ -25,9 +25,10 @@ from app.core.config import Settings
 from app.data.models import Candle
 from app.jobs import backup
 from app.jobs.backup import EXIT_VERIFY_FAILED, BackupError, DockerPgTools
+from app.ml.models import ModelArtifact
 from tests.db.conftest import app_role_url
 from tests.db.dbutil import make_engine, run_alembic
-from tests.db.factories import T0, make_account, make_order
+from tests.db.factories import T0, make_account, make_audit, make_order, model_values
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -121,7 +122,20 @@ async def source(test_db_url: URL) -> AsyncIterator[URL]:
 
 def _settings(url: URL, root: Path) -> Settings:
     assert url.database is not None
-    return Settings(backup_dir=root, backup_allow_same_disk=True, postgres_db=url.database)
+    return Settings(
+        backup_dir=root,
+        backup_allow_same_disk=True,
+        postgres_db=url.database,
+        log_dir=root.parent / f"{root.name}-logs",
+    )
+
+
+@pytest.fixture(autouse=True)
+def models(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Порожня `models/` тесту замість справжньої теки репозиторію."""
+    path = tmp_path_factory.mktemp("models")
+    monkeypatch.setattr(backup, "MODELS_DIR", path)
+    return path
 
 
 async def test_dump_then_restore_matches_exactly(source: URL, tmp_path: Path) -> None:
@@ -278,6 +292,110 @@ async def test_a_copy_older_than_the_role_is_verified_with_a_warning(source: URL
     with capture_logs() as logs:
         await backup.run_verify(settings, DockerPgTools(), restore_name=f"{source.database}_rc")
     assert [e["alembic_revision"] for e in logs if e["event"] == "restore_app_role_not_in_backup"] == ["0022"]
+
+
+async def _add_rule_model(url: URL, models: Path, *, status: str, files: bool = True) -> str:
+    """`rule_only`: файлів моделі й хешів немає, є лише `model_metadata.json` (так само, як у затвердженої)."""
+    engine = make_engine(url)
+    try:
+        async with engine.begin() as conn:
+            overrides: dict[str, Any] = {"label_type": "rule_only", "algorithm": "rule", "artifact_path": None}
+            overrides["metadata_json"] = {"label_type": "rule_only", "status": status, "seed": 7}
+            version = f"rule-{uuid.uuid4().hex[:8]}"
+            if status == "APPROVED":
+                overrides["live_corridor"] = {"r": "1"}
+                overrides["confirmed_audit_id"] = await make_audit(conn, "model.approve", target=version)
+            await conn.execute(insert(ModelArtifact).values(model_values(version, status=status, **overrides)))
+    finally:
+        await engine.dispose()
+    if files:
+        (models / version).mkdir()
+        content = json.dumps(overrides["metadata_json"])
+        (models / version / "model_metadata.json").write_text(content, encoding="utf-8")
+    return version
+
+
+def _events(logs: list[Any], event: str) -> list[Any]:
+    return [entry for entry in logs if entry["event"] == event]
+
+
+async def test_verify_finds_the_files_of_the_approved_model(source: URL, tmp_path: Path, models: Path) -> None:
+    assert source.database is not None
+    await _add_rule_model(source, models, status="APPROVED")
+    settings = _settings(source, tmp_path)
+    with capture_logs() as logs:
+        made = await backup.run_dump(settings, DockerPgTools())
+        verified = await backup.run_verify(settings, DockerPgTools(), restore_name=f"{source.database}_rc")
+    assert (made.models_error, made.models_incomplete) == (None, {})
+    assert verified.model_count == 1
+    assert not _events(logs, "backup_models_incomplete")
+
+
+async def test_verify_fails_without_the_files_of_the_approved_model(source: URL, tmp_path: Path, models: Path) -> None:
+    """Модель зареєстровано з іншого worktree: `dump` попереджає одразу, `verify` такої копії не приймає."""
+    assert source.database is not None
+    version = await _add_rule_model(source, models, status="APPROVED", files=False)
+    settings = _settings(source, tmp_path)
+    made = await backup.run_dump(settings, DockerPgTools())
+    assert made.models_incomplete == {version: "metadata_missing"}
+    scratch = f"{source.database}_rc"
+    with pytest.raises(BackupError) as excinfo:
+        await backup.run_verify(settings, DockerPgTools(), restore_name=scratch)
+    assert (excinfo.value.reason, excinfo.value.exit_code) == ("models_incomplete", EXIT_VERIFY_FAILED)
+    assert version in excinfo.value.detail
+    assert not await _exists(source, scratch)
+
+
+async def test_verify_rejects_changed_metadata_of_the_approved_model(source: URL, tmp_path: Path, models: Path) -> None:
+    assert source.database is not None
+    version = await _add_rule_model(source, models, status="APPROVED")
+    (models / version / "model_metadata.json").write_text('{"label_type": "rule_only", "seed": 8}', encoding="utf-8")
+    settings = _settings(source, tmp_path)
+    await backup.run_dump(settings, DockerPgTools())
+    with pytest.raises(BackupError) as excinfo:
+        await backup.run_verify(settings, DockerPgTools(), restore_name=f"{source.database}_rc")
+    assert "metadata_mismatch" in excinfo.value.detail
+
+
+async def test_copy_without_models_fails_only_for_an_approved_model(
+    source: URL, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock: Any
+) -> None:
+    """`models: null` (архів не вдався): копія без затверджених моделей придатна, із затвердженою — ні."""
+    assert source.database is not None
+    missing = tmp_path / "no-models"
+    monkeypatch.setattr(backup, "MODELS_DIR", missing)
+    await _add_rule_model(source, missing, status="TRAINED", files=False)
+    settings = _settings(source, tmp_path)
+    scratch = f"{source.database}_rc"
+    made = await backup.run_dump(settings, DockerPgTools())
+    assert made.models_error is not None
+    with capture_logs() as logs:
+        verified = await backup.run_verify(settings, DockerPgTools(), restore_name=scratch)
+    assert verified.model_count is None
+    (warning,) = _events(logs, "backup_models_incomplete")
+    assert (warning["archive"], warning["count"]) == (False, 1)
+
+    await _add_rule_model(source, missing, status="APPROVED", files=False)
+    fake_clock.advance(HOUR_MS)
+    await backup.run_dump(settings, DockerPgTools())
+    with pytest.raises(BackupError) as excinfo:
+        await backup.run_verify(settings, DockerPgTools(), restore_name=scratch)
+    assert excinfo.value.reason == "models_incomplete"
+
+
+async def test_copy_made_before_models_were_archived_is_verified_with_a_warning(
+    source: URL, tmp_path: Path, models: Path
+) -> None:
+    assert source.database is not None
+    await _add_rule_model(source, models, status="APPROVED")
+    settings = _settings(source, tmp_path)
+    made = await backup.run_dump(settings, DockerPgTools())
+    payload = json.loads(made.entry.manifest_path.read_text(encoding="utf-8"))
+    del payload["models"]
+    made.entry.manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+    with capture_logs() as logs:
+        await backup.run_verify(settings, DockerPgTools(), restore_name=f"{source.database}_rc")
+    assert len(_events(logs, "backup_models_not_in_copy")) == 1
 
 
 async def test_snapshot_reports_versions_and_counts(source: URL, tmp_path: Path) -> None:

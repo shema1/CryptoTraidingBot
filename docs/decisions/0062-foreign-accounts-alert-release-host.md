@@ -71,3 +71,5 @@ Live-акаунт у БД може бути лише один: набір `BYBIT
 - Перед Live dead-man's switch перевіряється навмисним вимкненням бекенду (ТЗ §18.3); вимогу «Live — лише з
   `HEARTBEAT_URL`» передано в pre-live чекліст T8.1. Live-акаунт без `HEARTBEAT_URL` нагадує про себе WARNING на
   кожному старті, доки `HEARTBEAT_URL` не задано.
+- Доповнення (2026-12-25, T5.21, рішення [`0071`](0071-backup-models-and-staleness.md)): на релізному комп'ютері
+  обов'язкові й резервні копії. `HEARTBEAT_URL` (або live-ключ) без `BACKUP_DIR` дає WARNING `backup_stale`.

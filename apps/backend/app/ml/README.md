@@ -18,6 +18,7 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `ModelArtifact`, `Experiment`, `ExperimentTrial`, `HoldoutOpening` | `models.py` | `models`, `experiments`, `experiment_trials`, `holdout_openings` |
 | `MODEL_STATUSES`, `LABEL_TYPES`, `TRIAL_STATES` | `models.py` | статуси моделі, `meta`/`direct`/`rule_only`, `COMPLETE`/`PRUNED`/`FAILED` |
 | `MODEL_MECHANICAL`, `MECHANICAL_KEY`, `is_mechanical` | `models.py` | статус і незмінна позначка механічного артефакту (T5.18, рішення 0065) |
+| `METADATA_FILE`, `MODEL_FILE`, `CALIBRATOR_FILE`, `immutable_metadata` | `models.py` | назви файлів `models/<версія>/` і незмінна частина метаданих. Тут, а не в `artifacts.py`: резервна копія (`app/jobs/model_backup.py`, T5.21) користується ними без LightGBM |
 | `compute_features`, `FeatureBuffer`, `FeatureRows` | `features.py` | фічі свічки `t` з даних, відомих на закриття `t-1`; буфер останнього рядка |
 | `feature_columns`, `feature_schema_hash`, `PREPROCESSING_VERSION` | `features.py` | склад вектора і `sha256` опису; версія формул `2.0.0` (T2.27: потік ордерів, нові теги схеми) |
 | `OrderFlowBar`, `load_order_flow`, `SOURCE_ORDER_FLOW`, `ORDER_FLOW_COLUMNS`, `ORDER_FLOW_REPLACED_PRICE_COLUMNS`, `OrderFlowColumnsNotChosen` | `features.py` | потік ордерів — лише дослідження (рішення 0060, T2.27): години `order_flow_hourly` без RPI-годин і прогалини `order_flow` з БД; три фічі замість `liq_ratio` і двох колонок `PRICE_COLUMNS`; поки дві колонки не обрано — відмова |

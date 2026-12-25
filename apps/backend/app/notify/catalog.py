@@ -67,6 +67,8 @@ RULES: Final[Mapping[str, EventRule]] = {
     "live_account_without_heartbeat": EventRule(
         "Live-акаунт працює без dead-man's switch (HEARTBEAT_URL не задано)", ("account_id",), warning=True
     ),
+    # --- резервні копії (ТЗ §12.2, T5.21): причина — у ключі, щоб нова причина не злилася з попередньою ---
+    "backup_stale": EventRule("Свіжої резервної копії БД і моделей немає", ("reason",), warning=True),
     # --- відправка ордера (ТЗ §7.2, T3.3) ---
     "submission_unknown_escalated": EventRule("Стан ордера невідомий (SUBMISSION_UNKNOWN)", _ORDER),
     "submission_record_failed": EventRule("Результат відправки ордера не записано в БД", _ORDER),
