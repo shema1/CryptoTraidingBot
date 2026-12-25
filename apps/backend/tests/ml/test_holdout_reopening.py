@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 from app.ml.artifacts import _lgbm_payload
@@ -165,6 +165,50 @@ async def test_an_opening_by_another_line_limits_this_line_too(conn: AsyncConnec
             await _open(session, experiment_id, late.id, model)
         assert await _openings(session) == 1
         assert (await _open(session, experiment_id, strong_id, model)).opening_no == 2
+
+
+@pytest.mark.parametrize("line", [BTC, ETH], ids=["same-line", "other-line"])
+@pytest.mark.parametrize(
+    ("shift_from", "shift_to", "overlaps"),
+    [(-1, -1, True), (1, 1, True), ("before", 0, False), ("after", 0, False)],
+    ids=["hour-earlier", "hour-later", "ends-at-start", "starts-at-end"],
+)
+async def test_a_partly_opened_window_counts_as_opened(
+    conn: AsyncConnection, line: str, shift_from: Any, shift_to: int, overlaps: bool
+) -> None:
+    """Спільні свічки вже видно, хоч межі вікон різні; вікно впритул спільних свічок не має."""
+    split = _split()
+    start, end = split.holdout_from_ms, split.holdout_to_ms
+    if shift_from == "before":
+        window = (start - 24 * HOUR, start)
+    elif shift_from == "after":
+        window = (end, end + 24 * HOUR)
+    else:
+        window = (start + shift_from * HOUR, end + shift_to * HOUR)
+    async with AsyncSession(bind=conn) as session:
+        experiment_id, strong_id, _junk_id = await _strong_and_junk(session, split)
+        owner = experiment_id if line == BTC else await _line(session, split, research_line=ETH)
+        # Напряму: `_open_holdout` відкриває лише вікно самого експерименту, а рядок міг лишитись від іншої розбивки.
+        await session.execute(
+            insert(HoldoutOpening).values(
+                research_line=line,
+                holdout_from_ms=window[0],
+                holdout_to_ms=window[1],
+                opening_no=1,
+                experiment_id=owner,
+                model_version=await _model(conn, owner),
+                result={"trial_id": -1, "journal_max_trial_id": strong_id},
+                opened_at_ms=1,
+            )
+        )
+        late = await _strong(session, experiment_id, split, "late")
+        assert await holdout_blockers(session, experiment_id, trial_id=strong_id) == ()
+        expected = (HOLDOUT_BLOCK_REOPEN,) if overlaps else ()
+        assert await holdout_blockers(session, experiment_id, trial_id=late.id) == expected
+        if overlaps:
+            with pytest.raises(ValueError, match=HOLDOUT_BLOCK_REOPEN):
+                await _open(session, experiment_id, late.id, await _model(conn, experiment_id))
+            assert await _openings(session) == 1
 
 
 @pytest.mark.parametrize("result", [None, {}, {"journal_max_trial_id": None}, {"journal_max_trial_id": "999999999"}])

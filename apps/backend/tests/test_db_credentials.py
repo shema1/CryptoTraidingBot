@@ -22,7 +22,7 @@ from app.core.config import APP_DB_ROLE, DEFAULT_TRADING_SYMBOL, Settings
 from app.core.db_role import DbRoleCheckUnavailable, DbRoleUnsafe
 from app.data import collector
 from app.jobs import enqueue, worker
-from app.ml import mechanical, order_flow_columns, research, slippage_calibration
+from app.ml import mechanical, order_flow_columns, recheck, research, slippage_calibration
 from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 
 __all__ = ["migrated_db", "owner_db", "test_db_lock", "test_db_url"]
@@ -49,6 +49,7 @@ ENTRY_POINTS: dict[str, Callable[[Settings], Awaitable[int]]] = {
     ),
     "slippage-calibration": lambda settings: slippage_calibration.run(settings, model_versions=[], as_json=False),
     "research": lambda settings: research.run(settings, _research_args()),
+    "recheck": lambda settings: recheck.run(settings, 1),
 }
 
 

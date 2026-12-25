@@ -45,7 +45,7 @@ from app.ml.models import Experiment, ExperimentTrial
 from app.ml.optuna_search import OptunaDataError, _assemble, _load_rows
 from app.ml.recheck_proof import RecheckProof, issue_recheck_proof, trial_sha256
 from app.ml.research_cycle import _rule_only_stress
-from app.ml.statistics import FoldOutcome, GateThresholds, open_holdout_after_gate
+from app.ml.statistics import FoldOutcome, GateThresholds, open_holdout_after_gate, require_before_recheck
 from app.ml.strategy import StrategySpec, SymbolHistory, compare_strategies
 from app.ml.trade_sim import TargetParams
 from app.ml.validation import (
@@ -175,10 +175,11 @@ async def recheck_trial(sessions: SessionFactory, trial_id: int) -> RecheckOutco
         await session.close()
     try:
         mismatched, causes, stress = await asyncio.to_thread(_recompute, task, rows)
-    except Exception as exc:
-        # Текст винятку навчання може мати числа, яких немає в журналі: назовні йде лише його тип.
+    except Exception as exc:  # noqa: BLE001 — будь-який збій розрахунку є відмовою, а його текст назовні не йде
+        # Текст винятку навчання може мати числа, яких немає в журналі: видно лише його тип. `from None` — щоб їх не
+        # надрукував traceback на шляху `open_holdout_after_recheck`.
         _LOG.error("recheck_failed", trial_id=trial_id, error=type(exc).__name__)
-        raise RecheckRefused(RECHECK_FAILED, f"розрахунок упав ({type(exc).__name__})") from exc
+        raise RecheckRefused(RECHECK_FAILED, f"розрахунок упав ({type(exc).__name__})") from None
     proof = None
     if not mismatched:
         proof = issue_recheck_proof(trial_id=task.trial_id, sha256=task.sha256, stress=stress, rechecked_at_ms=now_ms())
@@ -202,9 +203,17 @@ async def open_holdout_after_recheck(
 ) -> RecordedOpening:
     """Перерахувати спробу й відкрити hold-out. Кличе лише людина: відкриття незворотне (ТЗ §5А.10).
 
-    Незбіг — `RecheckMismatch` без запису. Після збігу `open_holdout_after_gate` під lock журналу звіряє доказ із
-    поточним рядком і рахує G1 наново, тож спроба, дописана під час розрахунку, входить у N.
+    Дешеві відмови (умови експерименту, рання зупинка, порядок відкриттів, модель) — ще до розрахунку. Незбіг —
+    `RecheckMismatch` без запису. Після збігу `open_holdout_after_gate` під lock журналу повторює ті самі перевірки,
+    звіряє доказ із поточним рядком і рахує G1 наново, тож спроба, дописана під час розрахунку, входить у N.
     """
+    async with sessions() as session, session.begin():
+        await session.execute(text("SET TRANSACTION READ ONLY"))
+        trial = await session.get(ExperimentTrial, trial_id) if type(trial_id) is int else None
+        if trial is not None:  # Невідомий номер відхиляє `recheck_trial` своїм кодом.
+            await require_before_recheck(
+                session, experiment_id=trial.experiment_id, trial_id=trial.id, model_version=model_version
+            )
     outcome = await recheck_trial(sessions, trial_id)
     if outcome.proof is None:
         raise RecheckMismatch(outcome)
@@ -288,6 +297,13 @@ def _recompute(task: _Task, rows: Any) -> tuple[tuple[str, ...], tuple[str, ...]
             if isinstance(stored, Mapping) and _OPTIONAL_FOLD_BLOCK not in stored:
                 fresh.pop(_OPTIONAL_FOLD_BLOCK, None)
     different = set(_differences(stored_folds, fresh_folds, "metrics.folds"))
+    # Прапорці умов підсумку спроби: у журналі від першої версії (T2.5), тож відсутній — теж незбіг.
+    different.update(_differences(task.metrics.get("any_last_stop"), results.any_last_stop, "metrics.any_last_stop"))
+    different.update(
+        _differences(
+            task.metrics.get("any_both_reached_tp"), results.any_both_reached_tp, "metrics.any_both_reached_tp"
+        )
+    )
     different.update(_differences(list(task.oos_results), list(results.oos_results), "oos_results"))
     different.update(_differences(list(task.oos_entry_ms), list(results.oos_entry_ms), "oos_entry_ms"))
     stored_params = {key: value for key, value in task.params.items() if key not in _SKIPPED_PARAMS}

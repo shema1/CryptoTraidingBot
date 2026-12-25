@@ -37,7 +37,9 @@ from app.ml.statistics import (
     HOLDOUT_BLOCK_COSTS,
     HOLDOUT_BLOCK_DERIVATIVES,
     HOLDOUT_BLOCK_LIMITS,
+    HOLDOUT_BLOCK_REOPEN,
     HOLDOUT_BLOCK_TIMEFRAME,
+    HOLDOUT_BLOCK_TREES,
     MEDIAN_PF_MIN,
     MIN_OOS_TRADES,
     PBO_MAX,
@@ -403,6 +405,23 @@ async def test_holdout_is_blocked_by_settings_the_admission_would_refuse(conn: A
         summary = await _summary(conn, exp, _gate())
         assert (summary.verdict, [r.code for r in summary.reasons]) == (rs.VERDICT_BLOCKED, [code])
         assert _states(summary)[rs.STAGE_HOLDOUT] == rs.STATUS_BLOCKED
+
+
+async def test_the_studio_shows_blockers_of_the_trial_itself(conn: AsyncConnection) -> None:
+    # Рішення 0074: рання зупинка й спроба, записана після першого відкриття вікна. Обидві видно лише з номером спроби.
+    stopped = await _experiment(conn, "exp-9140")
+    await _trial(conn, stopped, 1, params={"lgbm": {"n_estimators": 400}, "best_iteration": [400, 40]})
+    summary = await _summary(conn, stopped, _gate())
+    assert (summary.verdict, [r.code for r in summary.reasons]) == (rs.VERDICT_BLOCKED, [HOLDOUT_BLOCK_TREES])
+    assert _states(summary)[rs.STAGE_HOLDOUT] == rs.STATUS_BLOCKED
+
+    opened = await _experiment(conn, "exp-9141")
+    first = await _trial(conn, opened, 1)
+    await _opening(conn, opened, first, result={"journal_max_trial_id": first})
+    late = await _experiment(conn, "exp-9142")
+    await _trial(conn, late, 1)
+    summary = await _summary(conn, late, _gate())
+    assert (summary.verdict, [r.code for r in summary.reasons]) == (rs.VERDICT_BLOCKED, [HOLDOUT_BLOCK_REOPEN])
 
 
 async def test_exhausted_segment_blocks_the_holdout(conn: AsyncConnection) -> None:

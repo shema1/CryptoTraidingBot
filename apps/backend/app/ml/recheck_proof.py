@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import InitVar, dataclass
 from typing import TYPE_CHECKING, Any
 
 from app.ml.models import Experiment, ExperimentTrial
@@ -43,34 +44,28 @@ _TRIAL_FIELDS = (
 )
 
 
+@dataclass(frozen=True, slots=True, repr=False)
 class RecheckProof:
     """Перерахунок спроби `trial_id` збігся з її рядком журналу `trial_sha256`.
 
-    Конструктор приймає лише приватну печатку, тож доказ видає `issue_recheck_proof`. Це домовленість модуля, а не
-    криптографія (як `HoldoutGrant`): у `app/` її кличе лише `recheck.recheck_trial` після збігу (тест
-    `test_proof_is_issued_only_by_the_recheck`). У БД доказ не зберігається й між процесами не передається.
+    Конструктор приймає лише приватну печатку, тож доказ видає `issue_recheck_proof`; виданий — незмінний, і копії
+    з іншим полем `dataclasses.replace` не зробить. Це домовленість модуля, а не криптографія (як `HoldoutGrant`): у
+    `app/` її кличе лише `recheck.recheck_trial` після збігу (тест `test_proof_is_issued_only_by_the_recheck`). У БД
+    доказ не зберігається й між процесами не передається. Строку дії він не має: рядок спроби звіряється під lock.
 
     `stress` — стрес витрат по фолдах для `rule_only`: у журналі його немає, G1 бере його звідси. Для meta і direct —
     `None`: їхній стрес лежить у `metrics.folds` і звірений разом із ними.
     """
 
-    __slots__ = ("rechecked_at_ms", "stress", "trial_id", "trial_sha256")
+    trial_id: int
+    trial_sha256: str
+    stress: tuple[FoldOutcome, ...] | None
+    rechecked_at_ms: int
+    _seal: InitVar[object]
 
-    def __init__(
-        self,
-        trial_id: int,
-        sha256: str,
-        stress: tuple[FoldOutcome, ...] | None,
-        rechecked_at_ms: int,
-        *,
-        _seal: object,
-    ) -> None:
+    def __post_init__(self, _seal: object) -> None:
         if _seal is not _PROOF_SEAL:
             raise ValueError("доказ перерахунку видає лише сам перерахунок")
-        self.trial_id = trial_id
-        self.trial_sha256 = sha256
-        self.stress = stress
-        self.rechecked_at_ms = rechecked_at_ms
 
 
 def issue_recheck_proof(

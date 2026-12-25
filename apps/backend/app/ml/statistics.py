@@ -1202,6 +1202,30 @@ async def holdout_blockers(
     return tuple(blockers)
 
 
+async def _require_openable(session: AsyncSession, experiment_id: str, trial_id: int) -> None:
+    """Умови експерименту й спроби, з якими допуск відмовить гарантовано: `ValueError` до будь-якого розрахунку."""
+    await _require_not_derivatives_research(session, experiment_id)
+    await _require_not_order_flow_research(session, experiment_id)
+    await _require_one_hour_line_experiment(session, experiment_id)
+    await _require_current_backtest(session, experiment_id)
+    await _require_live_limits(session, experiment_id)
+    await _require_base_costs(session, experiment_id)
+    await _require_recipe_trees(session, experiment_id, trial_id)
+
+
+async def require_before_recheck(
+    session: AsyncSession, *, experiment_id: str, trial_id: int, model_version: str
+) -> None:
+    """Дешеві відмови відкриття до перерахунку, що триває хвилини (рішення 0074). Лише читання, без lock.
+
+    Гарантії не дає: ті самі перевірки `open_holdout_after_gate` повторює під lock журналу.
+    """
+    await _require_openable(session, experiment_id, trial_id)
+    await _require_known_before_first_opening(session, experiment_id, trial_id, model_version=model_version)
+    experiment = (await session.execute(select(Experiment).where(Experiment.id == experiment_id))).scalar_one()
+    await _check_model(session, model_version, experiment)
+
+
 async def open_holdout_after_gate(
     session: AsyncSession,
     *,
@@ -1213,9 +1237,10 @@ async def open_holdout_after_gate(
 ) -> RecordedOpening:
     """Відкрити hold-out експерименту, лише якщо ця COMPLETE-спроба пройшла Gate G1.
 
-    `proof` — доказ, що перерахунок спроби з даних БД щойно збігся з журналом (`recheck.recheck_trial`, рішення 0074).
-    Чужий доказ або рядок, що відтоді змінився, — `ValueError` з кодом `HOLDOUT_BLOCK_RECHECK` без запису; звірка — під
-    lock журналу. Обходу немає. Людина відкриває через `recheck.open_holdout_after_recheck`.
+    `proof` — доказ, що перерахунок спроби з даних БД збігся з журналом (`recheck.recheck_trial`, рішення 0074). Строку
+    дії він не має: рядок спроби звіряється під lock, а ряди даних після перерахунку вдруге не читаються.
+    Чужий доказ або рядок, що відтоді змінився, — `ValueError` з кодом `HOLDOUT_BLOCK_RECHECK` без запису. Обходу
+    немає. Людина відкриває через `recheck.open_holdout_after_recheck`.
 
     DSR і PBO перераховуються з поточного журналу. DSR — з добового ряду кандидата, N — усі спроби (рішення 0066).
     PBO — за часом на walk-forward кандидата, з пропусками; рядок журналу без часу угод — відмова. Запис відкриття
@@ -1258,13 +1283,7 @@ async def open_holdout_after_gate(
         raise ValueError("відкриття hold-out потребує model_version моделі допуску")
     if type(proof) is not RecheckProof:
         raise ValueError(f"{HOLDOUT_BLOCK_RECHECK}: hold-out не відкривається без перерахунку спроби")
-    await _require_not_derivatives_research(session, experiment_id)
-    await _require_not_order_flow_research(session, experiment_id)
-    await _require_one_hour_line_experiment(session, experiment_id)
-    await _require_current_backtest(session, experiment_id)
-    await _require_live_limits(session, experiment_id)
-    await _require_base_costs(session, experiment_id)
-    await _require_recipe_trees(session, experiment_id, trial_id)
+    await _require_openable(session, experiment_id, trial_id)
     await _require_recheck_proof(session, experiment_id, trial_id, proof)
     ev = await _evaluate_g1(
         session,
@@ -1283,7 +1302,8 @@ async def open_holdout_after_gate(
     scored_unfiltered_total_net = ev.scored_unfiltered_total_net
     if not decision.passed or dsr is None or pbo is None:
         raise GateRejected(decision)
-    # Під lock журналу, який узяв `_evaluate_g1`: між перевіркою й записом відкриття журнал і відкриття не зміняться.
+    # Lock журналу першим узяв `_require_recheck_proof` і тримає до кінця транзакції (`_evaluate_g1` і `_open_holdout`
+    # беруть його повторно): від звірки доказу до запису відкриття ні журнал, ні відкриття не зміняться.
     await _require_known_before_first_opening(session, experiment.id, trial.id, model_version=model_version)
     opened = await _open_holdout(
         session,

@@ -11,6 +11,7 @@ import asyncio
 import inspect
 import re
 import threading
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
@@ -25,13 +26,22 @@ from sqlalchemy.orm.attributes import set_committed_value
 from structlog.testing import capture_logs
 
 import app
-from app.data.models import Candle, FundingRate, MarkIndexCandle, OpenInterest
+from app.data.models import (
+    Candle,
+    DataGap,
+    FundingRate,
+    LiquidationsHourly,
+    LongShortRatio,
+    MarkIndexCandle,
+    OpenInterest,
+    PremiumIndex,
+)
 from app.exchange.models import Instrument
 from app.exchange.types import PositionSide
 from app.ml import recheck, statistics
 from app.ml.backtest import EntrySignal
 from app.ml.direct_model import run_direct_experiment
-from app.ml.features import HOUR_MS, SymbolData
+from app.ml.features import CANDLE_SOURCE, HOUR_MS, SymbolData
 from app.ml.fingerprint import CAUSE_DATA, CAUSE_UNKNOWN, trial_fingerprint
 from app.ml.meta_model import recipe_trial, run_meta_experiment, train_meta
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
@@ -52,7 +62,14 @@ from app.ml.recheck import (
 )
 from app.ml.recheck_proof import RecheckProof, issue_recheck_proof, trial_sha256
 from app.ml.research_cycle import _rule_only_stress
-from app.ml.statistics import HOLDOUT_BLOCK_RECHECK, GateRejected, GateThresholds
+from app.ml.statistics import (
+    HOLDOUT_BLOCK_COSTS,
+    HOLDOUT_BLOCK_RECHECK,
+    HOLDOUT_BLOCK_REOPEN,
+    HOLDOUT_BLOCK_TREES,
+    GateRejected,
+    GateThresholds,
+)
 from app.ml.strategy import (
     BREAKOUT,
     COMPARISON_SPECS,
@@ -390,6 +407,99 @@ async def test_an_honest_trial_matches_and_leaves_no_trace(
     assert await _journal(sessions) == before
 
 
+# Ряд перерахунку → час його точок. Кожен має власний зріз у SQL, тож і перевіряється окремо.
+_SERIES: dict[str, Callable[[Any], list[int]]] = {
+    "candles": lambda rows: [bar.open_time_ms for bar, _volume in rows.candles],
+    "mark": lambda rows: [bar.open_time_ms for bar in rows.marks],
+    "funding": lambda rows: [stamp for stamp, _rate in rows.payments],
+    "open_interest": lambda rows: [point.ts_ms for point in rows.open_interest],
+    "premium": lambda rows: [point.ts_ms for point in rows.premium],
+    "long_short": lambda rows: [point.ts_ms for point in rows.long_short],
+    "liquidations": lambda rows: [point.ts_ms for point in rows.liquidations],
+}
+
+
+async def _seven_series(conn: AsyncConnection, candles: Sequence[SimCandle], cut: int) -> None:
+    """Усі сім рядів по обидва боки межі: остання точка до неї, точка рівно на межі й одна після."""
+    await _store(conn, candles)
+    key = {"exchange": "bybit", "symbol": BTC}
+    stamps = [cut - HOUR_MS, cut, cut + HOUR_MS]
+    paid = [stamp for stamp in stamps if stamp % (8 * HOUR_MS)]
+    await conn.execute(insert(FundingRate), [{**key, "funding_time_ms": at, "rate": Decimal("0.0001")} for at in paid])
+    price = {name: Decimal("0.0001") for name in ("open", "high", "low", "close")}
+    await conn.execute(insert(PremiumIndex), [{**key, "interval": "1h", "ts_ms": at, **price} for at in stamps])
+    ratio = {"buy_ratio": Decimal("0.5"), "sell_ratio": Decimal("0.5")}
+    await conn.execute(insert(LongShortRatio), [{**key, "interval": "1h", "ts_ms": at, **ratio} for at in stamps])
+    sums = {f"{side}_{name}": 1 for side in ("long", "short") for name in ("count", "qty", "notional")}
+    await conn.execute(insert(LiquidationsHourly), [{**key, "interval": "1h", "ts_ms": at, **sums} for at in stamps])
+
+
+async def test_no_series_and_no_gap_of_the_recheck_reaches_the_holdout(
+    conn: AsyncConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candles, split = _short_market()
+    cut = split.holdout_from_ms
+    await _seven_series(conn, candles, cut)
+    # Прогалина почалась перед межею й триває в hold-out: перерахунок бачить лише її початок.
+    gap = {"source": CANDLE_SOURCE, "exchange": "bybit", "symbol": BTC, "timeframe": "1h", "detected_at_ms": 1}
+    await conn.execute(insert(DataGap).values(**gap, from_ms=cut - 2 * HOUR_MS, to_ms=cut + 5 * HOUR_MS))
+    sessions = _sessions(conn)
+    async with sessions() as session:
+        (whole,) = await _load_rows(session, (BTC,))
+        (seen,) = await _load_rows(session, (BTC,), before_ms=cut)
+    for name, stamps in _SERIES.items():
+        assert cut in stamps(whole), f"{name}: точки на межі в БД немає, перевіряти нема чого"
+        assert max(stamps(seen)) == cut - HOUR_MS, name
+    assert max(item.to_ms for item in whole.gaps[CANDLE_SOURCE]) > cut
+    _experiment, trial_id = await _rule_only(sessions, await _load(sessions, split), split, settings=_WIDE)
+    repeat = recheck._repeat
+    calls: list[Any] = []
+
+    def spy(task: Any, histories: Any, features: Any) -> Any:
+        calls.append(features[BTC])
+        return repeat(task, histories, features)
+
+    monkeypatch.setattr(recheck, "_repeat", spy)
+    assert (await recheck_trial(sessions, trial_id)).matched
+    (data,) = calls
+    assert [(item.from_ms, item.to_ms) for item in data.gaps[CANDLE_SOURCE]] == [(cut - 2 * HOUR_MS, cut)]
+    assert max(bar.open_time_ms for bar in data.candles) < cut
+
+
+async def _shuffled_meta(sessions: Sessions, inputs: Inputs, split: ResearchSplit) -> int:
+    async with sessions() as session, session.begin():
+        recorded = await run_meta_experiment(
+            session, inputs[0], spec=BREAKOUT, feature_data=inputs[1], shuffled_labels=True, **_WIDE.run(split)
+        )
+    return recorded.trial.trial_id
+
+
+async def _shuffled_direct(sessions: Sessions, inputs: Inputs, split: ResearchSplit) -> int:
+    async with sessions() as session, session.begin():
+        recorded = await run_direct_experiment(
+            session, inputs[0], feature_data=inputs[1], shuffled_labels=True, **_WIDE.run(split)
+        )
+    return recorded.trial.trial_id
+
+
+@pytest.mark.parametrize(
+    ("market", "record"),
+    [
+        (lambda: _books_candles(_three_fold_setup()), _shuffled_meta),
+        (lambda: _books_candles(_direct_folds(_CLEAR)), _shuffled_direct),
+    ],
+    ids=["meta", "direct"],
+)
+async def test_a_trial_with_shuffled_labels_is_repeated_with_shuffled_labels(
+    conn: AsyncConnection, market: Any, record: Any
+) -> None:
+    candles, split = market()
+    await _store(conn, candles)
+    sessions = _sessions(conn)
+    trial_id = await record(sessions, await _load(sessions, split), split)
+    assert (await recheck_trial(sessions, trial_id)).mismatched == ()
+
+
 # --- Змінені дані ----------------------------------------------------------------------------------------------------
 
 
@@ -424,7 +534,7 @@ async def test_a_changed_candle_before_the_holdout_is_a_mismatch_without_numbers
     # Нових чисел не видно ніде: лише назви полів журналу.
     assert outcome.mismatched
     for name in outcome.mismatched:
-        assert re.fullmatch(r"(metrics\.folds|oos_results|oos_entry_ms|params)(\.[a-z_]+)*", name), name
+        assert re.fullmatch(r"(metrics\.(folds|any_[a-z_]+)|oos_results|oos_entry_ms|params)(\.[a-z_]+)*", name), name
     message = str(RecheckMismatch(outcome))
     assert re.findall(r"\d+", message) == [str(stamped)]
 
@@ -489,6 +599,12 @@ async def test_every_part_of_the_row_is_compared(conn: AsyncConnection) -> None:
         "oos_entry_ms": lambda row: {"oos_entry_ms": [*row.oos_entry_ms[:-1], row.oos_entry_ms[-1] + HOUR_MS]},
         "params.note": lambda row: {"params": {**row.params, "note": 1}},
         "metrics.folds": lambda row: {"metrics": {**row.metrics, "folds": row.metrics["folds"][:-1]}},
+        "metrics.any_last_stop": lambda row: {
+            "metrics": {**row.metrics, "any_last_stop": not row.metrics["any_last_stop"]}
+        },
+        "metrics.any_both_reached_tp": lambda row: {
+            "metrics": {key: item for key, item in row.metrics.items() if key != "any_both_reached_tp"}
+        },
     }
     _experiment, honest = await _rule_only(sessions, inputs, split, settings=_WIDE)
     for number, (field, change) in enumerate(changes.items(), start=2):
@@ -672,8 +788,12 @@ async def test_unsupported_and_broken_trials_are_refused(
     with pytest.raises(RecheckRefused) as caught:
         await recheck_trial(sessions, trial_id)
     assert caught.value.code == RECHECK_FAILED
-    # Текст винятку навчання може мати число, якого немає в журналі.
-    assert "7.31" not in str(caught.value)
+    # Текст винятку навчання може мати число, якого немає в журналі: його немає ні в повідомленні, ні в traceback.
+    printed = "".join(traceback.format_exception(caught.value))
+    assert "PF" not in printed
+    assert "7.31" not in printed
+    # Причина названа типом винятку, тож зв'язок із ним для людини не втрачено.
+    assert "ValueError" in str(caught.value)
 
 
 # --- Доказ -----------------------------------------------------------------------------------------------------------
@@ -682,6 +802,19 @@ async def test_unsupported_and_broken_trials_are_refused(
 async def test_the_proof_cannot_be_built_by_hand() -> None:
     with pytest.raises(ValueError, match="лише сам перерахунок"):
         RecheckProof(1, "sha", None, 1, _seal=object())
+    # Виданий доказ незмінний: чужу спробу, хеш чи стрес у нього не вписати, і копії з іншим полем не зробити.
+    proof = issue_recheck_proof(trial_id=1, sha256="sha", stress=None, rechecked_at_ms=1)
+    changes: dict[str, Any] = {"trial_id": 2, "trial_sha256": "other", "stress": (), "rechecked_at_ms": 2}
+    for name, value in changes.items():
+        before = getattr(proof, name)
+        with pytest.raises(AttributeError):
+            setattr(proof, name, value)
+        copy: dict[str, Any] = {name: value}
+        with pytest.raises((TypeError, ValueError)):
+            replace(proof, **copy)
+        assert getattr(proof, name) == before
+    with pytest.raises(AttributeError):
+        del proof.trial_id
 
 
 async def test_proof_is_issued_only_by_the_recheck() -> None:
@@ -735,7 +868,7 @@ async def _candidates(conn: AsyncConnection) -> tuple[Sessions, Inputs, Research
     return sessions, inputs, split, experiment_id, trial_id, rival, model
 
 
-async def test_opening_needs_the_proof_of_this_very_row(conn: AsyncConnection) -> None:
+async def test_opening_needs_the_proof_of_this_very_row(conn: AsyncConnection, monkeypatch: pytest.MonkeyPatch) -> None:
     sessions, _inputs, _split, experiment_id, trial_id, rival, model = await _candidates(conn)
     proof = (await recheck_trial(sessions, trial_id)).proof
     foreign = (await recheck_trial(sessions, rival)).proof
@@ -771,8 +904,42 @@ async def test_opening_needs_the_proof_of_this_very_row(conn: AsyncConnection) -
         experiment = await session.get(Experiment, experiment_id)
         assert experiment is not None
         experiment.params = original
+    # Те саме для спроби: доказ збігається зі старим рядком у пам'яті сесії, але не з тим, що лежить у БД.
+    async with sessions() as session:
+        experiment = await session.get(Experiment, experiment_id)
+        trial = await session.get(ExperimentTrial, trial_id)
+        assert experiment is not None
+        assert trial is not None
+        set_committed_value(trial, "metrics", {**trial.metrics, "note": "старий рядок"})
+        stale = issue_recheck_proof(
+            trial_id=trial_id, sha256=trial_sha256(experiment, trial), stress=proof.stress, rechecked_at_ms=1
+        )
+        with pytest.raises(ValueError, match=f"{HOLDOUT_BLOCK_RECHECK}.*змінився"):
+            await statistics.open_holdout_after_gate(
+                session,
+                experiment_id=experiment_id,
+                trial_id=trial_id,
+                model_version=model,
+                proof=stale,
+                thresholds=_LOOSE,
+            )
     assert (await _journal(sessions))[1] == 0
+    # Рядок звіряється вже під lock журналу: інакше він міг би змінитись між звіркою й записом відкриття.
+    order: list[str] = []
+    lock, digest = statistics._lock_journal, statistics.trial_sha256
+
+    async def locked(session: AsyncSession) -> None:
+        await lock(session)
+        order.append("lock")
+
+    def hashed(*rows: Any) -> str:
+        order.append("sha256")
+        return digest(*rows)
+
+    monkeypatch.setattr(statistics, "_lock_journal", locked)
+    monkeypatch.setattr(statistics, "trial_sha256", hashed)
     await _open(sessions, experiment_id, trial_id, model, proof)
+    assert order[:2] == ["lock", "sha256"]
     assert (await _journal(sessions))[1] == 1
 
 
@@ -850,11 +1017,56 @@ async def test_a_mismatch_or_a_cancelled_recheck_opens_nothing(
     assert (await _journal(sessions))[1] == 0
     monkeypatch.setattr(recheck, "_recompute", recompute)
     forged = _with_extra_signal(inputs, split, _BASE, _rule_folds(inputs, split, _BASE, BREAKOUT))
-    _experiment, bad = await _rule_only(sessions, inputs, split, settings=_BASE, folds=forged)
+    foreign, bad = await _rule_only(sessions, inputs, split, settings=_BASE, folds=forged)
     assert bad > late
+    own_model = await make_model(
+        conn, experiment_id=foreign, label_type="rule_only", algorithm="rule", artifact_path=None
+    )
     with pytest.raises(RecheckMismatch, match="не збігся"):
-        await open_holdout_after_recheck(sessions, trial_id=bad, model_version=model, thresholds=_LOOSE)
+        await open_holdout_after_recheck(sessions, trial_id=bad, model_version=own_model, thresholds=_LOOSE)
     assert (await _journal(sessions))[1] == 0
+
+
+async def test_cheap_refusals_come_before_the_calculation(
+    conn: AsyncConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Чужа модель, рання зупинка, пізня спроба й дешеві витрати відмовляють одразу, а не після хвилин навчання."""
+    sessions, inputs, split, _experiment, trial_id, rival, model = await _candidates(conn)
+
+    async def never(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("перерахунок не мав початись")
+
+    async def refused(trial: int, version: str, reason: str) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(recheck, "recheck_trial", never)
+            with pytest.raises(ValueError, match=reason):
+                await open_holdout_after_recheck(sessions, trial_id=trial, model_version=version, thresholds=_LOOSE)
+
+    await refused(trial_id, "no-such-model", "моделі немає")
+    await refused(rival, model, "не належить цьому експерименту")
+    cheap_experiment, cheap = await _rule_only(sessions, inputs, split, settings=replace(_BASE, costs=_zero_costs()))
+    cheap_model = await make_model(
+        conn, experiment_id=cheap_experiment, label_type="rule_only", algorithm="rule", artifact_path=None
+    )
+    await refused(cheap, cheap_model, HOLDOUT_BLOCK_COSTS)
+    async with sessions() as session, session.begin():
+        row = await session.get(ExperimentTrial, trial_id)
+        assert row is not None
+        columns = {column.name: getattr(row, column.name) for column in ExperimentTrial.__table__.columns}
+        del columns["id"]
+        params = {**row.params, "best_iteration": [1]}
+        stopped = ExperimentTrial(**{**columns, "trial_no": 2, "params": params})
+        session.add(stopped)
+        await session.flush()
+        stopped_id = stopped.id
+    await refused(stopped_id, model, HOLDOUT_BLOCK_TREES)
+    await open_holdout_after_recheck(sessions, trial_id=trial_id, model_version=model, thresholds=_LOOSE)
+    await refused(trial_id, model, HOLDOUT_BLOCK_REOPEN)
+    # Невідомий номер відхиляє сам перерахунок — своїм кодом.
+    with pytest.raises(RecheckRefused) as caught:
+        await open_holdout_after_recheck(sessions, trial_id=2**40, model_version=model, thresholds=_LOOSE)
+    assert caught.value.code == RECHECK_NOT_FOUND
+    assert (await _journal(sessions))[1] == 1
 
 
 # --- Команда ---------------------------------------------------------------------------------------------------------
