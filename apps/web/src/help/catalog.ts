@@ -650,7 +650,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "status.event.protection_force_close_failed", "status.event.protection_degraded",
       "status.event.clock_drift_exceeded", "status.event.clock_jump_detected", "status.event.clock_recheck_requested",
       "status.event.instrument_not_trading", "status.event.data_gap", "status.event.bot_data_gap",
-      "status.event.bot_position_closed_in_future",
+      "status.event.bot_position_closed_in_future", "status.event.backup_stale",
       "status.event.model_underperforms", "status.event.corridor_trade_unmeasurable",
       "status.event.corridor_evaluation_failed", "status.event.api_confirmation_bruteforce_suspected",
       "status.attention.source.protection", "status.attention.source.positions", "status.attention.source.orders",
