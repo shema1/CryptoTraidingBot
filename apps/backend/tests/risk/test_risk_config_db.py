@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import traceback
 import uuid
 from collections.abc import AsyncIterator
 from decimal import Decimal
+from typing import Any
 
 import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 from sqlalchemy import insert, select, update
 from sqlalchemy.engine import URL
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.api.models import AUDIT_ACTION_RISK_LOOSEN
+from app.risk import config as config_module
 from app.risk.config import (
     LOOSER_WHEN,
+    LimitsChange,
     Looser,
     RiskConfigLooseningUnconfirmed,
     RiskConfigMissing,
@@ -280,6 +284,72 @@ async def test_save_over_an_unreadable_version_needs_confirmation(
         ).all()
     assert (saved.version, current.version, current.limits) == (broken + 1, broken + 1, new)
     assert tuple(rows[0]) == (True, audit)
+
+
+def _params(value: RiskLimits) -> dict[str, Any]:
+    params: dict[str, Any] = json.loads(value.model_dump_json())
+    return params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_version", [True, False], ids=["over-v1", "first-version"])
+@pytest.mark.parametrize(
+    "rival",
+    [{"bogus": "1"}, _params(limits(risk_per_trade_pct=D("0.001")))],
+    ids=["unreadable", "stricter"],
+)
+async def test_version_committed_between_read_and_write_is_a_conflict_not_a_silent_loosening(
+    engine: AsyncEngine,
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    rival: dict[str, Any],
+    has_version: bool,
+) -> None:
+    """Послаблення рахується за однією версією, а поверх уже інша: запис без підтвердження — конфлікт `UNIQUE`."""
+    account = await _account(engine)
+    if has_version:
+        async with sessions() as session, session.begin():
+            await save_risk_limits(session, account, limits())
+    original = config_module.assess_limits_change
+
+    async def assess_then_lose_the_race(session: AsyncSession, account_id: uuid.UUID, new: RiskLimits) -> LimitsChange:
+        change = await original(session, account_id, new)
+        async with engine.begin() as conn:
+            await add_risk_config_row(conn, account, rival)
+        return change
+
+    new = limits(risk_per_trade_pct=D("0.004"))  # посилення проти v1 і дефолтів, послаблення проти суперника
+    with monkeypatch.context() as patch:
+        patch.setattr(config_module, "assess_limits_change", assess_then_lose_the_race)
+        with pytest.raises(IntegrityError, match="uq_risk_config"):
+            async with sessions() as session, session.begin():
+                await save_risk_limits(session, account, new)
+    async with sessions() as session:
+        rows = (await session.scalars(select(RiskConfig.version).where(RiskConfig.account_id == account))).all()
+    assert sorted(rows) == ([1, 2] if has_version else [1])
+    # Повтор оцінює послаблення заново — вже проти версії суперника.
+    async with sessions() as session, session.begin():
+        with pytest.raises(RiskConfigLooseningUnconfirmed):
+            await save_risk_limits(session, account, new)
+
+
+@pytest.mark.asyncio
+async def test_gap_in_versions_does_not_break_the_next_one(
+    engine: AsyncEngine, sessions: async_sessionmaker[AsyncSession]
+) -> None:
+    """Пропуск номерів можливий лише від ручного запису: наступна — від найбільшої, вона й стає чинною."""
+    account = await _account(engine)
+    async with sessions() as session, session.begin():
+        await save_risk_limits(session, account, limits())
+        await session.execute(
+            insert(RiskConfig).values(account_id=account, version=5, params=_params(limits()), loosening=False)
+        )
+    new = limits(risk_per_trade_pct=D("0.004"))
+    async with sessions() as session, session.begin():
+        saved = await save_risk_limits(session, account, new)
+    async with sessions() as session:
+        current = await load_risk_limits(session, account)
+    assert (saved.version, current.version, current.limits) == (6, 6, new)
 
 
 @pytest.mark.asyncio

@@ -10,8 +10,9 @@
 Чинну версію не прочитати (зіпсований рядок, рішення 0079) — `GET` відповідає 409 `RISK_CONFIG_INVALID`, а будь-який
 `PUT` потребує того самого підтвердження: 403 `CONFIRMATION_REQUIRED` з `reason` `risk_previous_unreadable`, усіма
 полями й `unreadable_version` (він же — у `request` підтвердженого запису аудиту). Вміст рядка назовні не віддається.
-Запис версії й `audit_log` `risk.config.save` — в одній транзакції. Дві одночасні версії однієї — UNIQUE БД: друга
-отримує 409 `COMMAND_REFUSED` (`risk_config_conflict`) і перечитує стан. Ліміти, що не збільшують експозицію, не
+Запис версії й `audit_log` `risk.config.save` — в одній транзакції. Номер версії — оцінена чинна + 1, тож версія, яка
+з'явилась після оцінки, дає 409 `COMMAND_REFUSED` (`risk_config_conflict`): клієнт перечитує стан, а послаблення
+оцінюється заново. Ліміти, що не збільшують експозицію, не
 потребують lock-перевірки.
 
 `GET …/status` — те, що пише монітор лімітів (`system_state`, `equity_snapshots`, `emergency_runs`); API нічого з цього
@@ -365,7 +366,10 @@ async def put_config(
             await _account(session, account_id)
             current = await assess_limits_change(session, account_id, limits)
             if current.previous is not None and current.previous.limits == limits:
-                return RiskConfigSaved(**_config_out(await _require_latest(session, account_id)), changed=False)
+                same = await _require_latest(session, account_id)
+                if same.version != current.previous.version:
+                    raise _config_conflict(account_id)
+                return RiskConfigSaved(**_config_out(same), changed=False)
             loosened_now = current.loosened
             # Версія стала нечитною після попереднього читання: людина підтверджувала інше порівняння.
             newly_unreadable = (
@@ -385,8 +389,10 @@ async def put_config(
                 # Поля — з версії, яку побачив запис, а не з дефолтів і не зі знімка до гонки.
                 raise _loosening_refused(account_id, account_name, exc.fields, exc.unreadable_version) from exc
             row = await _require_latest(session, account_id)
-            if row.version != saved.version:
-                raise RuntimeError("щойно записана версія risk_config не є останньою")
+            if not (row.version == saved.version == current.next_version):
+                # Чужа версія з'явилась після оцінки вище: перевірка й підтвердження стосувались не її. Або її номер
+                # більший за наш (ручний запис із пропуском), і чинною стала б вона. Транзакція відкочується.
+                raise _config_conflict(account_id)
             if not loosened_now:
                 await context(request).audit.write(
                     session,
@@ -400,13 +406,7 @@ async def put_config(
             result = RiskConfigSaved(**_config_out(row), changed=True)
     except IntegrityError as exc:
         # `UNIQUE (account_id, version)`: паралельний запит записав ту саму версію першим.
-        _log.warning("api_risk_config_conflict", account_id=str(account_id))
-        raise ApiError(
-            409,
-            ErrorCode.COMMAND_REFUSED,
-            "Ліміти акаунта щойно змінено іншим запитом: перечитайте конфіг і повторіть",
-            details={"command": "risk_config_save", "reason": "risk_config_conflict"},
-        ) from exc
+        raise _config_conflict(account_id) from exc
     _log.info(
         "api_risk_config_saved",
         account_id=str(account_id),
@@ -414,6 +414,16 @@ async def put_config(
         loosening=result.loosening,
     )
     return result
+
+
+def _config_conflict(account_id: uuid.UUID) -> ApiError:
+    _log.warning("api_risk_config_conflict", account_id=str(account_id))
+    return ApiError(
+        409,
+        ErrorCode.COMMAND_REFUSED,
+        "Ліміти акаунта щойно змінено іншим запитом: перечитайте конфіг і повторіть",
+        details={"command": "risk_config_save", "reason": "risk_config_conflict"},
+    )
 
 
 async def _preview_limits(

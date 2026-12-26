@@ -515,8 +515,9 @@ RiskGate не потрібен. Сховище ключів ідемпотент
 `action` і `phrase`; хибний токен чи фраза — 403 `CONFIRMATION_INVALID`; немає `CONFIRM_TOKEN` — 503
 `CONFIRMATION_UNAVAILABLE`; lock втрачено — 503 `INSTANCE_LOCK_LOST` до запису аудиту. Підтверджений id іде в
 `save_risk_limits`; окремого `risk.config.save` для послаблення немає (запис підтвердження і є журнал). Ті самі ліміти
-→ 200 `changed = false` без нової версії й аудиту. Паралельна зміна → 409 `COMMAND_REFUSED` (`risk_config_conflict`,
-UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — `drawdown_fraction` і `day_pnl_fraction` (частка від 1, шість знаків до нуля),
+→ 200 `changed = false` без нової версії й аудиту. Паралельна зміна → 409 `COMMAND_REFUSED` (`risk_config_conflict`):
+номер нової версії — оцінена + 1, тож версія, закомічена після оцінки, конфліктує за UNIQUE `(account_id, version)`, а
+повтор оцінює послаблення заново. `status`: `drawdown_pct` і `day_pnl_pct` — `drawdown_fraction` і `day_pnl_fraction` (частка від 1, шість знаків до нуля),
 рішення про ліміти приймає лише `RiskGate`/монітор (`app/risk`); без стану `system_state` — 500, `NORMAL` не вигадується.
 
 Чинну версію не прочитати (`params` не проходять `RiskLimits`; T6.23, рішення 0079): `GET` — 409 `RISK_CONFIG_INVALID`

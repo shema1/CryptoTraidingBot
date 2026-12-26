@@ -25,6 +25,7 @@ import {
   LIMIT_FIELDS,
   percentOf,
   savedForm,
+  savedText,
   type Draft,
   type LimitField,
   type LimitName,
@@ -437,14 +438,6 @@ function basisOf(equity: Equity | null): LiveBasis {
 
 function snapshotsStalled(alerts: readonly Alert[], accountId: string): boolean {
   return alerts.some((alert) => alert.key.includes("equity_snapshots_stalled") && alert.key.includes(accountId));
-}
-
-function savedText(body: Schemas["RiskConfigSaved"], repaired: boolean): string {
-  if (repaired) return `Збережено версію ${body.version}, запис є в журналі. Тепер перезапустіть торговий процес (бекенд).`;
-  if (!body.changed) return "Ліміти збігаються з чинною версією. Нової версії немає.";
-  return body.loosening
-    ? `Збережено версію ${body.version}. Це послаблення, його записано в журнал.`
-    : `Збережено версію ${body.version}.`;
 }
 
 function anchorsText(body: Schemas["RiskAnchorsOut"]): string {

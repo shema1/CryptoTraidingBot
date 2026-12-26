@@ -9,12 +9,15 @@ from typing import Any
 
 import httpx
 import pytest
+from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
 from app.api import risk as risk_api
 from app.api.confirm import loosen_risk_phrase
+from app.risk import config as config_module
 from app.risk.limits import RiskLimits
+from app.risk.models import RiskConfig
 from tests.api.dbapi import AUTH, Api, error_of
 from tests.api.fakes import API_TOKEN, FakeLockState, make_app, make_settings
 from tests.api.test_risk_confirm_db import _name, _put_confirmed
@@ -258,3 +261,97 @@ async def test_repaired_after_preview_is_compared_with_the_repaired_version(
     assert (response.json()["version"], response.json()["loosening"]) == (4, False)
     versions = await _versions(api, account)
     assert (versions[3].loosening, versions[3].confirmed_audit_id) == (False, None)
+
+
+# ---------------------------------------------------------------- гонка всередині транзакції запису
+
+
+def _after_assessment(monkeypatch: pytest.MonkeyPatch, module: Any, call: int, action: Any) -> None:
+    """Виконати `action` одразу після `call`-ї оцінки послаблення, яку робить `module`."""
+    original = module.assess_limits_change
+    calls = 0
+
+    async def assess(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        result = await original(*args, **kwargs)
+        calls += 1
+        if calls == call:
+            await action()
+        return result
+
+    monkeypatch.setattr(module, "assess_limits_change", assess)
+
+
+STRICTER = {**BASE, "risk_per_trade_pct": "0.0005"}
+
+
+@pytest.mark.parametrize("rival", [BROKEN, STRICTER], ids=["unreadable", "stricter"])
+async def test_version_committed_before_the_insert_is_a_409_and_the_retry_asks(
+    api_factory: Any, engine: Any, monkeypatch: pytest.MonkeyPatch, rival: Any
+) -> None:
+    """Версія з'явилась після оцінки в `save_risk_limits`: без підтвердження нічого не пишеться."""
+    api: Api = await api_factory()
+    account = await _account(engine)
+    assert (await _put(api, account, BASE)).status_code == 200
+    _after_assessment(monkeypatch, config_module, 1, lambda: _break(api, account, rival))
+    body = {**BASE, "risk_per_trade_pct": "0.001"}
+    lost = await _put(api, account, body)
+    assert lost.status_code == 409, lost.text
+    assert error_of(lost)["details"]["reason"] == "risk_config_conflict"
+    assert [row[0] for row in await _versions(api, account)] == [1, 2]
+    assert len(await api.audit("risk.config.save", account_id=account)) == 1
+    retry = await _put(api, account, body)
+    assert retry.status_code == 403, retry.text
+    assert error_of(retry)["code"] == "CONFIRMATION_REQUIRED"
+
+
+async def test_rival_version_with_a_gap_is_a_conflict_too(
+    api_factory: Any, engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ручний запис одразу з номером 7: `UNIQUE` мовчить, але чинною стала б чужа версія, а не наша."""
+    api: Api = await api_factory()
+    account = await _account(engine)
+    assert (await _put(api, account, BASE)).status_code == 200
+
+    async def rival() -> None:
+        async with engine.begin() as conn:
+            await conn.execute(
+                insert(RiskConfig).values(account_id=account, version=7, params=STRICTER, loosening=False)
+            )
+
+    _after_assessment(monkeypatch, config_module, 1, rival)
+    lost = await _put(api, account, {**BASE, "risk_per_trade_pct": "0.001"})
+    assert lost.status_code == 409, lost.text
+    assert error_of(lost)["details"]["reason"] == "risk_config_conflict"
+    assert [row[0] for row in await _versions(api, account)] == [1, 7]
+
+
+@pytest.mark.parametrize("rival", [BROKEN, STRICTER], ids=["unreadable", "stricter"])
+async def test_unchanged_is_not_answered_for_a_version_that_appeared_meanwhile(
+    api_factory: Any, engine: Any, monkeypatch: pytest.MonkeyPatch, rival: Any
+) -> None:
+    """`changed = false` каже «ліміти вже такі»: за чужої нової версії це неправда."""
+    api: Api = await api_factory()
+    account = await _account(engine)
+    assert (await _put(api, account, BASE)).status_code == 200
+    _after_assessment(monkeypatch, risk_api, 2, lambda: _break(api, account, rival))
+    response = await _put(api, account, BASE)
+    assert response.status_code == 409, response.text
+    assert error_of(response)["details"]["reason"] == "risk_config_conflict"
+
+
+@pytest.mark.parametrize("rival", [BROKEN, STRICTER], ids=["unreadable", "stricter"])
+async def test_confirmation_is_not_spent_on_a_version_nobody_was_shown(
+    api_factory: Any, engine: Any, monkeypatch: pytest.MonkeyPatch, rival: Any
+) -> None:
+    """Версія з'явилась між оцінкою обробника й оцінкою запису: підтвердження стосувалося іншого порівняння."""
+    api: Api = await api_factory()
+    account = await _account(engine)
+    assert (await _put(api, account, BASE)).status_code == 200
+    phrase = loosen_risk_phrase(await _name(api, account))
+    # Перша оцінка обробника — попередня (до підтвердження), друга — у транзакції запису.
+    _after_assessment(monkeypatch, risk_api, 2, lambda: _break(api, account, rival))
+    lost = await _put_confirmed(api, account, {**BASE, "risk_per_trade_pct": "0.01"}, phrase)
+    assert lost.status_code == 409, lost.text
+    assert error_of(lost)["details"]["reason"] == "risk_config_conflict"
+    assert [row[0] for row in await _versions(api, account)] == [1, 2]

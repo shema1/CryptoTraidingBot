@@ -20,8 +20,11 @@ INSERT з `loosening = false` його обходить), а тригер `ctb_r
 потрапляє ні у виняток, ні в лог: `RiskConfigUnreadable` несе лише номер версії. `RiskGate` і монітор читають через
 `load_risk_limits` і, як і раніше, відмовляють на `ValidationError`.
 
-Запис не комітить: транзакцією керує викликач (API T6.2). Дві одночасні версії одного акаунта — `IntegrityError` на
-`UNIQUE (account_id, version)`; викликач перечитує й повторює.
+Запис не комітить: транзакцією керує викликач (API T6.2). Номер нової версії — оцінена версія + 1, тож версія, яку
+інший запит закомітив після оцінки, дає `IntegrityError` на `UNIQUE (account_id, version)`; викликач перечитує й
+повторює, і послаблення оцінюється заново. Пропуски номерів можливі лише від ручного запису: чинна — завжди найбільша,
+від неї й рахується наступна. Чужа версія з номером, більшим за «+1», конфлікту не дає, але чинною лишається вона, а не
+наша; API й тоді відповідає конфліктом і нічого не записує.
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ from typing import Any, Final
 
 from pydantic import ValidationError
 from pydantic_core import PydanticUndefined
-from sqlalchemy import func, insert, select
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.logging import get_logger
@@ -116,6 +119,13 @@ class LimitsChange:
     previous: RiskConfigVersion | None
     unreadable_version: int | None
     loosened: tuple[str, ...]
+
+    @property
+    def next_version(self) -> int:
+        """Номер, під яким оцінену зміну можна записати: наступний після версії, з якою порівнювали."""
+        if self.previous is not None:
+            return self.previous.version + 1
+        return 1 if self.unreadable_version is None else self.unreadable_version + 1
 
 
 def loosened_fields(previous: RiskLimits | None, new: RiskLimits) -> tuple[str, ...]:
@@ -227,8 +237,9 @@ async def save_risk_limits(
             unreadable_version=change.unreadable_version,
         )
         raise RiskConfigLooseningUnconfirmed(loosened, unreadable_version=change.unreadable_version)
-    last = await session.scalar(select(func.max(RiskConfig.version)).where(RiskConfig.account_id == account_id))
-    version = 1 if last is None else int(last) + 1
+    # Номер — від оціненої версії, а не від свіжого `max(version)`: чужа версія, закомічена після оцінки, дає конфлікт
+    # `UNIQUE`, а не запис із застарілою оцінкою послаблення.
+    version = change.next_version
     await session.execute(
         insert(RiskConfig).values(
             account_id=account_id,

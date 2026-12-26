@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 
 import { ApiCallError, type Schemas } from "../../api/client";
-import { consequencesNow, formAfterFailure, savedForm, type Draft } from "./limitsForm";
+import { consequencesNow, formAfterFailure, savedForm, savedText, type Draft } from "./limitsForm";
 
 const failure = (status: number, code: string, details: unknown = null) => new ApiCallError(status, code, "x", details);
 
@@ -76,6 +76,34 @@ describe("what the form opens with", () => {
   });
 });
 
+describe("what the screen says after saving", () => {
+  const saved = (change: Partial<Schemas["RiskConfigSaved"]>): Schemas["RiskConfigSaved"] => ({
+    account_id: "a1",
+    version: 4,
+    loosening: false,
+    created_at_ms: 1,
+    limits: broken() as unknown as Schemas["RiskLimitsOut"],
+    changed: true,
+    ...change,
+  });
+
+  it.each([true, false])("does not claim a save that did not happen (row was unreadable: %s)", (repaired) => {
+    const text = savedText(saved({ changed: false, loosening: true }), repaired);
+    expect(text).toContain("вже такі, як у формі");
+    expect(text).toContain("версія 4");
+    expect(text).not.toContain("Збережено");
+    expect(text).not.toContain("запис є в журналі");
+    // Somebody else repaired the row: the blocked entries still wait for a restart.
+    expect(text.includes("перезапустіть")).toBe(repaired);
+  });
+
+  it("names the new version when there is one", () => {
+    expect(savedText(saved({ loosening: true }), true)).toContain("Збережено версію 4, запис є в журналі");
+    expect(savedText(saved({ loosening: true }), false)).toContain("Це послаблення");
+    expect(savedText(saved({}), false)).toBe("Збережено версію 4.");
+  });
+});
+
 describe("what the entered limits mean now", () => {
   it("says with numbers that the positions will be closed when the drawdown limit is already reached", () => {
     const [snapshot, drawdown] = now({ max_drawdown_pct: "0.10" });
@@ -104,13 +132,32 @@ describe("what the entered limits mean now", () => {
   });
 
   it("says the daily limit pauses the bots and does not close positions", () => {
-    const line = now({ daily_loss_limit_pct: "0.02" })[2];
+    const line = now({ max_drawdown_pct: "0.15", daily_loss_limit_pct: "0.02" })[2];
     expect(line?.severe).toBe(true);
     expect(line?.text).toContain("2.2222 %");
     expect(line?.text).toContain("паузу до 00:00 UTC");
     expect(line?.text).not.toContain("закрито");
-    expect(now({ daily_loss_limit_pct: "0.03" })[2]?.severe).toBe(false);
-    expect(now({ daily_loss_limit_pct: "0.02" }, { day_pnl_pct: "0.05" })[2]?.severe).toBe(false);
+    expect(now({ max_drawdown_pct: "0.15", daily_loss_limit_pct: "0.03" })[2]?.severe).toBe(false);
+    const gain = now({ max_drawdown_pct: "0.15", daily_loss_limit_pct: "0.02" }, { day_pnl_pct: "0.05" });
+    expect(gain[2]?.severe).toBe(false);
+  });
+
+  // next_risk_status puts HALTED above the daily limit: only one of the two outcomes happens.
+  it("says only that the positions will be closed when both limits are reached", () => {
+    const lines = now({ max_drawdown_pct: "0.10", daily_loss_limit_pct: "0.02" });
+    const text = lines.map((line) => line.text).join(" ");
+    expect(text).toContain("всі його позиції буде закрито");
+    expect(text).not.toContain("паузу");
+    expect(text).not.toContain("під стопом");
+    expect(lines).toHaveLength(2);
+  });
+
+  it("does not promise the positions stay when the drawdown is unknown", () => {
+    const text = now({ daily_loss_limit_pct: "0.02" }, { drawdown_pct: null })
+      .map((line) => line.text)
+      .join(" ");
+    expect(text).toContain("паузу до 00:00 UTC");
+    expect(text).not.toContain("позиції лишаться під стопом");
   });
 
   it("never says it is fine without figures", () => {

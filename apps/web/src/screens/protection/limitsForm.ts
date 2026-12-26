@@ -103,7 +103,22 @@ export function percentOf(raw: string): string | null {
   return percent === undefined ? null : `${percent} %`;
 }
 
-export type Consequence = { text: string; severe: boolean };
+// The line after an accepted save. `repaired`: the form was opened over an unreadable row. Nothing was written when
+// `changed` is false — somebody else may have repaired the row first, and the blocked entries still need a restart.
+export function savedText(body: Schemas["RiskConfigSaved"], repaired: boolean): string {
+  if (!body.changed) {
+    const same = `Ліміти вже такі, як у формі: чинна версія ${body.version}, нового запису немає.`;
+    return repaired
+      ? `${same} Якщо після виправлення торговий процес (бекенд) ще не перезапускали, перезапустіть його.`
+      : same;
+  }
+  if (repaired) return `Збережено версію ${body.version}, запис є в журналі. Тепер перезапустіть торговий процес (бекенд).`;
+  return body.loosening
+    ? `Збережено версію ${body.version}. Це послаблення, його записано в журнал.`
+    : `Збережено версію ${body.version}.`;
+}
+
+export type Consequence ={ text: string; severe: boolean };
 
 // For the unreadable case: nobody watched the drawdown while the row was broken, so the entered limits may already be
 // crossed. HALTED closes the positions and does not wait for a restart. No figures → says so, never «fine».
@@ -122,11 +137,20 @@ export function consequencesNow(draft: Draft, risk: Pick<Risk, "equity" | "risk_
       },
     ];
   }
-  return [
+  const lines = [
     { text: `Числа зі знімка ${formatUtc(equity.ts_ms)}: відтоді капітал міг змінитися.`, severe: false },
     drawdownNow(draft.max_drawdown_pct, equity.drawdown_pct),
-    dailyLossNow(draft.daily_loss_limit_pct, equity.day_pnl_pct),
   ];
+  // HALTED outranks the daily limit (next_risk_status): with the drawdown reached, a pause is not what happens.
+  if (!drawdownReached(draft.max_drawdown_pct, equity.drawdown_pct)) {
+    lines.push(dailyLossNow(draft.daily_loss_limit_pct, equity.day_pnl_pct));
+  }
+  return lines;
+}
+
+// Known figures only: an unknown drawdown or an empty limit is not «reached», and the daily line stays.
+function drawdownReached(limit: string, current: string | null): boolean {
+  return current !== null && percentOf(current) !== null && percentOf(limit) !== null && reached(limit, current);
 }
 
 function drawdownNow(limit: string, current: string | null): Consequence {
@@ -139,7 +163,7 @@ function drawdownNow(limit: string, current: string | null): Consequence {
   }
   const entered = percentOf(limit);
   if (entered === null) return { severe: true, text: `Просадка зараз ${shown}. Введіть межу просадки, щоб порівняти.` };
-  return reached(limit, current)
+  return drawdownReached(limit, current)
     ? {
         severe: true,
         text:
@@ -163,7 +187,7 @@ function dailyLossNow(limit: string, result: string | null): Consequence {
         severe: true,
         text:
           `Збиток за день ${shown}, введена межа ${entered}: її вже досягнуто. Приблизно за хвилину після збереження ` +
-          "боти акаунта стануть на паузу до 00:00 UTC; позиції лишаться під стопом.",
+          "боти акаунта стануть на паузу до 00:00 UTC. Сама денна межа позицій не закриває.",
       }
     : { severe: false, text: `Збиток за день ${shown}, введена межа ${entered}: межі не досягнуто.` };
 }
