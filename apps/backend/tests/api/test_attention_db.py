@@ -267,6 +267,22 @@ async def test_parity_instrument_and_its_pause_is_not_repeated(stand: Stand) -> 
             await conn.execute(instrument_upsert("demo", status="Trading", updated_at_ms=FAKE_NOW_MS))
 
 
+@pytest.mark.parametrize("minutes", [240, None], ids=["240", "unknown"])
+async def test_parity_funding_interval(stand: Stand, minutes: int | None) -> None:
+    """T2.31: інтервал funding не 8 год або невідомий закриває вхід у gate — і видно причину на «Огляді»."""
+    world = stand.world
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            instrument_upsert("demo", status="Trading", updated_at_ms=FAKE_NOW_MS, funding_interval_min=minutes)
+        )
+    try:
+        assert await _rejection(world) is RiskReason.RISK_INSTRUMENT
+        assert await stand.codes() == [("entry_blocks", "INSTRUMENT_FUNDING_INTERVAL")]
+    finally:
+        async with world.engine.begin() as conn:
+            await conn.execute(instrument_upsert("demo", status="Trading", updated_at_ms=FAKE_NOW_MS))
+
+
 async def test_parity_open_gap(stand: Stand) -> None:
     world = stand.world
     async with world.engine.begin() as conn:
