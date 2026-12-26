@@ -160,6 +160,30 @@ describe("what the entered limits mean now", () => {
     expect(text).not.toContain("позиції лишаться під стопом");
   });
 
+  it("tells about the pause that already holds (RESTRICTED)", () => {
+    const restricted = (draft: Partial<Draft>, change: Partial<Schemas["EquityOut"]> = {}) =>
+      consequencesNow({ ...broken(), ...draft }, { risk_status: "RESTRICTED", equity: { ...equity, ...change } })
+        .map((line) => line.text)
+        .join(" ");
+    const recovered = restricted({ max_drawdown_pct: "0.15", daily_loss_limit_pct: "0.03" });
+    expect(recovered).toContain("уже на паузі");
+    expect(recovered).toContain("00:00 UTC");
+    expect(recovered).toContain("нові ліміти її не знімуть");
+    // The daily limit is reached again: the pause goes on, it does not start in a minute.
+    const reachedAgain = restricted({ max_drawdown_pct: "0.15", daily_loss_limit_pct: "0.02" });
+    expect(reachedAgain).toContain("уже на паузі");
+    expect(reachedAgain).toContain("її вже досягнуто");
+    expect(reachedAgain).not.toContain("стануть на паузу");
+    // The drawdown outranks the pause here too.
+    const halting = restricted({ max_drawdown_pct: "0.10" });
+    expect(halting).toContain("всі його позиції буде закрито");
+    expect(halting).not.toContain("паузі");
+    // The pause is known even when the figures are not.
+    const blind = consequencesNow(broken(), { risk_status: "RESTRICTED", equity: null });
+    expect(blind.map((line) => line.text).join(" ")).toContain("уже на паузі");
+    expect(now({ max_drawdown_pct: "0.15" }).map((line) => line.text).join(" ")).not.toContain("уже на паузі");
+  });
+
   it("never says it is fine without figures", () => {
     const none = consequencesNow(broken(), { risk_status: "NORMAL", equity: null });
     expect(none).toHaveLength(1);

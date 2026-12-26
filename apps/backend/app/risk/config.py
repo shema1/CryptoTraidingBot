@@ -249,8 +249,9 @@ async def save_risk_limits(
             confirmed_audit_id=confirmed_audit_id,
         )
     )
+    # Ще не збереження: транзакцію комітить (чи відкочує) викликач, після коміту API пише `api_risk_config_saved`.
     _LOG.info(
-        "risk_config_saved",
+        "risk_config_insert_uncommitted",
         account_id=str(account_id),
         version=version,
         loosening=bool(loosened),

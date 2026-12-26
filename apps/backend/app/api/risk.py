@@ -371,13 +371,10 @@ async def put_config(
                     raise _config_conflict(account_id)
                 return RiskConfigSaved(**_config_out(same), changed=False)
             loosened_now = current.loosened
-            # Версія стала нечитною після попереднього читання: людина підтверджувала інше порівняння.
-            newly_unreadable = (
-                current.unreadable_version is not None and current.unreadable_version != preview.unreadable_version
-            )
-            if loosened_now and (confirm_audit_id is None or newly_unreadable):
-                # Між читанням і записом ліміти стали послабленням: людину ще не питали.
-                raise _loosening_refused(account_id, account_name, loosened_now, current.unreadable_version)
+            if loosened_now and current.next_version != preview.next_version:
+                # Чинна версія вже не та, за якою рахувався `preview`: підтвердження (якщо було) стосувалося іншого
+                # порівняння, і в журналі були б не ті поля.
+                raise _config_conflict(account_id)
             try:
                 saved = await save_risk_limits(
                     session,

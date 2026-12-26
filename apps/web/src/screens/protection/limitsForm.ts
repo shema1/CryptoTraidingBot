@@ -118,7 +118,16 @@ export function savedText(body: Schemas["RiskConfigSaved"], repaired: boolean): 
     : `Збережено версію ${body.version}.`;
 }
 
-export type Consequence ={ text: string; severe: boolean };
+export type Consequence = { text: string; severe: boolean };
+
+// The status only grows within a UTC day (next_risk_status). While the row is unreadable the monitor does not reset it
+// at midnight either, so the pause may be yesterday's: the text names the day it began, not «today».
+const PAUSED_NOW: Consequence = {
+  severe: true,
+  text:
+    "Акаунт уже на паузі за денним збитком (RESTRICTED): вона діє до 00:00 UTC доби, коли почалася, і до того " +
+    "нові ліміти її не знімуть.",
+};
 
 // For the unreadable case: nobody watched the drawdown while the row was broken, so the entered limits may already be
 // crossed. HALTED closes the positions and does not wait for a restart. No figures → says so, never «fine».
@@ -126,9 +135,11 @@ export function consequencesNow(draft: Draft, risk: Pick<Risk, "equity" | "risk_
   if (risk.risk_status === "HALTED") {
     return [{ severe: true, text: "Акаунт уже зупинено (HALTED): нові ліміти цього не знімуть." }];
   }
+  const restricted = risk.risk_status === "RESTRICTED";
   const equity = risk.equity;
   if (equity === null) {
     return [
+      ...(restricted ? [PAUSED_NOW] : []),
       {
         severe: true,
         text:
@@ -143,7 +154,8 @@ export function consequencesNow(draft: Draft, risk: Pick<Risk, "equity" | "risk_
   ];
   // HALTED outranks the daily limit (next_risk_status): with the drawdown reached, a pause is not what happens.
   if (!drawdownReached(draft.max_drawdown_pct, equity.drawdown_pct)) {
-    lines.push(dailyLossNow(draft.daily_loss_limit_pct, equity.day_pnl_pct));
+    if (restricted) lines.push(PAUSED_NOW);
+    lines.push(dailyLossNow(draft.daily_loss_limit_pct, equity.day_pnl_pct, restricted));
   }
   return lines;
 }
@@ -174,7 +186,7 @@ function drawdownNow(limit: string, current: string | null): Consequence {
 }
 
 // Decision 0038: the daily limit pauses the bots, it never closes a position.
-function dailyLossNow(limit: string, result: string | null): Consequence {
+function dailyLossNow(limit: string, result: string | null, paused: boolean): Consequence {
   const loss = result === null ? null : result.startsWith("-") ? result.slice(1) : "0";
   const shown = loss === null ? null : percentOf(loss);
   if (loss === null || shown === null) {
@@ -186,8 +198,11 @@ function dailyLossNow(limit: string, result: string | null): Consequence {
     ? {
         severe: true,
         text:
-          `Збиток за день ${shown}, введена межа ${entered}: її вже досягнуто. Приблизно за хвилину після збереження ` +
-          "боти акаунта стануть на паузу до 00:00 UTC. Сама денна межа позицій не закриває.",
+          `Збиток за день ${shown}, введена межа ${entered}: її вже досягнуто. ` +
+          (paused
+            ? "Пауза лишиться до 00:00 UTC. "
+            : "Приблизно за хвилину після збереження боти акаунта стануть на паузу до 00:00 UTC. ") +
+          "Сама денна межа позицій не закриває.",
       }
     : { severe: false, text: `Збиток за день ${shown}, введена межа ${entered}: межі не досягнуто.` };
 }

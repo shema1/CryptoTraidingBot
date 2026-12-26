@@ -222,7 +222,12 @@ async def test_broken_after_preview_a_tightening_is_refused(
     account = await _account(engine)
     assert (await _put(api, account, BASE)).status_code == 200
     _between_preview_and_write(monkeypatch, lambda: _break(api, account))
-    response = await _put(api, account, {**BASE, "risk_per_trade_pct": "0.001"})
+    tight = {**BASE, "risk_per_trade_pct": "0.001"}
+    lost = await _put(api, account, tight)
+    assert lost.status_code == 409, lost.text
+    assert error_of(lost)["details"]["reason"] == "risk_config_conflict"
+    # Повтор порівнює вже з нечитною версією і питає підтвердження.
+    response = await _put(api, account, tight)
     assert response.status_code == 403, response.text
     assert error_of(response)["details"]["reason"] == "risk_previous_unreadable"
     assert sorted(error_of(response)["details"]["loosened_fields"]) == ALL_FIELDS
@@ -240,13 +245,49 @@ async def test_broken_after_preview_a_confirmed_loosening_is_asked_again(
     _between_preview_and_write(monkeypatch, lambda: _break(api, account))
     loose = {**BASE, "risk_per_trade_pct": "0.01"}
     first = await _put_confirmed(api, account, loose, phrase)
-    assert first.status_code == 403, first.text
-    assert error_of(first)["details"]["reason"] == "risk_previous_unreadable"
+    assert first.status_code == 409, first.text
+    assert error_of(first)["details"]["reason"] == "risk_config_conflict"
     assert [row[0] for row in await _versions(api, account)] == [1, 2]
     second = await _put_confirmed(api, account, loose, phrase)
     assert second.status_code == 200, second.text
     audit = await api.audit("risk.config.loosen", account_id=account)
     assert [row.request.get("unreadable_version") for row in audit] == [None, 2]
+
+
+async def test_stricter_version_after_preview_does_not_take_the_old_confirmation(
+    api_factory: Any, engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Підтверджено одне поле, а поверх суворішої версії збереження послабило б ще два: їх у журналі не було б."""
+    api: Api = await api_factory()
+    account = await _account(engine)
+    assert (await _put(api, account, BASE)).status_code == 200
+    phrase = loosen_risk_phrase(await _name(api, account))
+    stricter = {**BASE, "max_leverage": "1", "max_open_positions": 1}
+    _between_preview_and_write(monkeypatch, lambda: _break(api, account, stricter))
+    loose = {**BASE, "risk_per_trade_pct": "0.01"}
+    first = await _put_confirmed(api, account, loose, phrase)
+    assert first.status_code == 409, first.text
+    assert error_of(first)["details"]["reason"] == "risk_config_conflict"
+    assert [row[0] for row in await _versions(api, account)] == [1, 2]
+    second = await _put_confirmed(api, account, loose, phrase)
+    assert second.status_code == 200, second.text
+    audit = await api.audit("risk.config.loosen", account_id=account)
+    assert sorted(audit[-1].request["loosened_fields"]) == ["max_leverage", "max_open_positions", "risk_per_trade_pct"]
+    versions = await _versions(api, account)
+    assert len(audit) == 2  # перше підтвердження лишилось у журналі невикористаним
+    assert (versions[2].loosening, versions[2].confirmed_audit_id is not None) == (True, True)
+
+
+async def test_tightening_over_a_new_version_still_passes(
+    api_factory: Any, engine: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api: Api = await api_factory()
+    account = await _account(engine)
+    assert (await _put(api, account, BASE)).status_code == 200
+    _between_preview_and_write(monkeypatch, lambda: _break(api, account, {**BASE, "risk_per_trade_pct": "0.004"}))
+    response = await _put(api, account, {**BASE, "risk_per_trade_pct": "0.001"})
+    assert response.status_code == 200, response.text
+    assert (response.json()["version"], response.json()["loosening"]) == (3, False)
 
 
 async def test_repaired_after_preview_is_compared_with_the_repaired_version(
@@ -351,7 +392,10 @@ async def test_confirmation_is_not_spent_on_a_version_nobody_was_shown(
     phrase = loosen_risk_phrase(await _name(api, account))
     # Перша оцінка обробника — попередня (до підтвердження), друга — у транзакції запису.
     _after_assessment(monkeypatch, risk_api, 2, lambda: _break(api, account, rival))
-    lost = await _put_confirmed(api, account, {**BASE, "risk_per_trade_pct": "0.01"}, phrase)
+    with capture_logs() as logs:
+        lost = await _put_confirmed(api, account, {**BASE, "risk_per_trade_pct": "0.01"}, phrase)
+    # Запис відкочено після INSERT: лог не каже, що ліміти збережено.
+    assert [entry["event"] for entry in logs if entry["event"].endswith("_saved")] == []
     assert lost.status_code == 409, lost.text
     assert error_of(lost)["details"]["reason"] == "risk_config_conflict"
     assert [row[0] for row in await _versions(api, account)] == [1, 2]
