@@ -125,7 +125,7 @@ export type Consequence = { text: string; severe: boolean };
 const PAUSED_NOW: Consequence = {
   severe: true,
   text:
-    "Акаунт уже на паузі за денним збитком (RESTRICTED): вона діє до 00:00 UTC доби, коли почалася, і до того " +
+    "Акаунт уже на паузі за денним збитком (RESTRICTED): вона діє до кінця доби UTC, коли почалася, і до того " +
     "нові ліміти її не знімуть.",
 };
 
