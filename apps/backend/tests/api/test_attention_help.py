@@ -126,10 +126,15 @@ def test_swap_advice_has_a_way_out_without_manual_orders() -> None:
     entry = HELP["status.attention.MODEL_SWAP_OVERDUE"]
     assert "угоду" in entry["short"]
     assert "свічки" in entry["short"]
-    steps = ["«Пауза»", "Bybit", "інтернет", "«Скасувати pending»", "ерезапустіть торговий процес", "«Продовжити»"]
+    steps = ["«Пауза»", "Bybit", "інтернет", "ерезапустіть торговий процес", "«Скасувати pending»", "«Продовжити»"]
     places = [entry["action"].index(step) for step in steps]
     assert places == sorted(places)
-    assert "Перед «Продовжити» перевірте в таблиці ботів, що в стовпці «Модель» уже нова" in entry["action"]
+    # За відкату «попередня» й «нова» читаються навпаки: модель, яку прибирають, новіша. Орієнтир — стовпець «Модель».
+    action = entry["action"]
+    assert "бот лишиться на тій моделі, що зараз у стовпці «Модель»" in action
+    assert "Перед «Продовжити» перевірте в таблиці ботів, що в стовпці «Модель» — та, яку ви призначали" in action
+    assert "попередній моделі" not in action
+    assert "уже нова" not in action
 
 
 def test_advice_after_a_partly_finished_exit_from_emergency_stop_does_not_hurry_to_close() -> None:
