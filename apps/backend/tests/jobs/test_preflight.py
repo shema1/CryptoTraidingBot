@@ -12,6 +12,7 @@ from app.jobs.preflight import (
     Check,
     _candle_check,
     _live_secret_checks,
+    _settings_checks,
     env_names,
     exit_code,
     format_report,
@@ -122,6 +123,34 @@ def test_candle_check_reports_missing_and_stale_series() -> None:
         items=[DataDelayItem(symbol="ETH/USDT:USDT", timeframe="1h", last_open_time_ms=0, delay_ms=0)],
     )
     assert _candle_check(fresh).status == "ok"
+
+
+def test_missing_required_settings_are_named_without_values() -> None:
+    marker = "db-value-marker"
+    partial = Settings.model_construct(
+        api_token=None,
+        host_id="m4",
+        postgres_password=SecretStr(marker),
+        postgres_readonly_password=None,
+        postgres_app_password=None,
+    )
+    check = _settings_checks(partial, "dev")[0]
+    assert check.status == "fail"
+    assert check.detail == "не задано: API_TOKEN, POSTGRES_READONLY_PASSWORD, POSTGRES_APP_PASSWORD"
+
+    full = Settings.model_construct(
+        api_token=SecretStr("tok"),
+        host_id="m4",
+        postgres_password=SecretStr(marker),
+        postgres_readonly_password=SecretStr(marker),
+        postgres_app_password=SecretStr(marker),
+    )
+    check = _settings_checks(full, "dev")[0]
+    assert check.status == "ok"
+    assert marker not in check.detail
+
+    no_owner = full.model_copy(update={"postgres_password": None})
+    assert _settings_checks(no_owner, "dev")[0].detail == "не задано: POSTGRES_PASSWORD"
 
 
 def test_live_secrets_require_separate_confirm_token() -> None:

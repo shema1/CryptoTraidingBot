@@ -288,18 +288,13 @@ def _load_settings() -> tuple[Settings | None, list[Check]]:
 def _settings_checks(settings: Settings, mode: Mode) -> list[Check]:
     strict = mode == "live"
     checks: list[Check] = []
-    required = {
-        "API_TOKEN": settings.api_token,
-        "HOST_ID": settings.host_id,
-        "POSTGRES_PASSWORD": settings.postgres_password,
-        "POSTGRES_READONLY_PASSWORD": settings.postgres_readonly_password,
-        "POSTGRES_APP_PASSWORD": settings.postgres_app_password,
-    }
-    missing = [name for name, value in required.items() if value is None]
+    required = {"API_TOKEN": settings.api_token, "HOST_ID": settings.host_id}
+    # Паролі БД перевіряє сам конфіг: пароль власника поза ним читають лише міграції й копії (рішення 0069).
+    missing = [*(name for name, value in required.items() if value is None), *settings.missing_db_passwords()]
     checks.append(
         Check("обов'язкові змінні", "fail", f"не задано: {', '.join(missing)}")
         if missing
-        else Check("обов'язкові змінні", "ok", f"задано {len(required)}, HOST_ID = {settings.host_id}")
+        else Check("обов'язкові змінні", "ok", f"усі задано, HOST_ID = {settings.host_id}")
     )
     if mode != "dev":
         telegram = settings.telegram_bot_token is not None and settings.telegram_chat_id is not None

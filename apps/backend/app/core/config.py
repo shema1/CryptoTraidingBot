@@ -608,6 +608,15 @@ class Settings(BaseSettings):
             raise ValueError("POSTGRES_PASSWORD не задано в .env")
         return self._url(self.postgres_user, self.postgres_password, test=test)
 
+    def missing_db_passwords(self) -> tuple[str, ...]:
+        """Назви незаданих паролів БД. Для перевірки готовності: самих значень, зокрема пароля власника, не віддає."""
+        passwords = {
+            "POSTGRES_PASSWORD": self.postgres_password,
+            "POSTGRES_READONLY_PASSWORD": self.postgres_readonly_password,
+            "POSTGRES_APP_PASSWORD": self.postgres_app_password,
+        }
+        return tuple(name for name, value in passwords.items() if value is None)
+
     def _url(self, username: str, password: SecretStr, *, test: bool) -> URL:
         return URL.create(
             drivername="postgresql+asyncpg",
