@@ -13,6 +13,13 @@ INSERT з `loosening = false` його обходить), а тригер `ctb_r
 що переданий `confirmed_audit_id` підтверджений, того самого акаунта й використаний один раз. Тому писати
 `risk_config` — лише через `save_risk_limits`.
 
+**Нечитна чинна версія** (T6.23, рішення 0079): `params` не проходять схему — ручний запис у БД чи несумісна зміна
+`RiskLimits`. Порівняти нову версію немає з чим, а зіпсована могла бути суворішою за дефолт і за будь-яку старішу. Тому
+**будь-яке** збереження поверх неї — послаблення всіх полів (`assess_limits_change`), і без `confirmed_audit_id` його
+немає. Це не «першої версії ще немає» (`RiskConfigMissing`): поблажки порівняння з дефолтами тут немає. Вміст рядка не
+потрапляє ні у виняток, ні в лог: `RiskConfigUnreadable` несе лише номер версії. `RiskGate` і монітор читають через
+`load_risk_limits` і, як і раніше, відмовляють на `ValidationError`.
+
 Запис не комітить: транзакцією керує викликач (API T6.2). Дві одночасні версії одного акаунта — `IntegrityError` на
 `UNIQUE (account_id, version)`; викликач перечитує й повторює.
 """
@@ -24,8 +31,9 @@ import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
-from typing import Final
+from typing import Any, Final
 
+from pydantic import ValidationError
 from pydantic_core import PydanticUndefined
 from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,14 +75,27 @@ class RiskConfigMissing(LookupError):
     """В акаунта немає жодної версії `risk_config`: нових входів немає (fail-closed)."""
 
 
+class RiskConfigUnreadable(ValueError):
+    """`params` чинної версії не проходять схему `RiskLimits`. Несе лише номер версії, без вмісту рядка.
+
+    Не підклас `RiskConfigMissing`: рядок є, тож правило першої версії до нього не застосовується.
+    """
+
+    def __init__(self, version: int) -> None:
+        self.version = version
+        super().__init__(f"версію {version} risk_config не прочитати")
+
+
 class RiskConfigLooseningUnconfirmed(ValueError):
     """Версія послаблює ліміти, а підтвердження людини (`confirmed_audit_id`) немає.
 
-    `fields` — поля, ризиковіші за чинну версію (або за дефолт, якщо версії ще не було).
+    `fields` — поля, ризиковіші за чинну версію (або за дефолт, якщо версії ще не було). `unreadable_version` — номер
+    нечитної чинної версії: тоді `fields` — усі поля.
     """
 
-    def __init__(self, fields: tuple[str, ...]) -> None:
+    def __init__(self, fields: tuple[str, ...], *, unreadable_version: int | None = None) -> None:
         self.fields = fields
+        self.unreadable_version = unreadable_version
         super().__init__("послаблення без підтвердження: " + ", ".join(fields))
 
 
@@ -85,6 +106,16 @@ class RiskConfigVersion:
     account_id: uuid.UUID
     version: int
     limits: RiskLimits
+
+
+@dataclass(frozen=True, slots=True)
+class LimitsChange:
+    """Нова версія проти чинної. `previous` — чинна читна; `unreadable_version` — номер чинної, яку не прочитати;
+    обидва `None` — версій ще немає. `loosened` не порожній — запис лише з підтвердженням людини."""
+
+    previous: RiskConfigVersion | None
+    unreadable_version: int | None
+    loosened: tuple[str, ...]
 
 
 def loosened_fields(previous: RiskLimits | None, new: RiskLimits) -> tuple[str, ...]:
@@ -119,8 +150,44 @@ def _looser(before: Decimal | int | None, after: Decimal | int | None, direction
     return after < before
 
 
+def read_limits(version: int, params: Any) -> RiskLimits:
+    """Ліміти рядка `risk_config`. Не проходять схему — `RiskConfigUnreadable` (без вмісту рядка)."""
+    try:
+        return _parse(params)
+    except ValidationError:
+        # `from None`: текст `ValidationError` містить значення рядка, у трасуванні його бути не має.
+        raise RiskConfigUnreadable(version) from None
+
+
+def _parse(params: Any) -> RiskLimits:
+    return RiskLimits.model_validate_json(json.dumps(params))
+
+
 async def load_risk_limits(session: AsyncSession, account_id: uuid.UUID) -> RiskConfigVersion:
     """Чинна версія лімітів акаунта. Немає — `RiskConfigMissing`; зіпсований `params` — `ValidationError`."""
+    version, params = await _latest_row(session, account_id)
+    return RiskConfigVersion(account_id=account_id, version=version, limits=_parse(params))
+
+
+async def assess_limits_change(session: AsyncSession, account_id: uuid.UUID, new: RiskLimits) -> LimitsChange:
+    """Що `new` змінює проти чинної версії акаунта. Чинну не прочитати — послаблено всі поля."""
+    try:
+        version, params = await _latest_row(session, account_id)
+    except RiskConfigMissing:
+        return LimitsChange(previous=None, unreadable_version=None, loosened=loosened_fields(None, new))
+    try:
+        limits = read_limits(version, params)
+    except RiskConfigUnreadable as exc:
+        return LimitsChange(previous=None, unreadable_version=exc.version, loosened=tuple(LOOSER_WHEN))
+    return LimitsChange(
+        previous=RiskConfigVersion(account_id=account_id, version=version, limits=limits),
+        unreadable_version=None,
+        loosened=loosened_fields(limits, new),
+    )
+
+
+async def _latest_row(session: AsyncSession, account_id: uuid.UUID) -> tuple[int, Any]:
+    """Номер і `params` чинної версії (без перевірки схеми). Немає — `RiskConfigMissing`."""
     if not isinstance(account_id, uuid.UUID):
         raise TypeError("account_id має бути UUID")
     row = (
@@ -133,8 +200,7 @@ async def load_risk_limits(session: AsyncSession, account_id: uuid.UUID) -> Risk
     ).one_or_none()
     if row is None:
         raise RiskConfigMissing(f"акаунт {account_id} не має risk_config")
-    limits = RiskLimits.model_validate_json(json.dumps(row.params))
-    return RiskConfigVersion(account_id=account_id, version=row.version, limits=limits)
+    return row.version, row.params
 
 
 async def save_risk_limits(
@@ -151,14 +217,16 @@ async def save_risk_limits(
         raise ValueError("limits має бути RiskLimits")
     if confirmed_audit_id is not None and (type(confirmed_audit_id) is not int or confirmed_audit_id < 1):
         raise ValueError("confirmed_audit_id має бути id запису audit_log")
-    try:
-        previous: RiskConfigVersion | None = await load_risk_limits(session, account_id)
-    except RiskConfigMissing:
-        previous = None
-    loosened = loosened_fields(None if previous is None else previous.limits, limits)
+    change = await assess_limits_change(session, account_id, limits)
+    loosened = change.loosened
     if loosened and confirmed_audit_id is None:
-        _LOG.warning("risk_config_loosening_unconfirmed", account_id=str(account_id), fields=list(loosened))
-        raise RiskConfigLooseningUnconfirmed(loosened)
+        _LOG.warning(
+            "risk_config_loosening_unconfirmed",
+            account_id=str(account_id),
+            fields=list(loosened),
+            unreadable_version=change.unreadable_version,
+        )
+        raise RiskConfigLooseningUnconfirmed(loosened, unreadable_version=change.unreadable_version)
     last = await session.scalar(select(func.max(RiskConfig.version)).where(RiskConfig.account_id == account_id))
     version = 1 if last is None else int(last) + 1
     await session.execute(
@@ -176,6 +244,7 @@ async def save_risk_limits(
         version=version,
         loosening=bool(loosened),
         loosened_fields=list(loosened),
+        unreadable_version=change.unreadable_version,
         confirmed_audit_id=confirmed_audit_id,
     )
     return RiskConfigVersion(account_id=account_id, version=version, limits=limits)

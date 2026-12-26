@@ -7,13 +7,14 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import Executable, func, insert, update
+from sqlalchemy import Executable, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app.api.models import AuditLog
 from app.exchange.models import ExchangeAccount
 from app.ml.models import MECHANICAL_KEY, MODEL_MECHANICAL, ModelArtifact
+from app.risk.models import RiskConfig
 from app.trading.models import Bot, BotStart, Order, Signal
 
 HOUR_MS = 3_600_000
@@ -58,6 +59,17 @@ async def make_audit(
 ) -> int:
     values = {"actor": "user", "action": action, "confirmed": confirmed, "account_id": account_id, "target": target}
     return await ok(conn, insert(AuditLog).values(values).returning(AuditLog.id))  # type: ignore[no-any-return]
+
+
+async def add_risk_config_row(conn: AsyncConnection, account_id: uuid.UUID, params: Any) -> int:
+    """Наступна версія `risk_config` напряму, в обхід `save_risk_limits`: ручний запис у БД (таблиця append-only,
+    зіпсувати наявний рядок застосунок не може). Повертає номер версії."""
+    last = await conn.scalar(select(func.max(RiskConfig.version)).where(RiskConfig.account_id == account_id))
+    version = 1 if last is None else int(last) + 1
+    await conn.execute(
+        insert(RiskConfig).values(account_id=account_id, version=version, params=params, loosening=False)
+    )
+    return version
 
 
 def model_values(version: str, **overrides: Any) -> dict[str, Any]:

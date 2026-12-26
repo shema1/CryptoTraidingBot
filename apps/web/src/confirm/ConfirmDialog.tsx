@@ -23,6 +23,8 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
   const phraseRef = useRef<HTMLInputElement>(null);
   const [phrase, setPhrase] = useState(prompt.phrase);
   const [fields, setFields] = useState(prompt.fields);
+  const [unreadable, setUnreadable] = useState(prompt.previousUnreadable);
+  const facts = unreadable ? [...prompt.facts, ...prompt.unreadableFacts] : prompt.facts;
   const [typed, setTyped] = useState("");
   const [token, setToken] = useState("");
   const [localError, setLocalError] = useState<UiError | null>(null);
@@ -55,7 +57,7 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
       done: () => onClose(),
       failed: (caught) => {
         setToken("");
-        const failure = confirmFailure(caught, phrase);
+        const failure = confirmFailure(caught, phrase, unreadable);
         if (failure.kind === "unauthorized") {
           onUnauthorized();
           return;
@@ -65,6 +67,14 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
           setFields(failure.fields);
           setTyped("");
           setLocalError("Стан змінився, тож фраза тепер інша. Перевірте дані й введіть нову фразу.");
+          phraseRef.current?.focus();
+          return;
+        }
+        if (failure.kind === "unreadable") {
+          setUnreadable(true);
+          setFields(failure.fields);
+          setTyped("");
+          setLocalError("Збережені ліміти щойно стали нечитними. Прочитайте вікно ще раз і введіть фразу знову.");
           phraseRef.current?.focus();
           return;
         }
@@ -96,16 +106,18 @@ export function ConfirmDialog({ prompt, onClose, onUnauthorized }: Props) {
         {help?.long !== undefined ? <p>{help.long}</p> : null}
         {help?.example !== undefined ? <HelpExample example={help.example} /> : null}
         {help?.warning !== undefined ? <p className="banner banner--warn">{help.warning}</p> : null}
-        {prompt.facts.length > 0 ? (
+        {facts.length > 0 ? (
           <ul>
-            {prompt.facts.map((line) => (
+            {facts.map((line) => (
               <li key={line}>{line}</li>
             ))}
           </ul>
         ) : null}
         {fields.length > 0 ? (
           <p>
-            Поля, які стають ризиковішими:{" "}
+            {unreadable
+              ? "Попередні ліміти не прочитати, порівняти немає з чим. Ви задаєте заново всі поля:"
+              : "Поля, які стають ризиковішими:"}{" "}
             {fields.map((name) => (
               <span key={name} className="chip" title={name}>
                 {helpEntries[`risk.${name}`]?.label ?? name} <FieldHelp id={`risk.${name}`} />

@@ -257,6 +257,16 @@ describe("the confirmation dialog", () => {
     expect(confirmFailure(new ApiCallError(401, "AUTH_INVALID", "x"), "p")).toEqual({ kind: "unauthorized" });
   });
 
+  it("asks again when the saved limits became unreadable behind an open dialog", () => {
+    const demand = new ApiCallError(403, "CONFIRMATION_REQUIRED", "x", {
+      phrase: "LOOSEN RISK a",
+      reason: "risk_previous_unreadable",
+      loosened_fields: ["max_leverage"],
+    });
+    expect(confirmFailure(demand, "LOOSEN RISK a")).toEqual({ kind: "unreadable", fields: ["max_leverage"] });
+    expect(confirmFailure(demand, "LOOSEN RISK a", true)).toEqual({ kind: "error", error: demand });
+  });
+
   it("sends once per press burst; a failure unlocks a retry, a success does not", async () => {
     const lock = { current: false };
     const handlers = { start: vi.fn(), done: vi.fn(), failed: vi.fn(), settled: vi.fn() };

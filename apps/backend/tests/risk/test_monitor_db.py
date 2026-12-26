@@ -21,6 +21,7 @@ from app.api.models import (
     AUDIT_ACTION_EMERGENCY_RELEASE,
     AUDIT_ACTION_RISK_ANCHORS_RESET,
     AUDIT_ACTION_RISK_HALTED_RELEASE,
+    AUDIT_ACTION_RISK_LOOSEN,
 )
 from app.core.clock import FakeClock
 from app.protection.emergency import RunClaim
@@ -32,7 +33,7 @@ from app.risk.monitor import RiskEvaluation, RiskMonitor, RiskReleaseRefused, re
 from app.trading.models import Bot
 from app.trading.models import Position as PositionRow
 from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
-from tests.db.factories import make_audit, make_bot, position_values
+from tests.db.factories import add_risk_config_row, make_audit, make_bot, position_values
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL
 from tests.risk.gate_world import World, build_world, gate_engine, risk_limits
 
@@ -360,6 +361,25 @@ async def test_missing_risk_config_blocks_entries_and_keeps_the_snapshot(
     assert harness.blocked == ["risk_monitor_failed"]
     assert await harness.status() == "NORMAL"
     assert any(log["event"] == "risk_monitor_failed" and log["log_level"] == "critical" for log in logs)
+
+
+async def test_unreadable_risk_config_stops_the_drawdown_check_until_it_is_repaired(
+    h: Harness, fake_clock: FakeClock
+) -> None:
+    """T6.23: зіпсовані ліміти — знімок записано, входи заблоковано, але просадку оцінити нічим. Після збереження
+    нових лімітів наступний же знімок дає `HALTED`, перезапуску для цього не треба (про це попереджає екран)."""
+    async with h.world.engine.begin() as conn:
+        await add_risk_config_row(conn, h.world.account, {"bogus": "1"})
+    h.lose("2000")  # 20% від піку: межа за замовчуванням 10%
+    with capture_logs() as logs:
+        assert (await h.snap(fake_clock)).outcome is SnapshotOutcome.RECORDED
+    assert (await h.status(), await h.runs()) == ("NORMAL", [])
+    assert h.blocked == ["risk_monitor_failed"]
+    assert any(log["event"] == "risk_monitor_failed" and log["log_level"] == "critical" for log in logs)
+    await h.world.limits(risk_limits(), audit=await _audit(h.world, AUDIT_ACTION_RISK_LOOSEN))
+    await h.snap(fake_clock)
+    assert await h.status() == "HALTED"
+    assert await h.runs() == [("RISK_HALTED", "RUNNING")]
 
 
 async def test_journal_behind_never_changes_the_status_but_warns_once_about_a_live_drawdown(

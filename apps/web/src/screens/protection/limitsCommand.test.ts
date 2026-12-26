@@ -108,6 +108,35 @@ describe("saving limits", () => {
     expect(done).toHaveBeenCalledOnce();
   });
 
+  it("marks a save over unreadable limits: nothing was compared, and the consequences are shown", async () => {
+    stubFetch(() =>
+      apiError(403, "CONFIRMATION_REQUIRED", "Потрібне підтвердження", {
+        phrase: "LOOSEN RISK demo-1",
+        reason: "risk_previous_unreadable",
+        unreadable_version: 7,
+        loosened_fields: Object.keys(limits),
+      }),
+    );
+    const done = vi.fn();
+    const { gate, host, state } = screen();
+
+    await sendCommand(gate, host, saveLimitsCommand(row, limits, done, ["Просадка зараз 12 %"]));
+
+    expect(done).not.toHaveBeenCalled();
+    expect(state.prompt?.previousUnreadable).toBe(true);
+    expect(state.prompt?.title).toBe("Зберегти ліміти: demo-1");
+    expect(state.prompt?.fields).toHaveLength(14);
+    expect(state.prompt?.unreadableFacts[0]).toBe("Просадка зараз 12 %");
+    expect(state.prompt?.unreadableFacts[1]).toContain("потім перезапустіть");
+  });
+
+  it("does not mark an ordinary loosening as unreadable", async () => {
+    backend();
+    const { gate, host, state } = screen();
+    await sendCommand(gate, host, saveLimitsCommand(row, limits, vi.fn()));
+    expect(state.prompt?.previousUnreadable).toBe(false);
+  });
+
   it("does not let a loosening be confirmed while the link is bad", async () => {
     backend();
     const { gate, host, state } = screen();

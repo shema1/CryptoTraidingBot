@@ -310,8 +310,8 @@ async def test_parity_corrupted_and_missing_risk_config(stand: Stand) -> None:
         )
     assert await _rejection(world) is not None
     assert await stand.codes() == [("risk", "RISK_CONFIG_INVALID")]
-    # Чому це окремий код без кнопки: екран «Ризики» такі ліміти ні покаже, ні перезапише (`app/api/risk.py`).
-    assert await _risk_config_statuses(world) == (500, 500)
+    # Екран «Ризики» бачить стабільний код, а збереження — лише з підтвердженням (`app/api/risk.py`, рішення 0079).
+    assert await _risk_config_statuses(world) == (409, 403)
     async with owner_begin(world.engine) as conn:
         await conn.execute(text("SET LOCAL session_replication_role = 'replica'"))
         await conn.execute(delete(RiskConfigRow).where(RiskConfigRow.account_id == world.account))

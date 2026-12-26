@@ -211,3 +211,25 @@ GET без ключів.
 | Збільшити плече → «Зберегти ліміти», фраза з вікна й хибний токен | вікно з фразою й назвою поля; «Підтвердження не прийнято», токен стерто, нового рядка `risk_config` немає |
 | `SIGTERM` бекенду при відкритій вкладці | банер «Немає зв'язку», чипи «не вдалося перевірити», списки «можуть бути застарілими» |
 | Тоді ж «■ Emergency Stop» → «Зупинити все» | вікно лишається з «Немає відповіді від бекенду», кнопка активна |
+
+### Веб: зіпсовані ліміти ризику
+
+Передумова та сама, у `demo` вже є ліміти. У **тестову** БД вставити чинну версію, яку не прочитати (`created_at_ms`
+обов'язковий; `N` — наступний номер версії), і знімок капіталу з просадкою понад 10 %:
+
+```sql
+INSERT INTO risk_config (account_id, version, params, loosening, created_at_ms)
+VALUES ('<id>', N, '{"bogus":"SECRET-MARK"}', false, (extract(epoch from now())*1000)::bigint);
+INSERT INTO equity_snapshots (account_id, ts_ms, equity, wallet_balance, unrealized_pnl, peak_equity, day_start_equity)
+VALUES ('<id>', (extract(epoch from now())*1000)::bigint, 8800, 8800, 0, 10000, 9000);
+```
+
+| Дія | Очікувано |
+|---|---|
+| `GET /risk/accounts/<id>/config` | 409 `RISK_CONFIG_INVALID`, `details.version = N`, без `SECRET-MARK` |
+| `PUT` із суворими значеннями без підтвердження | 403 `CONFIRMATION_REQUIRED`, `risk_previous_unreadable`, усі 14 полів; нової версії немає |
+| `PUT` із хибним токеном | 403 `CONFIRMATION_INVALID`; нової версії немає |
+| «Огляд» | пункт «Ліміти ризику зіпсовано» з кнопкою «Відкрити «Ризики»» |
+| «Ризики» | банер «не прочитати», значення за замовчуванням, два порожні поля; просадка 12 % ≥ 10 % — попередження про `HALTED` і закриття позицій |
+| Заповнити порожні → «Зберегти ліміти», фраза й тестовий токен | «Збережено версію N+1», банера немає; у `audit_log` — `risk.config.loosen` з `unreadable_version = N` |
+| Пошук `SECRET-MARK` у `logs/backend/` | немає |

@@ -609,8 +609,8 @@ def test_pause_severity_and_first_action(reason: str, severity: str, first: tupl
         # Вихід із `HALTED` — на «Ризики», а не на «Emergency Stop».
         ("risk", "HALTED", "CRITICAL", [("open_screen", "risk")]),
         ("risk", "EMERGENCY_STOP", "CRITICAL", [("open_screen", "stop")]),
-        # Екран «Ризики» зіпсованих лімітів не відкриє.
-        ("risk", "RISK_CONFIG_INVALID", "WARNING", []),
+        # Зіпсовані ліміти виправляє екран «Ризики» (рішення 0079).
+        ("risk", "RISK_CONFIG_INVALID", "WARNING", [("open_screen", "risk")]),
         # Звірка живого процесу `SUBMITTING` не чіпає.
         ("orders", "SUBMITTING", "CRITICAL", [("open_screen", "orders")]),
         # Акаунт уже вийшов із зупинки, бот угод не відкриває.

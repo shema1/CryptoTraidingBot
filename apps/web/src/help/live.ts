@@ -45,6 +45,17 @@ export function multiplyDecimal(a: string, b: string): string | undefined {
   });
 }
 
+// Order of two decimals: negative, zero or positive, as a sort comparator. Not a decimal → undefined.
+export function compareDecimal(a: string, b: string): number | undefined {
+  const left = parseDecimal(a);
+  const right = parseDecimal(b);
+  if (left === undefined || right === undefined) return undefined;
+  const scale = Math.max(left.scale, right.scale);
+  const signed = (dec: Dec) => (dec.neg ? -1n : 1n) * dec.digits * 10n ** BigInt(scale - dec.scale);
+  const difference = signed(left) - signed(right);
+  return difference === 0n ? 0 : difference < 0n ? -1 : 1;
+}
+
 function subtractDecimal(a: string, b: string): string | undefined {
   const left = parseDecimal(a);
   const right = parseDecimal(b);

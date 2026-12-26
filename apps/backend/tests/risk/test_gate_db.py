@@ -17,6 +17,7 @@ from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
+from app.api.models import AUDIT_ACTION_RISK_LOOSEN
 from app.core.clock import FakeClock
 from app.data.models import DataGap
 from app.exchange.fake import Fault
@@ -27,6 +28,7 @@ from app.ml.features import FEATURE_LOOKBACK_BARS, feature_columns
 from app.ml.models import ModelArtifact
 from app.ml.trade_sim import SimCandle, TargetParams
 from app.risk import gate as gate_module
+from app.risk.config import RiskConfigLooseningUnconfirmed
 from app.risk.costs import CostModel, FundingEvent
 from app.risk.entry_gaps import GapWindow, blocking_entry_gap
 from app.risk.gate import EntryRejection, RiskGate
@@ -38,7 +40,7 @@ from app.trading.models import Bot, DecisionLog, Fill, Signal
 from app.trading.models import Position as PositionRow
 from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 from tests.db.dbutil import owner_begin
-from tests.db.factories import fill_values, make_order, position_values
+from tests.db.factories import add_risk_config_row, fill_values, make_audit, make_order, position_values
 from tests.exchange.factories import FAKE_NOW_MS, INSTRUMENT, OTHER_SYMBOL, SYMBOL
 from tests.risk.gate_world import (
     ATR,
@@ -859,6 +861,23 @@ async def test_3_closed_position_does_not_block_a_new_entry(world: World) -> Non
 async def test_4_missing_risk_config_blocks(gate_engine: AsyncEngine) -> None:
     world = await build_world(gate_engine, config=False)
     assert await rejected(world, await world.signal()) is RiskReason.RISK_CONFIG
+
+
+@pytest.mark.asyncio
+async def test_4_unreadable_risk_config_blocks_until_a_confirmed_save(world: World) -> None:
+    async with world.engine.begin() as conn:
+        assert await add_risk_config_row(conn, world.account, {"bogus": "1"}) == 2
+    signal = await world.signal()
+    assert await rejected(world, signal) is RiskReason.RISK_CONFIG
+    with pytest.raises(RiskConfigLooseningUnconfirmed):
+        await world.limits(risk_limits())
+    assert await rejected(world, signal) is RiskReason.RISK_CONFIG
+    async with world.engine.begin() as conn:
+        audit = await make_audit(conn, AUDIT_ACTION_RISK_LOOSEN, account_id=world.account)
+    await world.limits(risk_limits(risk_per_trade_pct=D("0.0025")), audit=audit)
+    permit = await admitted(world, signal)
+    assert permit.risk_config_version == 3
+    assert permit.qty * abs(permit.entry_price - permit.stop_price) <= D("25")
 
 
 @pytest.mark.asyncio

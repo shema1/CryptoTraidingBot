@@ -196,9 +196,8 @@ SPECS: Final[Mapping[SpecKey, Spec]] = {
     **_rows("orders", (ENTRY_NOT_CANCELLED,), _OWN, "CRITICAL", _open("orders"), _RECONCILE),
     **_rows("risk", (EMERGENCY_STOP,), _OWN, "CRITICAL", _open("stop")),
     **{("risk", status): _risk(status) for status in RISK_STATUSES if status != "NORMAL"},
-    **_rows("risk", (RISK_CONFIG,), _OWN, "WARNING", _open("risk")),
-    # Без кнопки: читання й збереження лімітів на екрані «Ризики» з таким рядком самі падають (`app/api/risk.py`).
-    **_rows("risk", (RISK_CONFIG_INVALID,), _OWN, "WARNING"),
+    # Зіпсований рядок екран «Ризики» теж виправляє: нова версія з підтвердженням (рішення 0079).
+    **_rows("risk", (RISK_CONFIG, RISK_CONFIG_INVALID), _OWN, "WARNING", _open("risk")),
     # Без рядка стану не видно й активної аварійної зупинки.
     **_rows("risk", (SYSTEM_STATE_MISSING,), _OWN, "CRITICAL"),
     ("bots", "ERROR"): Spec("CRITICAL", "status.ERROR", (_open("bots"),)),

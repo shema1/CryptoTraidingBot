@@ -584,6 +584,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "error.ORDER_NOT_FOUND",
       "error.JOB_NOT_FOUND",
       "error.RISK_CONFIG_NOT_FOUND",
+      "error.RISK_CONFIG_INVALID",
       "error.ACCOUNT_EXISTS",
       "error.HOST_ID_NOT_CONFIGURED",
       "error.COMMAND_REFUSED",

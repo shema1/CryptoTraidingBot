@@ -222,11 +222,12 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 | `ALERT_NOT_FOUND` | 404 | сповіщення минуло або було до рестарту |
 | `BOT_NOT_FOUND` / `ACCOUNT_NOT_FOUND` / `MODEL_NOT_FOUND` / `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND` | 404 | сутності немає (`ACCOUNT_*`/`MODEL_*` — у тілі `POST /bots`) |
 | `COMMAND_REFUSED` | 409 | доменна команда відхилена (`BotControlRefused`); `details`: `command`, `reason` (код `app/trading/bot_control.py`: `not_stopped`, `symbol_busy`, `position_open`, `account_not_assembled`, `trading_blocked`, `model_not_tradable`, `model_market_differs`, `locked` …) і деталі відмови (без секретів). Стан не змінено |
-| `CONFIRMATION_REQUIRED` | 403 | дія потребує підтвердження людини: немає `X-Confirm-Token`/`X-Confirm-Phrase` (`details`: `action`, `phrase` — фраза, яку набирає людина) або домен відповів `confirmation_required` (стан бота змінився між читанням обробника й операцією; `details.action` і `details.phrase` — за свіжим рядком бота); `PUT /risk/…/config` з послабленням — ті самі `action`/`phrase` і ще `details.reason = risk_loosening_unconfirmed`, `loosened_fields` |
+| `CONFIRMATION_REQUIRED` | 403 | дія потребує підтвердження людини: немає `X-Confirm-Token`/`X-Confirm-Phrase` (`details`: `action`, `phrase` — фраза, яку набирає людина) або домен відповів `confirmation_required` (стан бота змінився між читанням обробника й операцією; `details.action` і `details.phrase` — за свіжим рядком бота); `PUT /risk/…/config` з послабленням — ті самі `action`/`phrase` і ще `details.reason = risk_loosening_unconfirmed`, `loosened_fields`; чинну версію не прочитати — `reason = risk_previous_unreadable` і `unreadable_version` |
 | `CONFIRMATION_INVALID` | 403 | токен чи фраза не збіглися (без підказки, що саме), або домен відхилив підтвердження (`confirmation_rejected`: чуже, старше 10 хв, використане, стан бота змінився) — підтвердити ще раз з новим `Idempotency-Key` |
 | `CONFIRMATION_UNAVAILABLE` | 503 | `CONFIRM_TOKEN` не задано — небезпечні дії вимкнені (решта API працює) |
 | `CONFIRMATION_LOCKED` | 429 | підтвердження тимчасово заблоковані після `CONFIRM_MAX_FAILURES` (5) невдалих токенів поспіль (`confirm_guard.py`); `details.retry_after_ms` і заголовок `Retry-After` (с); під блокуванням і правильний токен не звіряється |
 | `JOB_NOT_FOUND` / `RISK_CONFIG_NOT_FOUND` / `TRIAL_NOT_FOUND` | 404 | задачі немає / в акаунта немає жодної версії `risk_config` / спроби журналу немає |
+| `RISK_CONFIG_INVALID` | 409 | чинну версію `risk_config` не прочитати; `details.version` — її номер. Виправити — `PUT …/config` з підтвердженням |
 | `ACCOUNT_EXISTS` / `HOST_ID_NOT_CONFIGURED` | 409 | `POST /system/accounts`: назва чи набір ключів (режим) зайняті / на комп'ютері не задано `HOST_ID` |
 | `INTERNAL_ERROR` | 500 | необроблений виняток |
 
@@ -275,7 +276,7 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 | `protection` | захист зібраного акаунта погіршений (пам'ять PPM) — навіть коли в БД позиція `PROTECTED` |
 | `positions` | відкриті позиції не `PROTECTED`; виконаний вхід без позиції (`unlinked_entries`); час закриття минув або його не порахувати (`scan_time_stops`) |
 | `orders` | `SUBMISSION_UNKNOWN`; `SUBMITTING`, старший за поріг; вхід бота, живий довше за `entry_timeout_s` |
-| `risk` | `RESTRICTED`, `HALTED`, активний Emergency Stop, немає `system_state`; лімітів немає (`RISK_CONFIG`) або рядок зіпсовано (`RISK_CONFIG_INVALID`: `GET` і `PUT …/config` тоді дають 500) |
+| `risk` | `RESTRICTED`, `HALTED`, активний Emergency Stop, немає `system_state`; лімітів немає (`RISK_CONFIG`) або рядок зіпсовано (`RISK_CONFIG_INVALID`); обидва ведуть на «Ризики» |
 | `bots` | `ERROR`, причини пауз, `EMERGENCY_STOP` без активного запуску (`WARNING`), задовгі `STARTING` і `RECONCILING`, призначену модель не застосовано (`MODEL_SWAP_OVERDUE`): бот уже має угоду за сигналом після запиту або вільний від угод дві свічки (відлік — не раніше старту процесу); у `STOPPED` — лише `UNKNOWN_POSITION` і `FOREIGN_HOST_ORDERS` |
 | `entry_blocks` | звірку не підтверджено чи застаріла (і без ботів, якщо є відкрита позиція), знімок капіталу застарів, правила пари (`entry_block`) — пороги `RiskGate`; угоду не оцінено (`CORRIDOR_PENDING`) |
 | `entry_gaps` | прогалини, що блокують наступний вхід бота (`blocking_entry_gap`) |
@@ -497,9 +498,9 @@ RiskGate не потрібен. Сховище ключів ідемпотент
 
 | Ендпоінт | Дія | Відповідь |
 | --- | --- | --- |
-| `GET …/config` | чинна версія `risk_config`; 404 `ACCOUNT_NOT_FOUND` / `RISK_CONFIG_NOT_FOUND` | `RiskConfigOut` |
+| `GET …/config` | чинна версія `risk_config`; 404 `ACCOUNT_NOT_FOUND` / `RISK_CONFIG_NOT_FOUND`; 409 `RISK_CONFIG_INVALID` — рядок є, але його не прочитати | `RiskConfigOut` |
 | `PUT …/config` | повний набір лімітів → нова версія; посилення без підтвердження, послаблення — з ним | `RiskConfigSaved` (`changed`, `loosening`) |
-| `GET …/status` | `risk_status`, Emergency Stop, звірка, `config_version`, останній знімок капіталу | `RiskStatusOut` |
+| `GET …/status` | `risk_status`, Emergency Stop, звірка, `config_version` (найбільший номер; чи читна версія, каже `GET …/config`), останній знімок капіталу | `RiskStatusOut` |
 | `GET /risk/status` | те саме для всіх акаунтів | `RiskStatusList` |
 | `POST …/halt/release` | вихід із `HALTED` після `RELEASED` Emergency Stop (`release_halted`) | `RiskAnchorsOut` |
 | `POST …/anchors/reset` | перезакріплення якорів (`reanchor_equity`); статус не змінюється | `RiskAnchorsOut` |
@@ -517,6 +518,12 @@ RiskGate не потрібен. Сховище ключів ідемпотент
 → 200 `changed = false` без нової версії й аудиту. Паралельна зміна → 409 `COMMAND_REFUSED` (`risk_config_conflict`,
 UNIQUE `(account_id, version)`). `status`: `drawdown_pct` і `day_pnl_pct` — `drawdown_fraction` і `day_pnl_fraction` (частка від 1, шість знаків до нуля),
 рішення про ліміти приймає лише `RiskGate`/монітор (`app/risk`); без стану `system_state` — 500, `NORMAL` не вигадується.
+
+Чинну версію не прочитати (`params` не проходять `RiskLimits`; T6.23, рішення 0079): `GET` — 409 `RISK_CONFIG_INVALID`
+з `details.version` і warning `api_risk_config_unreadable`. Вмісту рядка немає ні у відповіді, ні в лозі. `PUT` вважає
+послабленням будь-яке збереження, навіть суворе: без заголовків — 403 `CONFIRMATION_REQUIRED` з `details.reason =
+risk_previous_unreadable`, `unreadable_version` і всіма полями в `loosened_fields`; у `payload` підтвердження —
+`unreadable_version`. Версія стала нечитною між першим читанням і записом — підтвердження питається знову.
 
 `POST …/halt/release` і `POST …/anchors/reset` (T6.2 3/4): лише акаунт цього `HOST_ID` і лише його адаптер із реєстру
 (`require_assembled_adapter`; інакше 503 `TRADING_UNAVAILABLE` або 409 `ACCOUNT_NOT_ASSEMBLED` — до діалогу). Далі

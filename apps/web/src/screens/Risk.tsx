@@ -8,8 +8,8 @@ import { useConfirmedCommands } from "../confirm/command";
 import { asError, type UiError } from "../errors";
 import { formatPercent, formatText, formatUsdt } from "../format";
 import { FieldHelp } from "../help/FieldHelp";
-import { formatLiveRisk, multiplyDecimal, smallerDecimal, type LiveBasis } from "../help/live";
-import { fieldConstraints, helpEntries } from "../help/resolve";
+import { formatLiveRisk, smallerDecimal, type LiveBasis } from "../help/live";
+import { helpEntries } from "../help/resolve";
 import { emergencyRunHelp, riskStatusHelp } from "../labels";
 import { useShell } from "../shell/context";
 import { ErrorBanner } from "../ui/ErrorBanner";
@@ -17,57 +17,29 @@ import { ModeChip } from "../ui/ModeChip";
 import { Empty, Loading, Running, SourceState } from "../ui/States";
 import { Time } from "../ui/Time";
 import { Word } from "../ui/Word";
-import { saveLimitsCommand } from "./protection/limitsCommand";
+import { RESTART_AFTER_SAVE, saveLimitsCommand } from "./protection/limitsCommand";
+import {
+  consequencesNow,
+  DECIMAL,
+  formAfterFailure,
+  LIMIT_FIELDS,
+  percentOf,
+  savedForm,
+  type Draft,
+  type LimitField,
+  type LimitName,
+  type LimitsForm,
+} from "./protection/limitsForm";
 import { AccountSelect, useRiskStatus, useSelectedAccount, type Risk } from "./protection/shared";
 
-type Limits = Schemas["RiskLimitsOut"];
-type LimitName = keyof Limits;
 type Alert = Schemas["AlertItem"];
 type Equity = Schemas["EquityOut"];
-type Kind = "decimal" | "int" | "optional";
-
-type LimitField = {
-  name: LimitName;
-  help: string;
-  kind: Kind;
-  // Written as a share of 1: the form shows the same number in percent next to it.
-  fraction?: true;
-};
-
-type Draft = Record<LimitName, string>;
-
-// The editable limits of one account, as loaded.
-type LimitsForm = {
-  accountId: string;
-  draft: Draft;
-  missing: boolean;
-  version: number | null;
-  loosening: boolean;
-};
 
 type Props = {
   session: Session;
   onUnauthorized: () => void;
 };
 
-const LIMIT_FIELDS: readonly LimitField[] = [
-  { name: "risk_per_trade_pct", help: "risk.risk_per_trade_pct", kind: "decimal", fraction: true },
-  { name: "max_leverage", help: "risk.max_leverage", kind: "decimal" },
-  { name: "max_open_positions", help: "risk.max_open_positions", kind: "int" },
-  { name: "max_total_exposure_pct", help: "risk.max_total_exposure_pct", kind: "decimal", fraction: true },
-  { name: "max_notional_per_symbol_usd", help: "risk.max_notional_per_symbol_usd", kind: "decimal" },
-  { name: "daily_loss_limit_pct", help: "risk.daily_loss_limit_pct", kind: "decimal", fraction: true },
-  { name: "max_drawdown_pct", help: "risk.max_drawdown_pct", kind: "decimal", fraction: true },
-  { name: "max_consecutive_losses", help: "risk.max_consecutive_losses", kind: "int" },
-  { name: "cooldown_bars", help: "risk.cooldown_bars", kind: "int" },
-  { name: "max_trades_per_day", help: "risk.max_trades_per_day", kind: "int" },
-  { name: "min_liq_distance_sl_multiple", help: "risk.min_liq_distance_sl_multiple", kind: "decimal" },
-  { name: "max_slippage_bps", help: "risk.max_slippage_bps", kind: "decimal" },
-  { name: "min_equity_usd", help: "risk.min_equity_usd", kind: "decimal" },
-  { name: "max_funding_rate_abs", help: "risk.max_funding_rate_abs", kind: "optional", fraction: true },
-];
-
-const DECIMAL = /^\d+(\.\d+)?$/u;
 const INTEGER = /^[1-9]\d*$/u;
 
 export function RiskScreen({ session, onUnauthorized }: Props) {
@@ -96,13 +68,7 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
     void apiGet<Schemas["RiskConfigOut"]>(session, `/risk/accounts/${accountId}/config`)
       .then((body) => {
         if (stop) return;
-        setLoaded({
-          accountId,
-          draft: draftFrom(body.limits),
-          missing: false,
-          version: body.version,
-          loosening: body.loosening,
-        });
+        setLoaded(savedForm(accountId, body));
       })
       .catch((caught: unknown) => {
         if (stop) return;
@@ -110,8 +76,9 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
           onUnauthorized();
           return;
         }
-        if (caught instanceof ApiCallError && caught.code === "RISK_CONFIG_NOT_FOUND") {
-          setLoaded({ accountId, draft: emptyDraft(), missing: true, version: null, loosening: false });
+        const fresh = formAfterFailure(accountId, caught);
+        if (fresh !== null) {
+          setLoaded(fresh);
           return;
         }
         setConfigError(asError(caught, "Не вдалося прочитати ліміти"));
@@ -143,7 +110,14 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       setError(body);
       return;
     }
-    commands.send(saveLimitsCommand(row, body, (saved) => changed(`${row.account_name}: ${savedText(saved)}`, true)));
+    commands.send(
+      saveLimitsCommand(
+        row,
+        body,
+        (saved) => changed(`${row.account_name}: ${savedText(saved, form?.state === "unreadable")}`, true),
+        consequencesNow(draft, row).map((line) => line.text),
+      ),
+    );
   }
 
   function anchors(row: Risk, command: "release_halt" | "reset_anchors") {
@@ -194,10 +168,12 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
             {form === null && configError === null ? <Loading /> : null}
             {form !== null ? (
               <>
-                {form.missing ? (
+                {form.state === "missing" ? (
                   <p className="banner banner--warn">
                     Лімітів ще немає: нових входів немає. Перше збереження створить версію.
                   </p>
+                ) : form.state === "unreadable" ? (
+                  <UnreadableNotice version={form.version} />
                 ) : (
                   <p className="muted">
                     Версія {formatText(form.version === null ? null : String(form.version))}
@@ -237,16 +213,24 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
                     );
                   })}
                 </div>
+                {form.state === "unreadable" ? <ConsequencesNow draft={form.draft} row={selected} /> : null}
                 <div className="row-controls">
                   <button type="button" disabled={commands.locked} onClick={() => save(selected, form.draft)}>
                     Зберегти ліміти
                   </button>
                   <FieldHelp id="action.loosen_limits" />
                 </div>
-                <p className="muted">
-                  Посилення зберігається одразу. Послаблення цей крок не підтверджує: бекенд відхилить його, і тоді
-                  з'явиться діалог із фразою.
-                </p>
+                {form.state === "unreadable" ? (
+                  <p className="muted">
+                    Будь-які значення тут зберігаються лише з підтвердженням: порівняти їх немає з чим. Відкриється вікно з
+                    фразою й полем для токена.
+                  </p>
+                ) : (
+                  <p className="muted">
+                    Посилення зберігається одразу. Послаблення цей крок не підтверджує: бекенд відхилить його, і тоді
+                    з'явиться діалог із фразою.
+                  </p>
+                )}
               </>
             ) : null}
           </section>
@@ -255,6 +239,47 @@ export function RiskScreen({ session, onUnauthorized }: Props) {
       {commands.prompt !== null ? (
         <ConfirmDialog prompt={commands.prompt} onClose={commands.close} onUnauthorized={onUnauthorized} />
       ) : null}
+    </div>
+  );
+}
+
+// The saved row is broken (409 RISK_CONFIG_INVALID): the form below holds the defaults.
+function UnreadableNotice({ version }: { version: number | null }) {
+  return (
+    <div className="banner banner--error" role="alert">
+      <strong>Збережені ліміти{version === null ? "" : ` (версія ${version})`} не прочитати.</strong>
+      <ul>
+        <li>
+          Нижче стандартні значення. <strong>Це не ваші значення</strong>: попередні могли бути суворішими. Перевірте
+          кожне поле, а порожні заповніть.
+        </li>
+        <li>
+          Порожнє поле «{helpEntries["risk.max_funding_rate_abs"]?.label ?? "max_funding_rate_abs"}» означає, що цю
+          перевірку вимкнено.
+        </li>
+        <li>Поки ліміти не прочитати, просадку й денний збиток акаунта бот не контролює. Позиції тримає лише стоп.</li>
+        <li>
+          {RESTART_AFTER_SAVE} <FieldHelp id="action.restart_process" />
+        </li>
+        <li>
+          Для збереження потрібен CONFIRM_TOKEN. Якщо його не задано в .env, з екрана ліміти не виправити: задайте його й
+          перезапустіть торговий процес.
+        </li>
+      </ul>
+    </div>
+  );
+}
+
+function ConsequencesNow({ draft, row }: { draft: Draft; row: Risk }) {
+  const lines = consequencesNow(draft, row);
+  return (
+    <div className={`banner ${lines.some((line) => line.severe) ? "banner--error" : "banner--warn"}`} role="status">
+      <strong>Що ці межі означають зараз</strong>
+      <ul>
+        {lines.map((line) => (
+          <li key={line.text}>{line.severe ? <strong>{line.text}</strong> : line.text}</li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -336,24 +361,6 @@ function AccountStatus({
   );
 }
 
-function emptyDraft(): Draft {
-  const draft = {} as Draft;
-  for (const field of LIMIT_FIELDS) {
-    const value = fieldConstraints[field.help]?.default;
-    draft[field.name] = value === undefined || value === null ? "" : String(value);
-  }
-  return draft;
-}
-
-function draftFrom(limits: Limits): Draft {
-  const draft = {} as Draft;
-  for (const field of LIMIT_FIELDS) {
-    const value = limits[field.name];
-    draft[field.name] = value === null || value === undefined ? "" : String(value);
-  }
-  return draft;
-}
-
 function limitBody(draft: Draft): Schemas["RiskLimitsIn"] | string {
   const decimal = (name: LimitName): string | null => {
     const raw = draft[name].trim();
@@ -413,14 +420,6 @@ function limitBody(draft: Draft): Schemas["RiskLimitsIn"] | string {
   };
 }
 
-// Exact, not rounded: a small limit must not read as «0 %».
-function percentOf(raw: string): string | null {
-  const text = raw.trim();
-  if (!DECIMAL.test(text)) return null;
-  const percent = multiplyDecimal(text, "100");
-  return percent === undefined ? null : `${percent} %`;
-}
-
 function liveValue(field: LimitField, raw: string): string | undefined {
   if (field.kind === "optional") return raw.trim();
   const text = raw.trim();
@@ -440,7 +439,8 @@ function snapshotsStalled(alerts: readonly Alert[], accountId: string): boolean 
   return alerts.some((alert) => alert.key.includes("equity_snapshots_stalled") && alert.key.includes(accountId));
 }
 
-function savedText(body: Schemas["RiskConfigSaved"]): string {
+function savedText(body: Schemas["RiskConfigSaved"], repaired: boolean): string {
+  if (repaired) return `Збережено версію ${body.version}, запис є в журналі. Тепер перезапустіть торговий процес (бекенд).`;
   if (!body.changed) return "Ліміти збігаються з чинною версією. Нової версії немає.";
   return body.loosening
     ? `Збережено версію ${body.version}. Це послаблення, його записано в журнал.`

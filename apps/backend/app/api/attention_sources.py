@@ -447,7 +447,7 @@ async def read_risk(scope: Scope) -> list[Found]:
                 await load_risk_limits(session, account)
             except RiskConfigMissing:
                 items.append(_account_item(RISK_CONFIG, account))
-            except ValueError:  # зіпсовані `params` — `ValidationError`, як у gate; екран «Ризики» їх не виправить
+            except ValueError:  # зіпсовані `params` — `ValidationError`, як у gate; виправляє екран «Ризики»
                 items.append(_account_item(RISK_CONFIG_INVALID, account))
     return items
 

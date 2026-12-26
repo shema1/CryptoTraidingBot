@@ -7,6 +7,9 @@
 версії — за дефолт `RiskLimits`) — у будь-якому режимі лише після `confirm_action` (`risk.config.loosen`, фраза
 `LOOSEN RISK <назва акаунта>`, рішення 0054): без заголовків — 403 `CONFIRMATION_REQUIRED` з переліком полів і
 фразою; токен чи фраза не збіглися — 403 `CONFIRMATION_INVALID`. Ті самі ліміти без змін нової версії не створюють.
+Чинну версію не прочитати (зіпсований рядок, рішення 0079) — `GET` відповідає 409 `RISK_CONFIG_INVALID`, а будь-який
+`PUT` потребує того самого підтвердження: 403 `CONFIRMATION_REQUIRED` з `reason` `risk_previous_unreadable`, усіма
+полями й `unreadable_version` (він же — у `request` підтвердженого запису аудиту). Вміст рядка назовні не віддається.
 Запис версії й `audit_log` `risk.config.save` — в одній транзакції. Дві одночасні версії однієї — UNIQUE БД: друга
 отримує 409 `COMMAND_REFUSED` (`risk_config_conflict`) і перечитує стан. Ліміти, що не збільшують експозицію, не
 потребують lock-перевірки.
@@ -52,10 +55,11 @@ from app.core.logging import get_logger
 from app.exchange.errors import ExchangeError
 from app.exchange.models import ExchangeAccount
 from app.risk.config import (
+    LimitsChange,
     RiskConfigLooseningUnconfirmed,
-    RiskConfigMissing,
-    load_risk_limits,
-    loosened_fields,
+    RiskConfigUnreadable,
+    assess_limits_change,
+    read_limits,
     save_risk_limits,
 )
 from app.risk.ledger import LedgerMismatch
@@ -202,7 +206,8 @@ class RiskStatusOut(ApiModel):
     last_reconcile_at_ms: int | None
     """Остання успішна звірка акаунта, мс UTC; `null` — ще не було (нові входи заблоковані)."""
     config_version: int | None
-    """Чинна версія лімітів; `null` — конфігу немає (нових входів немає)."""
+    """Остання записана версія лімітів; `null` — конфігу немає (нових входів немає). Чи вона читається, тут не
+    перевірено: зіпсована версія не діє, `GET …/config` відповідає на неї 409 `RISK_CONFIG_INVALID`."""
     equity: EquityOut | None
     """Останній знімок капіталу; `null` — знімків ще немає."""
 
@@ -210,10 +215,6 @@ class RiskStatusOut(ApiModel):
 class RiskStatusList(ApiModel):
     accounts: list[RiskStatusOut]
     """Статус ризику кожного акаунта."""
-
-
-def _parse_limits(params: dict[str, Any]) -> RiskLimits:
-    return RiskLimits.model_validate_json(json.dumps(params))
 
 
 def _limits_out(limits: RiskLimits) -> Any:
@@ -260,7 +261,7 @@ def _config_out(row: RiskConfig) -> dict[str, Any]:
     return {
         "account_id": row.account_id,
         "version": row.version,
-        "limits": _limits_out(_parse_limits(row.params)),
+        "limits": _limits_out(read_limits(row.version, row.params)),
         "loosening": row.loosening,
         "created_at_ms": row.created_at_ms,
     }
@@ -275,9 +276,16 @@ def _config_out(row: RiskConfig) -> dict[str, Any]:
             "model": ErrorResponse,
             "description": "Акаунта чи конфігу немає (ACCOUNT_NOT_FOUND, RISK_CONFIG_NOT_FOUND)",
         },
+        409: {
+            "model": ErrorResponse,
+            "description": "Останню версію не прочитати: рядок зіпсовано (RISK_CONFIG_INVALID, `details.version`)",
+        },
         503: {"model": ErrorResponse, "description": "БД не підключено до API (DATABASE_UNAVAILABLE)"},
     },
-    description="Остання версія `risk_config`. Без конфігу нових входів немає (fail-closed, ТЗ §8.1).",
+    description=(
+        "Остання версія `risk_config`. Без конфігу або із зіпсованою версією `RiskGate` нових входів не дає "
+        "(fail-closed, ТЗ §8.1)."
+    ),
 )
 async def get_config(account_id: AccountIdPath, request: Request) -> RiskConfigOut:
     sessions = db_sessions(request)
@@ -286,7 +294,16 @@ async def get_config(account_id: AccountIdPath, request: Request) -> RiskConfigO
         row = await _latest_config(session, account_id)
     if row is None:
         raise ApiError(404, ErrorCode.RISK_CONFIG_NOT_FOUND, "У акаунта немає лімітів ризику: нових входів немає")
-    return RiskConfigOut(**_config_out(row))
+    try:
+        return RiskConfigOut(**_config_out(row))
+    except RiskConfigUnreadable as exc:
+        _log.warning("api_risk_config_unreadable", account_id=str(account_id), version=exc.version)
+        raise ApiError(
+            409,
+            ErrorCode.RISK_CONFIG_INVALID,
+            "Записані ліміти ризику не прочитати: збережіть їх заново",
+            details={"version": exc.version},
+        ) from exc
 
 
 @router.put(
@@ -297,7 +314,8 @@ async def get_config(account_id: AccountIdPath, request: Request) -> RiskConfigO
         403: {
             "model": ErrorResponse,
             "description": (
-                "Послаблення без підтвердження — CONFIRMATION_REQUIRED (`details.phrase`, `loosened_fields`); "
+                "Послаблення без підтвердження — CONFIRMATION_REQUIRED (`details.phrase`, `loosened_fields`; `reason` "
+                "`risk_previous_unreadable` і `unreadable_version`, коли чинну версію не прочитати); "
                 "токен чи фраза не збіглися — CONFIRMATION_INVALID"
             ),
         },
@@ -322,8 +340,9 @@ async def get_config(account_id: AccountIdPath, request: Request) -> RiskConfigO
         "Повний набір лімітів (поля без значення за замовчуванням обов'язкові). Посилення — нова версія без "
         "підтвердження. Послаблення (поле ризиковіше за чинну версію, а для першої — за значення за замовчуванням, "
         "ТЗ §8.2; будь-який режим) — лише з підтвердженням людини в тому самому запиті: `X-Confirm-Token` і "
-        "`X-Confirm-Phrase` = `LOOSEN RISK <назва акаунта>`. Однакові ліміти нової версії не створюють. Нові "
-        "значення діють з наступного рішення RiskGate."
+        "`X-Confirm-Phrase` = `LOOSEN RISK <назва акаунта>`. Чинну версію не прочитати (зіпсований рядок) — "
+        "підтвердження потребує будь-яке збереження: порівняти немає з чим. Однакові ліміти нової версії не "
+        "створюють. Нові значення діють з наступного рішення RiskGate."
     ),
 )
 async def put_config(
@@ -334,28 +353,27 @@ async def put_config(
         limits = RiskLimits.model_validate_json(body.model_dump_json())
     except ValidationError as exc:
         raise ApiError(422, ErrorCode.VALIDATION_ERROR, "Ліміти не пройшли валідацію") from exc
-    account_name, previous = await _preview_limits(sessions, account_id)
-    loosened = loosened_fields(previous, limits)
+    account_name, preview = await _preview_limits(sessions, account_id, limits)
     # Однаковий набір не є послабленням: підтвердження не питаємо і версію не пишемо (перевірка ще раз у транзакції).
     confirm_audit_id = (
         None
-        if not loosened
-        else await _confirm_loosening(request, sessions, confirmation, account_id, account_name, loosened, limits)
+        if not preview.loosened
+        else await _confirm_loosening(request, sessions, confirmation, account_id, account_name, preview, limits)
     )
     try:
         async with sessions() as session, session.begin():
             await _account(session, account_id)
-            try:
-                current = await load_risk_limits(session, account_id)
-            except RiskConfigMissing:
-                current = None
-            current_limits = None if current is None else current.limits
-            if current_limits is not None and current_limits == limits:
+            current = await assess_limits_change(session, account_id, limits)
+            if current.previous is not None and current.previous.limits == limits:
                 return RiskConfigSaved(**_config_out(await _require_latest(session, account_id)), changed=False)
-            loosened_now = loosened_fields(current_limits, limits)
-            if loosened_now and confirm_audit_id is None:
+            loosened_now = current.loosened
+            # Версія стала нечитною після попереднього читання: людина підтверджувала інше порівняння.
+            newly_unreadable = (
+                current.unreadable_version is not None and current.unreadable_version != preview.unreadable_version
+            )
+            if loosened_now and (confirm_audit_id is None or newly_unreadable):
                 # Між читанням і записом ліміти стали послабленням: людину ще не питали.
-                raise _loosening_refused(account_id, account_name, loosened_now)
+                raise _loosening_refused(account_id, account_name, loosened_now, current.unreadable_version)
             try:
                 saved = await save_risk_limits(
                     session,
@@ -365,7 +383,7 @@ async def put_config(
                 )
             except RiskConfigLooseningUnconfirmed as exc:
                 # Поля — з версії, яку побачив запис, а не з дефолтів і не зі знімка до гонки.
-                raise _loosening_refused(account_id, account_name, exc.fields) from exc
+                raise _loosening_refused(account_id, account_name, exc.fields, exc.unreadable_version) from exc
             row = await _require_latest(session, account_id)
             if row.version != saved.version:
                 raise RuntimeError("щойно записана версія risk_config не є останньою")
@@ -399,16 +417,12 @@ async def put_config(
 
 
 async def _preview_limits(
-    sessions: async_sessionmaker[AsyncSession], account_id: uuid.UUID
-) -> tuple[str, RiskLimits | None]:
-    """Назва акаунта і чинні ліміти (або `None`, якщо версії ще немає). 404 — акаунта немає."""
+    sessions: async_sessionmaker[AsyncSession], account_id: uuid.UUID, limits: RiskLimits
+) -> tuple[str, LimitsChange]:
+    """Назва акаунта і що `limits` змінює проти чинної версії. 404 — акаунта немає."""
     async with sessions() as session:
         account = await _account(session, account_id)
-        try:
-            current = await load_risk_limits(session, account_id)
-        except RiskConfigMissing:
-            return account.name, None
-        return account.name, current.limits
+        return account.name, await assess_limits_change(session, account_id, limits)
 
 
 async def _confirm_loosening(
@@ -417,11 +431,16 @@ async def _confirm_loosening(
     confirmation: Confirmation,
     account_id: uuid.UUID,
     account_name: str,
-    loosened: tuple[str, ...],
+    change: LimitsChange,
     limits: RiskLimits,
 ) -> int:
     """Підтвердження послаблення. Lock — до запису аудиту: процес, що втратив lock, ліміти не послаблює."""
     require_instance_lock(request)
+    loosened = change.loosened
+    payload: dict[str, Any] = {"loosened_fields": list(loosened), "limits": json.loads(limits.model_dump_json())}
+    if change.unreadable_version is not None:
+        # У журналі видно, що порівняти було немає з чим: `loosened_fields` тоді — усі поля.
+        payload["unreadable_version"] = change.unreadable_version
     phrase = loosen_risk_phrase(account_name)
     if len(phrase) > MAX_CONFIRM_PHRASE_LEN:
         raise ApiError(422, ErrorCode.VALIDATION_ERROR, "Назва акаунта задовга для фрази підтвердження")
@@ -435,26 +454,35 @@ async def _confirm_loosening(
             phrase=phrase,
             account_id=account_id,
             target=",".join(loosened),
-            payload={"loosened_fields": list(loosened), "limits": json.loads(limits.model_dump_json())},
+            payload=payload,
         )
-    raise _loosening_refused(account_id, account_name, loosened)
+    raise _loosening_refused(account_id, account_name, loosened, change.unreadable_version)
 
 
-def _loosening_refused(account_id: uuid.UUID, account_name: str, fields: tuple[str, ...]) -> ApiError:
-    phrase = loosen_risk_phrase(account_name)
-    _log.warning("api_risk_loosening_refused", account_id=str(account_id), fields=list(fields))
-    return ApiError(
-        403,
-        ErrorCode.CONFIRMATION_REQUIRED,
-        "Послаблення лімітів ризику потребує підтвердження людини: токен підтвердження і фраза дії",
-        details={
-            "command": "risk_config_save",
-            "reason": "risk_loosening_unconfirmed",
-            "loosened_fields": list(fields),
-            "action": AUDIT_ACTION_RISK_LOOSEN,
-            "phrase": phrase,
-        },
+def _loosening_refused(
+    account_id: uuid.UUID, account_name: str, fields: tuple[str, ...], unreadable_version: int | None
+) -> ApiError:
+    _log.warning(
+        "api_risk_loosening_refused",
+        account_id=str(account_id),
+        fields=list(fields),
+        unreadable_version=unreadable_version,
     )
+    details: dict[str, Any] = {
+        "command": "risk_config_save",
+        "reason": "risk_loosening_unconfirmed",
+        "loosened_fields": list(fields),
+        "action": AUDIT_ACTION_RISK_LOOSEN,
+        "phrase": loosen_risk_phrase(account_name),
+    }
+    message = "Послаблення лімітів ризику потребує підтвердження людини: токен підтвердження і фраза дії"
+    if unreadable_version is not None:
+        details |= {"reason": "risk_previous_unreadable", "unreadable_version": unreadable_version}
+        message = (
+            "Попередні ліміти не прочитати, порівняти немає з чим: збереження потребує підтвердження людини "
+            "(токен підтвердження і фраза дії)"
+        )
+    return ApiError(403, ErrorCode.CONFIRMATION_REQUIRED, message, details=details)
 
 
 async def _status(session: AsyncSession, account: ExchangeAccount) -> RiskStatusOut:

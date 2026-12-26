@@ -28,6 +28,8 @@ export class ApiCallError extends Error {
 export type ConfirmationDemand = {
   phrase: string;
   fields: readonly string[];
+  // The saved limits cannot be read: `fields` are all of them, and nothing was compared (decision 0079).
+  previousUnreadable: boolean;
 };
 
 // The backend is the authority: a loosening or an exit returns this instead of running.
@@ -37,7 +39,7 @@ export function confirmationDemand(error: ApiCallError): ConfirmationDemand | nu
   if (typeof phrase !== "string" || phrase.trim() === "") return null;
   const raw = error.details.loosened_fields;
   const fields = Array.isArray(raw) ? raw.filter((item): item is string => typeof item === "string") : [];
-  return { phrase, fields };
+  return { phrase, fields, previousUnreadable: error.details.reason === "risk_previous_unreadable" };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

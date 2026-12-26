@@ -20,6 +20,10 @@ export type ConfirmPrompt = {
   facts: readonly string[];
   // Risk limits the backend names as loosened.
   fields: readonly string[];
+  // The backend could not read the previous limits: the dialog must not say that fields «become riskier».
+  previousUnreadable: boolean;
+  // Shown with the facts, but only when `previousUnreadable`.
+  unreadableFacts: readonly string[];
   run: (headers: Record<string, string>) => Promise<void>;
 };
 
@@ -33,6 +37,7 @@ export type Command<T> = {
   confirmTitle?: string;
   helpId: string;
   facts?: readonly string[];
+  unreadableFacts?: readonly string[];
   done: (value: T) => void;
 };
 
@@ -78,12 +83,15 @@ export function sendCommand<T>(gate: CommandGate, host: CommandHost, command: Co
         }
         gate.open = true;
         host.setPrompt({
-          title: command.confirmTitle ?? command.title,
+          // Nothing was compared, so the narrower «loosen» heading would be a guess.
+          title: demand.previousUnreadable ? command.title : (command.confirmTitle ?? command.title),
           helpId: command.helpId,
           command: command.command,
           phrase: demand.phrase,
           facts: command.facts ?? [],
           fields: demand.fields,
+          previousUnreadable: demand.previousUnreadable,
+          unreadableFacts: command.unreadableFacts ?? [],
           run: async (headers) => {
             const value = await apiSend<T>(host.session, method, path, body, headers);
             command.done(value);
@@ -164,13 +172,18 @@ export type ConfirmFailure =
   | { kind: "unauthorized" }
   // The bot changed between the two requests: the backend names the phrase for its fresh state.
   | { kind: "new_phrase"; phrase: string; fields: readonly string[] }
+  // The saved limits became unreadable after the dialog opened: the phrase is the same, the meaning is not.
+  | { kind: "unreadable"; fields: readonly string[] }
   | { kind: "error"; error: UiError };
 
-export function confirmFailure(caught: unknown, shownPhrase: string): ConfirmFailure {
+export function confirmFailure(caught: unknown, shownPhrase: string, shownUnreadable = false): ConfirmFailure {
   if (caught instanceof ApiCallError && caught.status === 401) return { kind: "unauthorized" };
   const demand = caught instanceof ApiCallError ? confirmationDemand(caught) : null;
   if (demand !== null && normalizePhrase(demand.phrase) !== normalizePhrase(shownPhrase)) {
     return { kind: "new_phrase", phrase: demand.phrase, fields: demand.fields };
+  }
+  if (demand !== null && demand.previousUnreadable && !shownUnreadable) {
+    return { kind: "unreadable", fields: demand.fields };
   }
   return { kind: "error", error: asError(caught, "Запит не виконано") };
 }

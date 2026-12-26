@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import traceback
 import uuid
 from collections.abc import AsyncIterator
 from decimal import Decimal
@@ -20,15 +21,18 @@ from app.risk.config import (
     Looser,
     RiskConfigLooseningUnconfirmed,
     RiskConfigMissing,
+    RiskConfigUnreadable,
+    assess_limits_change,
     load_risk_limits,
     loosened_fields,
+    read_limits,
     save_risk_limits,
 )
 from app.risk.limits import RiskLimits
 from app.risk.models import RiskConfig
 from tests.db.conftest import migrated_db, owner_db, test_db_lock, test_db_url
 from tests.db.dbutil import make_engine
-from tests.db.factories import make_account, make_audit
+from tests.db.factories import add_risk_config_row, make_account, make_audit
 from tests.risk.conftest import limits
 
 __all__ = ["migrated_db", "owner_db", "test_db_lock", "test_db_url"]
@@ -223,6 +227,59 @@ async def test_corrupt_params_fail_validation(engine: AsyncEngine, sessions: asy
     async with sessions() as session:
         with pytest.raises(ValidationError):
             await load_risk_limits(session, account)
+
+
+def test_unreadable_error_is_not_a_missing_config_and_hides_the_row() -> None:
+    """Монітор ловить `ValueError`, а `RiskConfigMissing` дав би поблажку першої версії."""
+    assert issubclass(RiskConfigUnreadable, ValueError)
+    assert not issubclass(RiskConfigUnreadable, RiskConfigMissing | ValidationError)
+    value = str(D("98765") / 100_000)  # не літералом: рядок коду тесту потрапляє в трасування
+    with pytest.raises(RiskConfigUnreadable) as caught:
+        read_limits(7, {"risk_per_trade_pct": value})
+    assert caught.value.version == 7
+    assert value not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("readable_before", [True, False], ids=["after-a-readable-version", "only-row"])
+@pytest.mark.parametrize(
+    "new",
+    [
+        limits(),
+        limits(risk_per_trade_pct=D("0.0001"), max_leverage=D(1)),
+        limits(max_notional_per_symbol_usd=D(10**12)),
+    ],
+    ids=["defaults", "tight", "huge-notional"],
+)
+async def test_save_over_an_unreadable_version_needs_confirmation(
+    engine: AsyncEngine, sessions: async_sessionmaker[AsyncSession], readable_before: bool, new: RiskLimits
+) -> None:
+    account = await _account(engine)
+    if readable_before:
+        async with sessions() as session, session.begin():
+            await save_risk_limits(session, account, limits())
+    async with engine.begin() as conn:
+        broken = await add_risk_config_row(conn, account, {"bogus": "1"})
+    async with sessions() as session, session.begin():
+        change = await assess_limits_change(session, account, new)
+        with pytest.raises(RiskConfigLooseningUnconfirmed) as caught:
+            await save_risk_limits(session, account, new)
+    assert (change.previous, change.unreadable_version, change.loosened) == (None, broken, tuple(LOOSER_WHEN))
+    assert (caught.value.fields, caught.value.unreadable_version) == (tuple(LOOSER_WHEN), broken)
+    audit = await _audit(engine, account)
+    async with sessions() as session, session.begin():
+        saved = await save_risk_limits(session, account, new, confirmed_audit_id=audit)
+    async with sessions() as session:
+        current = await load_risk_limits(session, account)
+        rows = (
+            await session.execute(
+                select(RiskConfig.loosening, RiskConfig.confirmed_audit_id)
+                .where(RiskConfig.account_id == account)
+                .order_by(RiskConfig.version.desc())
+            )
+        ).all()
+    assert (saved.version, current.version, current.limits) == (broken + 1, broken + 1, new)
+    assert tuple(rows[0]) == (True, audit)
 
 
 @pytest.mark.asyncio

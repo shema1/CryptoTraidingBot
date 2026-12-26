@@ -806,12 +806,12 @@ export interface paths {
         };
         /**
          * Чинні ліміти ризику акаунта
-         * @description Остання версія `risk_config`. Без конфігу нових входів немає (fail-closed, ТЗ §8.1).
+         * @description Остання версія `risk_config`. Без конфігу або із зіпсованою версією `RiskGate` нових входів не дає (fail-closed, ТЗ §8.1).
          */
         get: operations["get_config_risk_accounts__account_id__config_get"];
         /**
          * Зберегти нову версію лімітів
-         * @description Повний набір лімітів (поля без значення за замовчуванням обов'язкові). Посилення — нова версія без підтвердження. Послаблення (поле ризиковіше за чинну версію, а для першої — за значення за замовчуванням, ТЗ §8.2; будь-який режим) — лише з підтвердженням людини в тому самому запиті: `X-Confirm-Token` і `X-Confirm-Phrase` = `LOOSEN RISK <назва акаунта>`. Однакові ліміти нової версії не створюють. Нові значення діють з наступного рішення RiskGate.
+         * @description Повний набір лімітів (поля без значення за замовчуванням обов'язкові). Посилення — нова версія без підтвердження. Послаблення (поле ризиковіше за чинну версію, а для першої — за значення за замовчуванням, ТЗ §8.2; будь-який режим) — лише з підтвердженням людини в тому самому запиті: `X-Confirm-Token` і `X-Confirm-Phrase` = `LOOSEN RISK <назва акаунта>`. Чинну версію не прочитати (зіпсований рядок) — підтвердження потребує будь-яке збереження: порівняти немає з чим. Однакові ліміти нової версії не створюють. Нові значення діють з наступного рішення RiskGate.
          */
         put: operations["put_config_risk_accounts__account_id__config_put"];
         post?: never;
@@ -2436,7 +2436,7 @@ export interface components {
          * ErrorCode
          * @enum {string}
          */
-        ErrorCode: "HOST_NOT_ALLOWED" | "ORIGIN_NOT_ALLOWED" | "AUTH_REQUIRED" | "AUTH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_REQUEST_IN_PROGRESS" | "IDEMPOTENCY_RESULT_UNKNOWN" | "IDEMPOTENCY_STORE_UNAVAILABLE" | "REQUEST_TOO_LARGE" | "VALIDATION_ERROR" | "NOT_FOUND" | "METHOD_NOT_ALLOWED" | "HTTP_ERROR" | "INSTANCE_LOCK_LOST" | "DATABASE_UNAVAILABLE" | "TRADING_UNAVAILABLE" | "ACCOUNT_NOT_ASSEMBLED" | "ALERTS_UNAVAILABLE" | "ALERT_NOT_FOUND" | "BOT_NOT_FOUND" | "ACCOUNT_NOT_FOUND" | "MODEL_NOT_FOUND" | "EXPERIMENT_NOT_FOUND" | "TRIAL_NOT_FOUND" | "POSITION_NOT_FOUND" | "ORDER_NOT_FOUND" | "JOB_NOT_FOUND" | "RISK_CONFIG_NOT_FOUND" | "ACCOUNT_EXISTS" | "HOST_ID_NOT_CONFIGURED" | "COMMAND_REFUSED" | "CONFIRMATION_REQUIRED" | "CONFIRMATION_INVALID" | "CONFIRMATION_UNAVAILABLE" | "CONFIRMATION_LOCKED" | "INTERNAL_ERROR";
+        ErrorCode: "HOST_NOT_ALLOWED" | "ORIGIN_NOT_ALLOWED" | "AUTH_REQUIRED" | "AUTH_INVALID" | "IDEMPOTENCY_KEY_REQUIRED" | "IDEMPOTENCY_KEY_INVALID" | "IDEMPOTENCY_KEY_REUSED" | "IDEMPOTENCY_REQUEST_IN_PROGRESS" | "IDEMPOTENCY_RESULT_UNKNOWN" | "IDEMPOTENCY_STORE_UNAVAILABLE" | "REQUEST_TOO_LARGE" | "VALIDATION_ERROR" | "NOT_FOUND" | "METHOD_NOT_ALLOWED" | "HTTP_ERROR" | "INSTANCE_LOCK_LOST" | "DATABASE_UNAVAILABLE" | "TRADING_UNAVAILABLE" | "ACCOUNT_NOT_ASSEMBLED" | "ALERTS_UNAVAILABLE" | "ALERT_NOT_FOUND" | "BOT_NOT_FOUND" | "ACCOUNT_NOT_FOUND" | "MODEL_NOT_FOUND" | "EXPERIMENT_NOT_FOUND" | "TRIAL_NOT_FOUND" | "POSITION_NOT_FOUND" | "ORDER_NOT_FOUND" | "JOB_NOT_FOUND" | "RISK_CONFIG_NOT_FOUND" | "RISK_CONFIG_INVALID" | "ACCOUNT_EXISTS" | "HOST_ID_NOT_CONFIGURED" | "COMMAND_REFUSED" | "CONFIRMATION_REQUIRED" | "CONFIRMATION_INVALID" | "CONFIRMATION_UNAVAILABLE" | "CONFIRMATION_LOCKED" | "INTERNAL_ERROR";
         /**
          * ErrorResponse
          * @description Схема помилки в OpenAPI (для згенерованих TS-типів UI).
@@ -4428,7 +4428,8 @@ export interface components {
             account_name: string;
             /**
              * Config Version
-             * @description Чинна версія лімітів; `null` — конфігу немає (нових входів немає).
+             * @description Остання записана версія лімітів; `null` — конфігу немає (нових входів немає). Чи вона читається, тут не
+             *     перевірено: зіпсована версія не діє, `GET …/config` відповідає на неї 409 `RISK_CONFIG_INVALID`.
              */
             config_version: number | null;
             /** @description Активний Emergency Stop акаунта; `null` — його немає. */
@@ -8262,6 +8263,15 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
+            /** @description Останню версію не прочитати: рядок зіпсовано (RISK_CONFIG_INVALID, `details.version`) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
             /** @description Некоректні параметри шляху чи запиту (VALIDATION_ERROR) */
             422: {
                 headers: {
@@ -8332,7 +8342,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Послаблення без підтвердження — CONFIRMATION_REQUIRED (`details.phrase`, `loosened_fields`); токен чи фраза не збіглися — CONFIRMATION_INVALID */
+            /** @description Послаблення без підтвердження — CONFIRMATION_REQUIRED (`details.phrase`, `loosened_fields`; `reason` `risk_previous_unreadable` і `unreadable_version`, коли чинну версію не прочитати); токен чи фраза не збіглися — CONFIRMATION_INVALID */
             403: {
                 headers: {
                     [name: string]: unknown;

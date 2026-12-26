@@ -224,6 +224,7 @@
 **Інші правила:**
 - Немає рядка `system_state` або якорі ≤ 0 → відмова.
 - `risk_config` — остання версія акаунта (`model_validate_json`); послаблення — лише з `confirmed_audit_id`.
+  Рядок не прочитати → відмова, а будь-яке збереження поверх нього — послаблення (рішення 0079).
 - Немає знімка поточної доби UTC (знімок учорашній) → `RISK_EQUITY_STALE`.
 - Коди причин: `RISK_LOCK`, `RISK_BOT_NOT_RUNNING`, `RISK_EMERGENCY_STOP`, `RISK_HALTED`, `RISK_RESTRICTED`,
   `RISK_HOST_MISMATCH`, `RISK_RECONCILE_PENDING`, `RISK_SIGNAL_STALE`, `RISK_SIGNAL_INVALID`, `RISK_MODEL_STATUS`,
