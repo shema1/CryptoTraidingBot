@@ -572,15 +572,101 @@ async def test_swap_has_two_candle_closes_before_it_is_an_item(
 
 
 async def test_swap_waits_from_the_last_closed_trade_and_from_the_start_of_the_process(stand: Stand) -> None:
-    """Під позицією модель не міняють, а без процесу міняти нікому: обидва випадки штатні."""
+    """Під позицією модель не міняють, а без процесу міняти нікому: обидва випадки штатні. Угода — за сигналом до
+    запиту (6 годин тому), хоч і відкрита після нього."""
     world = stand.world
-    await _pending(world, FAKE_NOW_MS - 10 * HOUR)
+    await _pending(world, FAKE_NOW_MS - 5 * HOUR)
     assert await _critical(stand, "bots") == [SWAP]
     stand.started_ms = FAKE_NOW_MS - HOUR
     assert await _critical(stand, "bots") == []
     stand.started_ms = FAKE_NOW_MS - 10 * HOUR
     await _closed_trade(world, FAKE_NOW_MS - HOUR)
     assert await _critical(stand, "bots") == []
+
+
+async def _trade(world: World, entry_ms: int, *, closed_at_ms: int | None = None, linked: bool = True) -> None:
+    """Угода бота за сигналом межі `entry_ms`: відкрита або закрита в `closed_at_ms`."""
+    signal = await world.signal(entry_ms=entry_ms) if linked else None
+    values: dict[str, Any] = {"signal_id": signal, "opened_at_ms": entry_ms + 1_000}
+    if closed_at_ms is not None:
+        values |= {"status": "CLOSED", "qty": Decimal(0), "realized_pnl": Decimal(1), "closed_at_ms": closed_at_ms}
+    await _position(world, **values)
+
+
+@pytest.mark.parametrize("status", ["RUNNING", "PAUSED"])
+@pytest.mark.parametrize("closed_at_ms", [None, FAKE_NOW_MS - 1], ids=["open", "just-closed"])
+async def test_trade_on_the_old_model_after_the_request_is_an_item_at_once(
+    stand: Stand, closed_at_ms: int | None, status: str
+) -> None:
+    """Заміна йде перед входом того самого проходу, тож угода за пізнішим сигналом — на старій моделі. Бот, що торгує
+    часто, двох вільних свічок не має ніколи. Перезапуск процесу цього доказу не стирає."""
+    world = stand.world
+    stand.started_ms = FAKE_NOW_MS - 1
+    await _pending(world, FAKE_NOW_MS - 3 * HOUR - HOUR // 2)
+    assert await _critical(stand, "bots") == []
+    await _trade(world, FAKE_NOW_MS - 3 * HOUR, closed_at_ms=closed_at_ms)
+    reasons = ["MANUAL"] if status == "PAUSED" else []
+    await force_bot(world.engine, world.bot, status=status, pause_reasons=reasons)
+    assert SWAP in await _critical(stand, "bots")
+
+
+@pytest.mark.parametrize(
+    ("ahead_ms", "missed"), [(-1, False), (0, False), (SETTLE_GRACE_MS, False), (SETTLE_GRACE_MS + 1, True)]
+)
+async def test_request_just_before_the_boundary_does_not_blame_the_trade_of_that_boundary(
+    stand: Stand, ahead_ms: int, missed: bool
+) -> None:
+    """`requested_at_ms` — початок команди, а pending видно лише з її коміту (між ними читаються файли моделі): прохід
+    цієї межі міг штатно його не побачити, і пункт висів би до кінця угоди. `-1` — запит уже після межі."""
+    entry = FAKE_NOW_MS - 3 * HOUR
+    await _pending(stand.world, entry - ahead_ms)
+    await _trade(stand.world, entry)
+    assert await _critical(stand, "bots") == ([SWAP] if missed else [])
+
+
+async def test_only_a_trade_by_a_signal_after_the_request_proves_the_missed_swap(stand: Stand) -> None:
+    """Лімітний вхід, поставлений до запиту, виконується й пізніше; позиція без сигналу про модель не каже нічого."""
+    world = stand.world
+    await _pending(world, FAKE_NOW_MS - 3 * HOUR - HOUR // 2)
+    await _trade(world, FAKE_NOW_MS - HOUR, closed_at_ms=FAKE_NOW_MS - 2, linked=False)
+    signal = await world.signal(entry_ms=FAKE_NOW_MS - 4 * HOUR)
+    await _position(world, signal_id=signal, opened_at_ms=FAKE_NOW_MS - 3 * HOUR + 1_000)
+    assert await _critical(stand, "bots") == []
+
+
+async def test_applied_or_newer_swap_is_not_blamed_for_an_earlier_trade(stand: Stand) -> None:
+    world = stand.world
+    await _pending(world, FAKE_NOW_MS - 10 * HOUR)
+    await _trade(world, FAKE_NOW_MS - 3 * HOUR)
+    assert await _critical(stand, "bots") == [SWAP]
+    await _pending(world, FAKE_NOW_MS - 2 * HOUR)  # людина призначила ще іншу модель: відлік — від нового запиту
+    assert await _critical(stand, "bots") == []
+    await force_bot(world.engine, world.bot, pending_model_version=None)  # `write_model_swap` очищає pending
+    assert await _critical(stand, "bots") == []
+
+
+async def test_trade_of_another_bot_proves_nothing(stand: Stand) -> None:
+    world = stand.world
+    await _pending(world, FAKE_NOW_MS - 3 * HOUR - HOUR // 2)
+    stand.started_ms = FAKE_NOW_MS - 1
+    other = await world.add_bot("ETH/USDT:USDT")
+    signal = await world.signal(bot=other, entry_ms=FAKE_NOW_MS - 3 * HOUR)
+    async with world.engine.begin() as conn:
+        await conn.execute(
+            insert(Position).values(position_values(other, world.account, symbol="ETH/USDT:USDT", signal_id=signal))
+        )
+    assert SWAP not in await _critical(stand, "bots")
+
+
+async def test_bot_that_has_just_left_reconciling_shows_a_long_pending_swap_at_once(stand: Stand) -> None:
+    """Під час звірки модель не міняють. Окремого відліку від її кінця немає (часу переходу БД не зберігає): пункт
+    видно одразу, до найближчого закриття свічки він може виявитися передчасним."""
+    world = stand.world
+    await _pending(world, FAKE_NOW_MS - 10 * HOUR)
+    await force_bot(world.engine, world.bot, status="RECONCILING")
+    assert SWAP not in await _critical(stand, "bots")
+    await force_bot(world.engine, world.bot, status="RUNNING")
+    assert await _critical(stand, "bots") == [SWAP]
 
 
 @pytest.mark.parametrize("status", ["RUNNING", "PAUSED", "STARTING", "RECONCILING", "ERROR", "EMERGENCY_STOP"])

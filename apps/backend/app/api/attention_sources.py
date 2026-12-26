@@ -79,7 +79,7 @@ from app.risk.models import EquitySnapshot, SystemState
 from app.trading.bot_data import stores_candles
 from app.trading.corridor import CORRIDOR_PENDING, has_unevaluated_trades
 from app.trading.liveness import BOT_CANDLE_MARGIN_MS, BOT_START_LIMIT_MS
-from app.trading.models import ORDER_TERMINAL_STATES, Bot, BotModelSwap, Order, OrderEvent, Position
+from app.trading.models import ORDER_TERMINAL_STATES, Bot, BotModelSwap, Order, OrderEvent, Position, Signal
 from app.trading.time_stop import scan_time_stops
 
 # Та сама біржа кешу інструментів, свічок і прогалин, що в gate (ТЗ §15): поки лише Bybit.
@@ -539,12 +539,30 @@ def bot_items(
 async def _swap_overdue(session: AsyncSession, bot: BotRow, *, now_ms: int, started_ms: int) -> Found | None:
     """Призначену модель не застосовано, хоча вже було коли (`model_swap_failed`, `model_swap_stuck` — раз на серію).
 
-    `MODEL_SWAP` іде на закритті свічки бота без позиції й ордерів. Умови в БД — ті самі, що відкладають процедуру
-    (`ModelSwap._db_blocker`, однаковість — тест). Відлік — від найпізнішого із запиту людини, закриття останньої
-    угоди й старту цього процесу (без процесу міняти нікому); пункт — після двох закритих свічок і `SETTLE_GRACE_MS`.
+    Досить однієї з умов:
+
+    1. Угода (відкрита чи закрита) за сигналом межі після запиту людини: `MODEL_SWAP` іде перед входом того самого
+       проходу (`BotLoop._candle_steps`), тож заміну пропущено, а угода — на старій моделі. Межа сигналу, а не
+       `opened_at_ms`: лімітний вхід, поставлений до запиту, виконується й пізніше. `requested_at_ms` — початок
+       команди, а pending видно з її коміту, тож межа менш ніж за `SETTLE_GRACE_MS` після запиту не доказ.
+    2. Бот вільний, а заміни немає: умови в БД — ті самі, що відкладають процедуру (`ModelSwap._db_blocker`,
+       однаковість — тест). Відлік — від найпізнішого із запиту, закриття останньої угоди й старту цього процесу (без
+       процесу міняти нікому); пункт — після двох закритих свічок і `SETTLE_GRACE_MS`.
     """
     if bot.pending_model_version is None or bot.status not in ("RUNNING", "PAUSED"):
         return None
+    requested = await session.scalar(
+        select(func.max(BotModelSwap.requested_at_ms)).where(BotModelSwap.bot_id == bot.id)
+    )
+    overdue = Found(MODEL_SWAP_OVERDUE, "bot", str(bot.id), bot.account_id, None, bot.symbol, requested)
+    if requested is not None:
+        traded = (
+            select(Position.id)
+            .join(Signal, Signal.id == Position.signal_id)
+            .where(Position.bot_id == bot.id, Signal.entry_candle_open_time_ms > requested + SETTLE_GRACE_MS)
+        )
+        if await session.scalar(select(traded.exists())):
+            return overdue
     in_position = select(Position.id).where(Position.bot_id == bot.id, Position.status == "OPEN")
     in_flight = select(Order.id).where(
         Order.bot_id == bot.id,
@@ -553,16 +571,13 @@ async def _swap_overdue(session: AsyncSession, bot: BotRow, *, now_ms: int, star
     )
     if await session.scalar(select(in_position.exists() | in_flight.exists())):
         return None
-    requested = await session.scalar(
-        select(func.max(BotModelSwap.requested_at_ms)).where(BotModelSwap.bot_id == bot.id)
-    )
     closed = await session.scalar(select(func.max(Position.closed_at_ms)).where(Position.bot_id == bot.id))
     bar = _duration_ms(bot.timeframe)
     if bar is not None:  # інакше межу не порахувати: краще зайвий пункт, ніж мовчання
         since = max(started_ms, requested or 0, closed or 0)
         if now_ms <= (since // bar + 2) * bar + SETTLE_GRACE_MS:
             return None
-    return Found(MODEL_SWAP_OVERDUE, "bot", str(bot.id), bot.account_id, None, bot.symbol, requested)
+    return overdue
 
 
 async def read_bots(scope: Scope) -> list[Found]:

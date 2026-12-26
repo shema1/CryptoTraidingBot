@@ -116,6 +116,20 @@ def test_restart_order_names_real_files_and_commands() -> None:
     for script in ("scripts/macos/launch_agents.sh", "scripts/wsl/systemd_units.sh"):
         assert f"{script} install-backend" in order
         assert "    install-backend)" in (root / script).read_text(encoding="utf-8")
+    # macOS: старий процес не зупинився за `BOOTOUT_WAIT_S` — скрипт виходить з помилкою й нового не запускає.
+    assert "Команда служби завершилася помилкою — повторіть її" in order
+
+
+def test_swap_advice_has_a_way_out_without_manual_orders() -> None:
+    """Пункт з'являється і в бота, що торгує, і у вільного; ручних ордерів може не бути, а зникнути пункт може й без
+    заміни (бот вийшов з `RUNNING`/`PAUSED`, pending скасовано)."""
+    entry = HELP["status.attention.MODEL_SWAP_OVERDUE"]
+    assert "угоду" in entry["short"]
+    assert "свічки" in entry["short"]
+    steps = ["«Пауза»", "Bybit", "інтернет", "«Скасувати pending»", "ерезапустіть торговий процес", "«Продовжити»"]
+    places = [entry["action"].index(step) for step in steps]
+    assert places == sorted(places)
+    assert "Перед «Продовжити» перевірте в таблиці ботів, що в стовпці «Модель» уже нова" in entry["action"]
 
 
 def test_advice_after_a_partly_finished_exit_from_emergency_stop_does_not_hurry_to_close() -> None:
@@ -127,7 +141,7 @@ def test_advice_after_a_partly_finished_exit_from_emergency_stop_does_not_hurry_
     assert HELP["status.attention.EMERGENCY_STOP_LEFT"]["label"] in advice
 
 
-@pytest.mark.parametrize("code", ["RECONCILE_NOT_CONFIRMED", "RECONCILE_STALE"])
+@pytest.mark.parametrize("code", ["RECONCILE_NOT_CONFIRMED", "RECONCILE_STALE", "RECONCILING_SLOW"])
 def test_reconcile_advice_ends_with_a_restart(code: str) -> None:
     """Блок входів після падіння задачі чи збою захисту не знімається до рестарту (`AccountStream.block_entries`)."""
     assert "Не зникає за кілька хвилин" in HELP[f"status.attention.{code}"]["action"]
