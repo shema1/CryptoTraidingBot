@@ -37,7 +37,15 @@ from app.risk.limits import RiskLimits
 from app.risk.models import EmergencyRun, EquitySnapshot, SystemState
 from app.trading.models import Bot, Signal
 from tests.db.dbutil import make_engine, owner_begin
-from tests.db.factories import make_account, make_audit, make_bot, model_values, signal_values
+from tests.db.factories import (
+    invalidate,
+    make_account,
+    make_admission,
+    make_audit,
+    make_bot,
+    model_values,
+    signal_values,
+)
 from tests.exchange.factories import FAKE_NOW_MS, INSTRUMENT, OTHER_INSTRUMENT, SYMBOL, make_fake
 
 D = Decimal
@@ -120,20 +128,30 @@ async def insert_model(
     status: str = "CANDIDATE",
     label_type: str = "meta",
     columns: Sequence[str] = COLUMNS,
+    linked: bool | None = None,
 ) -> str:
-    """Рядок моделі. `MECHANICAL` — механічний артефакт (T5.18): завжди `rule_only`, з позначкою, без коридору."""
+    """Рядок моделі. `MECHANICAL` — механічний артефакт (T5.18): завжди `rule_only`, з позначкою, без коридору.
+
+    `linked` — модель зі справжнім допуском (`make_admission`): без нього Live не торгує (рішення 0077). За
+    замовчуванням його має лише `APPROVED`, як у роботі; решті він тут не потрібен.
+    """
     version = f"m-{uuid.uuid4().hex[:8]}"
     if status == MODEL_MECHANICAL:
         label_type = "rule_only"
+    metadata = model_metadata(status=status, label_type=label_type, columns=columns)
     overrides: dict[str, Any] = {
         "status": status,
         "label_type": label_type,
         "trade_symbol": symbol,
         "timeframe": timeframe,
         "feature_schema_hash": feature_schema_hash(columns),
-        "metadata_json": model_metadata(status=status, label_type=label_type, columns=columns),
+        "metadata_json": metadata,
         "live_corridor": WIDE_CORRIDOR,
     }
+    if status == "APPROVED" if linked is None else linked:
+        admission = await make_admission(conn, symbol=symbol, label_type=label_type)
+        metadata.update(admission.metadata)
+        overrides.update(admission.columns)
     if status == MODEL_MECHANICAL:
         del overrides["live_corridor"]
     if label_type == "rule_only":
@@ -142,6 +160,22 @@ async def insert_model(
         overrides["confirmed_audit_id"] = await make_audit(conn, AUDIT_ACTION_MODEL_APPROVE, target=version)
     await conn.execute(insert(ModelArtifact).values(model_values(version, **overrides)))
     return version
+
+
+async def trial_of(conn: AsyncConnection, model_version: str) -> int:
+    """Спроба G1, на якій стоїть модель (`insert_model(linked=True)`)."""
+    metadata = (
+        await conn.execute(select(ModelArtifact.metadata_json).where(ModelArtifact.model_version == model_version))
+    ).scalar_one()
+    return int(metadata["metrics"]["g1_trial_id"])
+
+
+async def invalidate_model_trial(engine: AsyncEngine, model_version: str) -> int:
+    """Позначити спробу моделі недійсною — уже після допуску; повертає id спроби."""
+    async with engine.begin() as conn:
+        trial_id = await trial_of(conn, model_version)
+        await invalidate(conn, trial_id)
+    return trial_id
 
 
 async def force_bot(engine: AsyncEngine, bot: uuid.UUID, **values: Any) -> None:
@@ -361,11 +395,12 @@ async def build_world(
     config: bool = True,
     snapshot: bool = True,
     columns: Sequence[str] = COLUMNS,
+    linked: bool | None = None,
 ) -> World:
     fake = make_fake(wallet_balance=wallet)
     async with engine.begin() as conn:
         account = await make_account(conn, mode, host_id=HOST)
-        model = await insert_model(conn, status=model_status, label_type=label_type, columns=columns)
+        model = await insert_model(conn, status=model_status, label_type=label_type, columns=columns, linked=linked)
         bot = await make_bot(conn, account, mode, model_version=model)
         # Рядок `system_state` створює тригер при вставці акаунта (міграція 0010).
         await conn.execute(

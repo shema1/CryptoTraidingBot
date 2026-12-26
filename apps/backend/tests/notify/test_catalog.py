@@ -50,6 +50,8 @@ HANDED_OVER_CRITICAL = (
     "model_underperforms",
     "corridor_trade_unmeasurable",
     "corridor_evaluation_failed",
+    # T2.32 (рішення 0077): без сповіщення бот мовчки перестав би входити.
+    "model_trial_invalidated",
     # ТЗ §14 (T6.2): перебір токена підтвердження.
     "api_confirmation_bruteforce_suspected",
 )

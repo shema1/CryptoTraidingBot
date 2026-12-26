@@ -51,6 +51,7 @@ from tests.risk.gate_world import (
     build_world,
     gate_engine,
     instrument_upsert,
+    invalidate_model_trial,
     model_metadata,
     risk_limits,
 )
@@ -460,6 +461,44 @@ async def test_2_live_trades_only_an_approved_model(gate_engine: AsyncEngine) ->
     assert await rejected(candidate, await candidate.signal()) is RiskReason.RISK_MODEL_STATUS
     approved = await build_world(gate_engine, mode="live", model_status="APPROVED")
     await admitted(approved, await approved.signal())
+
+
+async def _model_refusal(world: World, signal: uuid.UUID) -> dict[str, Any]:
+    assert await rejected(world, signal) is RiskReason.RISK_MODEL_STATUS
+    async with world.sessions() as session:
+        details = await session.scalar(select(RiskEvent.details).where(RiskEvent.signal_id == signal))
+    assert details is not None
+    return dict(details)
+
+
+@pytest.mark.parametrize("mode", ["demo", "testnet", "live"])
+@pytest.mark.asyncio
+async def test_2_trial_invalidated_after_bot_start_blocks(gate_engine: AsyncEngine, mode: str) -> None:
+    """T2.32, рішення 0077: позначку, поставлену вже після допуску, gate читає з БД на кожному вході."""
+    world = await build_world(gate_engine, mode=mode, model_status="APPROVED")
+    signal = await world.signal()
+    await admitted(world, signal)
+    trial_id = await invalidate_model_trial(gate_engine, world.model)
+    details = await _model_refusal(world, signal)
+    assert details["problem"] == "trial_invalidated"
+    assert str(trial_id) in details["error"]
+
+
+@pytest.mark.asyncio
+async def test_2_invalidated_trial_of_another_model_does_not_block(gate_engine: AsyncEngine) -> None:
+    world = await build_world(gate_engine, model_status="APPROVED")
+    other = await build_world(gate_engine, model_status="APPROVED")
+    await invalidate_model_trial(gate_engine, other.model)
+    await admitted(world, await world.signal())
+
+
+@pytest.mark.asyncio
+async def test_2_live_needs_the_admission_of_the_model(gate_engine: AsyncEngine) -> None:
+    """Рішення 0077: `APPROVED` без зв'язку з допуском Live не відкриває; Demo — як і раніше."""
+    live = await build_world(gate_engine, mode="live", model_status="APPROVED", linked=False)
+    assert "problem" not in await _model_refusal(live, await live.signal())
+    demo = await build_world(gate_engine, model_status="APPROVED", linked=False)
+    await admitted(demo, await demo.signal())
 
 
 @pytest.mark.asyncio

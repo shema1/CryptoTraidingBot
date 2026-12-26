@@ -80,6 +80,7 @@ from app.exchange.types import (
 from app.ml.artifacts import (
     ArtifactError,
     InferenceBlocked,
+    ModelTrialInvalidated,
     assert_runtime,
     cost_model_of,
     model_market_mismatch,
@@ -786,10 +787,14 @@ class RiskGate:
         if bot.model_version is None or bot.model_version != signal.model_version:
             raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "model_differs"}, signal_ok=True)
         try:
-            # Свіжий рядок (`populate_existing`): статус міг змінитися (`RETIRED`) уже після старту бота.
+            # Свіжий рядок (`populate_existing`): після старту бота статус міг змінитися (`RETIRED`), а спробу моделі —
+            # стати недійсною (рішення 0077).
             row = await require_model_for_start(session, model_version=bot.model_version, mode=bot.mode)
         except ArtifactError as exc:
-            raise _Reject(RiskReason.RISK_MODEL_STATUS, {"error": str(exc)[:200]}, signal_ok=True) from None
+            details = {"error": str(exc)[:200]}
+            if isinstance(exc, ModelTrialInvalidated):
+                details["problem"] = exc.reason
+            raise _Reject(RiskReason.RISK_MODEL_STATUS, details, signal_ok=True) from None
         if model_market_mismatch(row, symbol=bot.symbol, timeframe=bot.timeframe) is not None:
             raise _Reject(RiskReason.RISK_SIGNAL_INVALID, {"problem": "model_market_differs"}, signal_ok=True)
         if signal.feature_schema_hash != row.feature_schema_hash:

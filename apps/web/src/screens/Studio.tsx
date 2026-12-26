@@ -45,6 +45,17 @@ type FormState = {
   max_notional_per_symbol_usd: string;
 };
 
+/** Whom the mark stopped, as the backend reports it (`null` — it could not find out). */
+function stoppedBy({ stopped_models: models, stopped_bots: bots }: Invalidated): string {
+  if (models === null || bots === null) {
+    return "Не вдалося з'ясувати, які моделі це зупинило: перевірте моделі своїх ботів";
+  }
+  if (models.length === 0) return "Жодної допущеної моделі це не зачепило";
+  const names = bots.map((bot) => `${bot.symbol} (${bot.mode}, модель ${bot.model_version})`);
+  const affected = names.length === 0 ? "Активних ботів із ними немає" : `Боти: ${names.join("; ")}`;
+  return `Більше не відкривають угод моделі: ${models.join(", ")}. ${affected}`;
+}
+
 export function Studio({ session, onUnauthorized }: Props) {
   const spec = usePolled(
     useCallback(() => apiGet<Spec>(session, "/jobs/optuna/spec"), [session]),
@@ -223,7 +234,7 @@ export function Studio({ session, onUnauthorized }: Props) {
               },
         );
         setReason("");
-        setNotice(`Спробу id ${result.trial_id} позначено недійсною: ${result.reason}`);
+        setNotice(`Спробу id ${result.trial_id} позначено недійсною: ${result.reason}. ${stoppedBy(result)}`);
         setError(null);
       },
     });
@@ -517,7 +528,7 @@ export function Studio({ session, onUnauthorized }: Props) {
             ) : null}
             {selectedTrial !== null && selectedTrial.invalidated ? (
               <p className="muted">
-                Спробу позначено недійсною: вона лишається в N, але не входить у DSR і PBO.{" "}
+                Спробу позначено недійсною: вона лишається в N для DSR, але не входить у PBO і не може стати моделлю.{" "}
                 <FieldHelp id="action.invalidate_trial" />
               </p>
             ) : null}

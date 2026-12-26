@@ -674,7 +674,7 @@ export interface paths {
         put?: never;
         /**
          * Позначити спробу журналу недійсною
-         * @description Назавжди виключає спробу з PBO і з кандидатів (у N для DSR вона лишається). Лише з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `INVALIDATE TRIAL <id> <причина>` — причина та сама, що в тілі. Лише для витоку чи помилки конвеєра (рішення 0015).
+         * @description Назавжди виключає спробу з PBO і з кандидатів (у N для DSR вона лишається). Модель цієї спроби не отримує допуску, `CANDIDATE` і `APPROVED`, а вже допущена нових входів не відкриває в жодному режимі; захист і закриття позицій діють (рішення 0077). Зняти позначку не можна. Лише з підтвердженням людини: `X-Confirm-Token` і `X-Confirm-Phrase` = `INVALIDATE TRIAL <id> <причина>` — причина та сама, що в тілі. Лише для витоку чи помилки конвеєра (рішення 0015).
          */
         post: operations["invalidate_models_trials__trial_id__invalidate_post"];
         delete?: never;
@@ -4595,6 +4595,35 @@ export interface components {
              */
             run_id: string;
         };
+        /** StoppedBot */
+        StoppedBot: {
+            /**
+             * Id
+             * Format: uuid
+             * @description Ідентифікатор бота.
+             */
+            id: string;
+            /**
+             * Mode
+             * @description Режим бота: `demo` / `testnet` / `live`.
+             */
+            mode: string;
+            /**
+             * Model Version
+             * @description Поточна модель бота — одна зі `stopped_models`.
+             */
+            model_version: string;
+            /**
+             * Status
+             * @description Статус бота в мить позначки. Позначка його не змінює: відмовляє кожен новий вхід.
+             */
+            status: string;
+            /**
+             * Symbol
+             * @description Символ бота.
+             */
+            symbol: string;
+        };
         /**
          * TradingBlock
          * @description Чому боти акаунта не можуть стартувати на цьому комп'ютері (fail-closed).
@@ -4613,6 +4642,16 @@ export interface components {
              * @description Причина, яку підтвердила людина.
              */
             reason: string;
+            /**
+             * Stopped Bots
+             * @description Незупинені боти цих моделей; захист і закриття позицій діють. `null` — не вдалося з'ясувати.
+             */
+            stopped_bots: components["schemas"]["StoppedBot"][] | null;
+            /**
+             * Stopped Models
+             * @description Моделі `CANDIDATE` і `APPROVED` цієї спроби: нових входів не відкривають. `null` — не вдалося з'ясувати.
+             */
+            stopped_models: string[] | null;
             /**
              * Trial Id
              * @description Спроба, яку позначено.
@@ -7117,7 +7156,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description COMMAND_REFUSED: не CANDIDATE (`model_not_candidate`), direct (`direct_not_approvable`), коридор розійшовся (`corridor_mismatch`) або підтвердження старіше за CANDIDATE (`approval_not_after_candidate`) */
+            /** @description COMMAND_REFUSED: не CANDIDATE (`model_not_candidate`), direct (`direct_not_approvable`), спробу моделі позначено недійсною (`trial_invalidated`), зв'язок моделі з допуском не простежити (`validation_link_broken`), коридор розійшовся (`corridor_mismatch`), підтвердження старіше за CANDIDATE (`approval_not_after_candidate`) або на лінії йде дослідження (`research_running`: повторити пізніше з новим підтвердженням) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -7679,7 +7718,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Спробу вже позначено (COMMAND_REFUSED, `already_invalidated`) */
+            /** @description COMMAND_REFUSED: спробу вже позначено (`already_invalidated`) або на лінії йде дослідження (`research_running`: позначки немає; поставте ботів моделі на паузу й повторіть пізніше з новим підтвердженням) */
             409: {
                 headers: {
                     [name: string]: unknown;

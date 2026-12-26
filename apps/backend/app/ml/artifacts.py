@@ -49,7 +49,7 @@ from enum import Enum
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import lightgbm as lgb
 import numpy as np
@@ -102,6 +102,7 @@ from app.ml.models import (
     ExperimentTrial,
     HoldoutOpening,
     ModelArtifact,
+    TrialInvalidation,
     immutable_metadata,
     is_mechanical,
 )
@@ -133,6 +134,7 @@ from app.ml.validation import (
     SplitLeakError,
     _lock_journal,
     _lock_line,
+    _lock_line_bounded,
     _report_matches_trades,
     _signal_keys,
     backtest_from_payload,
@@ -214,7 +216,27 @@ class InferenceBlocked(RuntimeError):
 
 
 class ModelNotTradable(ArtifactError):
-    """Ця модель не торгує в заданому режимі. Live приймає лише APPROVED і ніколи — механічний артефакт."""
+    """Ця модель не торгує в заданому режимі. Live приймає лише APPROVED і ніколи — механічний артефакт.
+
+    `reason` — стабільний код відмови для команд бота, `MODEL_SWAP` і `RiskGate`.
+    """
+
+    reason: ClassVar[str] = "model_not_tradable"
+
+
+class ModelTrialInvalidated(ModelNotTradable):
+    """Спробу, на якій стоїть модель, позначено недійсною: ні допуску, ні переходів, ні нових входів (рішення 0077)."""
+
+    reason: ClassVar[str] = "trial_invalidated"
+
+    def __init__(self, trial_id: int) -> None:
+        super().__init__(f"спробу {trial_id}, на якій стоїть модель, позначено недійсною (рішення 0077)")
+        self.trial_id = trial_id
+
+
+def refusal_reason(exc: BaseException) -> str:
+    """Код відмови «модель не торгує» для відповіді команди. Решта винятків артефакту — загальний код."""
+    return exc.reason if isinstance(exc, ModelNotTradable) else ModelNotTradable.reason
 
 
 class ModelMarketDiffers(ArtifactError):
@@ -1103,6 +1125,7 @@ async def record_holdout_admission(
 
     - відкриття, модель допуску і спроба G1 (`_admission_context`), і те, що рядки експерименту й спроби — ті самі,
       які пройшли перерахунок перед відкриттям (`result.recheck.trial_sha256`, рішення 0074);
+    - спробу не позначено недійсною (`trial_invalidations`, рішення 0077);
     - налаштування бектесту з журналу експерименту (`params.backtest`) — ліміти live за замовчуванням (крім
       `min_equity_usd` і `max_notional_per_symbol_usd`, які не мають обмежувати торгівлю), витрати не дешевші за
       базову модель (`_require_live_settings`);
@@ -1117,8 +1140,9 @@ async def record_holdout_admission(
     `DEFAULT_BOOTSTRAP_REPLICATES`.
 
     Запис — у новій транзакції під lock журналу і лінії (той самий порядок, що `_open_holdout`) і `FOR UPDATE`, з
-    повторною перевіркою відкриття (допуску ще немає, тієї самої моделі чи спроби на цьому вікні — теж) і того, що
-    модель, спроба, розбивка й налаштування бектесту не змінилися. Невдалий допуск записується, і та сама модель чи
+    повторною перевіркою відкриття (допуску ще немає, тієї самої моделі чи спроби на цьому вікні — теж), позначки
+    недійсності (її могли поставити під час розрахунку) і того, що модель, спроба, розбивка й налаштування бектесту не
+    змінилися. Невдалий допуск записується, і та сама модель чи
     спроба на цьому hold-out другого допуску не отримає (ТЗ §5А.10: після перегляду не підганяють).
     """
     async with sessions() as session:
@@ -1217,6 +1241,9 @@ async def promote_to_candidate(
     (DSR ≥ 0.95, PBO < 0.5, без послаблень). DSR, PBO і N — з відкриття цієї спроби, не зі знімка
     експерименту. `oos_trades` — угоди walk-forward спроби G1 і hold-out допуску в порядку часу: час
     входу і R кожної звіряються з журналом.
+
+    Недійсна спроба (рішення 0077) — відмова: перша перевірка до розрахунку коридору, друга — під lock лінії перед
+    записом. Lock береться після коридору й до рядка моделі, тож позначка не чекає розрахунку.
     """
     row = await _model(session, model_version)
     _refuse_mechanical(row, "не стає CANDIDATE")
@@ -1228,8 +1255,8 @@ async def promote_to_candidate(
     meta = dict(loaded.metadata)
     if meta["recipe"]["include_holdout"] is not True or row.validated_by is None:
         raise ArtifactError("CANDIDATE — модель, перенавчена після допуску")
-    opening_id = meta.get("validated_opening_id")
-    if type(opening_id) is not int:
+    opening_id = _row_id(meta.get("validated_opening_id"))
+    if opening_id is None:
         raise ArtifactError("немає відкриття, яким перевірено рецепт")
     opening = await session.get(HoldoutOpening, opening_id)
     if opening is None or opening.model_version != row.validated_by or opening.experiment_id != row.experiment_id:
@@ -1248,6 +1275,7 @@ async def promote_to_candidate(
     trial = await _g1_trial(session, opening, result)
     if admission.get("trial_id") != trial.id:
         raise ArtifactError("допуск не цієї спроби G1")
+    await _refuse_invalidated(session, trial.id)
     # Ще раз після допуску: між ним і переходом журнал міг змінитись (рішення 0074).
     _require_rechecked_trial(result, await _experiment(session, opening.experiment_id), trial)
     trades = tuple(oos_trades)
@@ -1258,6 +1286,8 @@ async def promote_to_candidate(
         raise ArtifactError("у відкритті немає N спроб журналу")
     n_replicates = CORRIDOR_REPLICATES
     corridor = corridor_payload(live_corridor(trades, n_replicates=n_replicates, seed=seed))
+    await _lock_line(session, opening.research_line)
+    await _refuse_invalidated(session, trial.id)
     meta["status"] = "CANDIDATE"
     meta["live_corridor"] = corridor
     meta["n_trials_total"] = n_trials
@@ -1281,13 +1311,14 @@ async def approve_model(session: AsyncSession, *, model_version: str, confirmed_
     """`CANDIDATE → APPROVED`. Лише підтверджений `model.approve` з `target` = ця версія. Коридор той самий.
 
     Умова 5 ТЗ §5.3 (7 днів Testnet без аномалій) — на людині, що підтверджує.
+
+    Модель без зв'язку з допуском чи з недійсною спробою (рішення 0077) не затверджується. Вирішують факти, прочитані
+    під lock лінії спроби: паралельна позначка або вже видна, або чекає цього запису. Lock чекає не довше за
+    `LINE_LOCK_TIMEOUT_MS`; на лінії йде дослідження — `ResearchLineBusy`, нічого не записано.
     """
-    row = await _model(session, model_version)
-    _refuse_mechanical(row, "не стає APPROVED")
-    if row.label_type == "direct":
-        raise ArtifactError("direct не стає APPROVED до T5.x (рішення 0022)")
-    if row.status != "CANDIDATE":
-        raise ArtifactError("APPROVED ставиться лише з CANDIDATE")
+    _row, trial = await require_approvable(session, model_version=model_version)
+    await _lock_line_bounded(session, trial.research_line)
+    row, _trial = await require_approvable(session, model_version=model_version)
     audit = await session.get(AuditLog, confirmed_audit_id)
     if (
         audit is None
@@ -1313,6 +1344,23 @@ async def approve_model(session: AsyncSession, *, model_version: str, confirmed_
     )
 
 
+async def require_approvable(session: AsyncSession, *, model_version: str) -> tuple[ModelArtifact, ModelTrial]:
+    """Чи може модель стати `APPROVED`: тип, статус `CANDIDATE`, зв'язок з допуском і дійсна спроба. Лише читає.
+
+    API питає це до діалогу підтвердження, `approve_model` — ще раз під lock лінії.
+    """
+    row = await _model(session, model_version)
+    _refuse_mechanical(row, "не стає APPROVED")
+    if row.label_type == "direct":
+        raise ArtifactError("direct не стає APPROVED до T5.x (рішення 0022)")
+    if row.status != "CANDIDATE":
+        raise ArtifactError("APPROVED ставиться лише з CANDIDATE")
+    trial = await _valid_trial(session, row)
+    if trial is None:
+        raise ModelNotTradable("модель без допуску hold-out (`validated_by`) не стає APPROVED (рішення 0077)")
+    return row, trial
+
+
 async def retire_model(session: AsyncSession, *, model_version: str) -> None:
     """`CANDIDATE`, `APPROVED` або `MECHANICAL` → `RETIRED`. Коридор не перераховується, позначка лишається."""
     row = await _model(session, model_version)
@@ -1328,12 +1376,112 @@ async def require_model_for_start(session: AsyncSession, *, model_version: str, 
     артефакт (`MECHANICAL`, рішення 0065).
 
     `direct` до T5.x не торгує в жодному режимі (рішення 0022): інференсу для нього немає.
+
+    Спробу моделі позначено недійсною — `ModelTrialInvalidated` у кожному режимі, зв'язок моделі зі спробою зламаний —
+    `ModelNotTradable` (рішення 0077). Модель без допуску (`validated_by` порожній) у Live не торгує; у Demo й Testnet
+    вирішує статус. Механічний артефакт допуску не має взагалі. Функція лише читає й lock не бере: перевіряє старт,
+    призначення, `MODEL_SWAP` і кожен вхід у `RiskGate`; захисту й закриття вона не стосується.
     """
     if mode not in MODES:
         raise ArtifactError("режим — demo, testnet або live")
     row = await _model(session, model_version)
     _require_mode_accepts(mode, status=row.status, label_type=row.label_type, metadata=row.metadata_json)
+    if row.status == MODEL_MECHANICAL:
+        return row
+    if await _valid_trial(session, row) is None and mode not in ("demo", "testnet"):
+        raise ModelNotTradable(f"{mode}: модель без допуску hold-out (`validated_by`) не торгує (рішення 0077)")
     return row
+
+
+@dataclass(frozen=True, slots=True)
+class ModelTrial:
+    """Спроба G1, на якій стоїть перенавчена модель, і її дослідницька лінія (ключ lock)."""
+
+    trial_id: int
+    research_line: str
+
+
+async def _valid_trial(session: AsyncSession, row: ModelArtifact) -> ModelTrial | None:
+    """Спроба моделі за всім зв'язком `models` → `holdout_openings` → `experiment_trials`; `None` — допуску не було.
+
+    Звіряються обидва записи спроби: `result.trial_id` відкриття і `metrics.g1_trial_id`, зафіксований у `CANDIDATE`.
+    Будь-яка розбіжність чи чужий тип — `ModelNotTradable`: за зіпсованим зв'язком позначки не видно. Позначка є —
+    `ModelTrialInvalidated`. Читаються окремі колонки, а не рядки сесії: сесії проєкту живуть довго.
+    """
+    metadata = row.metadata_json if isinstance(row.metadata_json, Mapping) else {}
+    if row.validated_by is None:
+        if metadata.get("validated_by") is not None or metadata.get("validated_opening_id") is not None:
+            raise _broken_link(row, "допуск є в метаданих, але не в БД")
+        return None
+    opening_id = _row_id(metadata.get("validated_opening_id"))
+    if opening_id is None:
+        raise _broken_link(row, "немає відкриття hold-out")
+    opening = (
+        await session.execute(
+            select(
+                HoldoutOpening.model_version,
+                HoldoutOpening.experiment_id,
+                HoldoutOpening.result["trial_id"].label("trial_id"),
+            ).where(HoldoutOpening.id == opening_id)
+        )
+    ).one_or_none()
+    if opening is None or opening.model_version != row.validated_by or opening.experiment_id != row.experiment_id:
+        raise _broken_link(row, "відкриття hold-out не цієї моделі")
+    trial_id = _row_id(opening.trial_id)
+    metrics = metadata.get("metrics")
+    recorded = _row_id(metrics.get("g1_trial_id")) if isinstance(metrics, Mapping) else None
+    if trial_id is None or recorded != trial_id:
+        raise _broken_link(row, "спроба G1 у відкритті й у моделі різна")
+    found = (
+        await session.execute(
+            select(ExperimentTrial.experiment_id, Experiment.research_line, TrialInvalidation.id.label("mark"))
+            .join(Experiment, Experiment.id == ExperimentTrial.experiment_id)
+            .outerjoin(TrialInvalidation, TrialInvalidation.trial_id == ExperimentTrial.id)
+            .where(ExperimentTrial.id == trial_id)
+        )
+    ).one_or_none()
+    if found is None or found.experiment_id != opening.experiment_id:
+        raise _broken_link(row, "спроба G1 не цього експерименту")
+    if found.mark is not None:
+        raise ModelTrialInvalidated(trial_id)
+    return ModelTrial(trial_id=trial_id, research_line=str(found.research_line))
+
+
+async def _refuse_invalidated(session: AsyncSession, trial_id: int) -> None:
+    """Спробу позначено недійсною — відмова. Перед записом викликається під lock лінії: його бере й позначка."""
+    mark = await session.scalar(select(TrialInvalidation.id).where(TrialInvalidation.trial_id == trial_id))
+    if mark is not None:
+        raise ModelTrialInvalidated(trial_id)
+
+
+def _broken_link(row: ModelArtifact, problem: str) -> ModelNotTradable:
+    return ModelNotTradable(f"модель {row.model_version} не зв'язана зі своєю спробою: {problem} (рішення 0077)")
+
+
+def _row_id(value: object) -> int | None:
+    """Ідентифікатор рядка БД з JSON: `int` у межах BIGINT. `bool`, рядок чи завелике число — `None`, не збій запиту."""
+    return value if type(value) is int and 1 <= value < 2**63 else None
+
+
+async def models_stopped_by(session: AsyncSession, *, trial_id: int) -> tuple[str, ...]:
+    """Моделі `CANDIDATE` й `APPROVED`, яких зупинила позначка цієї спроби. Правило — те саме, що у старту."""
+    experiment = select(ExperimentTrial.experiment_id).where(ExperimentTrial.id == trial_id).scalar_subquery()
+    rows = await session.execute(
+        select(ModelArtifact)
+        .where(ModelArtifact.experiment_id == experiment, ModelArtifact.status.in_(("CANDIDATE", "APPROVED")))
+        .order_by(ModelArtifact.model_version)
+        .execution_options(populate_existing=True)
+    )
+    stopped: list[str] = []
+    for row in rows.scalars().all():
+        try:
+            await _valid_trial(session, row)
+        except ModelTrialInvalidated as exc:
+            if exc.trial_id == trial_id:
+                stopped.append(row.model_version)
+        except ModelNotTradable:
+            continue  # Зв'язок зламаний: модель не торгувала й до позначки.
+    return tuple(stopped)
 
 
 def _require_mode_accepts(mode: str, *, status: str, label_type: object, metadata: Mapping[str, Any]) -> None:
@@ -1464,6 +1612,9 @@ async def retrain_registered_recipe(
     рецепта. Потім той самий рецепт вчиться з hold-out. Калібратор і `decision_rule` копіюються, не
     вчаться знову. `validated_by` — версія, що пройшла hold-out. Git і `data_hash` модуль читає сам.
     Навчання і git — у `asyncio.to_thread`, event loop не блокується.
+
+    Недійсна спроба (рішення 0077) не перенавчається: перша перевірка до навчання, друга — під lock лінії перед файлом
+    артефакту й рядком `models`. На час навчання lock не береться, тож позначка його не чекає.
     """
     evidence = await _model(session, validation_version)
     _refuse_mechanical(evidence, "не перенавчається")
@@ -1471,6 +1622,8 @@ async def retrain_registered_recipe(
     if meta.get("recipe", {}).get("include_holdout") is not False:
         raise ArtifactError("перенавчання стартує з моделі, що не бачила hold-out")
     opening = await _passing_opening(session, evidence)
+    trial_id = (await _g1_trial(session, opening, dict(opening.result or {}))).id
+    await _refuse_invalidated(session, trial_id)
     experiment = await _experiment(session, opening.experiment_id)
     split = _stored_split(experiment)
     _require_validation_model(evidence, opening, experiment, split)
@@ -1590,6 +1743,8 @@ async def retrain_registered_recipe(
     )
     if fresh["decision_rule"] != meta["decision_rule"]:
         raise ArtifactError("поріг перенавчання відрізняється від моделі допуску")
+    await _lock_line(session, opening.research_line)
+    await _refuse_invalidated(session, trial_id)
     directory = write_artifact(root / version, fresh, booster=booster, calibrator=calibrator)
     registered = await _register_retrained(session, directory, grant=grant)
     _LOG.info(
@@ -1722,8 +1877,8 @@ def _require_validation_model(
 
 
 async def _g1_trial(session: AsyncSession, opening: HoldoutOpening, result: Mapping[str, Any]) -> ExperimentTrial:
-    trial_id = result.get("trial_id")
-    if type(trial_id) is not int:
+    trial_id = _row_id(result.get("trial_id"))
+    if trial_id is None:
         raise ArtifactError("у відкритті немає спроби G1")
     trial = await session.get(ExperimentTrial, trial_id, populate_existing=True)
     if trial is None or trial.experiment_id != opening.experiment_id:
@@ -1855,6 +2010,7 @@ async def _admission_context(session: AsyncSession, opening_id: int, *, for_upda
     split = _stored_split(experiment)
     _require_validation_model(evidence, opening, experiment, split)
     trial = await _g1_trial(session, opening, result)
+    await _refuse_invalidated(session, trial.id)
     _recipe_matches_trial(evidence.metadata_json, trial)
     await _refuse_second_chance(session, opening, evidence.model_version, trial.id)
     _require_rechecked_trial(result, experiment, trial)

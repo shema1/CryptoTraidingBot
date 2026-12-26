@@ -149,7 +149,7 @@ async def test_unknown_model_is_404(api_factory: Any) -> None:
 
 async def test_approve_without_confirmation_does_not_change_status(api_factory: Any) -> None:
     api: Api = await api_factory()
-    version = await _model(api, status="CANDIDATE")
+    version = await _model(api, status="CANDIDATE", linked=True)
     response = await api.call("POST", f"/models/{version}/approve")
     assert response.status_code == 403
     error = error_of(response)

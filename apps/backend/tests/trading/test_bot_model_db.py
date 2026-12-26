@@ -43,7 +43,7 @@ from app.trading.bot_status import mark_emergency_released, mark_error, mark_rec
 from app.trading.models import Bot, BotModelSwap
 from tests.db.dbutil import make_engine
 from tests.exchange.factories import OTHER_SYMBOL
-from tests.risk.gate_world import insert_model
+from tests.risk.gate_world import insert_model, invalidate_model_trial
 from tests.trading.test_bot_control_db import World, _model_stub, _refused
 from tests.trading.test_bot_control_db import _world as _control_world
 
@@ -490,6 +490,40 @@ async def test_rollback_to_a_model_no_longer_tradable_is_refused(engine: AsyncEn
     assert (await _bot(world)).pending_model_version is None
 
 
+async def test_rollback_to_a_model_of_an_invalidated_trial_is_refused(engine: AsyncEngine) -> None:
+    """T2.32, рішення 0077: відкат не повертає модель, чию спробу за цей час позначили недійсною."""
+    world = await _world(engine, status="RUNNING")
+    previous = await _model(world, status="APPROVED")
+    await _set_previous(world, previous)
+    await invalidate_model_trial(engine, previous)
+    refused = await _refused(_rollback(world))
+    assert refused.reason == "trial_invalidated"
+    assert (await _bot(world)).pending_model_version is None
+
+
+@pytest.mark.parametrize("while_setting", [False, True], ids=["before", "between-check-and-write"])
+@pytest.mark.parametrize("mode", ["demo", "testnet", "live"])
+async def test_set_pending_is_refused_for_a_model_of_an_invalidated_trial(
+    engine: AsyncEngine, mode: str, while_setting: bool
+) -> None:
+    world = await _world(engine, mode=mode)
+    new = await _model(world, status="APPROVED")
+    kw: dict[str, Any] = {"confirm_audit_id": await _swap_audit(world, new)} if mode == "live" else {}
+
+    async def marked_while_loading(session: AsyncSession, model_version: str) -> object:
+        await invalidate_model_trial(engine, model_version)
+        return _model_stub()
+
+    if while_setting:
+        kw["model_loader"] = marked_while_loading
+    else:
+        await invalidate_model_trial(engine, new)
+    refused = await _refused(_set(world, new, **kw))
+    assert refused.reason == "trial_invalidated"
+    assert (await _bot(world)).pending_model_version is None
+    assert await _swaps(world) == []
+
+
 async def test_live_rollback_needs_a_confirmation_of_the_previous_model(engine: AsyncEngine) -> None:
     world = await _world(engine, mode="live", status="RUNNING")
     previous = await _model(world)
@@ -784,7 +818,7 @@ FOREIGN_MARKETS = [
 ]
 
 
-async def _foreign_model(world: World, market: dict[str, str]) -> str:
+async def _foreign_model(world: World, market: dict[str, Any]) -> str:
     async with world.engine.begin() as conn:
         return await insert_model(conn, status="APPROVED" if world.mode == "live" else "CANDIDATE", **market)
 

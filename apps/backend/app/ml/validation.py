@@ -27,8 +27,8 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
 from pydantic import ValidationError, model_validator
-from sqlalchemy import and_, func, insert, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import and_, func, insert, or_, select, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.models import AUDIT_ACTION_TRIAL_INVALIDATE, AuditLog
@@ -86,6 +86,10 @@ _OPENING_LIMIT = ("opening_no_max_2", "uq_holdout_openings_segment_opening_no")
 
 TradeCount = Callable[[int, int], int]
 
+# Скільки мс команда людини (позначка спроби, approve моделі) чекає lock лінії. Дослідження тримає його весь час
+# навчання, тож без межі запит упирався б у `command_timeout` пулу API (10 с) — збій 500 замість зрозумілої відмови.
+LINE_LOCK_TIMEOUT_MS: int = 5_000
+_LOCK_NOT_AVAILABLE = "55P03"
 
 # Ключ відбитка даних і середовища в `experiment_trials.metrics` (рішення 0074).
 FINGERPRINT_KEY = "fingerprint"
@@ -101,6 +105,14 @@ class HoldoutLimitError(ValueError):
 
 class HoldoutNotNewerError(ValueError):
     """Hold-out експерименту вже відпущений зсувом: на лінії запечатано новіше вікно."""
+
+
+class ResearchLineBusy(RuntimeError):
+    """Lock лінії зайнятий довше за `LINE_LOCK_TIMEOUT_MS`: на лінії йде дослідження. Нічого не записано."""
+
+    def __init__(self, research_line: str) -> None:
+        super().__init__(f"лінія {research_line} зайнята дослідженням, повторіть пізніше")
+        self.research_line = research_line
 
 
 class SplitPurpose:
@@ -916,6 +928,10 @@ async def invalidate_trial(
     Потрібен підтверджений запис `audit_log` з дією `trial.invalidate` і `target` = id спроби (його ж вимагає
     тригер БД). Спроба лишається в журналі і в N для DSR, але не входить у PBO; відкриття
     hold-out називає її в `result.invalidated_trials`. Друга позначка тієї самої спроби — відмова.
+
+    Позначка діє й після відкриття (рішення 0077): модель цієї спроби не отримує допуску, `CANDIDATE` і `APPROVED`, а
+    вже допущена не проходить `require_model_for_start`. Lock лінії впорядковує позначку з цими записами. Чекає його
+    не довше за `LINE_LOCK_TIMEOUT_MS`; зайнятий — `ResearchLineBusy`, позначки немає.
     """
     if type(trial_id) is not int or type(audit_id) is not int:
         raise ValueError("trial_id і audit_id мають бути int")
@@ -925,7 +941,7 @@ async def invalidate_trial(
     if trial is None:
         raise ValueError("спроби немає в журналі")
     experiment = await _experiment(session, trial.experiment_id)
-    await _lock_line(session, experiment.research_line)
+    await _lock_line_bounded(session, experiment.research_line)
     audit = await session.get(AuditLog, audit_id)
     if (
         audit is None
@@ -1729,6 +1745,24 @@ async def _lock_journal(session: AsyncSession) -> None:
 async def _lock_line(session: AsyncSession, research_line: str) -> None:
     """Один запис розбивки або відкриття на лінію. Інакше два експерименти пройдуть перевірку разом."""
     await session.execute(select(func.pg_advisory_xact_lock(_line_key(research_line))))
+
+
+async def _lock_line_bounded(session: AsyncSession, research_line: str) -> None:
+    """Lock лінії для команди людини: чекання не довше за `LINE_LOCK_TIMEOUT_MS`, далі — `ResearchLineBusy`.
+
+    `lock_timeout` ставиться в savepoint і повертається до попереднього значення: решта транзакції викликача й сама
+    транзакція після відмови лишаються як були. Взятий lock тримається до кінця транзакції.
+    """
+    try:
+        async with session.begin_nested():
+            previous = (await session.execute(text("SELECT current_setting('lock_timeout')"))).scalar_one()
+            await session.execute(text(f"SET LOCAL lock_timeout = {LINE_LOCK_TIMEOUT_MS}"))
+            await _lock_line(session, research_line)
+            await session.execute(text("SELECT set_config('lock_timeout', :value, true)"), {"value": previous})
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
+            raise
+        raise ResearchLineBusy(research_line) from None
 
 
 async def _line_windows(session: AsyncSession, research_line: str) -> list[tuple[int, int]]:

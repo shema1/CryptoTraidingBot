@@ -47,7 +47,7 @@ from app.trading.bot_status import mark_bot_start, remove_pause_reason
 from app.trading.models import Bot, BotStart, Position
 from tests.db.dbutil import make_engine
 from tests.db.factories import SYMBOL, make_account, make_bot, make_order, position_values
-from tests.risk.gate_world import insert_model
+from tests.risk.gate_world import insert_model, invalidate_model_trial
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -161,6 +161,7 @@ async def _world(
     with_model: bool = True,
     key_checked: bool = True,
     reasons: tuple[str, ...] | None = None,
+    linked: bool | None = None,
 ) -> World:
     checked_at = now_ms()
     async with engine.begin() as conn:
@@ -183,7 +184,7 @@ async def _world(
             )
         )
         status_for_model = model_status or ("APPROVED" if mode == "live" else "CANDIDATE")
-        model = await insert_model(conn, status=status_for_model)
+        model = await insert_model(conn, status=status_for_model, linked=linked)
         if reasons is None:
             reasons = ("MANUAL",) if status == "PAUSED" else ()
         bot = await make_bot(
@@ -334,6 +335,36 @@ async def test_start_is_refused_for_a_model_not_tradable_in_this_mode(
 ) -> None:
     world = await _world(engine, mode=mode, model_status=status)
     refused = await _refused(world.start(confirm_audit_id=await world.audit() if mode == "live" else None))
+    assert refused.reason == "model_not_tradable"
+    await _assert_still_stopped(world)
+
+
+@pytest.mark.parametrize("while_starting", [False, True], ids=["before", "between-check-and-write"])
+@pytest.mark.parametrize("mode", ["demo", "testnet", "live"])
+async def test_start_is_refused_when_the_trial_of_the_model_was_invalidated(
+    engine: AsyncEngine, mode: str, while_starting: bool
+) -> None:
+    """T2.32, рішення 0077: допущена модель, чию спробу людина позначила недійсною, не стартує в жодному режимі."""
+    world = await _world(engine, mode=mode, model_status="APPROVED")
+    kw: dict[str, Any] = {"confirm_audit_id": await world.audit()} if mode == "live" else {}
+
+    async def marked_while_loading(session: AsyncSession, model_version: str) -> object:
+        await invalidate_model_trial(engine, model_version)
+        return _model_stub()
+
+    if while_starting:
+        kw["model_loader"] = marked_while_loading
+    else:
+        await invalidate_model_trial(engine, world.model)
+    refused = await _refused(world.start(**kw))
+    assert refused.reason == "trial_invalidated"
+    await _assert_still_stopped(world)
+
+
+async def test_start_in_live_is_refused_for_a_model_without_an_admission(engine: AsyncEngine) -> None:
+    """Рішення 0077: статус `APPROVED` без зв'язку з допуском hold-out Live не відкриває."""
+    world = await _world(engine, mode="live", linked=False)
+    refused = await _refused(world.start(confirm_audit_id=await world.audit()))
     assert refused.reason == "model_not_tradable"
     await _assert_still_stopped(world)
 

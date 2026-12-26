@@ -7,20 +7,28 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 import pytest
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
+from structlog.testing import capture_logs
 
+from app.api import ml_models
 from app.api.confirm import approve_model_phrase, invalidate_trial_phrase
 from app.api.models import AuditLog
+from app.api.server import DB_COMMAND_TIMEOUT_S
+from app.ml import validation
 from app.ml.models import Experiment, ExperimentTrial, ModelArtifact, TrialInvalidation
+from app.trading.models import Bot
 from tests.api.dbapi import AUTH, Api, error_of
 from tests.api.fakes import API_TOKEN, CONFIRM_TOKEN, FakeLockState
 from tests.api.test_models_db import _model
-from tests.db.factories import HOUR_MS, SYMBOL, T0
+from tests.db.factories import HOUR_MS, SYMBOL, T0, make_account, make_bot
+from tests.risk.gate_world import invalidate_model_trial, trial_of
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio, pytest.mark.usefixtures("real_clock")]
 
@@ -43,7 +51,8 @@ async def _call(
 
 
 async def _approvable(api: Api) -> str:
-    version = await _model(api, status="CANDIDATE")
+    """`CANDIDATE` зі справжнім допуском (`linked`): без нього модель не простежити до спроби (рішення 0077)."""
+    version = await _model(api, status="CANDIDATE", linked=True)
     async with api.engine.begin() as conn:
         corridor, meta = (
             await conn.execute(
@@ -289,7 +298,7 @@ async def test_confirmed_invalidation_is_permanent_and_hides_the_token(api_facto
 async def test_candidate_without_the_approval_floor_stays_candidate(api_factory: Any) -> None:
     """Підтвердження, записане для моделі без позначки «після CANDIDATE», версію не затверджує."""
     api: Api = await api_factory()
-    version = await _model(api, status="CANDIDATE")
+    version = await _model(api, status="CANDIDATE", linked=True)
     response = await _call(api, "POST", f"/models/{version}/approve", phrase=approve_model_phrase(version))
     assert response.status_code == 409
     assert error_of(response)["details"]["reason"] == "approval_not_after_candidate"
@@ -321,3 +330,167 @@ async def test_unknown_trial_and_blank_reason_are_refused(api_factory: Any) -> N
     assert blank.status_code == 422
     assert await _marks(api, trial_id) == []
     assert await _audit(api, "trial.invalidate", target=str(trial_id)) == []
+
+
+# --- позначка після допуску (T2.32, рішення 0077) ---
+
+REASON = "витік у фічах"
+
+
+async def _invalidate(api: Api, trial_id: int, **kw: Any) -> httpx.Response:
+    return await _call(
+        api,
+        "POST",
+        f"/models/trials/{trial_id}/invalidate",
+        phrase=invalidate_trial_phrase(trial_id, REASON),
+        json={"reason": REASON},
+        **kw,
+    )
+
+
+async def _model_trial(api: Api, version: str) -> int:
+    async with api.engine.connect() as conn:
+        return await trial_of(conn, version)
+
+
+async def _bot_of(api: Api, version: str, *, mode: str = "demo", status: str = "RUNNING") -> uuid.UUID:
+    async with api.engine.begin() as conn:
+        account = await make_account(conn, mode)
+        reasons = ["MANUAL"] if status == "PAUSED" else []
+        return await make_bot(conn, account, mode, model_version=version, status=status, pause_reasons=reasons)
+
+
+@asynccontextmanager
+async def _research_running(api: Api, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+    """Дослідження тримає lock лінії (`SYMBOL`) в іншому з'єднанні; команда людини чекає його 200 мс."""
+    monkeypatch.setattr(validation, "LINE_LOCK_TIMEOUT_MS", 200)
+    async with api.engine.connect() as holder, holder.begin():
+        await holder.execute(select(func.pg_advisory_xact_lock(validation._line_key(SYMBOL))))
+        yield
+
+
+async def test_model_of_an_invalidated_trial_refuses_approve_before_confirmation(api_factory: Any) -> None:
+    api: Api = await api_factory()
+    version = await _approvable(api)
+    await invalidate_model_trial(api.engine, version)
+    for phrase in (None, approve_model_phrase(version)):
+        response = await _call(api, "POST", f"/models/{version}/approve", phrase=phrase)
+        assert response.status_code == 409
+        assert error_of(response)["code"] == "COMMAND_REFUSED"
+        assert error_of(response)["details"]["reason"] == "trial_invalidated"
+    assert await _status(api, version) == "CANDIDATE"
+    assert await _audit(api, "model.approve", target=version) == []
+
+
+async def test_model_without_an_admission_refuses_approve_before_confirmation(api_factory: Any) -> None:
+    api: Api = await api_factory()
+    version = await _model(api, status="CANDIDATE", linked=False)
+    response = await _call(api, "POST", f"/models/{version}/approve", phrase=approve_model_phrase(version))
+    assert response.status_code == 409
+    assert error_of(response)["details"]["reason"] == "validation_link_broken"
+    assert await _status(api, version) == "CANDIDATE"
+    assert await _audit(api, "model.approve", target=version) == []
+
+
+async def test_invalidation_names_the_models_and_bots_it_stopped(api_factory: Any) -> None:
+    api: Api = await api_factory()
+    version = await _model(api, status="APPROVED")
+    other = await _model(api, status="APPROVED")
+    trial_id = await _model_trial(api, version)
+    running = await _bot_of(api, version)
+    paused = await _bot_of(api, version, mode="testnet", status="PAUSED")
+    await _bot_of(api, version, status="STOPPED")
+    await _bot_of(api, other)
+    with capture_logs() as logs:
+        response = await _invalidate(api, trial_id)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["stopped_models"] == [version]
+    assert [(bot["id"], bot["mode"], bot["status"], bot["model_version"]) for bot in body["stopped_bots"]] == [
+        (str(running), "demo", "RUNNING", version),
+        (str(paused), "testnet", "PAUSED", version),
+    ]
+    [event] = [entry for entry in logs if entry["event"] == "model_trial_invalidated"]
+    assert (event["log_level"], event["trial_id"], event["models"]) == ("critical", trial_id, [version])
+    assert [str(running) in event["bots"][0], str(paused) in event["bots"][1]] == [True, True]
+    # Позначка статусів не змінює: ні моделі, ні ботів.
+    assert await _status(api, version) == "APPROVED"
+    async with api.engine.connect() as conn:
+        assert await conn.scalar(select(Bot.status).where(Bot.id == running)) == "RUNNING"
+
+
+async def test_invalidation_that_stops_nobody_is_not_an_alert(api_factory: Any) -> None:
+    api: Api = await api_factory()
+    trial_id = await _trial(api)
+    with capture_logs() as logs:
+        response = await _invalidate(api, trial_id)
+    assert response.status_code == 200, response.text
+    assert (response.json()["stopped_models"], response.json()["stopped_bots"]) == ([], [])
+    assert [entry for entry in logs if entry["event"] == "model_trial_invalidated"] == []
+
+
+async def test_failure_to_find_the_stopped_models_keeps_the_mark_and_alerts(
+    api_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api: Api = await api_factory()
+    version = await _model(api, status="APPROVED")
+    trial_id = await _model_trial(api, version)
+
+    async def broken(*_args: Any, **_kw: Any) -> tuple[str, ...]:
+        raise RuntimeError("БД відпала")
+
+    monkeypatch.setattr(ml_models, "models_stopped_by", broken)
+    with capture_logs() as logs:
+        response = await _invalidate(api, trial_id)
+    assert response.status_code == 200, response.text
+    assert (response.json()["stopped_models"], response.json()["stopped_bots"]) == (None, None)
+    [event] = [entry for entry in logs if entry["event"] == "model_trial_invalidated"]
+    assert (event["log_level"], event["trial_id"]) == ("critical", trial_id)
+    assert len(await _marks(api, trial_id)) == 1
+
+
+async def test_invalidation_during_research_is_refused_without_a_mark(
+    api_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock лінії тримає навчання: 409, а не збій 500. Підтвердження лишається в журналі, повтор — нове."""
+    api: Api = await api_factory()
+    trial_id = await _trial(api)
+    async with _research_running(api, monkeypatch):
+        response = await _invalidate(api, trial_id)
+    assert response.status_code == 409, response.text
+    error = error_of(response)
+    assert (error["code"], error["details"]) == (
+        "COMMAND_REFUSED",
+        {"command": "trial_invalidate", "reason": "research_running"},
+    )
+    assert "поставте ботів цієї моделі на паузу" in error["message"]
+    assert await _marks(api, trial_id) == []
+    [unused] = await _audit(api, "trial.invalidate", target=str(trial_id))
+    assert unused.confirmed is True
+    retried = await _invalidate(api, trial_id)
+    assert retried.status_code == 200, retried.text
+    [mark] = await _marks(api, trial_id)
+    assert mark.confirmed_audit_id != unused.id
+
+
+async def test_approve_during_research_is_refused_without_a_change(
+    api_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api: Api = await api_factory()
+    version = await _approvable(api)
+    phrase = approve_model_phrase(version)
+    async with _research_running(api, monkeypatch):
+        response = await _call(api, "POST", f"/models/{version}/approve", phrase=phrase)
+    assert response.status_code == 409, response.text
+    assert error_of(response)["details"] == {"command": "model_approve", "reason": "research_running"}
+    assert await _status(api, version) == "CANDIDATE"
+    assert len(await _audit(api, "model.approve", target=version)) == 1
+    retried = await _call(api, "POST", f"/models/{version}/approve", phrase=phrase)
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["status"] == "APPROVED"
+
+
+async def test_the_lock_wait_ends_before_the_database_command_timeout() -> None:
+    """Інакше запит упирався б у `command_timeout` і давав 500 замість `research_running`."""
+    wait_ms = validation.LINE_LOCK_TIMEOUT_MS
+    assert 0 < wait_ms < DB_COMMAND_TIMEOUT_S * 1000

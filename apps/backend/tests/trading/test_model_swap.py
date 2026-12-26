@@ -15,9 +15,10 @@ from typing import Any
 
 import pytest
 from sqlalchemy import insert, select, update
+from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
-from app.core.clock import now_ms
+from app.core.clock import FakeClock, now_ms
 from app.exchange.fake import Fault
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import PositionSide, Side, StopOrderType
@@ -32,7 +33,7 @@ from app.trading.models import Bot, Order, Position, Signal
 from app.trading.models import Fill as Fill_
 from tests.db.factories import fill_values, order_values, position_values, signal_values
 from tests.exchange.factories import OTHER_SYMBOL, SYMBOL
-from tests.risk.gate_world import PRICE, insert_model
+from tests.risk.gate_world import PRICE, build_world, insert_model, invalidate_model_trial
 from tests.trading.test_bot_control_db import _model_stub
 from tests.trading.test_bot_loop import (
     HOUR,
@@ -422,6 +423,51 @@ async def test_model_retired_between_check_and_write_is_rejected(harness: Harnes
     assert (bot.model_version, bot.pending_model_version) == (harness.world.model, None)
     assert loop.model_version == harness.world.model
     assert new != harness.world.model
+
+
+@pytest.mark.parametrize("while_loading", [False, True], ids=["before", "between-check-and-write"])
+@pytest.mark.asyncio
+async def test_a_model_of_an_invalidated_trial_is_rejected(harness: Harness, while_loading: bool) -> None:
+    """T2.32, рішення 0077: pending призначили до позначки — на межі свічки модель уже не приймається."""
+    old = harness.world.model
+    new = await _pending(harness, status="APPROVED")
+
+    async def marked_while_loading(version: str) -> StubModel:
+        await invalidate_model_trial(harness.world.engine, version)
+        return StubModel(version)
+
+    if while_loading:
+        harness.load_model = marked_while_loading  # type: ignore[method-assign,assignment]
+    else:
+        await invalidate_model_trial(harness.world.engine, new)
+    loop = harness.loop()
+    with capture_logs() as logs:
+        await loop.on_candle(_candle())
+    [rejected] = _events(logs, "model_swap_rejected")
+    assert (rejected["log_level"], rejected["reason"]) == ("critical", "trial_invalidated")
+    bot = await _bot(harness)
+    assert (bot.status, bot.model_version, bot.pending_model_version) == ("RUNNING", old, None)
+    assert loop.model_version == old
+
+
+@pytest.mark.asyncio
+async def test_a_bot_leaves_the_model_of_an_invalidated_trial_by_a_swap(
+    gate_engine: AsyncEngine, fake_clock: FakeClock
+) -> None:
+    """Поточна модель недійсна: входів немає, а перемикання на придатну модель працює як завжди."""
+    world = await build_world(gate_engine, model_status="APPROVED")
+    fake_clock.set_now(T + 300)
+    harness = Harness(world, fake_clock)
+    await invalidate_model_trial(gate_engine, world.model)
+    loop = harness.loop()
+    await loop.on_candle(_candle())
+    assert await _signal_models(harness) == [(T, world.model, "EXPIRED_UNEXECUTED")]
+    assert await harness.entries() == []
+    assert ("RISK", "REJECT", "RISK_MODEL_STATUS") in await harness.journal()
+    new = await _pending(harness)
+    await _candle_at(harness, loop, T + HOUR)
+    assert loop.model_version == new
+    assert (await _bot(harness)).model_version == new
 
 
 async def _drift_pause(harness: Harness, model_version: str) -> None:
@@ -990,7 +1036,7 @@ FOREIGN_MARKETS = [
 ]
 
 
-async def _foreign_pending(harness: Harness, market: Mapping[str, str], *, status: str = "CANDIDATE") -> str:
+async def _foreign_pending(harness: Harness, market: Mapping[str, Any], *, status: str = "CANDIDATE") -> str:
     """Pending чужого ринку: `set_pending_model` його вже не приймає, але він міг лишитися з часів до T5.19."""
     async with harness.world.engine.begin() as conn:
         model = await insert_model(conn, status=status, **market)

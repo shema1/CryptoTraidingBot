@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
@@ -11,9 +12,17 @@ from sqlalchemy import Executable, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from app.api.models import AuditLog
+from app.api.models import AUDIT_ACTION_TRIAL_INVALIDATE, AuditLog
 from app.exchange.models import ExchangeAccount
-from app.ml.models import MECHANICAL_KEY, MODEL_MECHANICAL, ModelArtifact
+from app.ml.models import (
+    MECHANICAL_KEY,
+    MODEL_MECHANICAL,
+    Experiment,
+    ExperimentTrial,
+    HoldoutOpening,
+    ModelArtifact,
+    TrialInvalidation,
+)
 from app.risk.models import RiskConfig
 from app.trading.models import Bot, BotStart, Order, Signal
 
@@ -95,6 +104,93 @@ async def make_model(conn: AsyncConnection, **overrides: Any) -> str:
     version = f"m-{uuid.uuid4().hex[:8]}"
     await conn.execute(insert(ModelArtifact).values(model_values(version, **overrides)))
     return version
+
+
+@dataclass(frozen=True, slots=True)
+class Admission:
+    """Допуск hold-out перенавченої моделі: те, з чого `require_model_for_start` знаходить її спробу (рішення 0077)."""
+
+    experiment_id: str
+    trial_id: int
+    opening_id: int
+    evidence: str
+
+    @property
+    def columns(self) -> dict[str, Any]:
+        """Стовпці `models` перенавченої моделі."""
+        return {"experiment_id": self.experiment_id, "validated_by": self.evidence}
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Поля її `metadata_json`, які пишуть перенавчання й перехід у `CANDIDATE`."""
+        return {
+            "validated_by": self.evidence,
+            "validated_opening_id": self.opening_id,
+            "metrics": {"g1_trial_id": self.trial_id},
+        }
+
+
+async def make_admission(conn: AsyncConnection, *, symbol: str = SYMBOL, label_type: str = "meta") -> Admission:
+    """Експеримент, спроба G1, модель допуску й відкриття hold-out у власному вікні (на відрізок — не більше двох)."""
+    number = uuid.uuid4().int % 100_000_000 + 1
+    experiment_id = f"exp-{number}"
+    start = number * HOUR_MS
+    end = start + HOUR_MS
+    await conn.execute(
+        insert(Experiment).values(
+            id=experiment_id,
+            research_line=symbol,
+            symbols=[symbol],
+            timeframe="1h",
+            label_type=label_type,
+            primary_strategy={},
+            params={"validation": {"holdout_from_ms": start, "holdout_to_ms": end}},
+            seed=1,
+            data_from_ms=0,
+            data_to_ms=end,
+        )
+    )
+    trial_id: int = await ok(
+        conn,
+        insert(ExperimentTrial)
+        .values(
+            experiment_id=experiment_id,
+            trial_no=1,
+            state="COMPLETE",
+            params={},
+            oos_results=[],
+            oos_entry_ms=[],
+            metrics={},
+        )
+        .returning(ExperimentTrial.id),
+    )
+    evidence_path = {"artifact_path": None} if label_type == "rule_only" else {}
+    evidence = await make_model(
+        conn, label_type=label_type, trade_symbol=symbol, experiment_id=experiment_id, **evidence_path
+    )
+    opening_id: int = await ok(
+        conn,
+        insert(HoldoutOpening)
+        .values(
+            research_line=symbol,
+            holdout_from_ms=start,
+            holdout_to_ms=end,
+            opening_no=1,
+            experiment_id=experiment_id,
+            model_version=evidence,
+            result={"gate": "G1", "passed": True, "trial_id": trial_id, "admission": {"passed": True}},
+        )
+        .returning(HoldoutOpening.id),
+    )
+    return Admission(experiment_id=experiment_id, trial_id=trial_id, opening_id=opening_id, evidence=evidence)
+
+
+async def invalidate(conn: AsyncConnection, trial_id: int) -> None:
+    """Позначка спроби недійсною з підтвердженням людини, як її лишає `POST /models/trials/{id}/invalidate`."""
+    audit = await make_audit(conn, AUDIT_ACTION_TRIAL_INVALIDATE, target=str(trial_id))
+    await conn.execute(
+        insert(TrialInvalidation).values(trial_id=trial_id, confirmed_audit_id=audit, reason="витік після відкриття")
+    )
 
 
 async def make_mechanical_model(conn: AsyncConnection, **overrides: Any) -> str:

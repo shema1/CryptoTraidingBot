@@ -23,8 +23,9 @@ Pending призначає людина (`app/trading/bot_control.set_pending_mo
    Невизначений результат — тригер звірки (`reconcile`), як у тайм-ауту входу.
 3. REST (пріоритет `RECONCILE`): на символі немає відкритих ордерів (будь-яких, включно з умовними й ручними) і
    позиції. Те саме в БД: немає `OPEN`-позиції бота і жодного його нетермінального ордера. Інакше — відкласти.
-4. Нова модель: `require_model_for_start` для режиму бота, `require_model_market` для його символу й таймфрейму
-   (T5.19), не на паузі drift (останній рядок `drift_checks` моделі не `paused`, рішення 0049 п. 12, T6.2),
+4. Нова модель: `require_model_for_start` для режиму бота (спробу моделі позначено недійсною — `trial_invalidated`,
+   рішення 0077), `require_model_market` для його символу й таймфрейму (T5.19), не на паузі drift (останній рядок
+   `drift_checks` моделі не `paused`, рішення 0049 п. 12, T6.2),
    завантаження (`load_model`: у процесі — `load_bot_model`, файли = БД), дані на ринку режиму (`mode_data_refusal`).
    Інші `sources` — новий буфер (`build_data`: новий `BotMarketData` з `restore()`). Прогрів (`warm_up`: статус,
    `assert_runtime` з колонками буфера, для meta — бустер). Потім одна транзакція: advisory lock drift нової моделі
@@ -73,6 +74,7 @@ from app.ml.artifacts import (
     ArtifactError,
     InferenceBlocked,
     ModelMarketDiffers,
+    refusal_reason,
     require_model_for_start,
     require_model_market,
 )
@@ -455,8 +457,8 @@ class ModelSwap(Generic[M, D]):
                 await require_model_for_start(session, model_version=target, mode=self._mode.value)
                 await self._require_market(session, target)
                 drift = await latest_drift_pause(session, target)
-        except ArtifactError as exc:  # `ModelNotTradable` — підклас
-            raise _Rejected("model_not_tradable", exc) from exc
+        except ArtifactError as exc:  # `ModelNotTradable` і `ModelTrialInvalidated` (рішення 0077) — підкласи
+            raise _Rejected(refusal_reason(exc), exc) from exc
         if drift is not None:
             raise _Rejected("model_drift_paused", pause_cause=drift.cause, day_ms=drift.day_ms)
         try:
@@ -522,7 +524,7 @@ class ModelSwap(Generic[M, D]):
                     await require_model_for_start(session, model_version=target, mode=self._mode.value)
                     await self._require_market(session, target)
                 except ArtifactError as exc:
-                    raise _Rejected("model_not_tradable", exc) from exc
+                    raise _Rejected(refusal_reason(exc), exc) from exc
                 blocker = await self._db_blocker(session, allow_cancellable=False)
                 if blocker is not None:
                     reason, details = blocker

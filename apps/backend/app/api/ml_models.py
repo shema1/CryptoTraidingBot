@@ -6,17 +6,21 @@
 `APPROVED` ставить лише людина: `POST /models/{version}/approve` після `confirm_action` (`model.approve`, фраза
 `APPROVE MODEL <версія>`), і лише з `CANDIDATE` (`approve_model`). Позначка спроби недійсною —
 `POST /models/trials/{id}/invalidate` (`trial.invalidate`, фраза з причиною, `invalidate_trial`, рішення 0015).
+Модель позначеної спроби не затверджується, а вже допущена нових входів не відкриває (рішення 0077): відповідь на
+позначку називає зупинені моделі та їхніх ботів, подія `model_trial_invalidated` (CRITICAL) несе це в Telegram.
 Числа в `metrics` / `live_corridor` — статистика дослідження (JSON як у метаданих), а не гроші чи кількості
 торгового шару.
 """
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from pydantic import ConfigDict, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.base import ApiModel
 from app.api.common import (
@@ -38,7 +42,14 @@ from app.api.context import db_sessions, require_instance_lock
 from app.api.errors import ApiError, ErrorCode, ErrorResponse
 from app.api.models import AUDIT_ACTION_MODEL_APPROVE, AUDIT_ACTION_TRIAL_INVALIDATE
 from app.core.logging import get_logger
-from app.ml.artifacts import ArtifactError, approve_model
+from app.ml.artifacts import (
+    ArtifactError,
+    ModelNotTradable,
+    ModelTrialInvalidated,
+    approve_model,
+    models_stopped_by,
+    require_approvable,
+)
 from app.ml.models import (
     LABEL_TYPES,
     MODEL_STATUSES,
@@ -47,7 +58,8 @@ from app.ml.models import (
     TrialInvalidation,
     is_mechanical,
 )
-from app.ml.validation import invalidate_trial
+from app.ml.validation import ResearchLineBusy, invalidate_trial
+from app.trading.models import Bot
 
 _log = get_logger("app.api")
 
@@ -243,6 +255,19 @@ class TrialInvalidateIn(ApiModel):
         return normalized
 
 
+class StoppedBot(ApiModel):
+    id: uuid.UUID
+    """Ідентифікатор бота."""
+    mode: str
+    """Режим бота: `demo` / `testnet` / `live`."""
+    symbol: str
+    """Символ бота."""
+    status: str
+    """Статус бота в мить позначки. Позначка його не змінює: відмовляє кожен новий вхід."""
+    model_version: str
+    """Поточна модель бота — одна зі `stopped_models`."""
+
+
 class TrialInvalidated(ApiModel):
     trial_id: int
     """Спроба, яку позначено."""
@@ -250,11 +275,32 @@ class TrialInvalidated(ApiModel):
     """Ідентифікатор позначки (`trial_invalidations.id`)."""
     reason: str
     """Причина, яку підтвердила людина."""
+    stopped_models: list[str] | None
+    """Моделі `CANDIDATE` і `APPROVED` цієї спроби: нових входів не відкривають. `null` — не вдалося з'ясувати."""
+    stopped_bots: list[StoppedBot] | None
+    """Незупинені боти цих моделей; захист і закриття позицій діють. `null` — не вдалося з'ясувати."""
+
+
+def _line_busy(command: str) -> ApiError:
+    """Lock лінії тримає дослідження. Доменна дія не записана; підтвердження в `audit_log` лишилось невикористаним."""
+    return ApiError(
+        409,
+        ErrorCode.COMMAND_REFUSED,
+        "Іде дослідження цієї лінії, дію не виконано: поставте ботів цієї моделі на паузу й повторіть пізніше",
+        details={"command": command, "reason": "research_running"},
+    )
 
 
 def _approve_refused(exc: ArtifactError) -> ApiError:
     text = str(exc)
-    if "старіше" in text:
+    if isinstance(exc, ModelTrialInvalidated):
+        reason, message = (exc.reason, "Спробу цієї моделі позначено недійсною: модель не затверджується")
+    elif isinstance(exc, ModelNotTradable):
+        reason, message = (
+            "validation_link_broken",
+            "Не вдалося простежити модель до її спроби й відкриття hold-out: затвердження відхилено",
+        )
+    elif "старіше" in text:
         reason, message = (
             "approval_not_after_candidate",
             "Затвердження відхилено: підтвердження має бути після переходу моделі в CANDIDATE",
@@ -295,8 +341,10 @@ def _not_approvable(row: ModelArtifact) -> ApiError | None:
             "model": ErrorResponse,
             "description": (
                 "COMMAND_REFUSED: не CANDIDATE (`model_not_candidate`), direct (`direct_not_approvable`), "
-                "коридор розійшовся (`corridor_mismatch`) або підтвердження старіше за CANDIDATE "
-                "(`approval_not_after_candidate`)"
+                "спробу моделі позначено недійсною (`trial_invalidated`), зв'язок моделі з допуском не простежити "
+                "(`validation_link_broken`), коридор розійшовся (`corridor_mismatch`), підтвердження старіше за "
+                "CANDIDATE (`approval_not_after_candidate`) або на лінії йде дослідження (`research_running`: "
+                "повторити пізніше з новим підтвердженням)"
             ),
         },
     },
@@ -315,6 +363,11 @@ async def approve(model_version: ModelVersion, request: Request, confirmation: C
     refused = _not_approvable(row)
     if refused is not None:
         raise refused
+    try:
+        async with sessions() as session:
+            await require_approvable(session, model_version=model_version)
+    except ArtifactError as exc:
+        raise _approve_refused(exc) from exc
     # Затвердження відкриває моделі шлях у Live: процес, що втратив lock, його не ставить.
     require_instance_lock(request)
     audit_id = await confirm_action(
@@ -331,6 +384,8 @@ async def approve(model_version: ModelVersion, request: Request, confirmation: C
             await approve_model(session, model_version=model_version, confirmed_audit_id=audit_id)
     except ArtifactError as exc:
         raise _approve_refused(exc) from exc
+    except ResearchLineBusy as exc:
+        raise _line_busy("model_approve") from exc
     _log.info("api_model_approved", model_version=model_version, audit_id=audit_id)
     return await get_model(model_version, request)
 
@@ -344,11 +399,17 @@ async def approve(model_version: ModelVersion, request: Request, confirmation: C
         404: {"model": ErrorResponse, "description": "Спроби немає (TRIAL_NOT_FOUND)"},
         409: {
             "model": ErrorResponse,
-            "description": "Спробу вже позначено (COMMAND_REFUSED, `already_invalidated`)",
+            "description": (
+                "COMMAND_REFUSED: спробу вже позначено (`already_invalidated`) або на лінії йде дослідження "
+                "(`research_running`: позначки немає; поставте ботів моделі на паузу й повторіть пізніше з новим "
+                "підтвердженням)"
+            ),
         },
     },
     description=(
-        "Назавжди виключає спробу з PBO і з кандидатів (у N для DSR вона лишається). Лише з підтвердженням людини: "
+        "Назавжди виключає спробу з PBO і з кандидатів (у N для DSR вона лишається). Модель цієї спроби не отримує "
+        "допуску, `CANDIDATE` і `APPROVED`, а вже допущена нових входів не відкриває в жодному режимі; захист і "
+        "закриття позицій діють (рішення 0077). Зняти позначку не можна. Лише з підтвердженням людини: "
         "`X-Confirm-Token` і `X-Confirm-Phrase` = `INVALIDATE TRIAL <id> <причина>` — причина та сама, що в тілі. "
         "Лише для витоку чи помилки конвеєра (рішення 0015)."
     ),
@@ -385,8 +446,56 @@ async def invalidate(
             invalidation_id = await invalidate_trial(session, trial_id=trial_id, audit_id=audit_id, reason=body.reason)
     except ValueError as exc:
         raise _invalidate_refused(exc) from exc
+    except ResearchLineBusy as exc:
+        raise _line_busy("trial_invalidate") from exc
     _log.info("api_trial_invalidated", trial_id=trial_id, invalidation_id=invalidation_id, audit_id=audit_id)
-    return TrialInvalidated(trial_id=trial_id, invalidation_id=invalidation_id, reason=body.reason)
+    models, bots = await _stopped_by(sessions, trial_id)
+    return TrialInvalidated(
+        trial_id=trial_id,
+        invalidation_id=invalidation_id,
+        reason=body.reason,
+        stopped_models=models,
+        stopped_bots=bots,
+    )
+
+
+async def _stopped_by(
+    sessions: async_sessionmaker[AsyncSession], trial_id: int
+) -> tuple[list[str] | None, list[StoppedBot] | None]:
+    """Кого зупинила вже закоммічена позначка: моделі та їхні незупинені боти. Зупинені є — CRITICAL.
+
+    Збій тут позначки не скасовує: `None` у відповіді й той самий CRITICAL — людина перевіряє ботів сама.
+    """
+    models: list[str] | None = None
+    bots: list[StoppedBot] | None = None
+    try:
+        async with sessions() as session:
+            stopped = await models_stopped_by(session, trial_id=trial_id)
+            rows = await session.execute(
+                select(Bot.id, Bot.mode, Bot.symbol, Bot.status, Bot.model_version)
+                .where(Bot.model_version.in_(stopped), Bot.status != "STOPPED")
+                .order_by(Bot.mode, Bot.symbol, Bot.id)
+            )
+            bots = [StoppedBot.model_validate(dict(row)) for row in rows.mappings()]
+            models = list(stopped)
+    except Exception as exc:  # noqa: BLE001 — позначка вже в БД; невідомо, кого вона зупинила, — CRITICAL нижче
+        _log.warning("api_trial_invalidated_impact_failed", trial_id=trial_id, error_type=type(exc).__name__)
+    if models is None or bots is None:
+        _log.critical(
+            "model_trial_invalidated",
+            trial_id=trial_id,
+            hint="спробу позначено, але зупинених моделей і ботів не з'ясовано: перевірте моделі ботів у вебі",
+        )
+        return None, None
+    if models:
+        _log.critical(
+            "model_trial_invalidated",
+            trial_id=trial_id,
+            models=models,
+            bots=[f"{bot.mode} {bot.symbol} {bot.status} {bot.id}" for bot in bots],
+            hint="нових входів ці моделі не відкривають, захист і закриття діють; призначте ботам іншу модель",
+        )
+    return models, bots
 
 
 def _invalidate_refused(exc: ValueError) -> ApiError:
