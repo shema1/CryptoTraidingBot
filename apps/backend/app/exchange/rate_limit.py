@@ -207,6 +207,7 @@ FIXED_METHOD_PRIORITY: Final[Mapping[str, RequestPriority]] = MappingProxyType(
         "fetch_mark_price_candles": RequestPriority.DATA,
         "fetch_index_price_candles": RequestPriority.DATA,
         "fetch_long_short_ratio": RequestPriority.DATA,
+        "fetch_close_quote": RequestPriority.PROTECTION,
         "set_position_protection": RequestPriority.PROTECTION,
     }
 )

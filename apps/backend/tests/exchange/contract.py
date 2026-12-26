@@ -331,6 +331,17 @@ class ExchangeAdapterContract:
         assert ticker.next_funding_time_ms > ticker.ts_ms - 60_000
 
     @pytest.mark.asyncio
+    async def test_fetch_close_quote_has_both_sides_of_a_liquid_book(
+        self, adapter: ExchangeAdapter, contract_market: ContractMarket
+    ) -> None:
+        quote = await adapter.fetch_close_quote(symbol=contract_market.symbol)
+        assert quote.symbol == contract_market.symbol
+        assert quote.bid is not None
+        assert quote.ask is not None
+        assert Decimal(0) < quote.bid <= quote.ask
+        assert abs(quote.ts_ms - now_ms()) < 60_000
+
+    @pytest.mark.asyncio
     async def test_fetch_risk_limit_tier1_is_positive_and_bounded(
         self, adapter: ExchangeAdapter, contract_market: ContractMarket
     ) -> None:

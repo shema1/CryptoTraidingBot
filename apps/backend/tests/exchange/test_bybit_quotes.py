@@ -16,7 +16,7 @@ from app.core.clock import FakeClock
 from app.exchange.bybit import PATH_RISK_LIMIT, PATH_TICKERS, BybitRawResponse
 from app.exchange.errors import MalformedResponse
 from app.exchange.rate_limit import EndpointGroup, RequestPriority
-from app.exchange.types import RiskLimitTier, Ticker
+from app.exchange.types import CloseQuote, RiskLimitTier, Ticker
 from tests.exchange.test_bybit_public import SERVER, SYMBOL, _ok, _open, _raw
 
 _TICKER_ROW: dict[str, object] = {
@@ -194,6 +194,78 @@ async def test_ticker_non_linear_category_is_malformed(fake_clock: FakeClock) ->
             await adapter.fetch_ticker(priority=RequestPriority.RECONCILE, symbol=SYMBOL)
 
 
+# ---------------------------------------------------------------- ціна закриття (T4.11, рішення 0078)
+
+_SIDE_BROKEN = pytest.mark.parametrize(
+    "raw",
+    ["", "0", "-57720", "NaN", "Infinity", "abc", " 57720", 57720, None],
+    ids=["empty", "zero", "negative", "nan", "infinity", "text", "spaces", "number", "null"],
+)
+
+
+@pytest.mark.asyncio
+async def test_close_quote_takes_only_the_book_with_exchange_time_and_protection_priority(
+    fake_clock: FakeClock,
+) -> None:
+    async with _open(fake_clock, _handler(_tickers([_TICKER_ROW]))) as (adapter, limiter, client):
+        quote = await adapter.fetch_close_quote(symbol=SYMBOL)
+    assert quote == CloseQuote(
+        symbol=SYMBOL,
+        bid=Decimal(str(_TICKER_ROW["bid1Price"])),
+        ask=Decimal(str(_TICKER_ROW["ask1Price"])),
+        ts_ms=SERVER,
+    )
+    assert limiter.priorities == [RequestPriority.PROTECTION]
+    assert client.calls == [(PATH_TICKERS, {"category": "linear", "symbol": "BTCUSDT"})]
+
+
+@pytest.mark.asyncio
+async def test_close_quote_ignores_every_field_except_the_book(fake_clock: FakeClock) -> None:
+    """Рядок лише із символом і книгою: жодне інше поле — порожнє, зіпсоване чи відсутнє — не зриває закриття."""
+    bare = {key: _TICKER_ROW[key] for key in ("symbol", "bid1Price", "ask1Price")}
+    broken = {**_TICKER_ROW, **{key: "" for key in _TICKER_ROW if key not in bare}}
+    for row in (bare, broken):
+        async with _open(fake_clock, _handler(_tickers([row]))) as (adapter, _limiter, _client):
+            quote = await adapter.fetch_close_quote(symbol=SYMBOL)
+        assert (str(quote.bid), str(quote.ask)) == (_TICKER_ROW["bid1Price"], _TICKER_ROW["ask1Price"])
+
+
+@pytest.mark.asyncio
+@_SIDE_BROKEN
+@pytest.mark.parametrize("field", ["bid1Price", "ask1Price"])
+async def test_close_quote_broken_side_is_none_and_keeps_the_other(
+    fake_clock: FakeClock, field: str, raw: object
+) -> None:
+    async with _open(fake_clock, _handler(_tickers([{**_TICKER_ROW, field: raw}]))) as (adapter, _limiter, _client):
+        quote = await adapter.fetch_close_quote(symbol=SYMBOL)
+    broken, kept = (quote.bid, quote.ask) if field == "bid1Price" else (quote.ask, quote.bid)
+    other = "ask1Price" if field == "bid1Price" else "bid1Price"
+    assert broken is None
+    assert str(kept) == _TICKER_ROW[other]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rows",
+    [[], [{**_TICKER_ROW, "symbol": "ETHUSDT"}], [_TICKER_ROW, _TICKER_ROW]],
+    ids=["empty", "other-symbol", "duplicate"],
+)
+async def test_close_quote_needs_exactly_one_row_of_the_symbol(
+    fake_clock: FakeClock, rows: list[dict[str, object]]
+) -> None:
+    async with _open(fake_clock, _handler(_tickers(rows))) as (adapter, _limiter, _client):
+        with pytest.raises(MalformedResponse):
+            await adapter.fetch_close_quote(symbol=SYMBOL)
+
+
+@pytest.mark.asyncio
+async def test_close_quote_non_linear_category_or_bad_time_is_malformed(fake_clock: FakeClock) -> None:
+    for body in (_ok({"category": "spot", "list": [_TICKER_ROW]}), {**_tickers([_TICKER_ROW]), "time": "x"}):
+        async with _open(fake_clock, _handler(body)) as (adapter, _limiter, _client):
+            with pytest.raises(MalformedResponse):
+                await adapter.fetch_close_quote(symbol=SYMBOL)
+
+
 @pytest.mark.asyncio
 async def test_risk_limit_tier1_is_the_lowest_risk_row_with_empty_deduction_as_zero(fake_clock: FakeClock) -> None:
     async with _open(fake_clock, _handler(_risk(list(reversed(_TIERS))))) as (adapter, limiter, client):
@@ -258,6 +330,8 @@ async def test_invalid_symbol_does_not_call_the_exchange(fake_clock: FakeClock) 
             await adapter.fetch_ticker(priority=RequestPriority.RECONCILE, symbol="BTCUSDT")
         with pytest.raises(ValueError, match="канонічним"):
             await adapter.fetch_risk_limit_tier1(priority=RequestPriority.RECONCILE, symbol="BTCUSDT")
+        with pytest.raises(ValueError, match="канонічним"):
+            await adapter.fetch_close_quote(symbol="BTCUSDT")
     assert client.calls == []
 
 

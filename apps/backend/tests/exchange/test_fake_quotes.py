@@ -6,7 +6,7 @@ from decimal import Decimal
 
 import pytest
 
-from app.exchange.errors import ExchangeTimeout
+from app.exchange.errors import ExchangeTimeout, MalformedResponse
 from app.exchange.fake import DEFAULT_MAINTENANCE_MARGIN_RATE, DEFAULT_RISK_LIMIT_VALUE, Fault
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import RiskLimitTier
@@ -30,6 +30,29 @@ async def test_set_quote_controls_book_and_funding() -> None:
     fake.set_quote(SYMBOL, bid=Decimal("59990"), ask=Decimal("60010"), funding_rate=Decimal("-0.0003"))
     ticker = await fake.fetch_ticker(priority=RequestPriority.DATA, symbol=SYMBOL)
     assert (ticker.bid, ticker.ask, ticker.funding_rate) == (Decimal("59990"), Decimal("60010"), Decimal("-0.0003"))
+
+
+@pytest.mark.asyncio
+async def test_close_quote_follows_the_book_and_always_has_protection_priority() -> None:
+    fake = make_fake()
+    fake.set_quote(SYMBOL, bid=Decimal("59990"), ask=Decimal("60010"))
+    quote = await fake.fetch_close_quote(symbol=SYMBOL)
+    assert (quote.symbol, quote.bid, quote.ask) == (SYMBOL, Decimal("59990"), Decimal("60010"))
+    assert fake.calls_to("fetch_close_quote")[-1].priority is RequestPriority.PROTECTION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("bid", "ask"), [(True, False), (False, True), (True, True)], ids=["bid", "ask", "both"])
+async def test_empty_book_side_is_none_for_a_close_and_an_error_for_an_entry(bid: bool, ask: bool) -> None:
+    """Як Bybit: закриття бачить другу сторону, а вхід котирування не отримує."""
+    fake = make_fake()
+    fake.set_empty_book_sides(SYMBOL, bid=bid, ask=ask)
+    quote = await fake.fetch_close_quote(symbol=SYMBOL)
+    assert (quote.bid is None, quote.ask is None) == (bid, ask)
+    with pytest.raises(MalformedResponse):
+        await fake.fetch_ticker(priority=RequestPriority.RECONCILE, symbol=SYMBOL)
+    fake.set_empty_book_sides(SYMBOL)
+    assert (await fake.fetch_ticker(priority=RequestPriority.RECONCILE, symbol=SYMBOL)).bid == LAST_PRICE
 
 
 def test_set_quote_rejects_crossed_book_and_unknown_symbol() -> None:

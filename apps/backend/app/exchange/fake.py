@@ -85,6 +85,7 @@ from app.exchange.types import (
     Balance,
     BalanceUpdate,
     Candle,
+    CloseQuote,
     ExchangeOrderStatus,
     ExecType,
     Fill,
@@ -123,6 +124,7 @@ FakeMethod = Literal[
     "fetch_candle_open",
     "fetch_funding_history",
     "fetch_ticker",
+    "fetch_close_quote",
     "fetch_risk_limit_tier1",
     "place_order",
     "cancel_order",
@@ -377,6 +379,8 @@ class FakeExchangeAdapter:
         self._funding: dict[str, dict[int, FundingRate]] = {}
         # Котирування (T4.1): bid/ask (без запису — обидва = last), поточна ставка funding, тир 1 risk limit.
         self._book: dict[str, tuple[Decimal, Decimal]] = {}
+        # Порожні сторони книги (bid, ask) — T4.11.
+        self._empty_sides: dict[str, tuple[bool, bool]] = {}
         self._funding_now: dict[str, Decimal] = {}
         # Інтервал funding котирування, якщо він розходиться з правилами інструмента (кеш відстав, поле зіпсоване).
         self._ticker_interval: dict[str, int | None] = {}
@@ -461,6 +465,12 @@ class FakeExchangeAdapter:
             if not isinstance(funding_rate, Decimal) or not funding_rate.is_finite():
                 raise ValueError("funding_rate має бути скінченний Decimal")
             self._funding_now[symbol] = funding_rate
+
+    def set_empty_book_sides(self, symbol: str, *, bid: bool = False, ask: bool = False) -> None:
+        """Порожні сторони книги: `fetch_close_quote` дає для них `None`, `fetch_ticker` — `MalformedResponse` (як
+        Bybit). Без аргументів — книга знову повна."""
+        self._instrument(symbol)
+        self._empty_sides[symbol] = (bid, ask)
 
     def set_ticker_funding_interval(self, symbol: str, minutes: int | None) -> None:
         """Інтервал funding у `fetch_ticker` окремо від правил інструмента; `None` — поле відсутнє або зіпсоване."""
@@ -826,6 +836,8 @@ class FakeExchangeAdapter:
             rules = self._known_symbol(symbol)
             last = self._last[symbol]
             bid, ask = self._book.get(symbol, (last, last))
+            if any(self._empty_sides.get(symbol, (False, False))):
+                raise MalformedResponse("fake: порожня сторона книги")
             now = self._exchange_now()
             return Ticker(
                 symbol=symbol,
@@ -840,6 +852,23 @@ class FakeExchangeAdapter:
             )
 
         return self._run("fetch_ticker", {"symbol": symbol}, action, priority=priority)
+
+    async def fetch_close_quote(self, *, symbol: str) -> CloseQuote:
+        def action() -> CloseQuote:
+            self._known_symbol(symbol)
+            last = self._last[symbol]
+            bid, ask = self._book.get(symbol, (last, last))
+            no_bid, no_ask = self._empty_sides.get(symbol, (False, False))
+            return CloseQuote(
+                symbol=symbol,
+                bid=None if no_bid else bid,
+                ask=None if no_ask else ask,
+                ts_ms=self._exchange_now(),
+            )
+
+        return self._run(
+            "fetch_close_quote", {"symbol": symbol}, action, priority=FIXED_METHOD_PRIORITY["fetch_close_quote"]
+        )
 
     async def fetch_risk_limit_tier1(self, *, priority: RequestPriority, symbol: str) -> RiskLimitTier:
         def action() -> RiskLimitTier:

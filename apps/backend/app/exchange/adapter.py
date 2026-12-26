@@ -27,9 +27,8 @@ Bybit `BybitAdapter.verify_account_config(symbols)` (UTA 2.0 — на Demo за 
 Пріоритет rate limiter (ТЗ §6.5) задає викликач там, де той самий метод буває і захистом, і звіркою, і даними
 (`place_order`, `cancel_order`, `fetch_order_by_client_id`, `fetch_open_orders`, `fetch_positions`, `fetch_balance`,
 `fetch_executions`, `fetch_transactions`, `set_leverage`, `set_margin_mode`, `fetch_ticker`,
-`fetch_risk_limit_tier1`) — аргумент `priority` обов'язковий.
-Решта REST-методів має
-фіксований клас у `FIXED_METHOD_PRIORITY` (`set_position_protection` — завжди `PROTECTION`, свічки й funding —
+`fetch_risk_limit_tier1`) — аргумент `priority` обов'язковий. Решта REST-методів має фіксований клас у
+`FIXED_METHOD_PRIORITY` (`set_position_protection` і `fetch_close_quote` — завжди `PROTECTION`, свічки й funding —
 `DATA`, `fetch_time` — `RECONCILE`). Приватний потік — не REST, пріоритету немає. Рекомендація для торгового циклу:
 закриття й SL — `PROTECTION`; звірка й розв'язання `SUBMISSION_UNKNOWN` — `RECONCILE`; нові входи, свічки й історія —
 `DATA` (вхід може зачекати, захист — ні; великий backfill іде іншим процесом зі своєю часткою ліміту).
@@ -46,6 +45,7 @@ from app.exchange.types import (
     AccountTransaction,
     Balance,
     Candle,
+    CloseQuote,
     Fill,
     FundingRate,
     Instrument,
@@ -136,9 +136,20 @@ class ExchangeAdapter(Protocol):
     async def fetch_ticker(self, *, priority: RequestPriority, symbol: str) -> Ticker:
         """Поточне котирування символу: bid/ask, last, mark, ставка й час наступного funding (T4.1).
 
-        Порожня книга (немає bid чи ask), нульова ціна або символ, якого біржа не віддала, — `MalformedResponse`, а
-        не «немає котирування»: вхід без ціни неможливий (fail-closed). `ts_ms` — час біржі з відповіді.
-        `priority`: рішення `RiskGate` про вхід — `RECONCILE` (документ блоку Б1, розділ 5).
+        Порожня книга (немає bid чи ask), нульова ціна, невідома ставка чи час funding або символ, якого біржа не
+        віддала, — `MalformedResponse`, а не «немає котирування»: вхід без них неможливий (fail-closed). `ts_ms` — час
+        біржі з відповіді. `priority`: рішення `RiskGate` про вхід — `RECONCILE` (документ блоку Б1, розділ 5).
+        Для закриття цей метод не використовується — `fetch_close_quote`.
+        """
+        ...
+
+    async def fetch_close_quote(self, *, symbol: str) -> CloseQuote:
+        """Найкращі bid і ask для ціни закриття позиції (limit IOC Emergency Stop, ТЗ §10.3 п. 4; T4.11).
+
+        Кожна сторона окремо: порожня, зіпсована чи нульова — `None` і не зачіпає другу; решта полів котирування
+        (funding, last, mark) не читається і не може зірвати закриття. Рівно один рядок саме цього символу, інакше —
+        `MalformedResponse`. `None` потрібної сторони — ціни немає: ордера за іншою ціною викликач не відправляє.
+        Пріоритет фіксований: `PROTECTION`. Рішення 0078.
         """
         ...
 

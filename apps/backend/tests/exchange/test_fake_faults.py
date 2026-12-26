@@ -285,6 +285,7 @@ READS: dict[FakeMethod, ReadCall] = {
     "fetch_balance": lambda f: f.fetch_balance(priority=RequestPriority.RECONCILE),
     "fetch_executions": lambda f: f.fetch_executions(start_ms=0, priority=RequestPriority.RECONCILE),
     "fetch_transactions": lambda f: f.fetch_transactions(start_ms=0, priority=RequestPriority.RECONCILE),
+    "fetch_close_quote": lambda f: f.fetch_close_quote(symbol=SYMBOL),
 }
 
 READ_FAULTS: list[tuple[Fault, type[ExchangeError]]] = [

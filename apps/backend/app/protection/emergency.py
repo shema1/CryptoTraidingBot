@@ -48,7 +48,7 @@ from app.core.clock import monotonic_ms, now_ms
 from app.core.config import Settings
 from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
-from app.exchange.errors import ExchangeError, OrderNotActive
+from app.exchange.errors import ExchangeError, MalformedResponse, OrderNotActive
 from app.exchange.models import Instrument as InstrumentRow
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.rounding import ceil_to_step, floor_to_step
@@ -1417,6 +1417,10 @@ class EmergencyStop:
     async def _ioc_price(self, position: ExchangePosition, mode: str) -> Decimal:
         """Ціна агресивного limit IOC: лонг — bid × (1 − X/100) вниз до `tickSize`, шорт — ask × (1 + X/100) вгору.
 
+        Потрібна лише сторона книги, у яку закривається позиція: funding, `last`, `mark` і протилежна сторона закриттю
+        не заважають (`fetch_close_quote`, рішення 0078). Немає її — `MalformedResponse`: ордера за вигаданою ціною
+        немає, спроба кроку не вдалася, протокол повторює.
+
         TODO(verify-bybit): межа ціни ордера Bybit (price limit / band від mark) може відхилити ціну далі за X% — тест
         на Testnet. Немає `tickSize` у кеші інструментів — `LookupError` (спроба кроку не вдалася)."""
         async with self._sessions() as session:
@@ -1429,14 +1433,16 @@ class EmergencyStop:
             )
         if tick is None:
             raise LookupError(f"немає tickSize {position.symbol} ({mode}) для ціни IOC")
-        ticker = await asyncio.wait_for(
-            self._adapter.fetch_ticker(priority=RequestPriority.PROTECTION, symbol=position.symbol), CHECK_TIMEOUT_S
-        )
+        quote = await asyncio.wait_for(self._adapter.fetch_close_quote(symbol=position.symbol), CHECK_TIMEOUT_S)
+        is_long = position.side is PositionSide.LONG
+        best = quote.bid if is_long else quote.ask
+        if best is None:
+            raise MalformedResponse(f"немає {'bid' if is_long else 'ask'} {position.symbol} для ціни IOC")
         share = self._policy.ioc_slippage_pct / Decimal(100)
-        if position.side is PositionSide.LONG:
-            price = floor_to_step(ticker.bid * (Decimal(1) - share), tick)
+        if is_long:
+            price = floor_to_step(best * (Decimal(1) - share), tick)
         else:
-            price = ceil_to_step(ticker.ask * (Decimal(1) + share), tick)
+            price = ceil_to_step(best * (Decimal(1) + share), tick)
         if price <= 0:
             raise ValueError(f"ціна IOC {price} ≤ 0")
         return price

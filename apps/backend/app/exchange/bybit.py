@@ -121,6 +121,7 @@ from app.exchange.types import (
     AccountTransaction,
     Balance,
     Candle,
+    CloseQuote,
     DerivativePriceType,
     Fill,
     FundingRate,
@@ -680,23 +681,14 @@ class BybitAdapter:
         """Котирування (`/v5/market/tickers`, linear): `bid1Price`, `ask1Price`, `lastPrice`, `markPrice`,
         `fundingRate`, `nextFundingTime`. Власної мітки часу в рядку немає — `ts_ms` = `time` відповіді.
 
-        Порожня ціна (Bybit віддає `""`, коли книга порожня) або рядок іншого символу — `MalformedResponse`.
+        Порожня ціна (Bybit віддає `""`, коли книга порожня), порожній чи зіпсований `fundingRate` або
+        `nextFundingTime`, рядок іншого символу — `MalformedResponse`: без цих полів входу немає (fail-closed). Закриття
+        цим методом не користується — `fetch_close_quote` (T4.11, рішення 0078).
         `fundingIntervalHour` (рядок, цілі години) → `funding_interval_min`; відсутній чи зіпсований — `None`, а не
-        помилка: котируванням користується й закриття Emergency Stop (T2.31).
+        помилка: вхід відхиляє `RiskGate` зі своїм кодом (T2.31).
         Поля перевірено на mainnet і Testnet 2026-11-21 (T4.1, `docs/bybit-assumptions.md`, розділ 16).
         """
-        exchange_id = _canonical_symbol(symbol)
-        self._ensure_open()
-        response = await self._read(
-            method="fetch_ticker",
-            path=PATH_TICKERS,
-            query={"category": LINEAR_CATEGORY, "symbol": exchange_id},
-            priority=priority,
-        )
-        body = _success(response)
-        result = _result(body)
-        _require_linear(result)
-        row = _single_symbol_row(_object_rows(result, what="tickers"), exchange_id, what="tickers")
+        row, ts_ms = await self._ticker_row(method="fetch_ticker", symbol=symbol, priority=priority)
         return _build(
             lambda: Ticker(
                 symbol=symbol,
@@ -707,9 +699,44 @@ class BybitAdapter:
                 funding_rate=_decimal(row.get("fundingRate"), what="fundingRate"),
                 next_funding_time_ms=_ms(row.get("nextFundingTime"), what="nextFundingTime"),
                 funding_interval_min=_ticker_funding_interval_min(row.get("fundingIntervalHour")),
-                ts_ms=_envelope_time(body),
+                ts_ms=ts_ms,
             )
         )
+
+    async def fetch_close_quote(self, *, symbol: str) -> CloseQuote:
+        """Ціни закриття (`/v5/market/tickers`, linear): лише `bid1Price` і `ask1Price`; `ts_ms` = `time` відповіді.
+
+        Порожня, відсутня, нечислова, нульова чи від'ємна ціна сторони — `None` саме цієї сторони, а не помилка всієї
+        відповіді; `ask ≥ bid`, funding, `lastPrice` і `markPrice` не перевіряються. Рядок символу має бути рівно один:
+        порожній `list` (так Bybit відповідає про знятий з торгів символ) — `MalformedResponse`. Пріоритет `PROTECTION`.
+        """
+        row, ts_ms = await self._ticker_row(method="fetch_close_quote", symbol=symbol)
+        return _build(
+            lambda: CloseQuote(
+                symbol=symbol,
+                bid=_book_side(row.get("bid1Price"), what="bid1Price"),
+                ask=_book_side(row.get("ask1Price"), what="ask1Price"),
+                ts_ms=ts_ms,
+            )
+        )
+
+    async def _ticker_row(
+        self, *, method: str, symbol: str, priority: RequestPriority | None = None
+    ) -> tuple[dict[str, object], int]:
+        """Єдиний рядок символу з `/v5/market/tickers` і час відповіді — спільне для входу й закриття."""
+        exchange_id = _canonical_symbol(symbol)
+        self._ensure_open()
+        response = await self._read(
+            method=method,
+            path=PATH_TICKERS,
+            query={"category": LINEAR_CATEGORY, "symbol": exchange_id},
+            priority=priority,
+        )
+        body = _success(response)
+        result = _result(body)
+        _require_linear(result)
+        row = _single_symbol_row(_object_rows(result, what="tickers"), exchange_id, what="tickers")
+        return row, _envelope_time(body)
 
     async def fetch_risk_limit_tier1(self, *, priority: RequestPriority, symbol: str) -> RiskLimitTier:
         """Тир risk limit з `isLowestRisk = 1` (`/v5/market/risk-limit`, linear, за символом).
@@ -2242,11 +2269,20 @@ def _funding_interval_min(raw: object) -> int | None:
 
 
 def _ticker_funding_interval_min(raw: object) -> int | None:
-    """`fundingIntervalHour` котирування: рядок цілих годин 1…24 → хвилини. Решта — `None`: ціни потрібні закриттю
-    позицій (IOC Emergency Stop), тож котирування через це поле не падає ніколи (T2.31)."""
+    """`fundingIntervalHour` котирування: рядок цілих годин 1…24 → хвилини. Решта — `None`: через це поле котирування не
+    падає, а вхід відхиляє `RiskGate` з кодом `RISK_INSTRUMENT` (T2.31)."""
     if type(raw) is not str or _FUNDING_HOURS.fullmatch(raw) is None:
         return None
     return _funding_interval_min(int(raw) * 60)
+
+
+def _book_side(raw: object, *, what: str) -> Decimal | None:
+    """Ціна однієї сторони книги для закриття: непридатна — `None`, щоб не зачепити другу сторону (T4.11)."""
+    try:
+        price = _decimal(raw, what=what)
+    except MalformedResponse:
+        return None
+    return price if price > 0 else None
 
 
 def _warn_unknown_funding(instruments: Sequence[Instrument]) -> None:

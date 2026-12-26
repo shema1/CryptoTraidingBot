@@ -152,7 +152,7 @@ ExchangeError
   `fetch_time` — `RECONCILE`, `fetch_instruments` / `fetch_candles` / `fetch_candle_open` / `fetch_funding_history` /
   `fetch_open_interest` / `fetch_premium_index` / `fetch_mark_price_candles` / `fetch_index_price_candles` /
   `fetch_long_short_ratio` — `DATA`,
-  `set_position_protection` — `PROTECTION` і знизити його не можна). Решта REST-методів вимагають keyword
+  `set_position_protection` / `fetch_close_quote` — `PROTECTION` і знизити його не можна). Решта REST-методів вимагають keyword
   `priority: RequestPriority` (зокрема публічні `fetch_ticker` і `fetch_risk_limit_tier1`, T4.1: їх читає `RiskGate`
   з пріоритетом `RECONCILE`). `subscribe_private_stream` і `subscribe_kline_stream` — не REST. Новий вхід рекомендовано як `DATA`
   (може почекати); закриття і SL — `PROTECTION`; звірка і розв'язання `SUBMISSION_UNKNOWN` — `RECONCILE`.
@@ -230,9 +230,14 @@ Demo зберігає ордери 7 днів (документація); `tradi
   ділиться навпіл, доки сторінка не стане коротшою. Дві різні ставки на одну мітку — `MalformedResponse`.
 - `fetch_ticker` (T4.1) — `/v5/market/tickers` за символом: `bid1Price`, `ask1Price`, `lastPrice`, `markPrice`,
   `fundingRate`, `nextFundingTime`; `ts_ms` — `time` відповіді (власної мітки в рядку немає). Порожня або нульова
-  ціна (Bybit віддає `""` при порожній книзі), `ask < bid`, не рівно один рядок символу — `MalformedResponse`.
-  `fundingIntervalHour` (рядок, цілі години) → `funding_interval_min`; нерозбірне чи відсутнє — `None` без винятку: цим
-  методом ціну бере IOC-закриття Emergency Stop, і воно не має залежати від funding (T2.31).
+  ціна (Bybit віддає `""` при порожній книзі), порожні чи зіпсовані ставка або час funding, `ask < bid`, не рівно один
+  рядок символу — `MalformedResponse`. `fundingIntervalHour` (рядок, цілі години) → `funding_interval_min`; нерозбірне
+  чи відсутнє — `None` без винятку, вхід відхиляє `RiskGate` (T2.31). Метод — лише для входу.
+- `fetch_close_quote` (T4.11, рішення 0078) — той самий запит і пошук рядка (`_ticker_row`), але читає лише
+  `bid1Price` і `ask1Price` → `CloseQuote`: ціна для limit IOC Emergency Stop. Порожня, відсутня, нечислова, нульова чи
+  від'ємна сторона — `None` і другу не зачіпає; `ask ≥ bid`, funding, `lastPrice`, `markPrice` не перевіряються. Не
+  рівно один рядок символу — `MalformedResponse`. Викликач бере сторону, у яку закриває (LONG — `bid`, SHORT — `ask`),
+  і без неї ордера не відправляє.
 - `fetch_risk_limit_tier1` (T4.1) — `/v5/market/risk-limit` за символом: рядок з `isLowestRisk = 1`, рівно один і з
   найменшим `riskLimitValue`; `maintenanceMargin` — частка, порожній `mmDeduction` тиру 1 — 0. Інакше —
   `MalformedResponse`. Поля обох методів звірено з mainnet і Testnet 2026-11-21 (`docs/bybit-assumptions.md`,
@@ -538,7 +543,7 @@ mainnet). Приватні (T3.2) — теж через `call`, у групі с
 
 Групи публічних методів уже в `bybit.py`: `fetch_time`, `fetch_instruments`, `fetch_candles`, `fetch_funding_history`,
 `fetch_open_interest`, `fetch_premium_index`, `fetch_mark_price_candles`, `fetch_index_price_candles`,
-`fetch_long_short_ratio`, `fetch_ticker`, `fetch_risk_limit_tier1` → `MARKET`. Приватні методи (читання й запис) — таблиці в розділі «Приватний Bybit».
+`fetch_long_short_ratio`, `fetch_ticker`, `fetch_close_quote`, `fetch_risk_limit_tier1` → `MARKET`. Приватні методи (читання й запис) — таблиці в розділі «Приватний Bybit».
 
 ## `FakeExchangeAdapter` (лише тести)
 
@@ -551,6 +556,8 @@ mainnet). Приватні (T3.2) — теж через `call`, у групі с
   ask=..., funding_rate=...)` і `set_risk_limit(tier)` для `fetch_ticker` / `fetch_risk_limit_tier1` (T4.1; без них
   bid = ask = last, funding 0, тир 1 — `DEFAULT_RISK_LIMIT_VALUE` / `DEFAULT_MAINTENANCE_MARGIN_RATE`, deduction 0);
   інтервал funding тікера — той, що в інструмента, `set_ticker_funding_interval(symbol, minutes | None)` підміняє (T2.31).
+  `set_empty_book_sides(symbol, bid=..., ask=...)` — порожні сторони книги: `None` у `fetch_close_quote`,
+  `MalformedResponse` у `fetch_ticker` (T4.11). Сирі рядки Bybit поверх фейка — `tests/exchange/raw_quotes.py`.
 - Виконання: MARKET і маркетабельний LIMIT — одразу за last (тейкер); немаркетабельний LIMIT GTC стоїть до
   `fill_order(...)` (мейкер) або скасування, немаркетабельний IOC/FOK — `CANCELED`. Свічки — лише закриті за часом
   біржі (`now_ms() + server_time_offset_ms`). Фільтри інструмента, SL/TP відносно ціни, спрощена маржа → `OrderRejected`/`InsufficientMargin`;

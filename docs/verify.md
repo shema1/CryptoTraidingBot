@@ -144,6 +144,23 @@ uv run python -m app          # у фоні
 | BTC у `demo` 240, потім 480 з ETH 240 | відмова з «кожні 240 хв»; потім дані є, для ETH — warning `research_funding_interval_unsupported` |
 | `funding_interval_min = 0` | відмова CHECK `ck_instruments_funding_interval_min_positive` |
 
+### Emergency Stop: ціна IOC з котирування
+
+Тимчасовий скрипт поза репозиторієм на своїй БД `ctb_verify_<n>`: протокол `EmergencyStop` з робочого коду, ордери й
+позиції — `FakeExchangeAdapter` (на біржу нічого не йде), котирування — `BybitAdapter`. Позиція відкрита, `max_attempts`
+market-закриттів відхилено. Для рядків «сирий рядок» відповідь біржі підставлено, для «справжнє котирування» — публічні
+GET без ключів.
+
+| Дія | Очікувано |
+|---|---|
+| `fetch_close_quote` BTC на mainnet і Testnet | обидві ціни є, `bid ≤ ask`; `fetch_ticker` теж працює |
+| Символ Testnet лише з bid, лише з ask і без обох сторін | `None` саме для порожньої сторони; `fetch_ticker` — `MalformedResponse` |
+| Знятий з торгів символ | обидва методи — `MalformedResponse` |
+| LONG і SHORT, сирий рядок з `fundingRate = ""`, `nextFundingTime = ""` | один limit IOC, `COMPLETED`, `fetch_ticker` не викликано |
+| LONG, справжнє котирування BTC з Testnet | один limit IOC за bid × 0,99 до `tickSize`, `COMPLETED` |
+| LONG, `bid1Price = ""` двічі, далі справний рядок | дві спроби без ордера, `emergency_step_failed` (`warning`), третя закриває |
+| `RiskGate`, вхід із `fundingRate = ""`; той самий сигнал зі справним рядком | `RISK_ERROR`, `error_type: MalformedResponse`, ордера немає; потім допуск |
+
 ### Веб: вхід
 
 | Дія | Очікувано |

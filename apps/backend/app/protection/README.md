@@ -169,7 +169,10 @@ chaos-сценарії ТЗ §18.2 — `tests/chaos` (звіт `docs/chaos/2026-
      символу (спершу не `STOPPED`). SL/TP лишаються. У звіт «закрито» йдуть лише прийняті біржею закриття. Після
      `max_attempts` спроб, що **відправили** закриття (дійшли до `submit_order`; `details.sent` журналу), — limit IOC за
      bid × (1 − X/100) вниз / ask × (1 + X/100) вгору до `tickSize` (кеш `instruments`) і CRITICAL
-     `emergency_close_escalated_ioc` (`TODO(verify-bybit)`: межа ціни ордера);
+     `emergency_close_escalated_ioc` (`TODO(verify-bybit)`: межа ціни ордера). Ціна — `fetch_close_quote` (рішення
+     0078): потрібна лише сторона, у яку закривається позиція (LONG — bid, SHORT — ask); funding, `last`, `mark` і друга
+     сторона не заважають. Немає потрібної сторони — ордера немає (`details.sent = 0`), спроба повторюється з паузою; до
+     market протокол не повертається;
   4. пауза 500 мс і REST-верифікація розміру 0; інакше — крок 3 (після `max_attempts` — з паузою);
   5. позиції знову є — крок 3 (SL не знімається); інакше скасувати решту ордерів цілі (крім чужих) і перевірити: 0.
      TP/SL позиції — лише коли входів у дорозі немає і свіже читання символу після паузи 500 мс — 0 (інакше SL позиції,
@@ -231,7 +234,8 @@ chaos-сценарії ТЗ §18.2 — `tests/chaos` (звіт `docs/chaos/2026-
 ізоляція акаунтів, задача й пробудження, «Зупинити все», регресії рев'ю: SL позиції, що з'явилась на кроці 5; ручний
 умовний вхід; наш ордер, живий на біржі при `CREATED` у БД; збій скасування не тримає закриття; бот, стартований під час
 запуску; паралельний `run_active`; `slow` — «kill -9» перед кожним викликом біржі й одразу після нього, продовження
-новою інстанцією без подвійних закриттів і скасувань), `test_emergency_release_db.py` (повернення `COMPLETED` → крок 2
+новою інстанцією без подвійних закриттів і скасувань), `test_emergency_close_quote_db.py` (ціна IOC із сирих рядків
+Bybit: порожній funding, однобічна книга, немає потрібної сторони, тайм-аут), `test_emergency_release_db.py` (повернення `COMPLETED` → крок 2
 і нове закриття; вихід: усі причини відмови, підтвердження `audit_log`, гонка «вихід ↔ повернення», застарілий
 `CREATED`-вихід, бот, якого не вдалося зупинити, і повтор; `abandon_created`); крок 2а звірки —
 `tests/reconcile/test_periodic.py`.
@@ -244,3 +248,4 @@ chaos-сценарії ТЗ §18.2 — `tests/chaos` (звіт `docs/chaos/2026-
 | T4.3 | `[x]` | PPM (`manager.py`), позиція з fills (`positions.py`), крок 1 Emergency Stop (`emergency.py`), `order_state.link_position`, параметри `protection_timeout_s` / `protection_retry_s` |
 | T4.4 | `[x]` | предикат «вхід без позиції» — `positions.unlinked_entries` (PPM і звірка); `close_externally` (`CLOSED_EXTERNALLY`, `EXTERNAL`) для стартової звірки |
 | T4.6 | `[x]` | 1/3: журнал кроків, `cancel_recorded_order`, параметри `emergency_*`; 2/3: `EmergencyStop` (кроки 1–6, рестарт, limit IOC, нагадування), «Зупинити все»; 3/3: `reopen_completed_run` (крок 2а періодичної звірки), `release_emergency_stop`, `stop_released_bots`, runbook `docs/runbooks/emergency-stop.md` |
+| T4.11 | `[x]` | ціна limit IOC — `fetch_close_quote`: лише потрібна сторона книги, без funding, `last` і `mark` (рішення 0078) |
