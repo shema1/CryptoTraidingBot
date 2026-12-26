@@ -167,7 +167,7 @@ describe("what the entered limits mean now", () => {
         .join(" ");
     const recovered = restricted({ max_drawdown_pct: "0.15", daily_loss_limit_pct: "0.03" });
     expect(recovered).toContain("уже на паузі");
-    expect(recovered).toContain("00:00 UTC");
+    expect(recovered).toContain("до кінця доби UTC, коли почалася");
     expect(recovered).toContain("нові ліміти її не знімуть");
     // The daily limit is reached again: the pause goes on, it does not start in a minute.
     const reachedAgain = restricted({ max_drawdown_pct: "0.15", daily_loss_limit_pct: "0.02" });
