@@ -1037,7 +1037,7 @@
     "level": "tooltip"
   },
   "metric.research.tradable_models": {
-    "short": "Моделей, якими можна торгувати в Demo і Testnet: статуси CANDIDATE і APPROVED. Механічні артефакти сюди не входять: допуску вони не проходили.",
+    "short": "Моделей, якими можна торгувати в Demo і Testnet: статуси CANDIDATE і APPROVED. Моделі недійсних спроб і механічні артефакти сюди не входять.",
     "level": "tooltip"
   },
   "metric.research.approved_models": {
@@ -1286,6 +1286,10 @@
   },
   "status.research.reason.MODEL_RETIRED": {
     "short": "Модель цього дослідження знята з торгівлі (RETIRED).",
+    "level": "tooltip"
+  },
+  "status.research.reason.TRIAL_INVALIDATED": {
+    "short": "Спробу, якою відкрили hold-out, позначено недійсною. Допуску вона не дає, а вже допущена модель нових входів не відкриває. Позначка незворотна.",
     "level": "tooltip"
   },
   "status.research.reason.HOLDOUT_REOPENED_AFTER_FAILURE": {

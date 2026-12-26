@@ -54,7 +54,7 @@ from app.ml.statistics import (
 from app.ml.validation import HOUR_MS, backtest_payload, costs_payload
 from app.risk.costs import CostModel
 from app.risk.limits import RiskLimits
-from tests.db.factories import make_audit, model_values
+from tests.db.factories import invalidate, make_audit, model_values
 from tests.ml.test_gate_g1 import _split, _strong_and_junk
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
@@ -632,6 +632,109 @@ async def test_admission_then_candidate_then_approved(conn: AsyncConnection) -> 
     approved = await _summary(conn, exp, _gate())
     assert (approved.verdict, approved.stopped_at, approved.reasons) == (rs.VERDICT_APPROVED, None, ())
     assert all(item.status == rs.STATUS_PASSED for item in approved.stages)
+
+
+async def _research_model(conn: AsyncConnection, exp: str, version: str, status: str, validated_by: str) -> None:
+    confirmed = (
+        {"confirmed_audit_id": await make_audit(conn, AUDIT_ACTION_MODEL_APPROVE, target=version)}
+        if status == "APPROVED"
+        else {}
+    )
+    await conn.execute(
+        insert(ModelArtifact).values(
+            model_values(
+                version,
+                experiment_id=exp,
+                status=status,
+                live_corridor={"n_trades": [10]},
+                validated_by=validated_by,
+                **confirmed,
+            )
+        )
+    )
+
+
+@pytest.mark.parametrize("status", [None, "CANDIDATE", "APPROVED"])
+@pytest.mark.parametrize("admitted", [False, True], ids=["before-admission", "admitted"])
+async def test_a_trial_marked_after_the_opening_ends_the_research(
+    conn: AsyncConnection, status: str | None, admitted: bool
+) -> None:
+    """T2.32, рішення 0077: статус у БД лишився `CANDIDATE` / `APPROVED`, але модель нових входів не відкриває."""
+    exp = await _experiment(conn, "exp-9124")
+    trial = await _trial(conn, exp, 1)
+    await _trial(conn, exp, 2)
+    result = {"admission": _admission(True, [])} if admitted else {}
+    evidence = await _opening(conn, exp, trial, result=result)
+    if status is not None:
+        await _research_model(conn, exp, "m-9124-model", status, evidence)
+    before = await rs.journal_header(_sessions(conn))
+    await invalidate(conn, trial)
+
+    detail = await rs.research_detail(_sessions(conn), exp, gate=_gate())
+    assert detail is not None
+    summary = detail.summary
+    # Дослідження судять за спробою, якою витратили hold-out: інша спроба його не «рятує».
+    assert (summary.trial_id, summary.trial_selection) == (trial, rs.SELECTION_OPENING)
+    assert (summary.verdict, summary.stopped_at, [r.code for r in summary.reasons]) == (
+        rs.VERDICT_REJECTED,
+        rs.STAGE_ADMISSION,
+        [rs.REASON_TRIAL_INVALIDATED],
+    )
+    states = _states(summary)
+    assert (states[rs.STAGE_HOLDOUT], states[rs.STAGE_ADMISSION]) == (rs.STATUS_PASSED, rs.STATUS_FAILED)
+    assert (states[rs.STAGE_CANDIDATE], states[rs.STAGE_APPROVED]) == (rs.STATUS_NOT_REACHED, rs.STATUS_NOT_REACHED)
+    flags = {row.model_version: row.trial_invalidated for row in detail.models}
+    assert flags == {evidence: True} | ({} if status is None else {"m-9124-model": True})
+    after = await rs.journal_header(_sessions(conn))
+    assert before.tradable_models - after.tradable_models == (0 if status is None else 1)
+    assert before.approved_models - after.approved_models == (1 if status == "APPROVED" else 0)
+    assert (after.trial_count, after.holdout_openings) == (before.trial_count, before.holdout_openings)
+
+
+async def test_a_model_of_an_earlier_marked_trial_does_not_approve_the_next_one(conn: AsyncConnection) -> None:
+    """Два відкриття одного експерименту: `APPROVED` стоїть на позначеній першій спробі, друга ще без моделі."""
+    exp = await _experiment(conn, "exp-9125")
+    first, second = await _trial(conn, exp, 1), await _trial(conn, exp, 2)
+    evidence = await _opening(conn, exp, first, result={"admission": _admission(True, [])})
+    await _research_model(conn, exp, "m-9125-approved", "APPROVED", evidence)
+    next_evidence = f"m-{exp}-2"
+    await conn.execute(insert(ModelArtifact).values(model_values(next_evidence, experiment_id=exp)))
+    await conn.execute(
+        insert(HoldoutOpening).values(
+            research_line=BTC,
+            holdout_from_ms=HOLDOUT[0],
+            holdout_to_ms=HOLDOUT[1],
+            opening_no=2,
+            experiment_id=exp,
+            model_version=next_evidence,
+            result={"gate": "G1", "passed": True, "trial_id": second, "admission": _admission(True, [])},
+        )
+    )
+    await invalidate(conn, first)
+    detail = await rs.research_detail(_sessions(conn), exp, gate=_gate())
+    assert detail is not None
+    assert (detail.summary.trial_id, detail.summary.verdict, detail.summary.stopped_at) == (
+        second,
+        rs.VERDICT_WAITING,
+        rs.STAGE_CANDIDATE,
+    )
+    assert {row.model_version: row.trial_invalidated for row in detail.models} == {
+        evidence: True,
+        "m-9125-approved": True,
+        next_evidence: False,
+    }
+
+
+async def test_header_still_counts_tradable_models_without_an_admission(conn: AsyncConnection) -> None:
+    """Модель без `validated_by` у Demo й Testnet торгує (рішення 0077, В2): лічильник її не губить."""
+    before = await rs.journal_header(_sessions(conn))
+    await conn.execute(
+        insert(ModelArtifact).values(
+            model_values("m-9126-free", status="CANDIDATE", live_corridor={"n_trades": [10]}, validated_by=None)
+        )
+    )
+    after = await rs.journal_header(_sessions(conn))
+    assert after.tradable_models == before.tradable_models + 1
 
 
 # ---------------------------------------------------------------- каталог

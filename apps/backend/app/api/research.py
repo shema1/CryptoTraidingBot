@@ -247,6 +247,8 @@ class ModelRowOut(ApiModel):
     """Модель допуску, за рецептом якої перенавчено цю. `null` — сама модель допуску."""
     created_at_ms: int
     """Час реєстрації, мс UTC."""
+    trial_invalidated: bool
+    """Спробу її допуску позначено недійсною: за будь-якого статусу модель нових входів не відкриває."""
 
 
 class ResearchDetailOut(ApiModel):
@@ -404,6 +406,7 @@ def _detail(detail: rs.ResearchDetail) -> ResearchDetailOut:
                 status=item.status,
                 validated_by=item.validated_by,
                 created_at_ms=item.created_at_ms,
+                trial_invalidated=item.trial_invalidated,
             )
             for item in detail.models
         ],

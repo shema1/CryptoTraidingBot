@@ -16,10 +16,15 @@ from app.api import research_cache
 from app.api.research_cache import RESEARCH_SLOW_MS, ResearchCache, journal_fingerprint, run_isolated
 from app.core.clock import FakeClock, use_clock
 from app.ml.models import Experiment, ExperimentTrial, ModelArtifact
-from app.ml.research_summary import REASON_NO_COMPLETE_TRIAL, STAGE_TRAINING, VERDICT_REJECTED
+from app.ml.research_summary import (
+    REASON_NO_COMPLETE_TRIAL,
+    REASON_TRIAL_INVALIDATED,
+    STAGE_TRAINING,
+    VERDICT_REJECTED,
+)
 from app.ml.validation import HOUR_MS
 from tests.api.dbapi import Api, error_of
-from tests.db.factories import model_values
+from tests.db.factories import invalidate, make_admission, model_values
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio, pytest.mark.usefixtures("real_clock")]
 
@@ -128,6 +133,33 @@ async def test_list_is_cached_until_the_journal_changes(api_factory: Any, monkey
     third = await api.get("/models/research")
     assert len(runs) == 2
     assert any(row["experiment_id"] == experiment_id for row in third.json()["items"])
+
+
+async def test_a_mark_changes_the_cached_list_and_names_the_model(api_factory: Any) -> None:
+    """T2.32: після позначки зведення з кешу не віддається, а сторінка каже, що модель спроби не торгує."""
+    api: Api = await api_factory()
+    async with api.engine.begin() as conn:
+        admission = await make_admission(conn)
+    path = f"/models/research/{admission.experiment_id}"
+    before = (await api.get(path)).json()
+    listed = await api.get("/models/research")
+    assert [(row["model_version"], row["trial_invalidated"]) for row in before["models"]] == [
+        (admission.evidence, False)
+    ]
+    async with api.engine.begin() as conn:
+        await invalidate(conn, admission.trial_id)
+    after = (await api.get(path)).json()
+    assert [(row["model_version"], row["trial_invalidated"]) for row in after["models"]] == [(admission.evidence, True)]
+
+    def _row(body: Any) -> Any:
+        return next(row for row in body["items"] if row["experiment_id"] == admission.experiment_id)
+
+    fresh = _row((await api.get("/models/research")).json())
+    assert _row(listed.json()) != fresh
+    assert (fresh["verdict"], [reason["code"] for reason in fresh["reasons"]]) == (
+        VERDICT_REJECTED,
+        [REASON_TRIAL_INVALIDATED],
+    )
 
 
 async def test_isolated_work_runs_read_only(api_factory: Any) -> None:

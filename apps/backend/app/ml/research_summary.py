@@ -15,6 +15,9 @@
 Спроба, за якою судять модель (`representative_trial`): та, якою відкрили hold-out; інакше єдина придатна; для
 Optuna — найкраща за записаною метрикою пошуку; інакше остання. Придатна — `COMPLETE`, не позначена недійсною і не
 опорний бейзлайн. Інші спроби G1 перевіряє на вимогу `gate_for_trial`.
+
+Спробу, якою відкрили hold-out, позначено недійсною — вердикт `REJECTED` (`TRIAL_INVALIDATED`) за будь-якого статусу
+моделі в БД, і лічильники моделей для торгівлі її не рахують (рішення 0077).
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final
 
-from sqlalchemy import func, select
+from sqlalchemy import Text, cast, func, or_, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
@@ -150,6 +153,8 @@ REASON_MODEL_RETIRED: Final = "MODEL_RETIRED"
 # Hold-out цього експерименту вже відкривали, і допуск тоді провалився (ТЗ §5А.10: після невдачі не підганяти).
 REASON_HOLDOUT_REOPENED: Final = "HOLDOUT_REOPENED_AFTER_FAILURE"
 REASON_CATALOG_NO_RULE: Final = "CATALOG_NO_RULE_BEATS_FLAT"
+# Спробу, якою відкрили hold-out, людина потім позначила недійсною (рішення 0077): її модель не торгує.
+REASON_TRIAL_INVALIDATED: Final = "TRIAL_INVALIDATED"
 
 # Коди G1, що стосуються самих фолдів walk-forward (угоди, PF, частка прибуткових). Решта — перевірки G1 поверх них.
 WALK_FORWARD_REASONS: Final = frozenset(
@@ -272,6 +277,8 @@ class ModelRow:
     status: str
     validated_by: str | None
     created_at_ms: int
+    trial_invalidated: bool
+    """Спробу її допуску позначено недійсною: статус у БД лишається, але нових входів модель не відкриває."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -336,18 +343,24 @@ class _Context:
 
 
 async def journal_header(sessions: SessionFactory) -> JournalHeader:
+    # Моделі недійсної спроби статусу не втрачають, але не торгують (рішення 0077) — у лічильники не входять.
+    marked = select(cast(TrialInvalidation.trial_id, Text))
+    stopped = select(HoldoutOpening.model_version).where(HoldoutOpening.result["trial_id"].astext.in_(marked))
+    not_stopped = or_(ModelArtifact.validated_by.is_(None), ModelArtifact.validated_by.not_in(stopped))
     async with sessions() as session:
         trials = int(await session.scalar(select(func.count()).select_from(ExperimentTrial)) or 0)
         experiments = int(await session.scalar(select(func.count()).select_from(Experiment)) or 0)
         tradable = int(
             await session.scalar(
-                select(func.count()).select_from(ModelArtifact).where(ModelArtifact.status.in_(_TRADABLE_STATUSES))
+                select(func.count())
+                .select_from(ModelArtifact)
+                .where(ModelArtifact.status.in_(_TRADABLE_STATUSES), not_stopped)
             )
             or 0
         )
         approved = int(
             await session.scalar(
-                select(func.count()).select_from(ModelArtifact).where(ModelArtifact.status == "APPROVED")
+                select(func.count()).select_from(ModelArtifact).where(ModelArtifact.status == "APPROVED", not_stopped)
             )
             or 0
         )
@@ -424,6 +437,7 @@ async def research_detail(
                 status=row.status,
                 validated_by=row.validated_by,
                 created_at_ms=row.created_at_ms,
+                trial_invalidated=_model_trial_id(ctx, row) in ctx.invalidated,
             )
             for row in sorted(ctx.models.get(experiment.id, []), key=lambda item: item.created_at_ms)
         ),
@@ -639,6 +653,10 @@ async def _after_g1(
         return VERDICT_WAITING, STAGE_HOLDOUT, (Reason(REASON_HOLDOUT_HUMAN),)
     states[STAGE_HOLDOUT] = STATUS_PASSED
     admission = _admission_block(opening)
+    if trial.id in ctx.invalidated:
+        # Етапи далі не показуються, навіть якщо модель уже `CANDIDATE` чи `APPROVED`: вона не торгує.
+        states[STAGE_ADMISSION] = STATUS_FAILED
+        return VERDICT_REJECTED, STAGE_ADMISSION, (Reason(REASON_TRIAL_INVALIDATED),)
     if admission is None:
         states[STAGE_ADMISSION] = STATUS_WAITING
         return VERDICT_WAITING, STAGE_ADMISSION, (Reason(REASON_ADMISSION_PENDING),)
@@ -647,7 +665,10 @@ async def _after_g1(
         codes = _codes(admission.get("reasons"))
         return VERDICT_REJECTED, STAGE_ADMISSION, tuple(Reason(code) for code in codes)
     states[STAGE_ADMISSION] = STATUS_PASSED
-    statuses = {row.status for row in ctx.models.get(experiment.id, [])}
+    # Модель попередньої, уже недійсної спроби того самого експерименту вердикту не робить.
+    statuses = {
+        row.status for row in ctx.models.get(experiment.id, []) if _model_trial_id(ctx, row) not in ctx.invalidated
+    }
     if "APPROVED" in statuses:
         states[STAGE_CANDIDATE] = STATUS_PASSED
         states[STAGE_APPROVED] = STATUS_PASSED
@@ -1083,6 +1104,13 @@ def _opened_trial_id(opening: HoldoutOpening | None) -> int | None:
         return None
     value = opening.result.get("trial_id")
     return value if type(value) is int else None
+
+
+def _model_trial_id(ctx: _Context, model: ModelArtifact) -> int | None:
+    """Спроба, на якій стоїть модель: відкриття hold-out її моделі допуску (або її самої). `None` — допуску немає."""
+    evidence = model.validated_by or model.model_version
+    rows = ctx.openings.get(model.experiment_id or "", [])
+    return _opened_trial_id(next((row for row in rows if row.model_version == evidence), None))
 
 
 def _holdout_window(experiment: Experiment) -> tuple[int, int] | None:

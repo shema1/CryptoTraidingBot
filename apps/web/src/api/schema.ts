@@ -3315,6 +3315,11 @@ export interface components {
              */
             status: string;
             /**
+             * Trial Invalidated
+             * @description Спробу її допуску позначено недійсною: за будь-якого статусу модель нових входів не відкриває.
+             */
+            trial_invalidated: boolean;
+            /**
              * Validated By
              * @description Модель допуску, за рецептом якої перенавчено цю. `null` — сама модель допуску.
              */

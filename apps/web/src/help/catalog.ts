@@ -135,6 +135,7 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
       "status.research.reason.CANDIDATE_PENDING",
       "status.research.reason.APPROVAL_PENDING",
       "status.research.reason.MODEL_RETIRED",
+      "status.research.reason.TRIAL_INVALIDATED",
       "status.research.reason.HOLDOUT_REOPENED_AFTER_FAILURE",
       "status.research.reason.CATALOG_NO_RULE_BEATS_FLAT",
       "status.research.reason.HOLDOUT_MIN_TRADES",

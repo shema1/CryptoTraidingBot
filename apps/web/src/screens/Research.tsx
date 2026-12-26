@@ -439,11 +439,12 @@ export function ResearchPage({
                         <td>{model.model_version}</td>
                         <td>
                           <Word id={modelStatusHelp(model.status)} code={model.status} />
+                          {model.trial_invalidated ? <span className="muted"> · недійсна спроба, не торгує</span> : null}
                         </td>
                         <td>{model.validated_by ?? "—"}</td>
                         <td><Time ms={model.created_at_ms} /></td>
                         <td>
-                          {model.status === "CANDIDATE" && item.label_type !== "direct" ? (
+                          {model.status === "CANDIDATE" && !model.trial_invalidated && item.label_type !== "direct" ? (
                             <button type="button" onClick={() => setApproveVersion(model.model_version)}>
                               Затвердити <FieldHelp id="action.approve_model" />
                             </button>
@@ -454,7 +455,7 @@ export function ResearchPage({
                   </tbody>
                 </table>
               </div>
-              {detail.models.some((model) => model.status === "CANDIDATE") ? (
+              {detail.models.some((model) => model.status === "CANDIDATE" && !model.trial_invalidated) ? (
                 <div className="p muted">{researchText("reason", "APPROVAL_PENDING")}</div>
               ) : null}
             </section>
