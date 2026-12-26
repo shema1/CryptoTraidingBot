@@ -276,7 +276,7 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 | `positions` | відкриті позиції не `PROTECTED`; виконаний вхід без позиції (`unlinked_entries`); час закриття минув або його не порахувати (`scan_time_stops`) |
 | `orders` | `SUBMISSION_UNKNOWN`; `SUBMITTING`, старший за поріг; вхід бота, живий довше за `entry_timeout_s` |
 | `risk` | `RESTRICTED`, `HALTED`, активний Emergency Stop, немає `system_state`; лімітів немає (`RISK_CONFIG`) або рядок зіпсовано (`RISK_CONFIG_INVALID`: `GET` і `PUT …/config` тоді дають 500) |
-| `bots` | `ERROR`, причини пауз, `EMERGENCY_STOP` без активного запуску (`WARNING`), задовгі `STARTING` і `RECONCILING`, призначену модель не застосовано, хоч бот вільний від угод дві свічки (`MODEL_SWAP_OVERDUE`; відлік — не раніше старту процесу); у `STOPPED` — лише `UNKNOWN_POSITION` і `FOREIGN_HOST_ORDERS` |
+| `bots` | `ERROR`, причини пауз, `EMERGENCY_STOP` без активного запуску (`WARNING`), задовгі `STARTING` і `RECONCILING`, призначену модель не застосовано (`MODEL_SWAP_OVERDUE`): бот уже має угоду за сигналом після запиту або вільний від угод дві свічки (відлік — не раніше старту процесу); у `STOPPED` — лише `UNKNOWN_POSITION` і `FOREIGN_HOST_ORDERS` |
 | `entry_blocks` | звірку не підтверджено чи застаріла (і без ботів, якщо є відкрита позиція), знімок капіталу застарів, правила пари (`entry_block`) — пороги `RiskGate`; угоду не оцінено (`CORRIDOR_PENDING`) |
 | `entry_gaps` | прогалини, що блокують наступний вхід бота (`blocking_entry_gap`) |
 | `keys` | `trading_block` свого акаунта; чужий Live — «керує інший комп'ютер»; свій Live без `HEARTBEAT_URL` |
@@ -298,8 +298,8 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
   секрети замасковано). Блоку входів за живим тикером агрегат не бачить: `RiskGate` перевіряє його лише в мить входу.
   Після «Підтвердити» пункт `alerts` без нових подій зникає, хоч стан може тривати. Для подій, що пишуться раз на
   серію, його тримає інше джерело — таблиця в журналі `docs/ai/tasks/T6.17.md`; нова така подія потребує рядка там і
-  свого пункту. Без `TELEGRAM_*` центру немає: `alerts` —
-  `unavailable`, тож `all_clear` не буває. Розкладу рутини серед джерел ще немає.
+  свого пункту. Без `TELEGRAM_*` центру немає: `alerts` — `unavailable`, тож `all_clear` не буває. Розкладу рутини
+  серед джерел ще немає.
   > Заплановано: T6.20
 
 ## `GET /system/alerts` і `POST /system/alerts/{alert_id}/ack` (T6.1)
