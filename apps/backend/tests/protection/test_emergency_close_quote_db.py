@@ -65,11 +65,12 @@ async def _close_details(env: Env, run_id: uuid.UUID) -> list[dict[str, Any]]:
     return [{**(s.details or {}), "error": s.error} for s in await _steps(env, run_id) if s.step_no == 3]
 
 
-def _assert_one_ioc(env: Env, side: PositionSide) -> PlaceOrderRequest:
+def _assert_one_ioc(env: Env, side: PositionSide, *, price: str | None = None) -> PlaceOrderRequest:
     closes = _closes(env.fake)
     assert [c.order_type for c in closes] == [OrderType.MARKET] * POLICY.max_attempts + [OrderType.LIMIT]
     ioc = closes[-1]
-    assert (ioc.side, ioc.price) == IOC[side]
+    order_side, default_price = IOC[side]
+    assert (ioc.side, ioc.price) == (order_side, default_price if price is None else D(price))
     assert (ioc.time_in_force, ioc.reduce_only, ioc.qty) == (TimeInForce.IOC, True, D("0.01"))
     return ioc
 
@@ -124,6 +125,28 @@ async def test_ioc_close_ignores_a_crossed_book(engine: AsyncEngine, fake_clock:
     async with raw_quotes(fake_clock, env.fake, lambda _: tickers_body(row)) as exchange:
         await _run(env, exchange)
     _assert_one_ioc(env, side)
+
+
+@pytest.mark.parametrize(
+    ("side", "best", "price"),
+    [
+        # 59990.03 × 0.99 = 59390.1297: угору було б 59390.2.
+        (PositionSide.LONG, "59990.03", "59390.1"),
+        # 60010.03 × 1.01 = 60610.1303: вниз було б 60610.1.
+        (PositionSide.SHORT, "60010.03", "60610.2"),
+    ],
+    ids=["LONG-down", "SHORT-up"],
+)
+async def test_ioc_price_is_rounded_to_the_aggressive_side(
+    engine: AsyncEngine, fake_clock: FakeClock, side: PositionSide, best: str, price: str
+) -> None:
+    """Округлення до `tickSize` не робить IOC менш агресивним за X%: продаж — вниз, купівля — вгору."""
+    env = await _env(engine, fake_clock)
+    await _open_position(env, side)
+    row = ticker_row(**{NEEDED[side]: best})
+    async with raw_quotes(fake_clock, env.fake, lambda _: tickers_body(row)) as exchange:
+        await _run(env, exchange)
+    _assert_one_ioc(env, side, price=price)
 
 
 def _bad_side(raw: object) -> Callable[[PositionSide], dict[str, object]]:

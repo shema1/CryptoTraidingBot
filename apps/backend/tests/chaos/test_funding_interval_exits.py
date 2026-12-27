@@ -28,6 +28,7 @@ from app.trading.manual import close_position
 from app.trading.models import Bot, Position
 from app.trading.submission import SubmissionPolicy
 from tests.exchange.factories import SYMBOL
+from tests.exchange.raw_quotes import raw_quotes, ticker_row, tickers_body
 from tests.funding_interval import BROKEN_INTERVALS, funding_interval
 from tests.protection.harness import make_harness, protection_request
 from tests.protection.test_emergency_stop_db import POLICY
@@ -150,13 +151,20 @@ async def test_reconcile_still_confirms_and_returns_the_bot(broken: World) -> No
 async def test_emergency_stop_still_closes_including_the_ioc(
     engine: AsyncEngine, fake_clock: FakeClock, cached: int | None, quoted: int | None
 ) -> None:
+    """IOC і вхід читають один рядок біржі (справжній розбір Bybit): інтервал у ньому зіпсований, а ціна — ні."""
     env = await emergency_env(engine, fake_clock)
     await manual_position(env.fake)
-    env.fake.set_quote(SYMBOL, bid=D("59990"), ask=D("60010"))
-    async with funding_interval(engine, env.fake, cached=cached, quoted=quoted):
+    row = ticker_row(fundingIntervalHour="" if quoted is None else str(quoted // 60))
+    async with (
+        funding_interval(engine, env.fake, cached=cached, quoted=quoted),
+        raw_quotes(fake_clock, env.fake, lambda _: tickers_body(row)) as exchange,
+    ):
+        entry = await exchange.fetch_ticker(priority=RequestPriority.RECONCILE, symbol=SYMBOL)
+        assert entry.funding_interval_min == quoted
         await request_emergency_stop(env.sessions, account_id=env.account, trigger="UI", reason="test")
         env.fake.fail_next("place_order", Fault.rejected(), times=POLICY.max_attempts)
-        final = await asyncio.wait_for(env.protocol().run_active(), RUN_TIMEOUT_S)
+        final = await asyncio.wait_for(env.protocol(exchange).run_active(), RUN_TIMEOUT_S)
+    assert exchange.quotes == ["fetch_ticker", "fetch_close_quote"]
     assert final is not None
     assert final.status == "COMPLETED"
     closes = emergency_closes(env.fake)

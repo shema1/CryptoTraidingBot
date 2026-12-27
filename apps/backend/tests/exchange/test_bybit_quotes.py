@@ -129,7 +129,7 @@ _ABSENT: Final = object()
 async def test_ticker_funding_interval_never_breaks_the_quote(
     fake_clock: FakeClock, raw: object, minutes: int | None
 ) -> None:
-    """T2.31: ціни потрібні закриттю (IOC Emergency Stop), тож зіпсований інтервал — `None`, а не помилка."""
+    """T2.31: зіпсований інтервал — `None`, а не помилка: вхід відхиляє `RiskGate` з кодом `RISK_INSTRUMENT`."""
     row = dict(_TICKER_ROW)
     if raw is _ABSENT:
         del row["fundingIntervalHour"]
