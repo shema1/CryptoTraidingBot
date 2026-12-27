@@ -22,10 +22,11 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
+import numpy as np
 from pydantic import ValidationError, model_validator
 from sqlalchemy import and_, func, insert, or_, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -36,7 +37,15 @@ from app.core.clock import now_ms
 from app.core.db import SYMBOL_RE
 from app.exchange.types import PositionSide
 from app.ml.backtest import BACKTEST_SEMANTICS, BacktestMetrics, BacktestReport, BacktestTrade
-from app.ml.features import HOUR_MS, SOURCE_ORDER_FLOW, SymbolData, feature_columns, sources_covering
+from app.ml.features import (
+    HOUR_MS,
+    SOURCE_ORDER_FLOW,
+    SymbolData,
+    feature_columns,
+    order_flow_gap_hours,
+    order_flow_row_loss,
+    sources_covering,
+)
 from app.ml.models import LABEL_TYPES, TRIAL_STATES, Experiment, ExperimentTrial, HoldoutOpening, TrialInvalidation
 from app.ml.score_quality import FoldQuality
 from app.ml.trade_sim import DirectSample, ExitReason, MetaSample, StopPriceSource, TargetParams
@@ -74,6 +83,14 @@ ORDER_FLOW_DIRECT_STAGE: str = "order_flow_direct"
 ORDER_FLOW_META_STAGE: str = "order_flow_meta"
 ORDER_FLOW_OPTUNA_STAGE: str = "order_flow_optuna"
 ORDER_FLOW_STAGES: frozenset[str] = frozenset({ORDER_FLOW_DIRECT_STAGE, ORDER_FLOW_META_STAGE, ORDER_FLOW_OPTUNA_STAGE})
+# Межі втрат через прогалини потоку ордерів (рішення 0060, розділ 4), зафіксовані до першого прогону стадії: частка
+# рядків train символу в кожному фолді і години прогалин символу від 2022-01-01 00:00 UTC до hold-out (обидві включно).
+# Рядки викидаються в 2021, де обсяг архіву часто не збігається зі свічкою; пізніше це поодинокі години.
+ORDER_FLOW_MAX_TRAIN_LOSS: Decimal = Decimal("0.25")
+ORDER_FLOW_GAP_HOURS_FROM_MS: int = 1_640_995_200_000
+ORDER_FLOW_MAX_GAP_HOURS: int = 24
+# Ключ меж і втрат у `experiments.params` стадій `ORDER_FLOW_STAGES`.
+ORDER_FLOW_COVERAGE_KEY: str = "order_flow_coverage"
 
 # Ліміт просадки допуску — значення за замовчуванням Risk Engine (ТЗ §5.3 п. 3), не аргумент викликача.
 HOLDOUT_MAX_DRAWDOWN_PCT: Decimal = RiskLimits.model_fields["max_drawdown_pct"].default
@@ -397,20 +414,108 @@ def require_train_coverage(split: ResearchSplit, fold_index: int, start_ms: int,
 
 
 class OrderFlowNotCovered(ValueError):
-    """Потік ордерів не покриває train якогось фолду (рішення 0060, T2.27): модель вчилась би без нових фіч."""
+    """Потік ордерів не покриває train якогось фолду або викидає забагато рядків (рішення 0060, розділ 4)."""
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFlowFoldRows:
+    """Рядки рішень символу у фолді (кожна свічка ТФ), які дають свічки, і скільки з них викидає потік ордерів.
+
+    OOS — тестове вікно фолду. Міток підрахунок не бачить: у навчання піде не більше рядків (ще потрібні мітка й ATR).
+    """
+
+    symbol: str
+    fold_index: int
+    train_rows: int
+    train_dropped: int
+    oos_rows: int
+    oos_dropped: int
+
+
+@dataclass(frozen=True, slots=True)
+class OrderFlowCoverage:
+    """Скільки рядків стадія `order_flow` втрачає через прогалини. `gap_hours` — години прогалин символу від
+    `ORDER_FLOW_GAP_HOURS_FROM_MS` до hold-out."""
+
+    rows: tuple[OrderFlowFoldRows, ...]
+    gap_hours: Mapping[str, int]
+
+    def payload(self) -> dict[str, Any]:
+        """Для `experiments.params[ORDER_FLOW_COVERAGE_KEY]`: межі прогону й самі втрати."""
+        return {
+            "max_train_loss": str(ORDER_FLOW_MAX_TRAIN_LOSS),
+            "max_gap_hours": ORDER_FLOW_MAX_GAP_HOURS,
+            "gap_hours_from_ms": ORDER_FLOW_GAP_HOURS_FROM_MS,
+            "gap_hours": dict(self.gap_hours),
+            "rows": [asdict(row) for row in self.rows],
+        }
+
+
+def measure_order_flow_coverage(series: Mapping[str, SymbolData], split: ResearchSplit) -> OrderFlowCoverage:
+    """Порахувати втрати за символом і фолдом. Hold-out не читається: години й рядки — лише до `holdout_from_ms`."""
+    gaps_from = min(max(ORDER_FLOW_GAP_HOURS_FROM_MS, split.data_from_ms), split.holdout_from_ms)
+    rows: list[OrderFlowFoldRows] = []
+    gap_hours: dict[str, int] = {}
+    for symbol, data in series.items():
+        times = np.arange(split.folds[0].train_start_ms, split.folds[-1].test_end_ms, split.bar_ms, dtype=np.int64)
+        by_candles, dropped = order_flow_row_loss(data, times.tolist())
+        for fold in split.folds:
+            start, end = train_coverage_ms(split, fold.index)
+            train = (times >= start) & (times < end)
+            oos = (times >= fold.test_start_ms) & (times < fold.test_end_ms)
+            rows.append(
+                OrderFlowFoldRows(
+                    symbol=symbol,
+                    fold_index=fold.index,
+                    train_rows=int(np.count_nonzero(by_candles & train)),
+                    train_dropped=int(np.count_nonzero(dropped & train)),
+                    oos_rows=int(np.count_nonzero(by_candles & oos)),
+                    oos_dropped=int(np.count_nonzero(dropped & oos)),
+                )
+            )
+        gap_hours[symbol] = order_flow_gap_hours(data, start_ms=gaps_from, end_ms=split.holdout_from_ms)
+    return OrderFlowCoverage(rows=tuple(rows), gap_hours=gap_hours)
+
+
+def order_flow_coverage_problems(coverage: OrderFlowCoverage) -> tuple[str, ...]:
+    """Які межі втрат перевищено (порожньо — жодної). Рівно на межі — ще прогін. Для символу — перший такий фолд."""
+    problems: list[str] = []
+    named: set[str] = set()
+    for row in coverage.rows:
+        if row.symbol in named:
+            continue
+        where = f"{row.symbol}, фолд {row.fold_index}"
+        if row.train_rows == 0:
+            problems.append(f"{where}: у train немає жодного рядка з повним вікном свічок")
+        elif Decimal(row.train_dropped) > ORDER_FLOW_MAX_TRAIN_LOSS * row.train_rows:
+            problems.append(
+                f"{where}: прогалини викидають {row.train_dropped} з {row.train_rows} рядків train, "
+                f"а межа {ORDER_FLOW_MAX_TRAIN_LOSS:.0%}"
+            )
+        else:
+            continue
+        named.add(row.symbol)
+    for symbol, hours in coverage.gap_hours.items():
+        if hours > ORDER_FLOW_MAX_GAP_HOURS:
+            problems.append(f"{symbol}: {hours} год прогалин з 2022 року, а межа {ORDER_FLOW_MAX_GAP_HOURS}")
+    return tuple(problems)
 
 
 def require_order_flow_features(
     feature_data: Mapping[str, SymbolData] | None,
     symbols: Sequence[str],
     split: ResearchSplit,
-) -> None:
+) -> OrderFlowCoverage:
     """Стадія `order_flow` мусить вчити кожен фолд з фічами потоку ордерів. Інакше — відмова до запису.
 
     Колонки, що поступаються потоку ордерів, мають бути обрані (`OrderFlowColumnsNotChosen`), а ряд `order_flow` —
     покривати train кожного фолду в кожному символі (`OrderFlowNotCovered`) тим самим правилом, яким навчання вмикає
-    джерело (`sources_covering` на `train_coverage_ms`). Прогалина `order_flow` у train вимикає джерело на весь фолд:
+    джерело (`sources_covering` на `train_coverage_ms`). Години без рядка в train вимикають джерело на весь фолд:
     без цієї перевірки спроба стадії `order_flow` тихо повторила б спробу без нових фіч і лише збільшила б N.
+
+    Відкриті прогалини, рядок години яких є, викидають рядки (`order_flow_row_loss`), і втрати обмежено:
+    `ORDER_FLOW_MAX_TRAIN_LOSS` рядків train символу у фолді і `ORDER_FLOW_MAX_GAP_HOURS` годин з 2022 року. Повертає
+    підрахунок: він іде в `experiments.params` і звіт.
     """
     feature_columns(frozenset({SOURCE_ORDER_FLOW}))
     if feature_data is None or not symbols or any(symbol not in feature_data for symbol in symbols):
@@ -420,9 +525,14 @@ def require_order_flow_features(
         start, end = train_coverage_ms(split, fold.index)
         if SOURCE_ORDER_FLOW not in sources_covering(series, start_ms=start, end_ms=end):
             raise OrderFlowNotCovered(
-                f"потік ордерів не покриває train фолду {fold.index} у всіх символах (прогалина order_flow або "
-                "немає годин): фічі потоку ордерів у цьому фолді не ввімкнулись би"
+                f"потік ордерів не покриває train фолду {fold.index} у всіх символах (немає рядків годин або в них "
+                "RPI-угоди): фічі потоку ордерів у цьому фолді не ввімкнулись би"
             )
+    coverage = measure_order_flow_coverage(series, split)
+    problems = order_flow_coverage_problems(coverage)
+    if problems:
+        raise OrderFlowNotCovered("прогалини потоку ордерів понад межі рішення 0060: " + "; ".join(problems))
+    return coverage
 
 
 def label_overlaps_test(row: SampleRow, split: ResearchSplit, fold_index: int) -> bool:

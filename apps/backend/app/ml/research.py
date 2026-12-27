@@ -31,9 +31,10 @@ OI (`load_research_inputs(derivatives=True)`), `run_derivatives_research` пиш
 (`ORDER_FLOW_META_RULES`) з рецептом журналу у власних стадіях і рахує умову етапу 2 з журналу.
 `python -m app.ml.research order-flow-optuna [--trading-symbol …]` — етап 2: лише якщо meta етапу 1 виконала умову,
 Optuna (межі §5А.7) до 30 точок на лінію (`run_order_flow_search`); перерваний пошук продовжується тією самою командою.
-Колонки не обрано, потік ордерів не покриває train фолду, повтор, відкритий відрізок, бюджет (етап 1 — 2 спроби на
-лінію, N ≤ 42; етап 2 — 30 точок на лінію, N ≤ 102), немає етапу 1 чи його сигналу — код 18 без запису
-(`ORDER_FLOW_REFUSAL_HINTS`). Допуск, артефакт і live для моделей з цими фічами відмовляють.
+Колонки не обрано, потік ордерів не покриває train фолду чи його прогалини викидають забагато рядків, повтор, відкритий
+відрізок, бюджет (етап 1 — 2 спроби на лінію, N ≤ 42; етап 2 — 30 точок на лінію, N ≤ 102), немає етапу 1 чи його
+сигналу — код 18 без запису (`ORDER_FLOW_REFUSAL_HINTS`). Скільки рядків викинуто за символом і фолдом — у звіті.
+Допуск, артефакт і live для моделей з цими фічами відмовляють.
 
 Hold-out не відкривається ніколи: рішення відкрити його приймає людина окремим викликом `open_holdout_after_recheck`
 (ТЗ §5А.10, рішення 0074). На одній БД одночасно працює лише один прогін (advisory lock `RESEARCH_LOCK_ID`).
@@ -82,6 +83,7 @@ from app.ml.decision import ENTRY_RULE_WARMUP_FOLDS
 from app.ml.features import HOUR_MS
 from app.ml.models import ExperimentTrial
 from app.ml.optuna_search import OptunaDataError, OptunaInputs, load_research_inputs
+from app.ml.order_flow_columns import coverage_table
 from app.ml.research_cycle import (
     CHANGE_LINE_OR_TIMEFRAME,
     DERIVATIVES_JOURNAL_LIMIT,
@@ -146,6 +148,7 @@ from app.ml.trade_sim import TargetParams
 from app.ml.validation import (
     H4_MS,
     TIMEFRAME_NAMES,
+    OrderFlowCoverage,
     ResearchSplit,
     SplitLeakError,
     journal_trial_count,
@@ -292,8 +295,10 @@ ORDER_FLOW_REFUSAL_HINTS: Final[Mapping[str, str]] = {
         "рішенні 0060, розділ 3"
     ),
     "not_covered": (
-        "потік ордерів не покриває train якогось фолду (прогалина order_flow чи немає годин): python -m "
-        "app.jobs.enqueue order-flow; прогалини, які не закриваються (ADA 2021), — рішення власника (рішення 0060)"
+        "немає рядків годин потоку ордерів або прогалини викидають забагато рядків. Прогалина на весь ряд — потік "
+        "завантажено раніше за свічки: python -m app.jobs.enqueue order-flow перезвірить завантажені доби без нового "
+        "завантаження. Втрати за символом і фолдом — python -m app.ml.order_flow_columns --coverage. Меж не змінювати: "
+        "лише новим рішенням (рішення 0060, розділ 4)"
     ),
     "repeated": "етап на цих фолдах уже прогнано (або пошук пройшов бюджет): повтор — прихований вибір",
     "holdout_opened": "hold-out відрізка вже відкривали: дослідження після перегляду — підгонка під нього",
@@ -981,6 +986,7 @@ def render_order_flow(
             started_ms=started_ms,
             finished_ms=finished_ms,
         ),
+        *_coverage_section(report.coverage),
         "## Перегляд Gate G1",
         "",
         "`direct` (пряме 3-класове прогнозування) і meta на правилі лінії з ітерації 1 варіанта B — з фічами потоку "
@@ -1030,6 +1036,7 @@ def render_order_flow_search(
             started_ms=started_ms,
             finished_ms=finished_ms,
         ),
+        *_coverage_section(report.coverage),
         *_signals_section(report.signals),
         "## Пошук",
         "",
@@ -1062,6 +1069,19 @@ def render_order_flow_search(
         ]
     )
     return "\n".join(lines)
+
+
+def _coverage_section(coverage: OrderFlowCoverage) -> list[str]:
+    """Рядки, які викинули прогалини потоку ордерів (рішення 0060, розділ 4), і чого з цим прогоном не порівнювати."""
+    return [
+        "## Рядки, викинуті через прогалини потоку ордерів",
+        "",
+        *coverage_table(coverage),
+        "",
+        "Маска одна для `direct` і meta. **Різницю з `exp-0005` (BTC) чи `exp-0010` (ETH) не можна приписувати лише "
+        "потоку ордерів:** відрізняються ще й інші колонки, набір рядків, комісія та семантика бектесту.",
+        "",
+    ]
 
 
 def _signals_section(signals: Sequence[StageTwoSignal]) -> list[str]:

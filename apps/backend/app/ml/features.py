@@ -23,7 +23,8 @@ Funding пише прохід свічок: це подія строго до р
 `order_flow_hourly` читаються за тим самим правилом часу, що інші годинні деривативи (години, що закрились до
 `T - DERIVATIVE_LAG_MS`, вікно `ORDER_FLOW_BARS`). Нульовий знаменник дає NaN, і рядок не рахується, як за прогалини.
 Джерело не входить у `DERIVATIVE_SOURCES` і `FEATURE_GAP_SOURCES` (їх читає live): без вікна покриття воно вмикається
-лише явно, а з вікном — лише коли ряд завантажено (це робить тільки стадія `order_flow`). З ним колонок рівно 30:
+лише явно, а з вікном — лише коли ряд завантажено (це робить тільки стадія `order_flow`). Відкрита прогалина, рядок
+години якої є, у train його не вимикає, а викидає рядки (`_source_covers`, розділ 4 рішення). З ним колонок рівно 30:
 `liq_ratio` і дві колонки `ORDER_FLOW_REPLACED_PRICE_COLUMNS` поступаються трьом фічам `ORDER_FLOW_COLUMNS`.
 Допуск, артефакт і live таких колонок не приймають (`require_tradable_columns`).
 """
@@ -369,8 +370,8 @@ class LiquidationBar:
 class OrderFlowBar:
     """Угоди години `ts_ms` з `order_flow_hourly`: кількість і номінал USDT за стороною taker (рішення 0060).
 
-    Година без угод — нулі (дані, не прогалина). Година з RPI-угодами чи розбіжністю з `volume` до фіч не доходить:
-    вона — прогалина `order_flow` (завантажувач її не передає).
+    Година без угод — нулі (дані, не прогалина). Години з RPI-угодами завантажувач не передає. Година, чий обсяг не
+    збігся з `volume`, тут є, але до фіч не доходить: її відкрита прогалина викидає рядки, що її читають.
     """
 
     ts_ms: int
@@ -436,7 +437,8 @@ def sources_covering(
 ) -> frozenset[str]:
     """Джерела деривативів і потоку ордерів, чия історія покриває `[start_ms, end_ms)` в кожному символі.
 
-    Межі вирівняні за годиною. Порожній набір символів не вмикає жодного джерела.
+    Межі вирівняні за годиною. Порожній набір символів не вмикає жодного джерела. Відкрита прогалина вимикає джерело;
+    лише для потоку ордерів, коли рядок години є, вона викидає рядки, що її читають (`_source_covers`).
     """
     start, end = _aligned_bounds(start_ms, end_ms)
     if not series:
@@ -1273,8 +1275,57 @@ def _source_covers(data: SymbolData, source: str, start: int, end: int) -> bool:
         return not window_has_gap(explicit, start_ms=start, end_ms=end) and not window_has_gap(
             holes, start_ms=start, end_ms=end
         )
+    if source == SOURCE_ORDER_FLOW:
+        # Відкрита прогалина з рядком години (обсяг архіву не збігся зі свічкою) джерела не вимикає: рядки, що читають
+        # цю годину, викидає `_derivative_blocked` (рішення 0060, розділ 4). Скільки їх можна втратити — межі стадії
+        # (`validation.require_order_flow_features`). Рядка немає чи він з RPI-угодами — джерело не покриває.
+        explicit = ()
     stamps = _source_timestamps(data, source)
     return not _window_blocked(explicit, stamps, start, end, HOUR_MS)
+
+
+def order_flow_row_loss(data: SymbolData, times_ms: Sequence[int]) -> tuple[BoolArray, BoolArray]:
+    """Рядки рішень `times_ms`: які дають свічки і які з них викидає потік ордерів (рішення 0060, розділ 4).
+
+    Перший масив — повне вікно `FEATURE_LOOKBACK_BARS` свічок без відкритої прогалини, як у `compute_features()`.
+    Другий — рядок першого масиву, який фічі потоку ордерів скасовують: дірка чи відкрита прогалина в годинах, які
+    вони читають, або нульовий знаменник. Правило — ті самі функції, що в `compute_features()`. Мітки не читаються.
+    """
+    series = _Series(
+        hourly={},
+        order_flow=_validate_order_flow(data.order_flow),
+        funding_times=np.empty(0, dtype=np.int64),
+        funding_rates=np.empty(0, dtype=np.float64),
+        gaps=_validate_gaps(data.gaps),
+    )
+    opens = np.array(sorted({_require_ms("open_time_ms", bar.open_time_ms) for bar in data.candles}), dtype=np.int64)
+    candle_gaps = series.gaps.get(CANDLE_SOURCE, ())
+    by_candles = np.zeros(len(times_ms), dtype=np.bool_)
+    dropped = np.zeros(len(times_ms), dtype=np.bool_)
+    for index, as_of in enumerate(times_ms):
+        start = as_of - FEATURE_LOOKBACK_MS
+        if start < 0:
+            continue
+        first, last = np.searchsorted(opens, (start, as_of), side="left").tolist()
+        if last - first != FEATURE_LOOKBACK_BARS or window_has_gap(candle_gaps, start_ms=start, end_ms=as_of):
+            continue
+        by_candles[index] = True
+        if _derivative_blocked(SOURCE_ORDER_FLOW, series, as_of):
+            dropped[index] = True
+            continue
+        found = _order_flow_features(series.order_flow, as_of - DERIVATIVE_LAG_MS)
+        dropped[index] = not all(math.isfinite(value) for value in found.values())
+    return by_candles, dropped
+
+
+def order_flow_gap_hours(data: SymbolData, *, start_ms: int, end_ms: int) -> int:
+    """Скільки годин `[start_ms, end_ms)` потік ордерів не має: відкрита прогалина або немає рядка години."""
+    start, end = _aligned_bounds(start_ms, end_ms)
+    good = {bar.ts_ms for bar in data.order_flow if start <= bar.ts_ms < end}
+    for gap in data.gaps.get(SOURCE_ORDER_FLOW, ()):
+        lo = max(gap.from_ms - gap.from_ms % HOUR_MS, start)
+        good.difference_update(range(lo, min(gap.to_ms, end), HOUR_MS))
+    return (end - start) // HOUR_MS - len(good)
 
 
 def _source_timestamps(data: SymbolData, source: str) -> list[int]:

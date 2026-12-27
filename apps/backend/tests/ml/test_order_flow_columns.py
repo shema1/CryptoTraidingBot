@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import json
 import math
 import re
 from decimal import Decimal
@@ -11,17 +12,18 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from sqlalchemy import insert
+from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 
 from app.core.config import DEFAULT_RESEARCH_SYMBOLS, H1_MS
 from app.data.gaps import GapRange
-from app.data.models import Candle, DataGap
+from app.data.models import Candle, DataGap, OrderFlowHourly
 from app.ml.features import (
     DERIVATIVE_SOURCES,
     EMA_FAST,
     FEATURE_LOOKBACK_BARS,
     FEATURE_LOOKBACK_MS,
+    ORDER_FLOW_BARS,
     ORDER_FLOW_REPLACED_PRICE_COLUMNS,
     PRICE_COLUMNS,
     SOURCE_ORDER_FLOW,
@@ -30,16 +32,32 @@ from app.ml.features import (
     compute_features,
     feature_columns,
 )
+from app.ml.models import ExperimentTrial
 from app.ml.order_flow_columns import (
     DEFAULT_EXPERIMENTS,
+    EXIT_NOT_COVERED,
     ChoiceDataError,
+    CoverageReport,
+    _print_coverage,
+    build_coverage,
     choose_from_series,
     common_train_window,
     load_series,
     load_splits,
+    render_coverage,
 )
+from app.ml.research import EXIT_ORDER_FLOW_REFUSED
 from app.ml.research_cycle import ORDER_FLOW_CHOICE_SYMBOLS, ORDER_FLOW_CHOICE_WINDOW_MS
-from app.ml.validation import H4_MS, build_split, train_coverage_ms
+from app.ml.validation import (
+    H4_MS,
+    OrderFlowCoverage,
+    OrderFlowFoldRows,
+    build_split,
+    create_experiment,
+    train_coverage_ms,
+)
+from tests.ml.test_direct_model import _two_folds
+from tests.ml.test_meta import BTC
 
 HOUR = H1_MS
 DAY = 24 * HOUR
@@ -202,3 +220,96 @@ async def test_load_series_reads_candles_only_up_to_the_window_end(conn: AsyncCo
     data = series[SYMBOL]
     assert [bar.open_time_ms for bar in data.candles] == [start - FEATURE_LOOKBACK_MS, start, end - HOUR]
     assert data.gaps == {"candles": (GapRange(start + HOUR, start + 2 * HOUR),)}
+
+
+# ---------------------------------------------------------------- `--coverage` (T2.28, рішення 0060 розділ 4)
+
+
+def _flow_row(open_time_ms: int) -> dict[str, object]:
+    return {
+        "exchange": "bybit",
+        "symbol": BTC,
+        "open_time_ms": open_time_ms,
+        "n_trades": 5,
+        "rpi_n_trades": 0,
+        "buy_qty": Decimal(1),
+        "sell_qty": Decimal(1),
+        "buy_notional": Decimal(100),
+        "sell_notional": Decimal(90),
+        "max_trade_notional": Decimal(50),
+        "source": "archive",
+    }
+
+
+def _flow_gap(from_ms: int, to_ms: int) -> dict[str, object]:
+    return {
+        "source": SOURCE_ORDER_FLOW,
+        "exchange": "bybit",
+        "symbol": BTC,
+        "timeframe": "1h",
+        "from_ms": from_ms,
+        "to_ms": to_ms,
+        "detected_at_ms": 1,
+        "resolved_at_ms": None,
+    }
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_coverage_reads_the_split_of_the_journal_and_names_the_refusal(conn: AsyncConnection) -> None:
+    """Команда каже те саме, що вирішить стадія: втрати за символом і фолдом, межі, відмова — і нічого не пише."""
+    _books, split = _two_folds()
+    stamps = range(0, split.data_to_ms, HOUR)
+    await conn.execute(insert(Candle), [_candle_row(stamp) for stamp in stamps])
+    await conn.execute(insert(OrderFlowHourly), [_flow_row(stamp) for stamp in stamps])
+    start, _end = train_coverage_ms(split, split.folds[0].index)
+    hour = start + (FEATURE_LOOKBACK_BARS + 100) * HOUR
+    # Прогалина hold-out у підрахунок не входить: рядів після `holdout_from_ms` команда не читає.
+    await conn.execute(
+        insert(DataGap), [_flow_gap(hour, hour + HOUR), _flow_gap(split.holdout_from_ms, split.holdout_to_ms)]
+    )
+    sessions = async_sessionmaker(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
+    async with sessions() as session, session.begin():
+        experiment = await create_experiment(
+            session,
+            split=split,
+            research_line=BTC,
+            symbols=(BTC,),
+            label_type="meta",
+            primary_strategy={"name": "test"},
+            params={"stage": "test"},
+            seed=1,
+        )
+    async with sessions() as session:
+        (report,) = await build_coverage(session, [experiment])
+        trials = select(func.count()).select_from(ExperimentTrial)
+        assert (await session.execute(trials)).scalar_one() == 0
+    assert (report.experiment, report.refusal) == (experiment, None)
+    assert [(row.fold_index, row.train_dropped) for row in report.coverage.rows] == [
+        (fold.index, ORDER_FLOW_BARS) for fold in split.folds
+    ]
+    assert report.coverage.gap_hours == {BTC: 0}
+    assert f"## Розбивка `{experiment}` — у межах" in render_coverage([report])
+
+    # Потік завантажено раніше за свічки: прогалина на весь ряд — відмова, а втрати все одно видно.
+    await conn.execute(insert(DataGap), [_flow_gap(0, hour), _flow_gap(hour + HOUR, split.holdout_from_ms)])
+    async with sessions() as session:
+        (refused,) = await build_coverage(session, [experiment])
+    assert refused.refusal is not None
+    assert "25%" in refused.refusal
+    assert all(row.train_dropped == row.train_rows > 0 for row in refused.coverage.rows)
+    assert "**стадія відмовить:**" in render_coverage([refused])
+
+
+def test_refused_coverage_exits_18(capsys: pytest.CaptureFixture[str]) -> None:
+    rows = (OrderFlowFoldRows(BTC, 0, train_rows=100, train_dropped=26, oos_rows=10, oos_dropped=1),)
+    coverage = OrderFlowCoverage(rows=rows, gap_hours={BTC: 3})
+    passed = CoverageReport(experiment="exp-0005", coverage=coverage, refusal=None)
+    refused = CoverageReport(experiment="exp-0010", coverage=coverage, refusal="понад межу")
+    assert _print_coverage([passed], as_json=False) == 0
+    assert f"| {BTC} | 0 | 100 | 26 (26.0%) | 10 | 1 (10.0%) |" in capsys.readouterr().out
+    assert _print_coverage([passed, refused], as_json=True) == EXIT_NOT_COVERED == EXIT_ORDER_FLOW_REFUSED == 18
+    # Після JSON — рядок лога: без `configure_logging` structlog пише в stdout.
+    printed, _end = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    assert [item["refusal"] for item in printed] == [None, "понад межу"]
+    assert printed[1]["rows"][0]["train_dropped"] == 26

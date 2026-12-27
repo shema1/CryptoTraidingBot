@@ -75,6 +75,7 @@ from app.ml.strategy import (
 from app.ml.trade_sim import MetaSample, NoAtr, TargetParams, atr_before_entry, label_meta, label_span, sample_weights
 from app.ml.validation import (
     DERIVATIVES_META_STAGE,
+    ORDER_FLOW_COVERAGE_KEY,
     ORDER_FLOW_META_STAGE,
     SUPPORTED_BAR_MS,
     Fold,
@@ -771,11 +772,16 @@ async def run_meta_experiment(
     own_stages = (DERIVATIVES_META_STAGE,) if spec.needs_derivatives else (_META_STAGE, ORDER_FLOW_META_STAGE)
     if stage not in own_stages:
         raise ValueError("стадія meta-експерименту не відповідає правилу (рішення 0057: деривативи — власна стадія)")
+    stage_params: dict[str, Any] = {}
     if stage == ORDER_FLOW_META_STAGE:
         # Спроба стадії потоку ордерів без його фіч лише збільшила б N (рішення 0060): відмова до експерименту.
-        require_order_flow_features(
-            feature_data, tuple(history.symbol for history in _books(histories, trading_symbol)), split
+        coverage = await asyncio.to_thread(
+            require_order_flow_features,
+            feature_data,
+            tuple(history.symbol for history in _books(histories, trading_symbol)),
+            split,
         )
+        stage_params[ORDER_FLOW_COVERAGE_KEY] = coverage.payload()
     recipe = meta_recipe(shuffled_labels=shuffled_labels, min_probability=min_probability)
     # Спроба лишається meta (`stage` у її `params` — з `meta_recipe`), а експеримент — у своїй стадії.
     recipe["stage"] = stage
@@ -800,7 +806,7 @@ async def run_meta_experiment(
         symbols=symbols,
         label_type="meta",
         primary_strategy=spec.metadata(),
-        params=recipe,
+        params={**recipe, **stage_params},
         seed=seed,
     )
     try:

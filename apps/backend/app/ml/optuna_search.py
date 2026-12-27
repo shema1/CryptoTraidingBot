@@ -82,6 +82,7 @@ from app.ml.models import Experiment, ExperimentTrial
 from app.ml.strategy import PRIMARY_CANDIDATES, StrategySpec, SymbolHistory, executed_trade_count
 from app.ml.trade_sim import SimCandle, TargetParams
 from app.ml.validation import (
+    ORDER_FLOW_COVERAGE_KEY,
     ORDER_FLOW_OPTUNA_STAGE,
     ResearchSplit,
     SplitLeakError,
@@ -713,9 +714,13 @@ async def run_optuna_study(
     _budget(n_trials, trial_bounds)
     if type(spec) is not StrategySpec or spec not in PRIMARY_CANDIDATES:
         raise OptunaParamsError("Optuna вчиться лише на зафіксованому кандидаті")
+    stage_params: dict[str, Any] = {"stage": stage}
     if stage == ORDER_FLOW_OPTUNA_STAGE:
         # Точка пошуку потоку ордерів без його фіч лише збільшила б N (рішення 0060): відмова до будь-якого запису.
-        require_order_flow_features(feature_data, tuple(history.symbol for history in histories), split)
+        coverage = await asyncio.to_thread(
+            require_order_flow_features, feature_data, tuple(history.symbol for history in histories), split
+        )
+        stage_params[ORDER_FLOW_COVERAGE_KEY] = coverage.payload()
     target = params if params is not None else TargetParams()
     if type(target) is not TargetParams:
         raise OptunaParamsError("таргет має бути TargetParams")
@@ -740,7 +745,7 @@ async def run_optuna_study(
         ),
         experiment_id=experiment_id,
         on_created=on_created,
-        stage=stage,
+        stage_params=stage_params,
     )
     replayed = await _load_replay(sessions, created)
     if len(replayed) >= n_trials:
@@ -1417,8 +1422,9 @@ async def _ensure_experiment(
     backtest: Mapping[str, Any],
     experiment_id: str | None,
     on_created: CreatedHook | None,
-    stage: str,
+    stage_params: Mapping[str, Any],
 ) -> str:
+    """`stage_params` — `stage` пошуку і, для потоку ордерів, межі та втрати рядків (`ORDER_FLOW_COVERAGE_KEY`)."""
     from app.ml.meta_model import META_MIN_PROBABILITY, meta_recipe
 
     if experiment_id is not None:
@@ -1438,11 +1444,11 @@ async def _ensure_experiment(
                 max_notional_per_symbol_usd=Decimal(1),
                 experiment_id=experiment_id,
             )
-            _match_experiment(experiment, request, target, costs, backtest, stage=stage)
+            _match_experiment(experiment, request, target, costs, backtest, stage=stage_params["stage"])
         return experiment_id
     recipe = meta_recipe(shuffled_labels=False, min_probability=META_MIN_PROBABILITY)
     # Стадія — лише в експерименті: спроби лишаються meta (`MetaRun.trial_params()`), як у стадіях деривативів.
-    recipe["stage"] = stage
+    recipe.update(stage_params)
     recipe["optuna_search"] = search_space_payload()
     recipe["target"] = target_payload(target)
     recipe["costs"] = costs_payload(costs)

@@ -86,6 +86,7 @@ from app.ml.trade_sim import (
 )
 from app.ml.validation import (
     DIRECT_STAGE,
+    ORDER_FLOW_COVERAGE_KEY,
     ORDER_FLOW_DIRECT_STAGE,
     SUPPORTED_BAR_MS,
     DirectFoldRuns,
@@ -391,10 +392,15 @@ async def run_direct_experiment(
     """
     if stage not in (DIRECT_STAGE, ORDER_FLOW_DIRECT_STAGE):
         raise ValueError("стадія direct-експерименту — ітерація 2 або етап 1 потоку ордерів (рішення 0060)")
+    stage_params: dict[str, Any] = {"stage": stage}
     if stage == ORDER_FLOW_DIRECT_STAGE:
-        require_order_flow_features(
-            feature_data, tuple(history.symbol for history in _books(histories, trading_symbol)), split
+        coverage = await asyncio.to_thread(
+            require_order_flow_features,
+            feature_data,
+            tuple(history.symbol for history in _books(histories, trading_symbol)),
+            split,
         )
+        stage_params[ORDER_FLOW_COVERAGE_KEY] = coverage.payload()
     target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
     cost_model = costs if costs is not None else CostModel()
     recipe = {
@@ -415,7 +421,7 @@ async def run_direct_experiment(
         symbols=symbols,
         label_type="direct",
         primary_strategy={},
-        params={**recipe, "stage": stage},
+        params={**recipe, **stage_params},
         seed=seed,
     )
     try:

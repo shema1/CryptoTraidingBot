@@ -77,6 +77,7 @@ from app.ml.validation import (
     ORDER_FLOW_META_STAGE,
     ORDER_FLOW_OPTUNA_STAGE,
     BacktestSettings,
+    OrderFlowCoverage,
     OrderFlowNotCovered,
     RecordedTrial,
     ResearchSplit,
@@ -995,7 +996,8 @@ class OrderFlowRefused(ValueError):
 
     `columns_not_chosen` — колонки, що поступаються потоку ордерів, ще не обрано; `choice_mismatch` — train першого
     фолду або символи не ті, на яких їх обрано (`ORDER_FLOW_CHOICE_*`); `not_covered` — потік ордерів не покриває
-    train якогось фолду (без нових фіч спроба лише збільшила б N); `repeated` — етап 1 на цих фолдах уже прогнано
+    train якогось фолду (без нових фіч спроба лише збільшила б N) або його прогалини викидають більше рядків, ніж
+    дозволяють межі рішення 0060 (`ORDER_FLOW_MAX_*`); `repeated` — етап 1 на цих фолдах уже прогнано
     або пошук пройшов бюджет; `holdout_opened` — відрізок уже відкривали; `budget_line` / `budget_journal` — план
     не вміщується в бюджет; `missing` / `inconsistent` — для пошуку немає етапу 1 лінії на цих фолдах або журнал не
     збігається з прогоном; `no_signal` — етап 1 не виконав умови етапу 2; `direct_search_missing` — умову виконав
@@ -1027,11 +1029,15 @@ class StageTwoSignal:
 
 @dataclass(frozen=True, slots=True)
 class OrderFlowReport:
-    """Етап 1 стадії `order_flow` однієї лінії: перегляди G1 і умова етапу 2. Hold-out не відкривається."""
+    """Етап 1 стадії `order_flow` однієї лінії: перегляди G1 і умова етапу 2. Hold-out не відкривається.
+
+    `coverage` — рядки, які викинули прогалини потоку ордерів, за символом і фолдом.
+    """
 
     rules: tuple[RuleResult, ...]
     signals: tuple[StageTwoSignal, ...]
     next_step: str
+    coverage: OrderFlowCoverage
     hold_out_opened: bool = False
 
 
@@ -1039,7 +1045,7 @@ class OrderFlowReport:
 class OrderFlowSearchReport:
     """Етап 2 (Optuna) стадії `order_flow` однієї лінії. `best` — найкраща `COMPLETE`-точка за метрикою пошуку.
 
-    `stopped` — пошук зупинено межею N журналу (`ORDER_FLOW_JOURNAL_LIMIT`) до бюджету лінії.
+    `stopped` — пошук зупинено межею N журналу (`ORDER_FLOW_JOURNAL_LIMIT`) до бюджету лінії. `coverage` — як в етапі 1.
     """
 
     experiment_id: str
@@ -1049,6 +1055,7 @@ class OrderFlowSearchReport:
     best: RuleResult | None
     signals: tuple[StageTwoSignal, ...]
     next_step: str
+    coverage: OrderFlowCoverage
     hold_out_opened: bool = False
 
 
@@ -1119,9 +1126,9 @@ def _require_order_flow_inputs(
     histories: Sequence[SymbolHistory],
     feature_data: Mapping[str, SymbolData] | None,
     split: ResearchSplit,
-) -> None:
-    """Колонки обрано на цій розбивці й символах, а потік ордерів покриває train кожного фолду — інакше
-    `OrderFlowRefused` до будь-якого запису."""
+) -> OrderFlowCoverage:
+    """Колонки обрано на цій розбивці й символах, потік ордерів покриває train кожного фолду, а прогалини викидають не
+    більше рядків, ніж дозволяє рішення 0060, — інакше `OrderFlowRefused` до будь-якого запису. Повертає втрати."""
     symbols = tuple(history.symbol for history in histories)
     try:
         feature_columns(frozenset({SOURCE_ORDER_FLOW}))
@@ -1135,7 +1142,7 @@ def _require_order_flow_inputs(
             f"а в прогоні {window} і {sorted(symbols)} (рішення 0060, розділ 3)",
         )
     try:
-        require_order_flow_features(feature_data, symbols, split)
+        return require_order_flow_features(feature_data, symbols, split)
     except OrderFlowNotCovered as exc:
         raise OrderFlowRefused("not_covered", str(exc)) from exc
 
@@ -1164,13 +1171,14 @@ async def run_order_flow_research(
        meta.
     2. Перегляди G1 — після запису обох спроб; умова етапу 2 (`stage_two_condition`) — з фолдів спроб у журналі.
 
-    Колонки потоку ордерів мають бути обрані, а його ряд — покривати train кожного фолду (`not_covered`); повтор на
+    Колонки потоку ордерів мають бути обрані, а його ряд — покривати train кожного фолду в межах втрат рядків через
+    прогалини (`not_covered`, `require_order_flow_features`; втрати — у звіті й `experiments.params`); повтор на
     тих самих фолдах (будь-який seed), відкритий відрізок, бюджет лінії (`ORDER_FLOW_STAGE_ONE_TRIALS` спроб етапу 1)
     і журналу (`ORDER_FLOW_STAGE_ONE_JOURNAL_LIMIT` після етапу) — `OrderFlowRefused` до будь-якого запису; перевірка
     повторюється під lock журналу й лінії в транзакції `direct`. Таймфрейм і таргет (варіант B) задає раннер.
     """
     meta_spec = _order_flow_meta_rule(trading_symbol)
-    _require_order_flow_inputs(histories, feature_data, split)
+    coverage = await asyncio.to_thread(_require_order_flow_inputs, histories, feature_data, split)
     target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
     cost_model = costs if costs is not None else CostModel()
     async with sessions() as session:
@@ -1276,6 +1284,7 @@ async def run_order_flow_research(
         rules=rules,
         signals=signals,
         next_step=order_flow_verdict(signals, g1_passed=any(item.passed for item in rules)),
+        coverage=coverage,
     )
 
 
@@ -1310,7 +1319,7 @@ async def run_order_flow_search(
     `sampler` і `pruner` — лише для тестів: пошук бере TPE із seed і медіанний pruner, як задача воркера.
     """
     meta_spec = _order_flow_meta_rule(trading_symbol)
-    _require_order_flow_inputs(histories, feature_data, split)
+    coverage = await asyncio.to_thread(_require_order_flow_inputs, histories, feature_data, split)
     target = params if params is not None else TargetParams(horizon_bars=split.horizon_bars)
     cost_model = costs if costs is not None else CostModel()
     symbols = tuple(history.symbol for history in histories)
@@ -1419,6 +1428,7 @@ async def run_order_flow_search(
         best=rule,
         signals=signals,
         next_step=ORDER_FLOW_SEPARATE_TASK if rule is not None and rule.passed else ORDER_FLOW_STOP,
+        coverage=coverage,
     )
 
 

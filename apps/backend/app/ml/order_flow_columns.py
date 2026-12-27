@@ -14,8 +14,13 @@
 команда його звіряє, порядок звірки — у рішенні 0060. `dist_ema_20` і `ema20_slope` пропорційні (кореляція 1), тож
 яку з них названо на кроці 1, вирішує похибка float: інша назва лише там вибору не спростовує.
 
-Коди виходу: 0 — вибір надруковано; 1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 13 — експерименту
-чи свічок немає або вікно порожнє; 15 — конфіг невалідний.
+`--coverage` замість вибору рахує рядки, які викинуть прогалини потоку ордерів, за символом і фолдом тих самих
+розбивок (`validation.measure_order_flow_coverage`, рішення 0060 розділ 4), і каже, чи пропустить їх стадія. Теж лише
+читання БД: свічки, години й прогалини до `holdout_from_ms`, без міток і без hold-out.
+
+Коди виходу: 0 — вибір чи втрати надруковано; 1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 13 —
+експерименту чи свічок немає або вікно порожнє; 15 — конфіг невалідний; 18 — `--coverage`: стадія відмовить
+(`not_covered`), причина надрукована.
 """
 
 from __future__ import annotations
@@ -26,7 +31,8 @@ import datetime as dt
 import json
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from decimal import Decimal
 from typing import Any, Final
 
 import numpy as np
@@ -43,16 +49,30 @@ from app.data.models import Candle
 from app.ml.features import (
     FEATURE_LOOKBACK_MS,
     HOUR_MS,
+    SOURCE_ORDER_FLOW,
     CandleBar,
     FeatureRows,
     PriceColumnChoice,
     SymbolData,
     compute_features,
     load_feature_gaps,
+    load_order_flow,
     select_replaced_price_columns,
 )
 from app.ml.models import Experiment
-from app.ml.validation import ResearchSplit, SplitLeakError, split_from_payload, train_coverage_ms
+from app.ml.validation import (
+    ORDER_FLOW_GAP_HOURS_FROM_MS,
+    ORDER_FLOW_MAX_GAP_HOURS,
+    ORDER_FLOW_MAX_TRAIN_LOSS,
+    OrderFlowCoverage,
+    OrderFlowNotCovered,
+    ResearchSplit,
+    SplitLeakError,
+    measure_order_flow_coverage,
+    require_order_flow_features,
+    split_from_payload,
+    train_coverage_ms,
+)
 
 _LOG = get_logger("app.ml.order_flow_columns")
 
@@ -64,6 +84,8 @@ EXIT_UNCAUGHT: Final = 1
 EXIT_DB_UNAVAILABLE: Final = 11
 EXIT_DATA_MISSING: Final = 13
 EXIT_CONFIG_INVALID: Final = 15
+# Той самий код, яким відмовляє сама стадія (`research.EXIT_ORDER_FLOW_REFUSED`).
+EXIT_NOT_COVERED: Final = 18
 
 
 class ChoiceDataError(ValueError):
@@ -90,6 +112,18 @@ class ChoiceReport:
             "dropped": list(self.choice.dropped),
             "constant": f"ORDER_FLOW_REPLACED_PRICE_COLUMNS = {tuple(self.choice.dropped)!r}",
         }
+
+
+@dataclass(frozen=True, slots=True)
+class CoverageReport:
+    """Втрати рядків на розбивці експерименту. `refusal` — чому стадія `order_flow` відмовить (`None` — пропустить)."""
+
+    experiment: str
+    coverage: OrderFlowCoverage
+    refusal: str | None
+
+    def payload(self) -> dict[str, Any]:
+        return {"experiment": self.experiment, "refusal": self.refusal, **self.coverage.payload()}
 
 
 def common_train_window(splits: Sequence[ResearchSplit]) -> tuple[int, int]:
@@ -187,6 +221,76 @@ async def build_report(session: AsyncSession, experiment_ids: Sequence[str]) -> 
     return ChoiceReport(experiments=tuple(experiment_ids), symbols=symbols, window_ms=(start, end), choice=choice)
 
 
+async def build_coverage(session: AsyncSession, experiment_ids: Sequence[str]) -> tuple[CoverageReport, ...]:
+    """Втрати рядків через прогалини потоку ордерів на розбивках експериментів. Читає лише до `holdout_from_ms`."""
+    splits, symbols = await load_splits(session, experiment_ids)
+    loaded: dict[tuple[int, int], dict[str, SymbolData]] = {}
+    reports: list[CoverageReport] = []
+    for experiment_id, split in zip(experiment_ids, splits, strict=True):
+        window = (split.data_from_ms, split.holdout_from_ms)
+        if window not in loaded:
+            loaded[window] = await _with_order_flow(session, symbols, start_ms=window[0], end_ms=window[1])
+        series = loaded[window]
+        refusal: str | None = None
+        try:
+            coverage = await asyncio.to_thread(require_order_flow_features, series, symbols, split)
+        except OrderFlowNotCovered as exc:
+            refusal = str(exc)
+            coverage = await asyncio.to_thread(measure_order_flow_coverage, series, split)
+        reports.append(CoverageReport(experiment=experiment_id, coverage=coverage, refusal=refusal))
+    return tuple(reports)
+
+
+async def _with_order_flow(
+    session: AsyncSession, symbols: Sequence[str], *, start_ms: int, end_ms: int
+) -> dict[str, SymbolData]:
+    series = await load_series(session, symbols, start_ms=start_ms, end_ms=end_ms)
+    lo = max(0, start_ms - FEATURE_LOOKBACK_MS)
+    for symbol, data in series.items():
+        flow, gaps = await load_order_flow(session, exchange=EXCHANGE, symbol=symbol, start_ms=lo, end_ms=end_ms)
+        series[symbol] = replace(data, order_flow=flow, gaps={**data.gaps, SOURCE_ORDER_FLOW: gaps})
+    return series
+
+
+def coverage_table(coverage: OrderFlowCoverage) -> list[str]:
+    """Таблиця втрат і межі — рядки Markdown для звіту стадії й цієї команди."""
+    lines = [
+        "| Символ | Фолд | Train: рядків | Train: викинуто | OOS: рядків | OOS: викинуто |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in coverage.rows:
+        lines.append(
+            f"| {row.symbol} | {row.fold_index} | {row.train_rows} | {_lost(row.train_dropped, row.train_rows)} "
+            f"| {row.oos_rows} | {_lost(row.oos_dropped, row.oos_rows)} |"
+        )
+    hours = ", ".join(f"{symbol} — {count}" for symbol, count in coverage.gap_hours.items())
+    lines.extend(
+        [
+            "",
+            "Рядок — свічка рішення з повним вікном свічок; викинуто — якщо він читає годину, де обсяг архіву угод не "
+            "збігся зі свічкою (або свічки немає), чи годину без угод у знаменнику. Рядок без мітки (на 4h — і без "
+            "ATR на початку історії) теж порахований, тож у навчанні рядків може бути менше.",
+            "",
+            f"Годин прогалин від {_iso(ORDER_FLOW_GAP_HOURS_FROM_MS)} до hold-out: {hours}. Межі, зафіксовані до "
+            f"прогону: викинуто не більше {ORDER_FLOW_MAX_TRAIN_LOSS:.0%} рядків train символу у фолді і не більше "
+            f"{ORDER_FLOW_MAX_GAP_HOURS} таких годин.",
+        ]
+    )
+    return lines
+
+
+def _lost(dropped: int, rows: int) -> str:
+    return f"{dropped} ({Decimal(dropped) / Decimal(rows):.1%})" if rows else f"{dropped}"
+
+
+def render_coverage(reports: Sequence[CoverageReport]) -> str:
+    lines = ["# Рядки, які викинуть прогалини потоку ордерів (рішення 0060, розділ 4)", ""]
+    for report in reports:
+        verdict = "у межах" if report.refusal is None else f"**стадія відмовить:** {report.refusal}"
+        lines += [f"## Розбивка `{report.experiment}` — {verdict}", "", *coverage_table(report.coverage), ""]
+    return "\n".join(lines)
+
+
 def render_markdown(report: ChoiceReport) -> str:
     payload = report.payload()
     lines = [
@@ -206,7 +310,7 @@ def render_markdown(report: ChoiceReport) -> str:
     return "\n".join(lines)
 
 
-async def run(settings: Settings, *, experiment_ids: Sequence[str], as_json: bool) -> int:
+async def run(settings: Settings, *, experiment_ids: Sequence[str], as_json: bool, coverage: bool = False) -> int:
     try:
         url = settings.database_url()
     except ValueError:
@@ -215,6 +319,8 @@ async def run(settings: Settings, *, experiment_ids: Sequence[str], as_json: boo
     engine = create_engine(url)
     try:
         async with session_factory(engine)() as session:
+            if coverage:
+                return _print_coverage(await build_coverage(session, experiment_ids), as_json=as_json)
             report = await build_report(session, experiment_ids)
     except ChoiceDataError as exc:
         _LOG.error("order_flow_columns_data_missing", reason=str(exc)[:200])
@@ -230,6 +336,17 @@ async def run(settings: Settings, *, experiment_ids: Sequence[str], as_json: boo
     else:
         sys.stdout.write(render_markdown(report))
     return EXIT_OK
+
+
+def _print_coverage(reports: Sequence[CoverageReport], *, as_json: bool) -> int:
+    refused = [report.experiment for report in reports if report.refusal is not None]
+    if as_json:
+        text = json.dumps([report.payload() for report in reports], ensure_ascii=False, indent=2) + "\n"
+    else:
+        text = render_coverage(reports)
+    sys.stdout.write(text)
+    _LOG.info("order_flow_coverage_measured", experiments=[report.experiment for report in reports], refused=refused)
+    return EXIT_NOT_COVERED if refused else EXIT_OK
 
 
 def _subset(rows: FeatureRows, mask: np.ndarray[Any, np.dtype[np.bool_]]) -> FeatureRows:
@@ -263,6 +380,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         default=[],
         help="експеримент лінії (можна кілька; без — " + ", ".join(DEFAULT_EXPERIMENTS) + ")",
     )
+    parser.add_argument(
+        "--coverage",
+        action="store_true",
+        help="замість вибору колонок — скільки рядків кожного символу й фолду викинуть прогалини потоку ордерів",
+    )
     parser.add_argument("--json", action="store_true", help="JSON замість Markdown")
     return parser.parse_args(list(argv) if argv is not None else None)
 
@@ -277,7 +399,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(settings, process="research")
     try:
         return asyncio.run(
-            run(settings, experiment_ids=tuple(args.experiment) or DEFAULT_EXPERIMENTS, as_json=args.json)
+            run(
+                settings,
+                experiment_ids=tuple(args.experiment) or DEFAULT_EXPERIMENTS,
+                as_json=args.json,
+                coverage=args.coverage,
+            )
         )
     except (SystemExit, KeyboardInterrupt):
         raise

@@ -35,7 +35,7 @@ from app.ml.score_quality import FoldQuality, fold_quality
 from app.ml.statistics import G1_DSR, G1_EVALUATED_FOLDS, G1Preview, GateDecision
 from app.ml.strategy import BREAKOUT, EMA_CROSS, PRIMARY_CANDIDATES, PrimarySelection, StrategySpec
 from app.ml.trade_sim import SimCandle, TargetParams
-from app.ml.validation import build_split
+from app.ml.validation import OrderFlowCoverage, OrderFlowFoldRows, build_split
 from app.risk.costs import CostModel
 from tests.db.dbutil import owner_begin
 from tests.risk.conftest import instrument
@@ -887,6 +887,27 @@ def _order_flow_inputs() -> Any:
     return SimpleNamespace(split=split, histories=(SimpleNamespace(symbol=BTC, candles=_flat_bars(1500)),))
 
 
+def _order_flow_coverage() -> OrderFlowCoverage:
+    return OrderFlowCoverage(
+        rows=(
+            OrderFlowFoldRows(BTC, 0, train_rows=2000, train_dropped=250, oos_rows=540, oos_dropped=0),
+            OrderFlowFoldRows(BTC, 1, train_rows=2540, train_dropped=250, oos_rows=0, oos_dropped=0),
+        ),
+        gap_hours={BTC: 2},
+    )
+
+
+def _assert_coverage_section(markdown: str) -> None:
+    """Викинуті рядки — за символом і фолдом, OOS окремо, з межами й застереженням про порівняння."""
+    assert "## Рядки, викинуті через прогалини потоку ордерів" in markdown
+    assert f"| {BTC} | 0 | 2000 | 250 (12.5%) | 540 | 0 (0.0%) |" in markdown
+    assert f"| {BTC} | 1 | 2540 | 250 (9.8%) | 0 | 0 |" in markdown
+    assert f"Годин прогалин від 2022-01-01 00:00 UTC до hold-out: {BTC} — 2." in markdown
+    assert "не більше 25% рядків train" in markdown
+    assert "`exp-0005` (BTC) чи `exp-0010` (ETH) не можна приписувати лише потоку ордерів" in markdown
+    assert "інші колонки, набір рядків, комісія та семантика бектесту" in markdown
+
+
 _RENDER: dict[str, Any] = {
     "trading_symbol": BTC,
     "n_line_trials": 27,
@@ -910,8 +931,10 @@ def test_order_flow_report_shows_gate_condition_and_that_it_is_research_only() -
         ),
         signals=_order_flow_signals(),
         next_step=ORDER_FLOW_STOP,
+        coverage=_order_flow_coverage(),
     )
     markdown = render_order_flow(report, _order_flow_inputs(), **_RENDER)
+    _assert_coverage_section(markdown)
     assert "Hold-out **не відкривався**" in markdown
     assert "допуск, артефакт і live для моделей з цими фічами відмовляють" in markdown
     assert "| `direct_3class` (`exp-0040`, спроба 7) |" in markdown
@@ -936,8 +959,10 @@ def test_order_flow_search_report_shows_the_best_point_and_a_stop_by_the_journal
         best=_renamed(_rule(EMA_CROSS, (G1_DSR,)), "ema_cross · meta · optuna", "exp-0042"),
         signals=_order_flow_signals(),
         next_step=ORDER_FLOW_STOP,
+        coverage=_order_flow_coverage(),
     )
     markdown = render_order_flow_search(report, _order_flow_inputs(), **_RENDER)
+    _assert_coverage_section(markdown)
     assert "`exp-0042`" in markdown
     assert "12 із 30" in markdown
     assert "межею N журналу" in markdown
@@ -951,6 +976,7 @@ def test_order_flow_search_report_shows_the_best_point_and_a_stop_by_the_journal
             best=None,
             signals=_order_flow_signals(),
             next_step=ORDER_FLOW_STOP,
+            coverage=_order_flow_coverage(),
         ),
         _order_flow_inputs(),
         **_RENDER,
