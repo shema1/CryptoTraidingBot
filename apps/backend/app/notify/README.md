@@ -69,7 +69,9 @@
   `HEARTBEAT_URL`, на кожному старті; ключ `account_id`), `backup_stale` (T5.21: повної резервної копії немає понад
   26 год; ключ `reason`, повтор раз на 6 год задає `app/jobs/backup_watch.py`). `heartbeat_withheld` свідомо без правила: коротка тиша й `no_accounts` — лише лог, тиша понад 5 хв — CRITICAL `heartbeat_not_sent`. Коридор моделі (T5.8 1/3): CRITICAL
   `model_underperforms` (ключ `bot_id`), `corridor_trade_unmeasurable` (ключ `position_id`) і
-  `corridor_evaluation_failed` (ключ `bot_id`, знімає `corridor_evaluation_restored`); drift — не через каталог, а `drift.py` (розділ «Drift моделі» нижче).
+  `corridor_evaluation_failed` (ключ `bot_id`, знімає `corridor_evaluation_restored`); спробу моделі позначено
+  недійсною (T2.32, рішення 0077): CRITICAL `model_trial_invalidated` (ключ `trial_id`, поля `models` і `bots`), стан
+  нічим не знімається — повтори до «Підтвердити»; drift — не через каталог, а `drift.py` (розділ «Drift моделі» нижче).
 - `key` — назва події й ідентифікатори стану, без часу й лічильників. `SUBMISSION_UNKNOWN` — за `order_id`,
   `emergency_stop_requested` — за запуском, стартова звірка — за акаунтом.
 - `RESOLVERS` — які події знімають стан (напр. `heartbeat_restored` (dead-man's switch, `app/core/heartbeat.py`), `submission_unknown_resolved`, `emergency_stop_completed` /

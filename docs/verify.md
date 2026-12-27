@@ -161,6 +161,24 @@ GET без ключів.
 | LONG, `bid1Price = ""` двічі, далі справний рядок | дві спроби без ордера, `emergency_step_failed` (`warning`), третя закриває |
 | `RiskGate`, вхід із `fundingRate = ""`; той самий сигнал зі справним рядком | `RISK_ERROR`, `error_type: MalformedResponse`, ордера немає; потім допуск |
 
+### Модель недійсної спроби
+
+Передумова: бекенд з тестовим `CONFIRM_TOKEN`. Скрипт поза репозиторієм (`PYTHONPATH=.` з `apps/backend`) вставляє моделі
+через `tests/risk/gate_world.py`: `insert_model(status="APPROVED")` з ботом `demo` у `PAUSED`,
+`insert_model(status="CANDIDATE", linked=True)` і `linked=False`; id спроби — `trial_of`. Боти не стартують.
+
+| Дія | Очікувано |
+|---|---|
+| `POST /models/{candidate}/approve` без заголовків підтвердження | 403 `CONFIRMATION_REQUIRED` з фразою |
+| Те саме для моделі `linked=False`, з правильним підтвердженням | 409 `validation_link_broken`, в `audit_log` рядка `model.approve` немає |
+| `POST /models/trials/{id}/invalidate`, поки інше з'єднання тримає lock лінії (`_line_key`) | через ~5 с 409 `research_running`; позначки немає, рядок `trial.invalidate` в `audit_log` є |
+| Те саме після звільнення lock, новий `Idempotency-Key` | 200, `stopped_models` і `stopped_bots` називають модель і бота; у журналі CRITICAL `model_trial_invalidated` |
+| Ще раз | 409 `already_invalidated` |
+| Позначити спробу `CANDIDATE`, потім approve | 409 `trial_invalidated`, рядка `model.approve` немає |
+| `PUT /bots/{id}/pending-model` з моделлю недійсної спроби | 409 `trial_invalidated`; з моделлю `linked=False` без файлів — `model_not_tradable` |
+| `GET /models/research` | дослідження позначених спроб — `REJECTED`, `ADMISSION`, `TRIAL_INVALIDATED`; незачеплене — `APPROVED`; `tradable_models` і `approved_models` без позначених |
+| ML Studio → дослідження позначеної `CANDIDATE` | у моделей «недійсна спроба, не торгує», кнопки «Затвердити» немає |
+
 ### Веб: вхід
 
 | Дія | Очікувано |

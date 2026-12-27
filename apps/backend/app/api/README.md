@@ -221,7 +221,7 @@ Backpressure: черга на клієнта `CLIENT_QUEUE_MAX` = 32 кадри,
 | `ALERTS_UNAVAILABLE` | 503 | центру сповіщень немає (без `TELEGRAM_*`; центр без Telegram — T6.3) |
 | `ALERT_NOT_FOUND` | 404 | сповіщення минуло або було до рестарту |
 | `BOT_NOT_FOUND` / `ACCOUNT_NOT_FOUND` / `MODEL_NOT_FOUND` / `POSITION_NOT_FOUND` / `ORDER_NOT_FOUND` | 404 | сутності немає (`ACCOUNT_*`/`MODEL_*` — у тілі `POST /bots`) |
-| `COMMAND_REFUSED` | 409 | доменна команда відхилена (`BotControlRefused`); `details`: `command`, `reason` (код `app/trading/bot_control.py`: `not_stopped`, `symbol_busy`, `position_open`, `account_not_assembled`, `trading_blocked`, `model_not_tradable`, `model_market_differs`, `locked` …) і деталі відмови (без секретів). Стан не змінено |
+| `COMMAND_REFUSED` | 409 | доменна команда відхилена (`BotControlRefused`); `details`: `command`, `reason` (код `app/trading/bot_control.py`: `not_stopped`, `symbol_busy`, `position_open`, `account_not_assembled`, `trading_blocked`, `model_not_tradable`, `trial_invalidated`, `model_market_differs`, `locked` …) або дія над моделлю чи спробою (розділ «`/data`, `/models`, `/jobs`») і деталі відмови (без секретів). Стан не змінено |
 | `CONFIRMATION_REQUIRED` | 403 | дія потребує підтвердження людини: немає `X-Confirm-Token`/`X-Confirm-Phrase` (`details`: `action`, `phrase` — фраза, яку набирає людина) або домен відповів `confirmation_required` (стан бота змінився між читанням обробника й операцією; `details.action` і `details.phrase` — за свіжим рядком бота); `PUT /risk/…/config` з послабленням — ті самі `action`/`phrase` і ще `details.reason = risk_loosening_unconfirmed`, `loosened_fields`; чинну версію не прочитати — `reason = risk_previous_unreadable` і `unreadable_version` |
 | `CONFIRMATION_INVALID` | 403 | токен чи фраза не збіглися (без підказки, що саме), або домен відхилив підтвердження (`confirmation_rejected`: чуже, старше 10 хв, використане, стан бота змінився) — підтвердити ще раз з новим `Idempotency-Key` |
 | `CONFIRMATION_UNAVAILABLE` | 503 | `CONFIRM_TOKEN` не задано — небезпечні дії вимкнені (решта API працює) |
@@ -548,14 +548,20 @@ risk_previous_unreadable`, `unreadable_version` і всіма полями в `l
 | `POST /data/order-flow` | 202 (T6.18, b3-ui.md Е1): ставить `backfill_order_flow`; тіло `symbols` / `start_ms` / `end_ms` (усі необов'язкові, `null` — `RESEARCH_SYMBOLS`, `ORDER_FLOW_START_MS`, до вчора); перевірка та сама, що в CLI (`validate_order_flow_request`): символи лише з налаштувань, межі — початки діб UTC, не раніше `ORDER_FLOW_START_MS`, не пізніше вчора; інакше 422 `VALIDATION_ERROR` з `details.reason` (`symbol_invalid`, `symbol_not_configured`, `not_day_aligned`, `start_before_configured`, `end_after_yesterday`, `range_empty`). Активна задача — одна: повертається вона з `existing: true` і її параметрами; `audit_log` `data.order_flow` у тій самій транзакції; `CONFIRM_TOKEN` не потрібен (не дія М2) |
 | `GET /data/order-flow/estimate` | ціна до запуску з тими самими параметрами (query `symbols` через кому): по символу — доби з неповним набором годин і повні доби (з `order_flow_hourly`), сума, `estimated_ms` за швидкістю останньої `DONE`-задачі потоку ордерів (`null` — такої не було), `active_job` (постановка поверне її) і `running_job` (воркер виконує задачі по одній без витіснення). Лише читання БД |
 | `GET /models`, `GET /models/{model_version}` | читання: список (фільтри `status`, `trade_symbol`, `label_type`) і картка (`metrics`, `mechanical`, `live_corridor`, правило входу, таргет, витрати). Шляху артефакту й `confirmed_audit_id` немає |
-| `POST /models/{model_version}/approve` | `CANDIDATE → APPROVED` (`approve_model`) після `confirm_action` (`model.approve`, фраза `APPROVE MODEL <версія>`, `account_id` порожній). Не `CANDIDATE` (і `MECHANICAL`) чи `direct` — 409 до діалогу (`model_not_candidate`, `direct_not_approvable`). Немає моделі — 404. Lock втрачено — 503 до аудиту. Підтвердження старіше за `CANDIDATE` чи коридор розійшовся — 409 (`approval_not_after_candidate`, `corridor_mismatch`), запис аудиту лишається невикористаним. Відповідь — `ModelCard` без `confirmed_audit_id` |
-| `POST /models/trials/{trial_id}/invalidate` | `{reason}` → `invalidate_trial` після `confirm_action` (`trial.invalidate`, фраза `INVALIDATE TRIAL <id> <причина>`, `target` = id). Немає спроби — 404 `TRIAL_NOT_FOUND` до діалогу; уже позначена — 409 `already_invalidated` до діалогу. Порожня причина — 422. Відповідь — `trial_id`, `invalidation_id`, `reason`. Lock не потрібен: дія не збільшує експозицію |
+| `POST /models/{model_version}/approve` | `CANDIDATE → APPROVED` (`approve_model`) після `confirm_action` (`model.approve`, фраза `APPROVE MODEL <версія>`, `account_id` порожній). Не `CANDIDATE` (і `MECHANICAL`) чи `direct` — 409 до діалогу (`model_not_candidate`, `direct_not_approvable`); так само модель недійсної спроби (`trial_invalidated`) і модель, яку не простежити до її допуску (`validation_link_broken`, рішення 0077). На лінії йде дослідження — 409 `research_running` уже після підтвердження (нижче). Немає моделі — 404. Lock втрачено — 503 до аудиту. Підтвердження старіше за `CANDIDATE` чи коридор розійшовся — 409 (`approval_not_after_candidate`, `corridor_mismatch`), запис аудиту лишається невикористаним. Відповідь — `ModelCard` без `confirmed_audit_id` |
+| `POST /models/trials/{trial_id}/invalidate` | `{reason}` → `invalidate_trial` після `confirm_action` (`trial.invalidate`, фраза `INVALIDATE TRIAL <id> <причина>`, `target` = id). Немає спроби — 404 `TRIAL_NOT_FOUND` до діалогу; уже позначена — 409 `already_invalidated` до діалогу. Порожня причина — 422. Відповідь — `trial_id`, `invalidation_id`, `reason` і кого позначка зупинила: `stopped_models` (`CANDIDATE`/`APPROVED`) та `stopped_bots` (боти з такою моделлю, крім `STOPPED`); `null` — з'ясувати не вдалося, позначка все одно діє. Після коміту — подія CRITICAL `model_trial_invalidated`, якщо зупинено хоч одну модель або список невідомий (рішення 0077). На лінії йде дослідження — 409 `research_running`. Lock процесу не потрібен: дія не збільшує експозицію |
 | `GET /jobs`, `GET /jobs/{id}` | задачі воркера; фільтри `status`, `kind`; `progress` — рядок; `writes_journal` (задача пише спроби в журнал: `optuna_meta` і будь-який вид, невідомий бекенду) і `actions` — дії, які API зараз дозволить (`cancel`, `restart`; T6.18) |
 | `POST /jobs/{id}/cancel` | `QUEUED`/`RUNNING` → `CANCELED` (`cancel_job`); завершена → 409 `job_not_cancelable`; `drift_check` → 409 `drift_check_not_cancelable` (добова перевірка не губиться) |
 | `POST /jobs/{id}/restart` | `FAILED` → `QUEUED` того самого рядка (`restart_failed_job`, `attempt` + 1); 409 `job_not_failed`, `job_kind_not_restartable` (backfill: його ставить `POST /data/backfill` чи `POST /data/order-flow`), `job_writes_journal` (`optuna_meta` і невідомий вид — перезапуск додав би спроби в журнал; Optuna продовжує `POST /jobs/{id}/resume`, T6.18), `job_dedup_active` |
 
 `cancel`/`restart` пишуть `audit_log` (`job.cancel`, `job.restart`, `target` = id задачі) у тій самій транзакції; торгівлі
 вони не торкаються, тож підтвердження й lock не потрібні.
+
+**`research_running`** (approve і позначка спроби, рішення 0077): дослідження тримає lock лінії весь час навчання, а
+команда чекає його не довше за `LINE_LOCK_TIMEOUT_MS` (5 с) — менше за `DB_COMMAND_TIMEOUT_S`, інакше був би 500. Статус
+моделі й позначки не змінено. `confirm_action` закомітив підтвердження до самої операції, тож в `audit_log` лишається
+підтверджений, але невикористаний запис. Повтор — з новим підтвердженням і новим `Idempotency-Key`: на старий ключ
+повертається збережена 409. Поки позначити не вдається, входи моделі зупиняє пауза її ботів.
 
 `GET /jobs/optuna/spec` — правила, таргет, діапазони LightGBM і символи налаштувань. Тіло задачі їх не змінює.
 `POST /jobs/optuna` (202) ставить `optuna_meta` для цих символів; активний пошук того самого торгового символу
@@ -575,13 +581,14 @@ risk_previous_unreadable`, `unreadable_version` і всіма полями в `l
 Вердикти, етапи й причини рахує `app/ml/research_summary.py` (див. `app/ml/README.md`); API лише віддає їх. Усі три
 ендпоінти — лише читання, hold-out не відкривають.
 
-- `GET /models/research` — шапка журналу (N усіх спроб, експерименти, моделі `CANDIDATE`+`APPROVED` і `APPROVED`,
-  відкриття hold-out) і кожен експеримент: вид (`catalog` / `model`), вердикт, етап зупинки, причини, етапи воронки,
+- `GET /models/research` — шапка журналу (N усіх спроб, експерименти, моделі `CANDIDATE`+`APPROVED` і `APPROVED` без
+  моделей недійсних спроб, відкриття hold-out) і кожен експеримент: вид (`catalog` / `model`), вердикт, етап зупинки, причини, етапи воронки,
   спроба, за якою судять, і чому вона. Список кешується в `ApiContext.research_cache`, доки не змінився відбиток
   журналу (спроби, експерименти, позначки, відкриття й допуски, моделі та їхні статуси).
 - `GET /models/research/{id}` — те саме для одного експерименту плюс G1 з числами поруч із порогами, порівняння з
   правилом без фільтра і «завжди FLAT», фолди, крива капіталу walk-forward у R, допуск (умови 2–4 ТЗ §5.3), правила
-  каталогу, спроби, моделі й збережені параметри. Немає експерименту — 404 `EXPERIMENT_NOT_FOUND`.
+  каталогу, спроби, моделі (`trial_invalidated` — спроба недійсна, модель не торгує, рішення 0077) й збережені
+  параметри. Немає експерименту — 404 `EXPERIMENT_NOT_FOUND`.
 - `GET /models/research/{id}/trials/{trial_id}/gate` — G1 будь-якої спроби експерименту на вимогу (Optuna: решта
   спроб, крім найкращої). Спроба іншого експерименту — 404 `TRIAL_NOT_FOUND`.
 

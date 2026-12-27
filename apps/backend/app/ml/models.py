@@ -247,7 +247,8 @@ class TrialInvalidation(Base):
 
     Лише людина: `confirmed_audit_id` — підтверджений запис `audit_log` з дією `trial.invalidate` і `target` = id
     спроби (тригер `ctb_require_confirmed_audit`, міграція 0006). Спроба лишається в журналі і в N для DSR, але не
-    входить у PBO; відкриття hold-out пише позначки лінії в `result.invalidated_trials`.
+    входить у PBO; відкриття hold-out пише позначки лінії в `result.invalidated_trials`. Позначка після відкриття
+    зупиняє модель цієї спроби: ні допуску, ні переходів, ні нових входів (рішення 0077).
     """
 
     __tablename__ = "trial_invalidations"

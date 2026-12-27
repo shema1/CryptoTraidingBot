@@ -45,7 +45,7 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `label_diagnostics` | `validation.py` | частка SL за last і `both_reached_tp` по мітках фолду |
 | `create_experiment`, `record_trial`, `line_trial_count`, `journal_trial_count`, `program_sealed_holdout` | `validation.py` | журнал кожної спроби і лічильник лінії, який не скидається (нумерація); N для DSR — `journal_trial_count`, усі лінії (рішення 0026); запечатаний відрізок спільний для всіх ліній; зсув hold-out — новий експеримент з новішим вікном |
 | `split_from_payload` | `validation.py` | та сама розбивка зі збереженого `params.validation`; повторний `build_split` після догрузки свічок розбивку не змінює |
-| `invalidate_trial` | `validation.py` | позначка спроби недійсною — лише з підтвердженим `audit_log` `trial.invalidate` (рішення 0015); з API — `POST /models/trials/{id}/invalidate` (T6.2 2/4) |
+| `invalidate_trial`, `ResearchLineBusy`, `LINE_LOCK_TIMEOUT_MS` | `validation.py` | позначка спроби недійсною — лише з підтвердженим `audit_log` `trial.invalidate` (рішення 0015); діє й після відкриття hold-out (рішення 0077); lock лінії чекає не довше за 5 с, далі `ResearchLineBusy` без запису; з API — `POST /models/trials/{id}/invalidate` (T6.2 2/4) |
 | `deflated_sharpe_ratio`, `probability_of_backtest_overfitting`, `_worse_scope` | `statistics.py` | DSR з рядів R кандидата і спроб (у G1 — добових, рішення 0066); PBO методом CSCV за часом; у G1 — гірша з двох оцінок, за лінією і за всім журналом (рішення 0026) |
 | `deflated_sharpe`, `DsrEstimate`, `pbo_estimate`, `PboEstimate` | `statistics.py` | те саме з деталями: N, SR*, λ, довжина ряду, стратегій, розбиттів і відрізок PBO |
 | `daily_returns` | `statistics.py` | сума R угод за добою входу на відрізку спроби — ряд DSR у G1 (рішення 0066) |
@@ -114,7 +114,9 @@ ML-конвеєр: `compute_features()` (один для навчання і liv
 | `ProbabilityCalibrator.payload`, `calibrator_from_payload` | `decision.py` | калібратор у JSON (hex float), без pickle і без нового fit |
 | `build_metadata`, `write_artifact`, `load_model`, `load_registered_model`, `allocate_version`, `hash_inputs`, `decision_payload` | `artifacts.py` | каталог `models/<version>/` і `model_metadata.json`; модель для торгівлі — лише звірена з БД |
 | `register_model`, `promote_to_candidate`, `approve_model`, `retire_model` | `artifacts.py` | `TRAINED → CANDIDATE → APPROVED → RETIRED`; `approve_model` з API — `POST /models/{version}/approve` (T6.2 2/4) |
-| `require_model_for_start` | `artifacts.py` | Live — лише `APPROVED`; Demo і Testnet — ще й `CANDIDATE` та `MECHANICAL`; статус і позначка `mechanical` мають збігатися |
+| `require_model_for_start` | `artifacts.py` | Live — лише `APPROVED`; Demo і Testnet — ще й `CANDIDATE` та `MECHANICAL`; статус і позначка `mechanical` мають збігатися; спроба моделі недійсна, зв'язок із нею зламаний або (у Live) допуску немає — відмова (рішення 0077) |
+| `ModelNotTradable`, `ModelTrialInvalidated`, `refusal_reason` | `artifacts.py` | відмова «модель не торгує» і її підклас «спробу позначено недійсною»; `reason` — стабільний код для команд бота й `MODEL_SWAP`: `model_not_tradable` або `trial_invalidated` |
+| `require_approvable`, `ModelTrial`, `models_stopped_by` | `artifacts.py` | чи може модель стати `APPROVED` (лише читає; API питає до діалогу підтвердження); спроба моделі та її лінія; моделі `CANDIDATE`/`APPROVED`, яких зупинила позначка спроби (рішення 0077) |
 | `model_market_mismatch`, `require_model_market`, `ModelMarketDiffers` | `artifacts.py` | символ і таймфрейм моделі = бота (T5.19): єдине порівняння для створення бота, старту, pending, `MODEL_SWAP` і `RiskGate` |
 | `create_mechanical_model`, `build_mechanical_metadata` | `artifacts.py` | механічний артефакт `rule_only` для Demo/Testnet (T5.18, рішення 0065): без експерименту, допуску й коридору. CLI `python -m app.ml.mechanical create` (`mechanical.py`) |
 | `target_params_of`, `cost_model_of` | `artifacts.py` | таргет (множники SL/TP, горизонт) і модель витрат з метаданих артефакту: з ними `RiskGate` рахує SL/TP і розмір live-входу (T4.1) |
@@ -351,6 +353,25 @@ B (`DERIVATIVES_VARIANTS`) і лінії BTC, ETH; ті самі фолди, щ�
 
 Для торгівлі модель читає `load_registered_model(session, model_version)` (файли каталогу читаються в потоці — `asyncio.to_thread`, торговий процес не блокує event loop, T5.2 4/5). Рецепт у `model_metadata.json` має дорівнювати `models.metadata_json`: `decision_rule`, витрати, таргет, схема, рецепт, хеші. sha256 `model.txt` — `artifact_sha256` у БД, sha256 `calibrator.json` — `calibrator_sha256`. Інакше `ArtifactError`. Поля переходу (`status`, `live_corridor`, `n_trials_total`, `metrics`, `approval_audit_after_id`, `corridor_replicates`) беруться з БД, а `db_status` — статус рядка. Файл — копія, яку `_transition` пише після запису в БД атомарно (tmp + rename). Збій запису лише логується (`model_metadata_write_failed`) і перехід не блокує, зокрема `RETIRED`. Відкат транзакції після запису файлу модель не «заморожує». `load_model` будь-яку помилку читання (немає файлу, зіпсований JSON, ключ, `InvalidOperation`, `AttributeError`, LightGBM) теж перетворює на `ArtifactError`. `write_artifact` на зайнятий каталог — теж `ArtifactError`. Джерело істини для статусу — БД.
 
+**Недійсна спроба зупиняє модель** (T2.32, рішення 0077). Позначку `trial_invalidations` читає не лише G1, а й усе, що
+йде після відкриття hold-out:
+
+- **Записи** — допуск, перенавчання, `CANDIDATE`, `APPROVED` — відмовляють `ModelTrialInvalidated` і нічого не пишуть.
+  Перевірка стоїть двічі: до дорогого розрахунку (hold-out даремно не рахується, навчання не починається) і ще раз під
+  lock лінії перед записом, бо позначку могли поставити тим часом. Lock береться до рядка `models` і не тримається на час
+  навчання чи розрахунку коридору.
+- **Допущена модель** не проходить `require_model_for_start` у жодному режимі: старт, pending, відкат, `MODEL_SWAP`,
+  завантаження після рестарту, `RiskGate`. Lock ці перевірки не беруть. Статус у БД не змінюється; захист, звірка,
+  time-stop і закриття моделі не питають.
+- **Зв'язок** «модель → спроба»: `validated_by` + `metadata_json.validated_opening_id` → `holdout_openings`
+  (`model_version`, `experiment_id`, `result.trial_id`) = `metrics.g1_trial_id` → `experiment_trials`. Розбіжність чи
+  чужий тип — `ModelNotTradable` у всіх режимах. `validated_by` порожній — у Live відмова, у Demo і Testnet вирішує
+  статус; `APPROVED` така модель не стає. `MECHANICAL` допуску не має: вирішують режим і позначка `mechanical`.
+- Позначка незворотна, діє на одну спробу і витраченого відкриття не повертає. Спроба Optuna, з якої зроблено
+  підтверджувальну, — інша спроба: спільний витік позначають на обох.
+- **Межа:** якщо після відкриття недійсною визнано **іншу** спробу журналу, записаний у відкритті PBO міг бути занижений,
+  але його ніхто не перераховує. До GEN-355 hold-out не відкривати.
+
 **Механічний артефакт** (T5.18, рішення 0065, ТЗ §13) — `rule_only` для перевірки механіки бота, коли допущеної моделі
 немає. `create_mechanical_model(sessions, spec=, trade_symbol=, root=)` бере правило лише з `PRIMARY_CANDIDATES`, а
 `TargetParams()`, `CostModel()` і `DecisionRule()` — за замовчуванням; таймфрейм 1h. `git_dirty` — відмова. Рядок одразу
@@ -452,7 +473,9 @@ G1 — `preview_gate_g1` з порогами ТЗ; числа й пороги �
 `HOLDOUT_BLOCK_EXHAUSTED`) — `BLOCKED`; інакше `WAITING` / `HOLDOUT_HUMAN` (відкриває лише людина). Відкрито без допуску —
 `ADMISSION_PENDING`; невдалий допуск — `REJECTED` з кодами `HOLDOUT_*` і числами умов 2–4 (і частки фолдів, `FOLD_SHARE_MIN`) поруч із порогами
 `artifacts.py`; допуск пройдено без моделі `CANDIDATE` — `CANDIDATE_PENDING`; `CANDIDATE` — `APPROVAL_PENDING`;
-`APPROVED` — усе пройдено; лише `RETIRED` — вердикт `RETIRED` (`MODEL_RETIRED`). Якщо цей експеримент уже відкривав
+`APPROVED` — усе пройдено; лише `RETIRED` — вердикт `RETIRED` (`MODEL_RETIRED`). Спробу, якою відкрили hold-out, позначено
+недійсною — `REJECTED` / `TRIAL_INVALIDATED` на етапі `ADMISSION` за будь-якого допуску й статусу моделі (рішення 0077);
+у моделі тоді `trial_invalidated = true`, а лічильники `journal_header` її не рахують. Якщо цей експеримент уже відкривав
 hold-out і допуск тоді провалився, до причин додається `HOLDOUT_REOPENED_AFTER_FAILURE` з id тих відкриттів (ТЗ §5А.10).
 Порівняння: чистий результат оцінених фолдів проти правила без фільтра (обидві суми G1) і
 «завжди FLAT» (0 угод). Крива капіталу — сума R угод спроби за часом входу (ряд DSR і PBO).
@@ -614,7 +637,7 @@ N ≤ `ORDER_FLOW_JOURNAL_LIMIT` (102): план перевіряється до
   що `oos_results`, елементи ≥ 0 і не NULL; міграція 0005), `metrics` (з рішення 0074 — і `fingerprint`, відбиток даних і середовища). Невдалі й обрізані спроби теж записуються.
   Рядки до 0005 мають порожній `oos_entry_ms`. Якщо серед них є спроби з угодами, CHECK довжини лишається `NOT VALID`
   (інакше міграція його валідує); у PBO такі рядки не входять, G1 лінії відмовляє.
-- `trial_invalidations` (міграція `0006`) — **append-only** позначки недійсних спроб: `trial_id` (UNIQUE), `reason` (непорожня), `confirmed_audit_id` (UNIQUE; тригер `ctb_require_confirmed_audit('trial.invalidate', 'trial')` пропускає лише підтверджений запис `audit_log` з `target` = id спроби), `created_at_ms`.
+- `trial_invalidations` (міграція `0006`) — **append-only** позначки недійсних спроб: `trial_id` (UNIQUE), `reason` (непорожня), `confirmed_audit_id` (UNIQUE; тригер `ctb_require_confirmed_audit('trial.invalidate', 'trial')` пропускає лише підтверджений запис `audit_log` з `target` = id спроби), `created_at_ms`. Читають G1, допуск, переходи статусів і `require_model_for_start` (рішення 0077).
 - `holdout_openings` — кожне відкриття hold-out; `result` — рішення Gate G1 (пороги, стрес, DSR, PBO, позначені спроби), а після `record_holdout_admission` ще `result.admission` (умови §5.3 п. 2–4, `trial_id`, seed, число реплік, ліміт просадки, угоди hold-out, `data_hash`, `backtest`, `n_signals`; один запис на відкриття, і жодного другого для тієї самої моделі чи спроби на цьому вікні); `opening_no ∈ {1, 2}` + `UNIQUE (holdout_from_ms,
   holdout_to_ms, opening_no)` — на відрізок для всіх ліній разом (міграція 0008, T2.18, рішення 0026): третє відкриття того самого відрізка будь-якою лінією → `IntegrityError` (ТЗ §5А.10, рішення 0005).
 
@@ -645,6 +668,7 @@ N ≤ `ORDER_FLOW_JOURNAL_LIMIT` (102): план перевіряється до
 | T2.29 | `[x]` | DSR за добу, розкид — похибка оцінки з поправкою на серії збитків, AUC по фолдах, `gate_power`, наскрізний тест відомого сигналу (рішення 0066) |
 | T2.30 | `[x]` | hold-out не відкривається з витратами, дешевшими за `CostModel()`, і не live-лімітами (рішення 0067). Тести: `tests/ml/test_gate_g1.py`, `test_validation.py`, `test_research_summary.py` |
 | T2.31 | `[x]` | дослідження відмовляє торговому символу з інтервалом funding не 8 год, `data_hash` від нового поля не змінюється (рішення 0073). Тести: `tests/ml/test_funding_interval_research.py` |
+| T2.32 | `[x]` | позначка спроби недійсною після відкриття hold-out зупиняє допуск, перенавчання, `CANDIDATE`, `APPROVED` і нові входи моделі (рішення 0077). Тести: `tests/ml/test_trial_invalidated_model.py`, `tests/chaos/test_invalidated_model_exits.py`, `tests/ml/test_research_summary.py` |
 | T2.24 | `[x]` | правила з даних деривативів `funding_extreme`, `oi_flush` (`derivative_rules.py`), `DerivativeSeries`, `derivatives` у `primary_side`; цикл `run_derivatives_research` (каталог, вибір проти `always_flat`, meta без Optuna, `rule_only`, бюджет 4/40, заборона повтору), стадії журналу `derivatives_*`, команда `python -m app.ml.research derivatives`, відмова hold-out. Прогін — T2.25 |
 | T2.27 1/3 | `[x]` | фічі потоку ордерів (`OrderFlowBar`, три колонки, лаг, прогалини, нульові знаменники, стеля 30), `PREPROCESSING_VERSION` 2.0.0, `load_order_flow` і `load_research_inputs(order_flow=True)`, вибір двох колонок (`select_replaced_price_columns`, CLI `python -m app.ml.order_flow_columns`), відмови допуску/артефакту/live/hold-out. Тести: `tests/ml/test_order_flow_features.py`, `test_order_flow_columns.py`, `test_order_flow_refusals.py`. Стадія `order_flow` — частина 2/3 |
 | T2.27 2/3 | `[x]` | стадія `order_flow`: етап 1 (`run_order_flow_research`, `direct` і meta у власних стадіях, бюджет 2 на лінію і N ≤ 42), умова етапу 2 з журналу, етап 2 (`run_order_flow_search`, Optuna meta ≤ 30 точок на лінію, N ≤ 102, продовження), `require_order_flow_features`, команди `order-flow` і `order-flow-optuna` (код 18), `data_hash` без порожнього `order_flow`. Тести: `tests/ml/test_order_flow_research.py`, `test_research_runner.py` |
