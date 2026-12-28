@@ -24,7 +24,7 @@ from app.core.config import Settings
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import PRIVATE_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
-from app.exchange.errors import ExchangeOutcomeUnknown, RequestRejected
+from app.exchange.errors import OrderRejected
 from app.exchange.instruments import INSTRUMENT_REFRESH_REJECTION_CODES
 from app.exchange.rate_limit import BybitHost, ProcessRole, RateLimitConfig, RateLimiter, RequestPriority
 from app.exchange.types import (
@@ -117,34 +117,52 @@ class TestBybitTestnetContract(ExchangeAdapterContract):
 
 @pytest.mark.testnet
 @pytest.mark.asyncio
-@pytest.mark.parametrize("broken", ["price", "qty"])
-async def test_an_order_off_the_instrument_step_is_rejected_with_a_refresh_code(
-    adapter: ExchangeAdapter, contract_market: ContractMarket, broken: str
+async def test_a_quantity_off_the_step_is_rejected_with_a_refresh_code(
+    adapter: ExchangeAdapter, contract_market: ContractMarket
 ) -> None:
-    """`TODO(verify-bybit)` T3.14: ціна не за `tickSize` і кількість не за `qtyStep` дають код, після якого правила
-    інструмента перечитуються. Той самий далекий LIMIT за правилами біржа приймає, тож відмова — саме через крок."""
+    """Кількість не за `qtyStep` біржа відхиляє кодом `10001` («Qty invalid», 2026-12-28): після нього правила
+    інструмента перечитуються (T3.14). Той самий далекий LIMIT за правилами вона приймає, тож відмова — через крок."""
+    symbol = contract_market.symbol
+    instrument = await _instrument(adapter, symbol)
+    valid = await _far_limit_buy(adapter, contract_market)
+    off_step = valid.model_copy(
+        update={
+            "qty": valid.qty + instrument.qty_step / 2,
+            "client_order_id": new_client_order_id(contract_market.host_id),
+        }
+    )
+    try:
+        await adapter.place_order(valid, priority=RequestPriority.RECONCILE)
+        with pytest.raises(OrderRejected) as caught:
+            await adapter.place_order(off_step, priority=RequestPriority.RECONCILE)
+    finally:
+        await _cancel_quietly(adapter, symbol, valid.client_order_id)
+        await _cancel_quietly(adapter, symbol, off_step.client_order_id)
+    assert caught.value.code == "10001"
+    assert caught.value.code in INSTRUMENT_REFRESH_REJECTION_CODES
+
+
+@pytest.mark.testnet
+@pytest.mark.asyncio
+async def test_a_price_off_the_tick_is_accepted_and_rounded_by_the_exchange(
+    adapter: ExchangeAdapter, contract_market: ContractMarket
+) -> None:
+    """Ціну LIMIT BUY не за `tickSize` біржа не відхиляє, а мовчки зводить до кроку (24146.15 → 24146.1,
+    2026-12-28): хибний крок ціни відмови не дає, тож правила через нього не перечитуються (рішення 0081)."""
     symbol = contract_market.symbol
     instrument = await _instrument(adapter, symbol)
     valid = await _far_limit_buy(adapter, contract_market)
     assert valid.price is not None
+    off_tick = valid.model_copy(update={"price": valid.price + instrument.tick_size / 2})
     try:
-        await adapter.place_order(valid, priority=RequestPriority.RECONCILE)
+        await adapter.place_order(off_tick, priority=RequestPriority.RECONCILE)
+        created = await adapter.fetch_order_by_client_id(
+            symbol=symbol, client_order_id=off_tick.client_order_id, priority=RequestPriority.RECONCILE
+        )
     finally:
-        await _cancel_quietly(adapter, symbol, valid.client_order_id)
-    update = (
-        {"price": valid.price + instrument.tick_size / 2}
-        if broken == "price"
-        else {"qty": valid.qty + instrument.qty_step / 2}
-    )
-    off_step = valid.model_copy(update={**update, "client_order_id": new_client_order_id(contract_market.host_id)})
-    try:
-        with pytest.raises((RequestRejected, ExchangeOutcomeUnknown)) as caught:
-            await adapter.place_order(off_step, priority=RequestPriority.RECONCILE)
-    finally:
-        await _cancel_quietly(adapter, symbol, off_step.client_order_id)
-    error = caught.value
-    assert isinstance(error, RequestRejected | ExchangeOutcomeUnknown)
-    assert error.code in INSTRUMENT_REFRESH_REJECTION_CODES
+        await _cancel_quietly(adapter, symbol, off_tick.client_order_id)
+    assert created is not None
+    assert created.price == valid.price
 
 
 # SL біля mark: тригер за `MarkPrice` (адаптер завжди передає `slTriggerBy`). Testnet 2026-11-19 (T3.7): SL на 0,05%
