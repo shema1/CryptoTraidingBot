@@ -486,6 +486,8 @@ async def test_ioc_rejected_over_the_price_step_is_sent_again_by_the_new_rules(
             await request_emergency_stop(env.sessions, account_id=env.account, trigger="UI", reason="test")
             env.fake.fail_next("place_order", Fault.rejected(), times=POLICY.max_attempts)
             env.fake.fail_next("place_order", Fault.rejected(code="10001", reason="price step"))
+            # Між двома IOC — market (рішення 0083); він теж не проходить.
+            env.fake.fail_next("place_order", Fault.rejected())
             env.on_sleep = reread
             final = await env.protocol().run_active()
     finally:

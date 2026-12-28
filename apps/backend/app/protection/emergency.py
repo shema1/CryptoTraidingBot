@@ -40,6 +40,7 @@ from enum import StrEnum
 from typing import Any, Final, Protocol, TypeVar
 
 from sqlalchemy import case, func, insert, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -561,6 +562,9 @@ PASS_RETRY_INITIAL_MS: Final = 1_000
 PASS_RETRY_MAX_MS: Final = 10_000
 # Пауза між закриттям (крок 3) і REST-верифікацією (крок 4): позиція в REST Bybit оновлюється із затримкою.
 VERIFY_DELAY_MS: Final = 500
+# Скільки чекати котирування для ціни limit IOC (крок 3). Коротше за `CHECK_TIMEOUT_S`: без ціни в тій самій спробі
+# відправляється market (рішення 0083), тож довге чекання лише відкладало б закриття.
+IOC_QUOTE_TIMEOUT_S: Final = 5.0
 # Перекриття дозавантаження fills від початку запуску / створення ордера (як у звірці, Б1 §3).
 FILLS_OVERLAP_MS: Final = 60_000
 # Скільки останніх помилок кроків тримати для звіту.
@@ -603,8 +607,9 @@ _LIVE_STATUSES: Final = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class EmergencyPolicy:
-    """Параметри протоколу (`Settings`, Б1 §9): `max_attempts` market-закриттів до limit IOC; `alert_interval_ms` —
-    нагадування CRITICAL, поки запуск не досяг цілі; `ioc_slippage_pct` — відступ ціни IOC від bid/ask, %."""
+    """Параметри протоколу (`Settings`, Б1 §9): `max_attempts` market-закриттів символу до limit IOC (далі IOC і market
+    чергуються, рішення 0083); `alert_interval_ms` — нагадування CRITICAL, поки запуск не досяг цілі;
+    `ioc_slippage_pct` — відступ ціни IOC від bid/ask, %."""
 
     max_attempts: int
     alert_interval_ms: int
@@ -655,10 +660,12 @@ class _Drive:
     """Стан одного виконання запуску в цьому процесі (після рестарту — заново; журнал — у БД)."""
 
     run: ActiveRun
-    close_attempt: int = 0
+    # Символи, чиє наступне закриття чекає паузи: вичерпали `max_attempts` або ордер цієї спроби не відправлено.
+    paused: set[str] = field(default_factory=set)
     closed: list[dict[str, Any]] = field(default_factory=list)
     errors: list[dict[str, Any]] = field(default_factory=list)
-    ioc_reported: bool = False
+    # Символи, про перехід яких на limit IOC вже був CRITICAL.
+    ioc_reported: set[str] = field(default_factory=set)
     # Символи, чиї fills треба дозавантажити (скасування, що встигли виконатися): крок 6, не на шляху до закриття.
     backfill: dict[str, int] = field(default_factory=dict)
 
@@ -683,8 +690,9 @@ class EmergencyStop:
        БД у `SUBMITTING`…`PENDING_CANCEL`, яких біржа не показала, — спершу факт за `clientOrderId`. Збій кроку —
        далі до кроку 3: скасування не тримає закриття;
     3. паралельно закрити кожну ненульову позицію `reduceOnly` market розміром біржі (`submit_order(PROTECTION)`);
-       SL/TP лишаються. Після `max_attempts` спроб, що відправили закриття, — limit IOC за bid×(1−X%) / ask×(1+X%) до
-       `tickSize` і CRITICAL;
+       SL/TP лишаються. Після `max_attempts` відправлених закриттів **символу** — limit IOC за bid×(1−X%) / ask×(1+X%)
+       до `tickSize` і CRITICAL, далі IOC і market чергуються; ціни для IOC немає — market у тій самій спробі
+       (рішення 0083): жодна спроба не лишається без ордера через котирування;
     4. REST-верифікація розміру 0; інакше — крок 3;
     5. позиції знову є — крок 3; інакше скасувати решту ордерів (виходи, ручні `reduceOnly`, умовні) і перевірити: 0.
        TP/SL позиції — лише без входів у дорозі й після свіжого читання символу з паузою;
@@ -884,15 +892,25 @@ class EmergencyStop:
             return _Outcome(ok=False, next_step=ref.step_no, error=type(exc).__name__, wait="retry")
         return outcome
 
-    def _record_error(self, drive: _Drive, step_no: int, exc: BaseException) -> None:
+    def _record_error(
+        self,
+        drive: _Drive,
+        step_no: int,
+        exc: BaseException,
+        *,
+        event: str = "emergency_step_failed",
+        **context: str,
+    ) -> None:
+        """Лог і звіт: збій біржі чи БД — `warning`, решта (дефект коду, немає правил символу) — CRITICAL."""
         expected = isinstance(exc, ExchangeError | TimeoutError | DBAPIError)
         (_LOG.warning if expected else _LOG.critical)(
-            "emergency_step_failed",
+            event,
             account_id=str(self._account_id),
             run_id=str(drive.run.id),
             step_no=step_no,
             error_type=type(exc).__name__,
             error=str(exc)[:500],
+            **context,
         )
         drive.errors.append({"step_no": step_no, "error_type": type(exc).__name__, "ts_ms": now_ms()})
         del drive.errors[:-REPORT_ERRORS_MAX]
@@ -980,47 +998,60 @@ class EmergencyStop:
             return {"outcome": "ERROR", "error_type": type(exc).__name__}
 
     async def _step_close(self, drive: _Drive, ref: StepRef) -> _Outcome:
-        """Крок 3: закрити позиції цілі `reduceOnly` (market; після `max_attempts` спроб — limit IOC), паралельно по
-        символах — закриття одного символу, що чекає розв'язання, не затримує інших."""
+        """Крок 3: закрити позиції цілі `reduceOnly`, паралельно по символах — закриття одного символу, що чекає
+        розв'язання, не затримує інших. Тип ордера — за лічильником відправлених закриттів символу (`_wants_ioc`)."""
         sends = await self._close_sends(drive.run.id)
         symbols = await self._target_symbols()
         positions = await self._positions(symbols)
-        ioc = sends >= self._policy.max_attempts
-        if ioc and positions and not drive.ioc_reported:
-            drive.ioc_reported = True
+        escalated = {p.symbol for p in positions if sends.get(p.symbol, 0) >= self._policy.max_attempts}
+        if escalated - drive.ioc_reported:
             _LOG.critical(
                 "emergency_close_escalated_ioc",
                 account_id=str(self._account_id),
                 run_id=str(drive.run.id),
-                attempt=sends + 1,
-                symbols=[position.symbol for position in positions],
+                symbols=sorted(escalated - drive.ioc_reported),
             )
-        closes = await _gather_all([self._close(drive, position, ioc=ioc) for position in positions])
-        sent = sum(1 for item in closes if "outcome" in item)
+            drive.ioc_reported |= escalated
+        closes = await _gather_all(
+            [self._close(drive, p, ioc=self._wants_ioc(sends.get(p.symbol, 0))) for p in positions]
+        )
+        sent = {item["symbol"] for item in closes if "outcome" in item}
         accepted = [item for item in closes if item.get("outcome") in _ACCEPTED_CLOSE]
         drive.closed.extend(accepted)
-        drive.close_attempt = sends + (1 if sent else 0)
+        drive.paused = {
+            p.symbol
+            for p in positions
+            if p.symbol not in sent or sends.get(p.symbol, 0) + 1 >= self._policy.max_attempts
+        }
         ok = len(accepted) == len(closes)
         return _Outcome(
             ok=ok,
             next_step=4,
-            details={"attempt": drive.close_attempt, "ioc": ioc, "sent": sent, "closes": closes},
+            details={"ioc": any(item["ioc"] for item in closes), "sent": len(sent), "closes": closes},
             error=None if ok else "close_failed",
         )
 
+    def _wants_ioc(self, sends: int) -> bool:
+        """Перші `max_attempts` закриттів символу — market, далі limit IOC і market по черзі (рішення 0083): відмова
+        одного типу не тримає закриття, якщо інший уже проходить."""
+        over = sends - self._policy.max_attempts
+        return over >= 0 and over % 2 == 0
+
     async def _step_verify(self, drive: _Drive, ref: StepRef) -> _Outcome:
-        """Крок 4: REST-верифікація 0 позицій цілі; інакше — знову крок 3 (з паузою після `max_attempts`)."""
+        """Крок 4: REST-верифікація 0 позицій цілі; інакше — знову крок 3.
+
+        З паузою — лише коли її потребують усі відкриті символи (`_Drive.paused`): символ, що ще має market-спроби або
+        щойно з'явився, не чекає через інший."""
         await self._sleep(VERIFY_DELAY_MS)
         positions = await self._positions(await self._target_symbols())
         if not positions:
             return _Outcome(ok=True, next_step=5)
-        escalated = drive.close_attempt >= self._policy.max_attempts
         return _Outcome(
             ok=False,
             next_step=3,
             details={"open": [_position_details(position) for position in positions]},
             error="positions_open",
-            wait="retry" if escalated else None,
+            wait="retry" if all(position.symbol in drive.paused for position in positions) else None,
         )
 
     async def _step_cancel_rest(self, drive: _Drive, ref: StepRef) -> _Outcome:
@@ -1333,14 +1364,29 @@ class EmergencyStop:
         raise AssertionError("недосяжно")  # pragma: no cover
 
     async def _close(self, drive: _Drive, position: ExchangePosition, *, ioc: bool) -> dict[str, Any]:
-        """Одне закриття позиції біржі розміром біржі; SL/TP позиції не чіпаються."""
-        details: dict[str, Any] = _position_details(position) | {"ioc": ioc}
+        """Одне закриття позиції біржі розміром біржі; SL/TP позиції не чіпаються. `ioc` — спробувати limit IOC; ціни
+        немає — market у цій самій спробі (рішення 0083)."""
+        details: dict[str, Any] = _position_details(position) | {"ioc": False}
         try:
             bot_id, mode, position_id = await self._close_owner(position)
             price: Decimal | None = None
             if ioc:
-                price = await self._ioc_price(position, mode)
-                details["price"] = price
+                try:
+                    price = await self._ioc_price(position, mode)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — без ціни закриває market: чекати котирування не можна
+                    details["ioc_unavailable"] = type(exc).__name__
+                    self._record_error(
+                        drive,
+                        3,
+                        exc,
+                        event="emergency_ioc_price_unavailable",
+                        symbol=position.symbol,
+                        side=position.side.value,
+                    )
+                else:
+                    details |= {"ioc": True, "price": price}
             order = NewOrder(
                 account_id=self._account_id,
                 mode=mode,
@@ -1418,11 +1464,12 @@ class EmergencyStop:
         """Ціна агресивного limit IOC: лонг — bid × (1 − X/100) вниз до `tickSize`, шорт — ask × (1 + X/100) вгору.
 
         Потрібна лише сторона книги, у яку закривається позиція: funding, `last`, `mark` і протилежна сторона закриттю
-        не заважають (`fetch_close_quote`, рішення 0078). Немає її — `MalformedResponse`: ордера за вигаданою ціною
-        немає, спроба кроку не вдалася, протокол повторює.
+        не заважають (`fetch_close_quote`, рішення 0078). Немає її — `MalformedResponse`, немає `tickSize` у кеші
+        інструментів — `LookupError`: вигаданої ціни не підставляємо, викликач відправляє market (рішення 0083).
 
         TODO(verify-bybit): межа ціни ордера Bybit (price limit / band від mark) може відхилити ціну далі за X% — тест
-        на Testnet. Немає `tickSize` у кеші інструментів — `LookupError` (спроба кроку не вдалася)."""
+        на Testnet. Після відхиленого IOC наступна спроба — market; якщо коду відмови адаптер не знає, результат
+        невизначений, і `submit_order` спершу повторює той самий IOC (ТЗ §7.2), тож market іде пізніше."""
         async with self._sessions() as session:
             tick = await session.scalar(
                 select(InstrumentRow.tick_size).where(
@@ -1433,7 +1480,7 @@ class EmergencyStop:
             )
         if tick is None:
             raise LookupError(f"немає tickSize {position.symbol} ({mode}) для ціни IOC")
-        quote = await asyncio.wait_for(self._adapter.fetch_close_quote(symbol=position.symbol), CHECK_TIMEOUT_S)
+        quote = await asyncio.wait_for(self._adapter.fetch_close_quote(symbol=position.symbol), IOC_QUOTE_TIMEOUT_S)
         is_long = position.side is PositionSide.LONG
         best = quote.bid if is_long else quote.ask
         if best is None:
@@ -1515,10 +1562,11 @@ class EmergencyStop:
             ).all()
         return [(row.id, row.symbol) for row in rows if row.id not in exclude]
 
-    async def _close_sends(self, run_id: uuid.UUID) -> int:
-        """Скільки закритих спроб кроку 3 запуску відправили закриття (`details.sent` > 0: дійшло до `submit_order`):
-        лише вони рахуються до `max_attempts` — спроба, що не прочитала позицій чи впала до відправки, не наближає limit
-        IOC. З журналу — після рестарту лічильник той самий."""
+    async def _close_sends(self, run_id: uuid.UUID) -> dict[str, int]:
+        """Скільки закриттів кожного символу відправили закриті спроби кроку 3 запуску (`details.closes[].outcome` є:
+        дійшло до `submit_order`). Лише вони рахуються до `max_attempts` — спроба, що не прочитала позицій чи впала до
+        відправки, не наближає limit IOC, а відмови одного символу — іншого. З журналу — після рестарту лічильник той
+        самий."""
         async with self._sessions() as session:
             # Після повернення `COMPLETED` → крок 2 лічильник починається заново (рев'ю 3/3): нова позиція — спершу
             # market, а не одразу limit IOC через спроби попередніх циклів.
@@ -1527,16 +1575,23 @@ class EmergencyStop:
                 .where(EmergencyStep.run_id == run_id, EmergencyStep.error == REOPENED)
                 .scalar_subquery()
             )
-            count = await session.scalar(
-                select(func.count()).where(
+            close = func.jsonb_array_elements(EmergencyStep.details["closes"], type_=JSONB).column_valued(
+                "close", joins_implicitly=True
+            )
+            symbol = close["symbol"].astext
+            rows = await session.execute(
+                select(symbol, func.count())
+                .select_from(EmergencyStep)
+                .where(
                     EmergencyStep.run_id == run_id,
                     EmergencyStep.step_no == 3,
                     EmergencyStep.status != "STARTED",
                     EmergencyStep.id > reopened,
-                    func.coalesce(EmergencyStep.details["sent"].as_integer(), 0) > 0,
+                    close["outcome"].astext.is_not(None),
                 )
+                .group_by(symbol)
             )
-        return int(count or 0)
+            return {str(name): int(count) for name, count in rows}
 
     async def _bots_not_stopped(self) -> list[uuid.UUID]:
         """Боти акаунта не в `STOPPED` і не в `EMERGENCY_STOP` (крок 1 ще не дійшов до них) — `COMPLETED` не настає."""

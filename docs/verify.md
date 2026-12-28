@@ -220,7 +220,7 @@ GET без ключів.
 | Знятий з торгів символ | обидва методи — `MalformedResponse` |
 | LONG і SHORT, сирий рядок з `fundingRate = ""`, `nextFundingTime = ""` | один limit IOC, `COMPLETED`, `fetch_ticker` не викликано |
 | LONG, справжнє котирування BTC з Testnet | один limit IOC за bid × 0,99 до `tickSize`, `COMPLETED` |
-| LONG, `bid1Price = ""` двічі, далі справний рядок | дві спроби без ордера, `emergency_step_failed` (`warning`), третя закриває |
+| LONG, `bid1Price = ""` | у тій самій спробі один market, `emergency_ioc_price_unavailable` (`warning`), `COMPLETED` (рішення 0083) |
 | `RiskGate`, вхід із `fundingRate = ""`; той самий сигнал зі справним рядком | `RISK_ERROR`, `error_type: MalformedResponse`, ордера немає; потім допуск |
 
 ### Модель недійсної спроби

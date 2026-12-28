@@ -105,6 +105,7 @@
 | 56в | T4.9 | `RiskGate`: прогалини лише джерел фіч моделі | — | R3 | opus / xhigh | — |
 | 56г | T4.10 | PPM: застарілий кадр позиції без SL | GEN-337 | R3 | opus / xhigh | T4.3 |
 | 56д | T4.11 | Emergency Stop: ціна IOC не залежить від funding | GEN-347 | R3 | opus / xhigh | T4.6 |
+| 56е | T4.12 | Emergency Stop: закриття не застрягає на limit IOC | GEN-353 | R3 | opus / xhigh | T4.6, T4.11 |
 | 57 | T5.1 | Статуси бота, OCC, блокування | — | R3 | opus / xhigh | T0.6, T3.8, T4.1, T5.0 |
 | 58 | T5.2 | Цикл бота на закритті свічки | — | R3 | opus / xhigh | T5.1, T2.11, T4.3, T3.11, T4.6 |
 | 59 | T5.3 | Входи, виходи, time-stop | — | R3 | opus / xhigh | T5.2 |
@@ -392,6 +393,10 @@
 #### T4.11 · Emergency Stop: ціна IOC не залежить від funding
 - **Ризик:** R3 · **Модель:** Opus (`opus`, `xhigh`) · skill `exchange-adapter` · **ТЗ:** §3, §8.4, §10.3 · **Рішення:** 0078
 - **Картка:** [`docs/ai/tasks/T4.11.md`](tasks/T4.11.md)
+
+#### T4.12 · Emergency Stop: закриття не застрягає на limit IOC
+- **Ризик:** R3 · **Модель:** Opus (`opus`, `xhigh`) · skill `risk-engine-change` · **ТЗ:** §10.3 · **Рішення:** 0083
+- **Картка:** [`docs/ai/tasks/T4.12.md`](tasks/T4.12.md)
 
 ### Етап 5. Бот
 

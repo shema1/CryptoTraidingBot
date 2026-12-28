@@ -237,7 +237,7 @@ Demo зберігає ордери 7 днів (документація); `tradi
   `bid1Price` і `ask1Price` → `CloseQuote`: ціна для limit IOC Emergency Stop. Порожня, відсутня, нечислова, нульова чи
   від'ємна сторона — `None` і другу не зачіпає; `ask ≥ bid`, funding, `lastPrice`, `markPrice` не перевіряються. Не
   рівно один рядок символу — `MalformedResponse`. Викликач бере сторону, у яку закриває (LONG — `bid`, SHORT — `ask`),
-  і без неї ордера не відправляє.
+  а без неї ціни не вигадує: Emergency Stop відправляє market (рішення 0083).
 - `fetch_risk_limit_tier1` (T4.1) — `/v5/market/risk-limit` за символом: рядок з `isLowestRisk = 1`, рівно один і з
   найменшим `riskLimitValue`; `maintenanceMargin` — частка, порожній `mmDeduction` тиру 1 — 0. Інакше —
   `MalformedResponse`. Поля обох методів звірено з mainnet і Testnet 2026-11-21 (`docs/bybit-assumptions.md`,

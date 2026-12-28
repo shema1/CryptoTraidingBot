@@ -90,7 +90,9 @@ RULES: Final[Mapping[str, EventRule]] = {
     "emergency_stop_reminder": EventRule("Emergency Stop ще не досяг цілі", _ACCOUNT, once=True),
     "emergency_stop_completed": EventRule("Emergency Stop завершено", ("account_id", "run_id"), once=True),
     "emergency_stop_reopened": EventRule("Emergency Stop відновлено: на акаунті знову є позиції чи ордери", _ACCOUNT),
-    "emergency_close_escalated_ioc": EventRule("Emergency Stop: market не закриває, перехід на limit IOC", _ACCOUNT),
+    "emergency_close_escalated_ioc": EventRule(
+        "Emergency Stop: market не закриває, далі — limit IOC і market по черзі", _ACCOUNT
+    ),
     "emergency_foreign_host_order": EventRule(
         "Emergency Stop: ордер з іншого комп'ютера (не чіпається)", ("account_id", "exchange_order_id")
     ),

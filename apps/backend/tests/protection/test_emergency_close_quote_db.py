@@ -2,7 +2,7 @@
 
 Market-закриття відхилено `max_attempts` разів, далі — limit IOC. Котирування розбирає справжній `BybitAdapter` з сирого
 рядка: порожня ставка funding, порожня протилежна сторона, `lastPrice` чи `markPrice` закриттю не заважають, а без
-потрібної сторони ордера немає і протокол пробує знову.
+потрібної сторони ціни не вигадуємо: у тій самій спробі йде market (рішення 0083).
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import OrderType, PlaceOrderRequest, PositionSide, Side, TimeInForce
 from app.protection import emergency
 from app.protection.emergency import ActiveRun, request_emergency_stop
+from app.trading.submission import CHECK_TIMEOUT_S
 from tests.exchange.factories import SYMBOL
 from tests.exchange.raw_quotes import ABSENT, raw_quotes, ticker_row, tickers_body
 from tests.protection.test_emergency_stop_db import POLICY, D, Env, _closes, _env, _manual_position, _steps, engine
@@ -73,6 +74,20 @@ def _assert_one_ioc(env: Env, side: PositionSide, *, price: str | None = None) -
     assert (ioc.side, ioc.price) == (order_side, default_price if price is None else D(price))
     assert (ioc.time_in_force, ioc.reduce_only, ioc.qty) == (TimeInForce.IOC, True, D("0.01"))
     return ioc
+
+
+async def _assert_market_in_the_ioc_attempt(env: Env, run_id: uuid.UUID, side: PositionSide, *, error: str) -> None:
+    """Перша ж спроба IOC без ціни відправила один market `reduceOnly` розміром біржі — і він закрив позицію."""
+    closes = _closes(env.fake)
+    assert [c.order_type for c in closes] == [OrderType.MARKET] * (POLICY.max_attempts + 1)
+    last = closes[-1]
+    assert (last.side, last.price, last.time_in_force) == (IOC[side][0], None, None)
+    assert (last.reduce_only, last.qty) == (True, D("0.01"))
+    attempts = await _close_details(env, run_id)
+    assert len(attempts) == POLICY.max_attempts + 1
+    assert (attempts[-1]["error"], attempts[-1]["sent"], attempts[-1]["ioc"]) == (None, 1, False)
+    close = attempts[-1]["closes"][0]
+    assert (close["ioc_unavailable"], close["outcome"]) == (error, "ACCEPTED")
 
 
 @BOTH_SIDES
@@ -168,71 +183,63 @@ def _bad_side(raw: object) -> Callable[[PositionSide], dict[str, object]]:
     ],
     ids=["empty", "zero", "nan", "negative", "absent", "other-symbol", "two-rows", "empty-list"],
 )
-async def test_no_price_means_no_order_and_a_retry(
+async def test_no_price_means_market_in_the_same_attempt(
     engine: AsyncEngine,
     fake_clock: FakeClock,
     side: PositionSide,
     broken: Callable[[PositionSide], dict[str, object]],
 ) -> None:
-    """Немає ціни потрібної сторони — ордера за вигаданою ціною немає; позиція під наглядом, спроби тривають."""
+    """Немає ціни потрібної сторони — ордера за вигаданою ціною немає, але спроба не пропадає: йде market."""
     env = await _env(engine, fake_clock)
     run_id = await _open_position(env, side)
-    bodies = [broken(side), broken(side)]
-    sent_before: list[int] = []
-
-    def body_of(_symbol: str) -> dict[str, object]:
-        sent_before.append(len(_closes(env.fake)))
-        return bodies.pop(0) if bodies else tickers_body(ticker_row())
 
     with capture_logs() as logs:
-        async with raw_quotes(fake_clock, env.fake, body_of) as exchange:
+        async with raw_quotes(fake_clock, env.fake, lambda _: broken(side)) as exchange:
             await _run(env, exchange)
 
-    # Обидві невдалі спроби не відправили нічого, третя — рівно один IOC.
-    assert sent_before == [POLICY.max_attempts] * 3
-    _assert_one_ioc(env, side)
-    failed = [d for d in await _close_details(env, run_id) if d["ioc"] and d["error"] is not None]
-    assert [(d["error"], d["sent"], d["closes"][0]["error"]) for d in failed] == [
-        ("close_failed", 0, "MalformedResponse")
-    ] * 2
-    # Стан ринку, а не помилка коду: `warning` на спробу (runbook), CRITICAL — лише нагадування за інтервалом.
-    levels = Counter(entry["log_level"] for entry in logs if entry["event"] == "emergency_step_failed")
-    assert levels == {"warning": 2}
+    assert exchange.quotes == ["fetch_close_quote"]
+    await _assert_market_in_the_ioc_attempt(env, run_id, side, error="MalformedResponse")
+    # Стан ринку, а не помилка коду: `warning`, крок при цьому не «не вдався».
+    levels = Counter(entry["log_level"] for entry in logs if entry["event"] == "emergency_ioc_price_unavailable")
+    assert levels == {"warning": 1}
+    assert [entry for entry in logs if entry["event"] == "emergency_step_failed"] == []
 
 
-@pytest.mark.parametrize("fault", [Fault.timeout(), Fault.unavailable()], ids=["timeout", "unavailable"])
-async def test_quote_failures_are_retried(engine: AsyncEngine, fake_clock: FakeClock, fault: Fault) -> None:
+@BOTH_SIDES
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [(Fault.timeout(), "ExchangeTimeout"), (Fault.unavailable(), "ExchangeUnavailable")],
+    ids=["timeout", "unavailable"],
+)
+async def test_quote_failure_means_market_in_the_same_attempt(
+    engine: AsyncEngine, fake_clock: FakeClock, side: PositionSide, fault: Fault, error: str
+) -> None:
     env = await _env(engine, fake_clock)
     env.fake.set_quote(SYMBOL, bid=D("59990"), ask=D("60010"))
-    await _open_position(env, PositionSide.LONG)
-    env.fake.fail_next("fetch_close_quote", fault, times=2)
+    run_id = await _open_position(env, side)
+    env.fake.fail_next("fetch_close_quote", fault)
     await _run(env)
-    _assert_one_ioc(env, PositionSide.LONG)
-    assert len(env.fake.calls_to("fetch_close_quote")) == 3
+    await _assert_market_in_the_ioc_attempt(env, run_id, side, error=error)
+    assert len(env.fake.calls_to("fetch_close_quote")) == 1
     assert env.fake.calls_to("fetch_ticker") == []
 
 
-async def test_hanging_quote_is_cut_by_the_check_timeout(
+async def test_hanging_quote_does_not_hold_the_close(
     engine: AsyncEngine, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Біржа не відповідає на котирування: спроба обривається за `CHECK_TIMEOUT_S`, наступна закриває."""
+    """Біржа не відповідає на котирування: чекання обривається за `IOC_QUOTE_TIMEOUT_S`, у тій самій спробі — market."""
+    assert emergency.IOC_QUOTE_TIMEOUT_S < CHECK_TIMEOUT_S
     env = await _env(engine, fake_clock)
-    env.fake.set_quote(SYMBOL, bid=D("59990"), ask=D("60010"))
     run_id = await _open_position(env, PositionSide.LONG)
-    real = env.fake.fetch_close_quote
     started = 0
 
-    async def hangs_once(**kwargs: Any) -> Any:
+    async def hangs(**_kwargs: Any) -> Any:
         nonlocal started
         started += 1
-        if started == 1:
-            await asyncio.Event().wait()
-        return await real(**kwargs)
+        await asyncio.Event().wait()
 
-    monkeypatch.setattr(emergency, "CHECK_TIMEOUT_S", 0.5)
-    monkeypatch.setattr(env.fake, "fetch_close_quote", hangs_once)
+    monkeypatch.setattr(emergency, "IOC_QUOTE_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(env.fake, "fetch_close_quote", hangs)
     await _run(env)
-    _assert_one_ioc(env, PositionSide.LONG)
-    assert started == 2
-    attempts = [d for d in await _close_details(env, run_id) if d["ioc"]]
-    assert [d["closes"][0].get("error") for d in attempts] == ["TimeoutError", None]
+    assert started == 1
+    await _assert_market_in_the_ioc_attempt(env, run_id, PositionSide.LONG, error="TimeoutError")
