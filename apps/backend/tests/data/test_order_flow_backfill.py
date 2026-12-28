@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete, func, insert, select
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import URL
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
@@ -29,6 +29,7 @@ from app.exchange.errors import ExchangeUnavailable
 from app.exchange.models import Instrument as StoredInstrument
 from app.exchange.trade_archive import ArchiveDayMissing
 from app.jobs.models import Job
+from app.ml.features import OrderFlowGapsStale, load_order_flow
 from tests.db.dbutil import make_engine, owner_begin
 from tests.exchange.factories import FAKE_NOW_MS, OTHER_SYMBOL, SYMBOL
 
@@ -277,6 +278,32 @@ async def test_volume_mismatch_missing_candle_and_rpi_hours_are_order_flow_gaps(
     assert archive.calls == []
     assert again.gap_hours[SYMBOL]["rpi_trades"] == 1
     assert await _open_gaps(conn) == [(D1 + 23 * HOUR, D2)]
+
+
+async def test_the_loader_accepts_what_the_gap_check_wrote_and_refuses_after_a_candle_changed(
+    conn: AsyncConnection,
+) -> None:
+    """`load_order_flow` і звірка задачі порівнюють обсяг однаково: після звірки відмови немає, до неї — є (T2.28)."""
+    archive = Archive()
+    archive.put(SYMBOL, D1, TRADES)
+    volumes = _volumes(TRADES)
+    volumes[0] = Decimal("2.0001")  # архів дає 2.0
+    await _candles(conn, SYMBOL, D1, volumes)
+    sessions = _sessions(conn)
+
+    async def load() -> tuple[int, int]:
+        async with sessions() as session:
+            bars, gaps = await load_order_flow(session, exchange="bybit", symbol=SYMBOL, start_ms=D1, end_ms=D2)
+        return len(bars), len(gaps)
+
+    await run_order_flow_job(sessions, archive, _params())
+    assert await load() == (24, 1)
+    # Свічку змінено після звірки: `data_gaps` про розбіжність ще не знає.
+    await conn.execute(update(Candle).where(Candle.open_time_ms == D1 + 5 * HOUR).values(volume=Decimal("2.5")))
+    with pytest.raises(OrderFlowGapsStale):
+        await load()
+    await run_order_flow_job(sessions, archive, _params())
+    assert await load() == (24, 2)
 
 
 async def test_missing_day_is_a_gap_and_other_days_and_symbols_continue(real: AsyncEngine) -> None:

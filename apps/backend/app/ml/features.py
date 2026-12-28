@@ -37,17 +37,18 @@ import math
 import re
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Final, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
-from sqlalchemy import select
+from sqlalchemy import and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import H1_MS
 from app.core.db import SYMBOL_RE
 from app.data.gaps import CANDLE_SOURCE, GapRange, find_gaps, open_gaps_in_window, window_has_gap
-from app.data.models import OrderFlowHourly
+from app.data.models import Candle, OrderFlowHourly
 
 HOUR_MS: Final = H1_MS
 H4_MS: Final = 4 * HOUR_MS
@@ -233,6 +234,10 @@ def sources_from_columns(columns: Sequence[str]) -> frozenset[str]:
 
 class OrderFlowColumnsNotChosen(ValueError):
     """Колонки `PRICE_COLUMNS`, що поступаються потоку ордерів, ще не записані (рішення 0060, розділ 3)."""
+
+
+class OrderFlowGapsStale(ValueError):
+    """Година потоку ордерів не збігається зі свічкою, а `data_gaps` цього не знає: звірка застаріла (рішення 0060)."""
 
 
 def _require_replaced_chosen() -> None:
@@ -768,24 +773,38 @@ async def load_order_flow(
 
     Година з RPI-угодами (`rpi_n_trades > 0`) у ряд не потрапляє, тож у фічах вона — прогалина, навіть якщо
     `data_gaps` її ще не знає (рішення 0060 розділ 1 п. 2). `Decimal` → `float` — межа ML.
+
+    Година ряду, де `buy_qty + sell_qty` ≠ `volume` свічки 1h (та сама точна рівність, що у звірці задачі
+    `backfill_order_flow`), поза відкритими прогалинами — `OrderFlowGapsStale`: свічка чи година змінилась після
+    звірки, і без відмови розбіжна година пішла б у фічі як справна. Година без свічки — не розбіжність: рядків, що
+    читають її, не дають самі свічки.
     """
     start, end = _aligned_bounds(start_ms, end_ms)
     rows = (
-        await session.scalars(
-            select(OrderFlowHourly)
+        await session.execute(
+            select(OrderFlowHourly, Candle.volume)
+            .outerjoin(
+                Candle,
+                and_(
+                    Candle.exchange == OrderFlowHourly.exchange,
+                    Candle.symbol == OrderFlowHourly.symbol,
+                    Candle.timeframe == "1h",
+                    Candle.open_time_ms == OrderFlowHourly.open_time_ms,
+                ),
+            )
             .where(
                 OrderFlowHourly.exchange == exchange,
                 OrderFlowHourly.symbol == symbol,
                 OrderFlowHourly.open_time_ms >= start,
                 OrderFlowHourly.open_time_ms < end,
+                OrderFlowHourly.rpi_n_trades == 0,
             )
             .order_by(OrderFlowHourly.open_time_ms)
         )
     ).all()
     bars = tuple(
         OrderFlowBar(row.open_time_ms, int(row.n_trades), float(row.buy_notional), float(row.sell_notional))
-        for row in rows
-        if row.rpi_n_trades == 0
+        for row, _volume in rows
     )
     gaps = await open_gaps_in_window(
         session,
@@ -796,6 +815,18 @@ async def load_order_flow(
         start_ms=start,
         end_ms=end,
     )
+    unknown = [
+        row.open_time_ms
+        for row, volume in rows
+        if volume is not None
+        and Decimal(row.buy_qty) + Decimal(row.sell_qty) != Decimal(volume)
+        and not any(gap.from_ms <= row.open_time_ms < gap.to_ms for gap in gaps)
+    ]
+    if unknown:
+        raise OrderFlowGapsStale(
+            f"{symbol}: обсяг архіву угод не збігається зі свічкою 1h у {len(unknown)} год, яких немає у відкритих "
+            f"прогалинах order_flow (перша — {unknown[0]} мс)"
+        )
     return bars, gaps
 
 

@@ -26,7 +26,7 @@ import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 import optuna
 from sqlalchemy import and_, func, or_, select
@@ -36,7 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.logging import get_logger
 from app.ml.direct_model import DirectExperiment, run_direct_experiment
 from app.ml.features import SOURCE_ORDER_FLOW, OrderFlowColumnsNotChosen, SymbolData, feature_columns
-from app.ml.fingerprint import read_fingerprint
+from app.ml.fingerprint import read_fingerprint, same_recorded_series
 from app.ml.meta_model import MetaExperiment, run_meta_experiment
 from app.ml.models import Experiment, ExperimentTrial, HoldoutOpening
 from app.ml.optuna_search import run_optuna_study
@@ -73,9 +73,12 @@ from app.ml.validation import (
     DERIVATIVES_RULE_ONLY_STAGE,
     DERIVATIVES_STAGES,
     DIRECT_STAGE,
+    FINGERPRINT_KEY,
+    ORDER_FLOW_COVERAGE_KEY,
     ORDER_FLOW_DIRECT_STAGE,
     ORDER_FLOW_META_STAGE,
     ORDER_FLOW_OPTUNA_STAGE,
+    ORDER_FLOW_STAGES,
     BacktestSettings,
     OrderFlowCoverage,
     OrderFlowNotCovered,
@@ -89,6 +92,7 @@ from app.ml.validation import (
     create_experiment,
     is_current_backtest,
     journal_trial_count,
+    order_flow_coverage_changes,
     record_trial,
     require_order_flow_features,
     target_payload,
@@ -979,6 +983,7 @@ OrderFlowProblem = Literal[
     "columns_not_chosen",
     "choice_mismatch",
     "not_covered",
+    "gaps_stale",
     "repeated",
     "holdout_opened",
     "budget_line",
@@ -997,7 +1002,8 @@ class OrderFlowRefused(ValueError):
     `columns_not_chosen` — колонки, що поступаються потоку ордерів, ще не обрано; `choice_mismatch` — train першого
     фолду або символи не ті, на яких їх обрано (`ORDER_FLOW_CHOICE_*`); `not_covered` — потік ордерів не покриває
     train якогось фолду (без нових фіч спроба лише збільшила б N) або його прогалини викидають більше рядків, ніж
-    дозволяють межі рішення 0060 (`ORDER_FLOW_MAX_*`); `repeated` — етап 1 на цих фолдах уже прогнано
+    дозволяють межі рішення 0060 (`ORDER_FLOW_MAX_*`); `gaps_stale` — розбіжна година без відкритої прогалини
+    (`OrderFlowGapsStale` завантажувача, перекладає раннер); `repeated` — етап 1 на цих фолдах уже прогнано
     або пошук пройшов бюджет; `holdout_opened` — відрізок уже відкривали; `budget_line` / `budget_journal` — план
     не вміщується в бюджет; `missing` / `inconsistent` — для пошуку немає етапу 1 лінії на цих фолдах або журнал не
     збігається з прогоном; `no_signal` — етап 1 не виконав умови етапу 2; `direct_search_missing` — умову виконав
@@ -1341,12 +1347,15 @@ async def run_order_flow_search(
             backtest=BacktestSettings(
                 limits=limits, initial_equity=initial_equity, maintenance_margin_rate=maintenance_margin_rate
             ),
+            coverage=coverage,
         )
         choose_order_flow_search(signals)
         searches = [item for item in same if item.params.get("stage") == ORDER_FLOW_OPTUNA_STAGE]
         if len(searches) > 1:
             names = ", ".join(item.id for item in searches)
             raise OrderFlowRefused("inconsistent", f"у лінії кілька пошуків потоку ордерів на цих фолдах ({names})")
+        for item in searches:
+            _require_same_rows(item, coverage)
         resume_id = searches[0].id if searches else None
         done = 0 if resume_id is None else len(await _trials(session, resume_id))
         if done >= budget:
@@ -1365,6 +1374,20 @@ async def run_order_flow_search(
             raise OrderFlowRefused(
                 "budget_journal", f"у журналі {total} спроб, план {planned}: межа N {limit} (рішення 0060)"
             )
+        recorded = [
+            (item.id, dict(trial.metrics or {}))
+            for item in same
+            if item.params.get("stage") in ORDER_FLOW_STAGES
+            for trial in await _trials(session, item.id)
+        ]
+    # Поза сесією: хеш усіх рядів рахується секунди.
+    foreign = await asyncio.to_thread(_on_other_series, recorded, histories, feature_data, split)
+    if foreign:
+        raise OrderFlowRefused(
+            "inconsistent",
+            f"дані до hold-out не ті, на яких пораховано {', '.join(foreign)}: свічки, прогалини чи інше джерело "
+            "змінились після етапу 1",
+        )
 
     async def _over_limit() -> bool:
         # Перед кожною точкою: спроби інших ліній (воркер Optuna) теж у N (рішення 0026).
@@ -1456,11 +1479,12 @@ async def _stage_one_signals(
     seed: int,
     meta_spec: StrategySpec,
     backtest: BacktestSettings,
+    coverage: OrderFlowCoverage,
 ) -> tuple[StageTwoSignal, ...]:
     """Етап 1 лінії з журналу: рівно один `direct` і одна meta стадії `order_flow` на цих фолдах — інакше відмова.
 
     `backtest` — налаштування цього прогону: умова етапу 2 рахувалась з лімітами й капіталом етапу 1, тож пошук з
-    іншими порівнював би різні речі.
+    іншими порівнював би різні речі. `coverage` — рядки цього прогону: мають бути ті самі, що записав етап 1.
     """
     direct = [item for item in same if item.params.get("stage") == ORDER_FLOW_DIRECT_STAGE]
     meta = [item for item in same if item.params.get("stage") == ORDER_FLOW_META_STAGE]
@@ -1481,12 +1505,44 @@ async def _stage_one_signals(
                 "inconsistent",
                 f"налаштування бектесту експерименту {item.id} не ті, що в прогоні: {', '.join(changed)}",
             )
+        _require_same_rows(item, coverage)
     if meta[0].primary_strategy != meta_spec.metadata():
         raise OrderFlowRefused("inconsistent", f"правило meta {meta[0].id} не те, що в рішенні 0060 для лінії")
     return (
         await _journal_signal(session, "direct", DIRECT_SPEC_NAME, direct[0].id, split),
         await _journal_signal(session, "meta", meta_spec.name + _META_SUFFIX, meta[0].id, split),
     )
+
+
+def _require_same_rows(experiment: Experiment, coverage: OrderFlowCoverage) -> None:
+    """Експеримент порахований на тих самих рядках, що й цей прогін, — інакше відмова до запису."""
+    changed = order_flow_coverage_changes(experiment.params.get(ORDER_FLOW_COVERAGE_KEY), coverage)
+    if changed:
+        raise OrderFlowRefused(
+            "inconsistent",
+            f"рядки експерименту {experiment.id} не ті, що в прогоні (прогалини чи свічки змінились): "
+            f"{', '.join(changed)}",
+        )
+
+
+def _on_other_series(
+    recorded: Sequence[tuple[str, Mapping[str, Any]]],
+    histories: Sequence[SymbolHistory],
+    feature_data: Mapping[str, SymbolData] | None,
+    split: ResearchSplit,
+) -> tuple[str, ...]:
+    """Експерименти, чиї спроби пораховано на інших рядах. Однакові відбитки перевіряються один раз."""
+    checked: list[tuple[object, bool]] = []
+    foreign: list[str] = []
+    for experiment_id, metrics in recorded:
+        stamp = metrics.get(FINGERPRINT_KEY)
+        same = next((result for known, result in checked if known == stamp), None)
+        if same is None:
+            same = same_recorded_series(metrics, histories, feature_data, split=split)
+            checked.append((stamp, same))
+        if not same and experiment_id not in foreign:
+            foreign.append(experiment_id)
+    return tuple(foreign)
 
 
 def _changed_backtest(stored: object, current: BacktestSettings) -> tuple[str, ...]:

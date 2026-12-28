@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -30,6 +31,7 @@ from app.ml.fingerprint import (
     CAUSE_UNKNOWN,
     inputs_before,
     likely_causes,
+    same_recorded_series,
     trial_fingerprint,
 )
 from app.ml.models import Experiment, ExperimentTrial
@@ -119,6 +121,43 @@ def test_inputs_before_cuts_every_series_and_shortens_the_gap_at_the_boundary() 
     # Прогалина, що починається в hold-out, зникає зовсім.
     later = {BTC: replace(features[BTC], gaps={CANDLE_SOURCE: (GapRange(_CUT, _CUT + HOUR),)})}
     assert inputs_before(histories, later, _CUT)[1][BTC].gaps[CANDLE_SOURCE] == ()  # type: ignore[index]
+
+
+def test_same_recorded_series_sees_any_series_but_not_the_instrument_rules() -> None:
+    """Етап 2 потоку ордерів звіряє ряди з етапом 1 (T2.28): прогалина чи число будь-якого джерела — інші дані."""
+    books, features = _inputs(last=_CUT + HOUR)
+    stored = json.loads(json.dumps(trial_fingerprint(books, features, split=_SPLIT)))
+    metrics = {FINGERPRINT_KEY: stored}
+
+    def same(histories: Any = books, series: Any = features, record: Any = metrics) -> bool:
+        return same_recorded_series(record, histories, series, split=_SPLIT)
+
+    assert same()
+    symbol, data = next(iter(features.items()))
+    late, _ = _inputs(last=_CUT + HOUR, late="250")
+    assert same(histories=late)
+    # Правила інструмента біржа змінює без зміни рядів: лінію етапу 1 це не зупиняє.
+    rules = tuple(
+        book.model_copy(update={"instrument": book.instrument.model_copy(update={"max_leverage": Decimal(7)})})
+        for book in books
+    )
+    assert trial_fingerprint(rules, features, split=_SPLIT)["data_hash"] != stored["data_hash"]
+    assert same(histories=rules)
+
+    gap = GapRange(_CUT - 2 * HOUR, _CUT - HOUR)
+    assert not same(series={**features, symbol: replace(data, gaps={**data.gaps, "open_interest": (gap,)})})
+    assert not same(series={**features, symbol: replace(data, order_flow=(_flow(_CUT - HOUR, 77.0),))})
+    assert not same(histories=_inputs(last=_CUT + HOUR, price="101")[0])
+    # Немає відбитка чи він неповний — не «ті самі дані».
+    broken: list[dict[str, Any]] = [
+        {},
+        {FINGERPRINT_KEY: None},
+        {FINGERPRINT_KEY: {"data_hash": stored["data_hash"]}},
+        {FINGERPRINT_KEY: {**stored, "instruments": {}}},
+        {FINGERPRINT_KEY: {**stored, "instruments": {name: {"x": 1} for name in stored["instruments"]}}},
+    ]
+    for record in broken:
+        assert not same(record=record)
 
 
 def test_likely_causes_name_data_environment_or_unknown(monkeypatch: pytest.MonkeyPatch) -> None:

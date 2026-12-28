@@ -12,12 +12,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 
-from app.core.config import DEFAULT_RESEARCH_SYMBOLS, H1_MS
+from app.core.config import DEFAULT_RESEARCH_SYMBOLS, H1_MS, Settings
 from app.data.gaps import GapRange
 from app.data.models import Candle, DataGap, OrderFlowHourly
+from app.ml import order_flow_columns
 from app.ml.features import (
     DERIVATIVE_SOURCES,
     EMA_FAST,
@@ -28,6 +30,7 @@ from app.ml.features import (
     PRICE_COLUMNS,
     SOURCE_ORDER_FLOW,
     CandleBar,
+    OrderFlowGapsStale,
     SymbolData,
     compute_features,
     feature_columns,
@@ -232,7 +235,8 @@ def _flow_row(open_time_ms: int) -> dict[str, object]:
         "open_time_ms": open_time_ms,
         "n_trades": 5,
         "rpi_n_trades": 0,
-        "buy_qty": Decimal(1),
+        # Разом — `volume` свічки `_candle_row`: інакше кожна година була б розбіжною без прогалини.
+        "buy_qty": Decimal(2),
         "sell_qty": Decimal(1),
         "buy_notional": Decimal(100),
         "sell_notional": Decimal(90),
@@ -303,7 +307,7 @@ async def test_coverage_reads_the_split_of_the_journal_and_names_the_refusal(con
 
 def test_refused_coverage_exits_18(capsys: pytest.CaptureFixture[str]) -> None:
     rows = (OrderFlowFoldRows(BTC, 0, train_rows=100, train_dropped=26, oos_rows=10, oos_dropped=1),)
-    coverage = OrderFlowCoverage(rows=rows, gap_hours={BTC: 3})
+    coverage = OrderFlowCoverage(rows=rows, gap_hours={BTC: 3}, row_mask_sha256={BTC: "0" * 64})
     passed = CoverageReport(experiment="exp-0005", coverage=coverage, refusal=None)
     refused = CoverageReport(experiment="exp-0010", coverage=coverage, refusal="понад межу")
     assert _print_coverage([passed], as_json=False) == 0
@@ -313,3 +317,17 @@ def test_refused_coverage_exits_18(capsys: pytest.CaptureFixture[str]) -> None:
     printed, _end = json.JSONDecoder().raw_decode(capsys.readouterr().out)
     assert [item["refusal"] for item in printed] == [None, "понад межу"]
     assert printed[1]["rows"][0]["train_dropped"] == 26
+
+
+@pytest.mark.asyncio
+async def test_stale_gaps_refuse_the_coverage_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Стадія з такою БД відмовить, тож і `--coverage` каже те саме кодом 18, а не «у межах»."""
+
+    async def _stale(*_args: object, **_kwargs: object) -> None:
+        raise OrderFlowGapsStale("розбіжна година без прогалини")
+
+    monkeypatch.setattr(order_flow_columns, "build_coverage", _stale)
+    # До БД не доходить: з'єднання відкрив би лише запит.
+    settings = Settings(_env_file=None, postgres_app_password=SecretStr("test"))  # type: ignore[call-arg]
+    code = await order_flow_columns.run(settings, experiment_ids=("exp-0005",), as_json=False, coverage=True)
+    assert code == EXIT_NOT_COVERED

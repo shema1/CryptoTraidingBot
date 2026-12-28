@@ -1,7 +1,8 @@
 """Відбиток спроби: на яких даних, яким кодом і де її пораховано (рішення 0074, T2.12).
 
 Кожна нова спроба несе його в `metrics.fingerprint`. На рішення G1 він не впливає: коли перерахунок (`recheck.py`)
-не збігся, відбиток підказує ймовірну причину — змінились дані, середовище чи невідомо. У `params` спроби його
+не збігся, відбиток підказує ймовірну причину — змінились дані, середовище чи невідомо. Етап 2 потоку ордерів
+звіряє за ним свої ряди з етапом 1 (`same_recorded_series`, рішення 0060) і на інших відмовляє. У `params` спроби його
 немає навмисно: `is_reference_baseline` впізнає бейзлайн за точним складом `params`, і зайвий ключ повернув би його
 в PBO.
 """
@@ -10,10 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import platform
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from app.exchange.types import Instrument
 from app.ml.artifacts import _canonical, current_library_versions, hash_inputs, read_git_state, repo_models_dir
 from app.ml.derivative_rules import DerivativeSeries
 from app.ml.features import SymbolData
@@ -27,6 +30,7 @@ __all__ = [
     "inputs_before",
     "likely_causes",
     "read_fingerprint",
+    "same_recorded_series",
     "trial_fingerprint",
 ]
 
@@ -82,6 +86,36 @@ async def read_fingerprint(
 ) -> dict[str, Any]:
     """`trial_fingerprint` у потоці. Викликати до навчання чи поруч із ним, а не між записами спроби."""
     return await asyncio.to_thread(trial_fingerprint, histories, feature_data, split=split)
+
+
+def same_recorded_series(
+    metrics: Mapping[str, Any],
+    histories: Sequence[SymbolHistory],
+    feature_data: Mapping[str, SymbolData] | None,
+    *,
+    split: ResearchSplit,
+) -> bool:
+    """Чи пораховано спробу на цих самих рядах і прогалинах до hold-out (усі джерела, не лише потік ордерів).
+
+    Правила інструмента беруться зі спроби: біржа змінює їх (напр. `max_qty`) без зміни рядів, а `data_hash` їх
+    містить. Немає відбитка чи його не розібрати — `False`. Рахує секунди, тож лише в потоці.
+    """
+    stored = metrics.get(FINGERPRINT_KEY)
+    if not isinstance(stored, Mapping) or not isinstance(stored.get("instruments"), Mapping):
+        return False
+    try:
+        recorded = tuple(
+            book.model_copy(update={"instrument": _recorded_instrument(stored["instruments"][book.symbol])})
+            for book in histories
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+    return hash_inputs(*inputs_before(recorded, feature_data, split.holdout_from_ms)) == stored.get("data_hash")
+
+
+def _recorded_instrument(payload: Mapping[str, Any]) -> Instrument:
+    """Інструмент з відбитка. Інтервалу funding там немає, і в `data_hash` він не входить (T2.31)."""
+    return Instrument.model_validate_json(json.dumps({**payload, "funding_interval_min": None}))
 
 
 def likely_causes(metrics: Mapping[str, Any], current: Mapping[str, Any]) -> tuple[str, ...]:

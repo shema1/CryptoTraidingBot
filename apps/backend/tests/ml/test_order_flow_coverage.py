@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from decimal import Decimal
 from typing import Any
 
@@ -42,7 +43,7 @@ from app.ml.features import (
 )
 from app.ml.meta_model import run_meta_experiment, train_meta
 from app.ml.models import Experiment, ExperimentTrial
-from app.ml.optuna_search import run_optuna_study
+from app.ml.optuna_search import OptunaParamsError, run_optuna_study
 from app.ml.research_cycle import OrderFlowRefused, run_order_flow_research, run_order_flow_search
 from app.ml.strategy import BREAKOUT, SymbolHistory
 from app.ml.validation import (
@@ -58,13 +59,15 @@ from app.ml.validation import (
     OrderFlowFoldRows,
     OrderFlowNotCovered,
     ResearchSplit,
+    measure_order_flow_coverage,
+    order_flow_coverage_changes,
     order_flow_coverage_problems,
     require_order_flow_features,
     train_coverage_ms,
 )
 from tests.ml.test_direct_model import _two_folds
 from tests.ml.test_meta import _EQUITY, _MARGIN, _SEED, BTC, _wide_limits, _zero_costs
-from tests.ml.test_order_flow_research import _common, _flow_data
+from tests.ml.test_order_flow_research import _common, _flow_data, _stage_one
 from tests.ml.test_research_cycle import _TARGET, _sessions, _symbols
 
 HOUR = HOUR_MS
@@ -246,6 +249,7 @@ def _coverage(*, rows: int = 400, dropped: int = 0, oos_dropped: int = 0, gap_ho
             OrderFlowFoldRows(BTC, 0, train_rows=rows, train_dropped=dropped, oos_rows=100, oos_dropped=oos_dropped),
         ),
         gap_hours={BTC: gap_hours},
+        row_mask_sha256={BTC: "0" * 64},
     )
 
 
@@ -423,3 +427,103 @@ async def test_stage_one_runs_with_gaps_and_records_the_limits_and_the_loss(conn
         assert recorded["gap_hours_from_ms"] == ORDER_FLOW_GAP_HOURS_FROM_MS
         assert recorded["gap_hours"] == {BTC: 0}
         assert [row["train_dropped"] for row in recorded["rows"]] == [ORDER_FLOW_BARS] * len(split.folds)
+
+
+# ---------------------------------------------------------------- етапи 1 і 2 — на тих самих рядках
+
+
+def test_row_mask_hash_sees_moved_rows_that_the_counts_do_not() -> None:
+    books, split = _two_folds()
+    hour = _eligible(split, 0)[100]
+
+    def measure(*ranges: tuple[int, int]) -> OrderFlowCoverage:
+        return measure_order_flow_coverage(_gapped(books, *ranges), split)
+
+    first, moved = measure((hour, hour + HOUR)), measure((hour + 48 * HOUR, hour + 49 * HOUR))
+    assert (first.rows, first.gap_hours) == (moved.rows, moved.gap_hours)
+    assert first.row_mask_sha256 != moved.row_mask_sha256
+    assert first.payload() != moved.payload()
+    assert measure((hour, hour + HOUR)).payload() == first.payload()
+    # Hold-out у маску не входить: нові дані після `holdout_from_ms` рядків дослідження не змінюють.
+    sealed = (split.holdout_from_ms, split.holdout_from_ms + HOUR)
+    assert measure((hour, hour + HOUR), sealed).payload() == first.payload()
+
+
+def test_coverage_changes_name_the_difference_and_refuse_a_missing_record() -> None:
+    books, split = _two_folds()
+    hour = _eligible(split, 0)[100]
+    current = measure_order_flow_coverage(_gapped(books, (hour, hour + HOUR)), split)
+    moved = measure_order_flow_coverage(_gapped(books, (hour + 48 * HOUR, hour + 49 * HOUR)), split)
+    assert order_flow_coverage_changes(json.loads(json.dumps(current.payload())), current) == ()
+    assert order_flow_coverage_changes(moved.payload(), current) == ("row_mask_sha256", f"символи {BTC}")
+    absent: tuple[object, ...] = (None, {}, [])
+    for missing in absent:
+        assert order_flow_coverage_changes(missing, current) != ()
+    old = {key: value for key, value in current.payload().items() if key != "row_mask_sha256"}
+    assert order_flow_coverage_changes(old, current) == ("row_mask_sha256",)
+
+
+def test_row_mask_hash_sees_rows_the_candles_lost() -> None:
+    """Дірка у свічках міняє рядки train, хоч потік ордерів той самий."""
+    books, split = _two_folds()
+    data = _flow_data(books)
+    hour = split.folds[0].train_start_ms + 3 * HOUR
+    holed = {
+        symbol: dataclasses.replace(item, candles=tuple(bar for bar in item.candles if bar.open_time_ms != hour))
+        for symbol, item in data.items()
+    }
+    plain, lost = (measure_order_flow_coverage(item, split) for item in (data, holed))
+    assert plain.row_mask_sha256 != lost.row_mask_sha256
+
+
+@pytest.mark.slow
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_search_refuses_rows_other_than_stage_one_and_the_search_recorded(
+    conn: AsyncConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`data_gaps` змінились між етапами чи точками пошуку: кількість та сама, рядки інші — відмова до запису."""
+    books, split = _two_folds()
+    sessions = _sessions(conn)
+    hour = _eligible(split, 0)[100]
+    data = _gapped(books, (hour, hour + HOUR))
+    moved = _gapped(books, (hour + 48 * HOUR, hour + 49 * HOUR))
+    monkeypatch.setattr(research_cycle, "_signal_passes", lambda role, nets: True)
+    monkeypatch.setattr(research_cycle, "ORDER_FLOW_OPTUNA_LINE_BUDGET", 2)
+
+    async def counts() -> tuple[int, int]:
+        async with sessions() as session:
+            experiments = (await session.execute(select(func.count()).select_from(Experiment))).scalar_one()
+            trials = (await session.execute(select(func.count()).select_from(ExperimentTrial))).scalar_one()
+        return experiments, trials
+
+    await _stage_one(sessions, books, split, feature_data=data)
+    assert await counts() == (2, 2)
+    with pytest.raises(OrderFlowRefused, match=BTC) as stage_one:
+        await run_order_flow_search(sessions, books, **_common(split, feature_data=moved))
+    assert stage_one.value.kind == "inconsistent"
+    assert await counts() == (2, 2)
+
+    # Рядки ті самі, а прогалина іншого джерела нова: колонки чи рядки моделі змінились би — теж відмова.
+    other_gap = {
+        symbol: dataclasses.replace(item, gaps={**item.gaps, SOURCE_OPEN_INTEREST: (GapRange(hour, hour + HOUR),)})
+        for symbol, item in data.items()
+    }
+    assert measure_order_flow_coverage(other_gap, split) == measure_order_flow_coverage(data, split)
+    with pytest.raises(OrderFlowRefused, match="дан") as other_data:
+        await run_order_flow_search(sessions, books, **_common(split, feature_data=other_gap))
+    assert other_data.value.kind == "inconsistent"
+    assert await counts() == (2, 2)
+
+    # Пошук, розпочатий на інших рядках, ніж етап 1 і поточні дані: продовження відмовляє.
+    options = _common(split, spec=BREAKOUT, n_trials=1, trial_bounds=(1, 30), stage=ORDER_FLOW_OPTUNA_STAGE)
+    started = await run_optuna_study(sessions, books, **options, feature_data=moved)
+    assert await counts() == (3, 3)
+    with pytest.raises(OrderFlowRefused, match=started.experiment_id) as resumed:
+        await run_order_flow_search(sessions, books, **_common(split, feature_data=data))
+    assert resumed.value.kind == "inconsistent"
+    with pytest.raises(OptunaParamsError, match="рядк"):
+        await run_optuna_study(
+            sessions, books, **{**options, "n_trials": 2}, feature_data=data, experiment_id=started.experiment_id
+        )
+    assert await counts() == (3, 3)

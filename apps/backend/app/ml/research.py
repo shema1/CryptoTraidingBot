@@ -55,7 +55,8 @@ Hold-out не відкривається ніколи: рішення відкр
 16 — ітерацію 2 не запущено: ітерації 1 цього варіанта в журналі немає, вона неоднозначна чи не збігається з даними,
 пройшла G1, hold-out лінії вже відкривали або ітерацію 2 на цих фолдах уже прогнано; 17 — дослідження деривативів не
 запущено: на цих фолдах уже прогнано, відрізок уже відкривали або план не вміщується в бюджет лінії чи журналу;
-18 — стадію потоку ордерів не запущено (колонки, покриття, повтор, відрізок, бюджет, етап 1 або його сигнал).
+18 — стадію потоку ордерів не запущено (колонки, покриття, звірка прогалин застаріла, повтор, відрізок, бюджет, етап 1
+або його сигнал, інші рядки чи дані, ніж в етапі 1).
 """
 
 from __future__ import annotations
@@ -80,7 +81,7 @@ from app.core.instance_lock import LOCK_NAMESPACE, RESEARCH_LOCK_ID
 from app.core.logging import configure_logging, get_logger, shutdown_logging
 from app.data.backfill import backfill_symbols
 from app.ml.decision import ENTRY_RULE_WARMUP_FOLDS
-from app.ml.features import HOUR_MS
+from app.ml.features import HOUR_MS, OrderFlowGapsStale
 from app.ml.models import ExperimentTrial
 from app.ml.optuna_search import OptunaDataError, OptunaInputs, load_research_inputs
 from app.ml.order_flow_columns import coverage_table
@@ -300,6 +301,10 @@ ORDER_FLOW_REFUSAL_HINTS: Final[Mapping[str, str]] = {
         "завантаження. Втрати за символом і фолдом — python -m app.ml.order_flow_columns --coverage. Меж не змінювати: "
         "лише новим рішенням (рішення 0060, розділ 4)"
     ),
+    "gaps_stale": (
+        "свічку або годину потоку змінено після звірки: python -m app.jobs.enqueue order-flow звірить завантажені доби "
+        "без нового завантаження й запише прогалину, потім — та сама команда (рішення 0060, розділ 4)"
+    ),
     "repeated": "етап на цих фолдах уже прогнано (або пошук пройшов бюджет): повтор — прихований вибір",
     "holdout_opened": "hold-out відрізка вже відкривали: дослідження після перегляду — підгонка під нього",
     "budget_line": "план не вміщується в бюджет лінії рішення 0060: більше — лише новим рішенням",
@@ -309,8 +314,9 @@ ORDER_FLOW_REFUSAL_HINTS: Final[Mapping[str, str]] = {
     ),
     "missing": "спершу python -m app.ml.research order-flow з тим самим --trading-symbol і --seed",
     "inconsistent": (
-        "журнал етапу 1 не збігається з прогоном: передати ті самі --seed, капітал, маржу й ліміти, що в етапі 1, або "
-        "розібратись; order-flow повторно не запускати (+N)"
+        "журнал етапу 1 або пошуку не збігається з прогоном: передати ті самі --seed, капітал, маржу й ліміти, що в "
+        "етапі 1; якщо інші рядки чи дані — БД змінилась після етапу 1, розібратись; "
+        "order-flow повторно не запускати (+N)"
     ),
     "no_signal": "етап 1 не виконав умови етапу 2: Optuna не запускається, лінія зупиняється (рішення 0060)",
     "direct_search_missing": "умову виконав лише direct: пошук для direct — окрема робота за рішенням власника",
@@ -503,6 +509,15 @@ async def run(settings: Settings, args: argparse.Namespace) -> int:
             kind=exc.kind,
             error=str(exc),
             hint=ORDER_FLOW_REFUSAL_HINTS.get(exc.kind, ""),
+        )
+        return EXIT_ORDER_FLOW_REFUSED
+    except OrderFlowGapsStale as exc:
+        # Відмова завантажувача: до стадії й журналу не дійшло.
+        _LOG.error(
+            "research_order_flow_refused",
+            kind="gaps_stale",
+            error=str(exc),
+            hint=ORDER_FLOW_REFUSAL_HINTS["gaps_stale"],
         )
         return EXIT_ORDER_FLOW_REFUSED
     except OptunaDataError as exc:

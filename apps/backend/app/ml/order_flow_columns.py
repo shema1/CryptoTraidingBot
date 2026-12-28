@@ -20,7 +20,7 @@
 
 Коди виходу: 0 — вибір чи втрати надруковано; 1 — необроблений виняток; 2 — аргументи; 11 — БД недоступна; 13 —
 експерименту чи свічок немає або вікно порожнє; 15 — конфіг невалідний; 18 — `--coverage`: стадія відмовить
-(`not_covered`), причина надрукована.
+(`not_covered`), причина надрукована, або година розходиться зі свічкою без відкритої прогалини (`gaps_stale`).
 """
 
 from __future__ import annotations
@@ -52,6 +52,7 @@ from app.ml.features import (
     SOURCE_ORDER_FLOW,
     CandleBar,
     FeatureRows,
+    OrderFlowGapsStale,
     PriceColumnChoice,
     SymbolData,
     compute_features,
@@ -322,6 +323,13 @@ async def run(settings: Settings, *, experiment_ids: Sequence[str], as_json: boo
             if coverage:
                 return _print_coverage(await build_coverage(session, experiment_ids), as_json=as_json)
             report = await build_report(session, experiment_ids)
+    except OrderFlowGapsStale as exc:
+        _LOG.error(
+            "order_flow_columns_gaps_stale",
+            reason=str(exc),
+            hint="python -m app.jobs.enqueue order-flow звірить прогалини без нового завантаження",
+        )
+        return EXIT_NOT_COVERED
     except ChoiceDataError as exc:
         _LOG.error("order_flow_columns_data_missing", reason=str(exc)[:200])
         return EXIT_DATA_MISSING

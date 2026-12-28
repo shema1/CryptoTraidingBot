@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, async_sessionmaker
 
 from app.core.config import H1_MS
 from app.data.gaps import GapRange
-from app.data.models import GAP_SOURCES, DataGap, OrderFlowHourly
+from app.data.models import GAP_SOURCES, Candle, DataGap, OrderFlowHourly
 from app.ml import features
 from app.ml.features import (
     DERIVATIVE_LAG_MS,
@@ -34,6 +34,7 @@ from app.ml.features import (
     FeatureRows,
     OrderFlowBar,
     OrderFlowColumnsNotChosen,
+    OrderFlowGapsStale,
     ResearchOnlyFeatures,
     SymbolData,
     TimedValue,
@@ -581,3 +582,108 @@ async def test_load_order_flow_reads_the_window_without_rpi_hours(conn: AsyncCon
         OrderFlowBar(start + HOUR, 0, 0.0, 0.0),
     )
     assert gaps == (GapRange(start + 3 * HOUR, start + 4 * HOUR),)
+
+
+def _candle_row(
+    open_time_ms: int, volume: str, *, symbol: str = SYMBOL, timeframe: str = "1h", exchange: str = "bybit"
+) -> dict[str, object]:
+    price = Decimal(100)
+    return {
+        "exchange": exchange,
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "open_time_ms": open_time_ms,
+        "open": price,
+        "high": price,
+        "low": price,
+        "close": price,
+        "volume": Decimal(volume),
+    }
+
+
+def _gap_row(from_ms: int, to_ms: int, *, source: str = "order_flow", resolved: bool = False) -> dict[str, object]:
+    return {
+        "source": source,
+        "exchange": "bybit",
+        "symbol": SYMBOL,
+        "timeframe": "1h",
+        "from_ms": from_ms,
+        "to_ms": to_ms,
+        "detected_at_ms": 1,
+        "resolved_at_ms": 2 if resolved else None,
+    }
+
+
+_MISMATCH = 1_002 * HOUR
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("volume", "gaps", "refused"),
+    [
+        ("2", [], False),
+        ("2.00000001", [], True),
+        ("1.99999999", [], True),
+        ("0", [], True),
+        ("2.5", [_gap_row(_MISMATCH, _MISMATCH + HOUR)], False),
+        ("2.5", [_gap_row(_MISMATCH - 5 * HOUR, _MISMATCH + 5 * HOUR)], False),
+        ("2.5", [_gap_row(_MISMATCH, _MISMATCH + HOUR, resolved=True)], True),
+        ("2.5", [_gap_row(_MISMATCH - HOUR, _MISMATCH), _gap_row(_MISMATCH + HOUR, _MISMATCH + 2 * HOUR)], True),
+        ("2.5", [_gap_row(_MISMATCH, _MISMATCH + HOUR, source="candles")], True),
+    ],
+    ids=[
+        "equal",
+        "more-in-candle",
+        "less-in-candle",
+        "empty-candle",
+        "open-gap",
+        "inside-wide-gap",
+        "resolved-gap",
+        "only-neighbours",
+        "other-source",
+    ],
+)
+async def test_load_order_flow_refuses_a_mismatch_the_gaps_do_not_know(
+    conn: AsyncConnection, volume: str, gaps: list[dict[str, object]], refused: bool
+) -> None:
+    """Година, де сума архіву ≠ `volume` свічки, без відкритої прогалини — не справна година, а стара звірка (T2.28)."""
+    start, end = 1_000 * HOUR, 1_006 * HOUR
+    hours = range(start, end, HOUR)
+    await conn.execute(insert(OrderFlowHourly), [_flow_row(hour) for hour in hours])
+    await conn.execute(insert(Candle), [_candle_row(hour, volume if hour == _MISMATCH else "2") for hour in hours])
+    if gaps:
+        await conn.execute(insert(DataGap), gaps)
+    sessions = async_sessionmaker(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
+    async with sessions() as session, session.begin():
+        if refused:
+            with pytest.raises(OrderFlowGapsStale, match=str(_MISMATCH)) as stale:
+                await load_order_flow(session, exchange="bybit", symbol=SYMBOL, start_ms=start, end_ms=end)
+            assert SYMBOL in str(stale.value)
+            return
+        bars, _found = await load_order_flow(session, exchange="bybit", symbol=SYMBOL, start_ms=start, end_ms=end)
+    assert [bar.ts_ms for bar in bars] == list(hours)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_load_order_flow_compares_only_its_own_hourly_candle_inside_the_window(conn: AsyncConnection) -> None:
+    """Поза вікном, інший символ чи ТФ і година без свічки — не розбіжність (без свічки рядка фіч і так немає)."""
+    start, end = 1_000 * HOUR, 1_004 * HOUR
+    await conn.execute(insert(OrderFlowHourly), [_flow_row(hour) for hour in range(start - HOUR, end + HOUR, HOUR)])
+    await conn.execute(
+        insert(Candle),
+        [
+            _candle_row(start - HOUR, "9"),
+            _candle_row(start, "2"),
+            _candle_row(start, "9", timeframe="4h"),
+            _candle_row(start, "9", symbol=OTHER),
+            # Години start + 1h … start + 3h свічки не мають.
+            _candle_row(end, "9"),
+        ],
+    )
+    sessions = async_sessionmaker(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
+    async with sessions() as session, session.begin():
+        bars, gaps = await load_order_flow(session, exchange="bybit", symbol=SYMBOL, start_ms=start, end_ms=end)
+    assert [bar.ts_ms for bar in bars] == list(range(start, end, HOUR))
+    assert gaps == ()

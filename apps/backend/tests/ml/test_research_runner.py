@@ -894,6 +894,7 @@ def _order_flow_coverage() -> OrderFlowCoverage:
             OrderFlowFoldRows(BTC, 1, train_rows=2540, train_dropped=250, oos_rows=0, oos_dropped=0),
         ),
         gap_hours={BTC: 2},
+        row_mask_sha256={BTC: "0" * 64},
     )
 
 
@@ -1022,4 +1023,34 @@ async def test_order_flow_refusal_exits_18_without_a_report(
     assert seen["loader"]["target"] == research.VARIANTS["B"].target
     assert seen["cycle"]["params"] == research.VARIANTS["B"].target
     assert seen["cycle"]["feature_data"] == {}
+    assert not (tmp_path / "report.md").exists()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["order-flow", "order-flow-optuna"])
+async def test_stale_order_flow_gaps_exit_18_before_the_stage(
+    command: str, test_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.ml import research
+    from app.ml.features import OrderFlowGapsStale
+
+    async def _none(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    async def _stale(*_args: object, **_kwargs: object) -> None:
+        raise OrderFlowGapsStale("розбіжна година без прогалини")
+
+    async def _stage(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("до стадії не мало дійти")
+
+    monkeypatch.setattr(research, "sealed_holdout", _none)
+    monkeypatch.setattr(research, "program_sealed_holdout", _none)
+    monkeypatch.setattr(research, "load_research_inputs", _stale)
+    monkeypatch.setattr(research, "run_order_flow_research", _stage)
+    monkeypatch.setattr(research, "run_order_flow_search", _stage)
+    args = _args(tmp_path)
+    args.command = command
+    args.variant = "B"
+    assert await run(test_settings, args) == research.EXIT_ORDER_FLOW_REFUSED
     assert not (tmp_path / "report.md").exists()

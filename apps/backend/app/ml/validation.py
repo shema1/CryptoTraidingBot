@@ -27,6 +27,7 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 from typing import Any
 
 import numpy as np
+from numpy.typing import NDArray
 from pydantic import ValidationError, model_validator
 from sqlalchemy import and_, func, insert, or_, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -435,20 +436,45 @@ class OrderFlowFoldRows:
 @dataclass(frozen=True, slots=True)
 class OrderFlowCoverage:
     """Скільки рядків стадія `order_flow` втрачає через прогалини. `gap_hours` — години прогалин символу від
-    `ORDER_FLOW_GAP_HOURS_FROM_MS` до hold-out."""
+    `ORDER_FLOW_GAP_HOURS_FROM_MS` до hold-out. `row_mask_sha256` — які саме рядки сітки рішень символу дають свічки
+    і які викидає потік ордерів: ті самі кількості на інших годинах — інша маска (етапи 1 і 2, T2.28)."""
 
     rows: tuple[OrderFlowFoldRows, ...]
     gap_hours: Mapping[str, int]
+    row_mask_sha256: Mapping[str, str]
 
     def payload(self) -> dict[str, Any]:
-        """Для `experiments.params[ORDER_FLOW_COVERAGE_KEY]`: межі прогону й самі втрати."""
+        """Для `experiments.params[ORDER_FLOW_COVERAGE_KEY]`: межі прогону, самі втрати й маска рядків."""
         return {
             "max_train_loss": str(ORDER_FLOW_MAX_TRAIN_LOSS),
             "max_gap_hours": ORDER_FLOW_MAX_GAP_HOURS,
             "gap_hours_from_ms": ORDER_FLOW_GAP_HOURS_FROM_MS,
             "gap_hours": dict(self.gap_hours),
             "rows": [asdict(row) for row in self.rows],
+            "row_mask_sha256": dict(self.row_mask_sha256),
         }
+
+
+def order_flow_coverage_changes(recorded: object, current: OrderFlowCoverage) -> tuple[str, ...]:
+    """Чим запис покриття в журналі відрізняється від цього прогону (порожньо — нічим). Запису немає — теж відмінність.
+
+    Етап 2 і продовження пошуку мають рахуватись на тих самих рядках, що етап 1 (рішення 0060, розділ 4): прогалини чи
+    свічки, змінені між прогонами, міняють набір рядків, хоч фолди й ті самі.
+    """
+    if not isinstance(recorded, Mapping):
+        return ("запису про рядки немає",)
+    payload = current.payload()
+    changed = sorted(key for key in payload.keys() | recorded.keys() if recorded.get(key) != payload.get(key))
+    masks = recorded.get("row_mask_sha256")
+    if isinstance(masks, Mapping):
+        symbols = sorted(
+            symbol
+            for symbol in masks.keys() | current.row_mask_sha256.keys()
+            if masks.get(symbol) != current.row_mask_sha256.get(symbol)
+        )
+        if symbols:
+            changed.append("символи " + ", ".join(symbols))
+    return tuple(changed)
 
 
 def measure_order_flow_coverage(series: Mapping[str, SymbolData], split: ResearchSplit) -> OrderFlowCoverage:
@@ -456,9 +482,11 @@ def measure_order_flow_coverage(series: Mapping[str, SymbolData], split: Researc
     gaps_from = min(max(ORDER_FLOW_GAP_HOURS_FROM_MS, split.data_from_ms), split.holdout_from_ms)
     rows: list[OrderFlowFoldRows] = []
     gap_hours: dict[str, int] = {}
+    masks: dict[str, str] = {}
     for symbol, data in series.items():
         times = np.arange(split.folds[0].train_start_ms, split.folds[-1].test_end_ms, split.bar_ms, dtype=np.int64)
         by_candles, dropped = order_flow_row_loss(data, times.tolist())
+        masks[symbol] = _row_mask_sha256(times, by_candles, dropped)
         for fold in split.folds:
             start, end = train_coverage_ms(split, fold.index)
             train = (times >= start) & (times < end)
@@ -474,7 +502,15 @@ def measure_order_flow_coverage(series: Mapping[str, SymbolData], split: Researc
                 )
             )
         gap_hours[symbol] = order_flow_gap_hours(data, start_ms=gaps_from, end_ms=split.holdout_from_ms)
-    return OrderFlowCoverage(rows=tuple(rows), gap_hours=gap_hours)
+    return OrderFlowCoverage(rows=tuple(rows), gap_hours=gap_hours, row_mask_sha256=masks)
+
+
+def _row_mask_sha256(times: NDArray[np.int64], by_candles: NDArray[np.bool_], dropped: NDArray[np.bool_]) -> str:
+    """Час кожного рядка сітки, чи дають його свічки і чи викидає потік ордерів. Порядок байтів сталий."""
+    digest = hashlib.sha256(times.astype("<i8").tobytes())
+    digest.update(by_candles.astype(np.uint8).tobytes())
+    digest.update(dropped.astype(np.uint8).tobytes())
+    return digest.hexdigest()
 
 
 def order_flow_coverage_problems(coverage: OrderFlowCoverage) -> tuple[str, ...]:

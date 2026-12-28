@@ -84,6 +84,7 @@ from app.ml.trade_sim import SimCandle, TargetParams
 from app.ml.validation import (
     ORDER_FLOW_COVERAGE_KEY,
     ORDER_FLOW_OPTUNA_STAGE,
+    OrderFlowCoverage,
     ResearchSplit,
     SplitLeakError,
     backtest_payload,
@@ -92,6 +93,7 @@ from app.ml.validation import (
     create_experiment,
     holdout_bounds,
     is_current_backtest,
+    order_flow_coverage_changes,
     record_trial,
     require_order_flow_features,
     split_from_payload,
@@ -715,12 +717,13 @@ async def run_optuna_study(
     if type(spec) is not StrategySpec or spec not in PRIMARY_CANDIDATES:
         raise OptunaParamsError("Optuna вчиться лише на зафіксованому кандидаті")
     stage_params: dict[str, Any] = {"stage": stage}
+    order_flow_coverage: OrderFlowCoverage | None = None
     if stage == ORDER_FLOW_OPTUNA_STAGE:
         # Точка пошуку потоку ордерів без його фіч лише збільшила б N (рішення 0060): відмова до будь-якого запису.
-        coverage = await asyncio.to_thread(
+        order_flow_coverage = await asyncio.to_thread(
             require_order_flow_features, feature_data, tuple(history.symbol for history in histories), split
         )
-        stage_params[ORDER_FLOW_COVERAGE_KEY] = coverage.payload()
+        stage_params[ORDER_FLOW_COVERAGE_KEY] = order_flow_coverage.payload()
     target = params if params is not None else TargetParams()
     if type(target) is not TargetParams:
         raise OptunaParamsError("таргет має бути TargetParams")
@@ -746,6 +749,7 @@ async def run_optuna_study(
         experiment_id=experiment_id,
         on_created=on_created,
         stage_params=stage_params,
+        order_flow_coverage=order_flow_coverage,
     )
     replayed = await _load_replay(sessions, created)
     if len(replayed) >= n_trials:
@@ -1423,8 +1427,12 @@ async def _ensure_experiment(
     experiment_id: str | None,
     on_created: CreatedHook | None,
     stage_params: Mapping[str, Any],
+    order_flow_coverage: OrderFlowCoverage | None = None,
 ) -> str:
-    """`stage_params` — `stage` пошуку і, для потоку ордерів, межі та втрати рядків (`ORDER_FLOW_COVERAGE_KEY`)."""
+    """`stage_params` — `stage` пошуку і, для потоку ордерів, межі та втрати рядків (`ORDER_FLOW_COVERAGE_KEY`).
+
+    `order_flow_coverage` — ті самі втрати: продовження на інших рядках, ніж записано в експерименті, — відмова.
+    """
     from app.ml.meta_model import META_MIN_PROBABILITY, meta_recipe
 
     if experiment_id is not None:
@@ -1445,6 +1453,12 @@ async def _ensure_experiment(
                 experiment_id=experiment_id,
             )
             _match_experiment(experiment, request, target, costs, backtest, stage=stage_params["stage"])
+            if order_flow_coverage is not None:
+                changed = order_flow_coverage_changes(
+                    experiment.params.get(ORDER_FLOW_COVERAGE_KEY), order_flow_coverage
+                )
+                if changed:
+                    raise OptunaParamsError(f"рядки експерименту не ті, що в цього пошуку: {', '.join(changed)}")
         return experiment_id
     recipe = meta_recipe(shuffled_labels=False, min_probability=META_MIN_PROBABILITY)
     # Стадія — лише в експерименті: спроби лишаються meta (`MetaRun.trial_params()`), як у стадіях деривативів.
