@@ -387,7 +387,10 @@ async def _event(
 @pytest.mark.parametrize(
     ("code", "state", "refreshes"),
     [
-        *[(code, "REJECTED", True) for code in ("10001", "110003", "110017", "110094", "30208", "30209")],
+        *[
+            (code, "REJECTED", True)
+            for code in ("10001", "110003", "110017", "110094", "110120", "110121", "30208", "30209")
+        ],
         ("30228", "SUBMISSION_UNKNOWN", True),
         ("110007", "REJECTED", False),
         ("NOT_SENT", "REJECTED", False),

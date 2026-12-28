@@ -223,6 +223,18 @@ GET без ключів.
 | LONG, `bid1Price = ""` | у тій самій спробі один market, `emergency_ioc_price_unavailable` (`warning`), `COMPLETED` (рішення 0083) |
 | `RiskGate`, вхід із `fundingRate = ""`; той самий сигнал зі справним рядком | `RISK_ERROR`, `error_type: MalformedResponse`, ордера немає; потім допуск |
 
+### Emergency Stop: IOC за межею ціни
+
+Тимчасовий тест поза репозиторієм через `scripts/test_backend.sh -c <pyproject.toml> --rootdir <apps/backend> <файл>`:
+протокол `EmergencyStop` зі справжнім часом і паузами, market і позиція — `FakeExchangeAdapter`, limit IOC — справжній
+`BybitAdapter` із підставленою сирою відповіддю (`_open`, `_err` з `tests/exchange`). Мережі й ключів немає.
+`max_attempts` market-закриттів відхилено.
+
+| Дія | Очікувано |
+|---|---|
+| LONG, `retCode 110120`; SHORT, `retCode 110121` | один запит IOC, у БД `REJECTED` з цим кодом, market за 1–3 с, `COMPLETED`, позицій немає |
+| LONG, `retCode 110118` (невизначений) | той самий IOC до 4 разів (`REJECTED`, `NOT_FOUND`), market приблизно за 34 с, `COMPLETED` |
+
 ### Модель недійсної спроби
 
 Передумова: бекенд з тестовим `CONFIRM_TOKEN`. Скрипт поза репозиторієм (`PYTHONPATH=.` з `apps/backend`) вставляє моделі

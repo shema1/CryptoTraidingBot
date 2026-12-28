@@ -71,6 +71,8 @@ _BY_OPERATION: dict[Operation, dict[str, type[ExchangeError] | None]] = {
         "110017": OrderRejected,
         "110020": OrderRejected,
         "110094": OrderRejected,
+        "110120": OrderRejected,
+        "110121": OrderRejected,
         "110004": InsufficientMargin,
         "110007": InsufficientMargin,
         "110012": InsufficientMargin,
@@ -88,7 +90,7 @@ _BY_OPERATION: dict[Operation, dict[str, type[ExchangeError] | None]] = {
 }
 
 _ALL_CODES = sorted(
-    {*_COMMON, *(code for table in _BY_OPERATION.values() for code in table), "99999", "34040", "30228"}
+    {*_COMMON, *(code for table in _BY_OPERATION.values() for code in table), "99999", "34040", "30228", "110118"}
 )
 
 

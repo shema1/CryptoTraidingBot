@@ -17,6 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
+from app.exchange.bybit_codes import error_for
+from app.exchange.errors import is_definite_rejection
 from app.exchange.fake import Fault
 from app.exchange.models import Instrument as InstrumentRow
 from app.exchange.rate_limit import RequestPriority
@@ -49,7 +51,7 @@ MAX_SLEEPS = 80
 
 class _Exchange:
     """Фейкова біржа, що відхиляє закриття за правилом `reject` (`unknown` — кодом, якого адаптер не знає); `crash_at` —
-    «kill -9» перед ордером з цим номером, `crash_after` — одразу після відповіді на нього."""
+    «kill -9» перед ордером з цим номером, `crash_after` — одразу після відповіді на нього; `fault` — інша відповідь."""
 
     def __init__(
         self,
@@ -59,6 +61,7 @@ class _Exchange:
         crash_at: int | None = None,
         crash_after: int | None = None,
         unknown: bool = False,
+        fault: Fault | None = None,
     ) -> None:
         self._env = env
         self._reject = reject
@@ -66,6 +69,8 @@ class _Exchange:
         self._crash_after = crash_after
         # 110003 — ціна поза дозволеним діапазоном: точна відмова й у справжньому адаптері (`bybit_codes.py`).
         self._fault = Fault.outcome_unknown(code="999999") if unknown else Fault.rejected(code="110003", reason="x")
+        if fault is not None:
+            self._fault = fault
         self.placed = 0
 
     def __getattr__(self, name: str) -> Any:
@@ -212,6 +217,31 @@ async def test_ioc_rejected_over_the_price_limit_goes_back_to_market(
     await _start(env, side)
 
     await _run(env, _Exchange(env, _reject_first(POLICY.max_attempts, limits=True)))
+
+    assert _types(env) == [*FIRST_MARKETS, LIMIT, MARKET]
+
+
+def _bybit_fault(code: str) -> Fault:
+    """Збій фейка того класу, який для цього коду дає справжній перелік Bybit."""
+    error = error_for("place", code, "price limitation")
+    assert error is not None
+    return Fault.rejected(code=code, reason="x") if is_definite_rejection(error) else Fault.outcome_unknown(code=code)
+
+
+@pytest.mark.parametrize(
+    ("side", "code"),
+    [(PositionSide.LONG, "110120"), (PositionSide.SHORT, "110121")],
+    ids=["sell-below-limit", "buy-above-limit"],
+)
+async def test_bybit_price_limit_codes_do_not_repeat_the_same_ioc(
+    engine: AsyncEngine, fake_clock: FakeClock, side: PositionSide, code: str
+) -> None:
+    """Коди межі ціни Bybit — точна відмова: IOC відправлено один раз, далі одразу market (GEN-362)."""
+    env = await _env(engine, fake_clock)
+    await _start(env, side)
+    env.fake.fail_next("place_order", Fault.rejected(), times=POLICY.max_attempts)
+
+    await _run(env, _Exchange(env, lambda request: request.order_type is LIMIT, fault=_bybit_fault(code)))
 
     assert _types(env) == [*FIRST_MARKETS, LIMIT, MARKET]
 

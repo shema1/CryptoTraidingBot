@@ -230,6 +230,9 @@ async def test_place_order_is_never_retried_after_a_timeout(fake_clock: FakeCloc
         (10001, OrderRejected),
         (30208, OrderRejected),  # «Failed to submit order(s)»: ціна вища за найвищу дозволену
         (30209, OrderRejected),
+        (110120, OrderRejected),  # ціна нижча за межу
+        (110121, OrderRejected),  # ціна вища за межу
+        (110118, ExchangeOutcomeUnknown),  # немає ціни для market: документація не каже, що ордера немає
         (30228, ExchangeOutcomeUnknown),
         (110001, ExchangeOutcomeUnknown),  # «ордер не існує» — код скасування, не відмова створення
         (99999, ExchangeOutcomeUnknown),

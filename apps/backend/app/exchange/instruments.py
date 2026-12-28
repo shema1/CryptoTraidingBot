@@ -75,6 +75,8 @@ INSTRUMENT_REFRESH_REJECTION_CODES: Final[frozenset[str]] = frozenset(
         "110003",  # order price exceeds the allowable range
         "110017",  # orderQty will be truncated to zero
         "110094",  # order notional below the lower limit
+        "110120",  # order price smaller than the price limitation
+        "110121",  # order price higher than the price limitation
         "30208",  # order price higher than the maximum buying price
         "30209",  # order price lower than the minimum selling price
         "30228",  # no new positions during delisting

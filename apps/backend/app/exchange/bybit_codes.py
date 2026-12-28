@@ -109,6 +109,10 @@ _REJECTIONS: Final[Mapping[Operation, Mapping[str, type[RequestRejected]]]] = Ma
                 "110017": OrderRejected,  # reduceOnly без позиції; ордер не створено (Testnet 2026-11-19, T3.7)
                 "110020": OrderRejected,  # понад 500 активних ордерів
                 "110094": OrderRejected,  # номінал нижче мінімуму
+                # Межа ціни (T3.16): за `set-price-limit` ціну поза нею біржа або зводить до межі (retCode 0), або
+                # відхиляє запит. TODO(verify-bybit): чи саме ці коди приходять на reduceOnly limit IOC — T7.1.
+                "110120": OrderRejected,  # ціна нижча за межу
+                "110121": OrderRejected,  # ціна вища за межу
                 "110004": InsufficientMargin,  # брак балансу гаманця
                 "110007": InsufficientMargin,  # брак доступного балансу
                 "110012": InsufficientMargin,  # брак доступного балансу

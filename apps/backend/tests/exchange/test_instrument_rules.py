@@ -138,7 +138,7 @@ def test_candle_scan_starts_at_the_first_bar_on_or_after_listing() -> None:
 def test_filter_rejection_codes_are_an_allowlist() -> None:
     # `10001` — загальна помилка параметра, але окремого коду для хибного кроку документація Bybit не має: без нього
     # саме зміна кроку ціни чи кількості лишалася б непоміченою (T3.14, рішення 0081).
-    expected = {"10001", "110003", "110017", "110094", "30208", "30209", "30228"}
+    expected = {"10001", "110003", "110017", "110094", "110120", "110121", "30208", "30209", "30228"}
     assert expected == INSTRUMENT_REFRESH_REJECTION_CODES
     assert all(is_instrument_refresh_rejection(code) for code in expected)
     assert is_instrument_refresh_rejection("110007") is False

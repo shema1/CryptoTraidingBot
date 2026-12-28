@@ -271,7 +271,7 @@ async def test_request_is_built_from_the_recorded_intent(world: World) -> None:
 # --- Пряма відповідь біржі ---
 
 
-@pytest.mark.parametrize("code", ["10001", "30208", "30209"])
+@pytest.mark.parametrize("code", ["10001", "30208", "30209", "110120", "110121"])
 async def test_an_entry_rejected_over_the_rules_is_never_sent_again(world: World, code: str) -> None:
     """T3.14: правила перечитає інша задача, а цей вхід закрито — новий можливий лише з новим сигналом."""
     signal = await _signal(world)
