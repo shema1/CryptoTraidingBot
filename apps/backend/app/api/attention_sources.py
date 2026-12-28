@@ -773,7 +773,7 @@ def candles_late(*, now_ms: int, last_open_ms: int, timeframe_ms: int, backfill_
 
 
 async def read_data_delay(scope: Scope) -> list[Found]:
-    """Свічки не зупинених ботів — лише ряди, які цей комп'ютер докачує (`TradingRuntime._refresh_instruments_if_due`:
+    """Свічки не зупинених ботів — лише ряди, які цей комп'ютер докачує (`TradingRuntime._market_symbols`:
     символи своїх ботів Demo/Live і `RESEARCH_SYMBOLS`); Testnet-символ поза ними не качається свідомо (0044)."""
     settings = scope.ctx.settings
     items: list[Found] = []

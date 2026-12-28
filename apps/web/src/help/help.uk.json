@@ -3232,7 +3232,12 @@
   },
   "status.task.market_data": {
     "label": "дані ринку",
-    "short": "Завантажує свічки й правила пар.",
+    "short": "Завантажує свічки й ставки funding.",
+    "level": "tooltip"
+  },
+  "status.task.instruments": {
+    "label": "правила пар",
+    "short": "На старті й щодня читає правила пар на біржі: крок ціни й кількості, чи пара торгується.",
     "level": "tooltip"
   },
   "status.task.instrument_rejections": {

@@ -69,7 +69,7 @@
 
 Виклик при старті і за розкладом — `MarketDataSync.run_if_due` у торговому процесі (задача `market_data`,
 `app/trading/runtime.py`, T5.2 3/5): лише ринок mainnet, символи ботів Demo/Live цього комп'ютера плюс
-`RESEARCH_SYMBOLS`, після `InstrumentCache.refresh_if_due` кожного режиму. Testnet-символи сюди не йдуть (рішення
+`RESEARCH_SYMBOLS`; перший прохід — після першого читання правил інструментів режиму mainnet (T3.15). Testnet-символи сюди не йдуть (рішення
 0044). Воркер і далі виконує задачі `backfill_candles` і `python -m app.jobs.enqueue market-data` (рішення 0023). Довша за `INLINE_MAX_BARS` (168 годин) дірка свічок або funding не качається в цьому процесі: створюється
 задача `backfill_candles`, її виконує `python -m app.jobs.worker` викликом `run_backfill_job`
 (`BackfillIncomplete` → статус `FAILED`, решту символів уже докачано). Хвіст ряду не пишеться раніше за

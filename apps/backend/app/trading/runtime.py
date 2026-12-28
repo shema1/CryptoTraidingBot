@@ -39,14 +39,17 @@ warning `live_account_without_heartbeat` на кожному старті; зб�
    time-stop 7а і фонових розв'язань).
 9. Далі в тій самій задачі — `PeriodicReconcile(emergency=` той самий `EmergencyStop` `).run()` до зупинки.
 10. `RiskGate` того самого адаптера й потоку, з `protection=` цього PPM (цикл бота — T5.2).
-11. Стартовий `InstrumentCache.refresh(reason="startup")` — після кроку 1, по режиму, для символів ботів своїх
-   акаунтів, паузи — лише ботам своїх акаунтів (`account_ids`). Не вдалося за `INSTRUMENT_REFRESH_ATTEMPTS` — `error`,
-   далі кеш оновлює задача даних ринку.
-12. Задача даних ринку `market_data` (b2 §5 крок 5, T5.2 3/5): після стартового знімка, кожні `MARKET_DATA_TICK_MS` —
-   `InstrumentCache.refresh_if_due` кожного режиму своїх акаунтів, потім `MarketDataSync.run_if_due` лише ринку
-   mainnet (символи ботів Demo/Live своїх акаунтів і `RESEARCH_SYMBOLS`; Testnet у `candles` не пише, рішення 0044).
-   Збій проходу — error і наступний тік. Поруч — задачі `instrument_rejections:<режим>` (T3.14):
-   кожні `INSTRUMENT_REJECTION_TICK_MS` шукає в журналі ордерів відмову через правила й перечитує їх.
+11. Задача правил `instruments:<режим>` — своя на кожен режим своїх акаунтів (T3.15): хост одного режиму, що висить
+   (IP-бан — щонайменше 10 хв), не тримає правил іншого й свічок (ТЗ §8.1). Після кроку 1 — стартовий
+   `InstrumentCache.refresh(reason="startup")` для символів ботів своїх акаунтів, паузи — лише ботам своїх акаунтів
+   (`account_ids`); не вдалося за `INSTRUMENT_REFRESH_ATTEMPTS` — `error`. Далі кожні `MARKET_DATA_TICK_MS` —
+   `refresh_if_due` (для режимів mainnet ще й `RESEARCH_SYMBOLS`).
+12. Задача даних ринку `market_data` (b2 §5 крок 5, T5.2 3/5): кожні `MARKET_DATA_TICK_MS` —
+   `MarketDataSync.run_if_due` лише ринку mainnet (символи ботів Demo/Live своїх акаунтів і `RESEARCH_SYMBOLS`;
+   Testnet у `candles` не пише, рішення 0044). Перший прохід — після першого читання правил хоча б одного режиму
+   mainnet; Testnet вона не чекає ніколи. Збій проходу обох задач — error і наступний тік. Поруч — задачі
+   `instrument_rejections:<режим>` (T3.14): кожні `INSTRUMENT_REJECTION_TICK_MS` шукає в журналі ордерів відмову через
+   правила й перечитує їх.
 13. Задачі ботів (b2 §4 «Ізоляція», §5; T5.2 4/5): задача акаунта `bots` (під наглядом, як потік і звірки) одразу і
    далі кожні `BOT_SCAN_MS` знаходить ботів акаунта в `ACTIVE_BOT_STATUSES` без живої задачі й запускає
    `bot_runner` (`bot_loop.run_bot`) з адаптером, gate і потоком **цього** акаунта, публічним адаптером режиму бота
@@ -75,9 +78,10 @@ warning `live_account_without_heartbeat` на кожному старті; зб�
 перевірку символу (`_retry`): незахищена позиція не чекає паузи нагляду.
 
 **Зупинка** (скасування `run()`): перезапуски, що чекають → звірки → виконавець time-stop → пошук і задачі ботів →
-перевірка ключів і знімок інструментів → `guard_clock` → потоки → задачі тригерів звірки → PPM → Emergency Stop →
+перевірка ключів, правила й дані ринку → `guard_clock` → потоки → задачі тригерів звірки → PPM → Emergency Stop →
 адаптери. Під час зупинки смерть задач не обробляється (хуки й нагляд бачать `_stopping`). Статуси ботів не
-пишуться: наступний старт процесу почне з кроку 1.
+пишуться: наступний старт процесу почне з кроку 1. Якщо БД зникла посеред проходу задачі правил чи даних ринку,
+прибирання підміняє `CancelledError` своїм винятком; `_raise_if_stopping` повертає скасування, і зупинка не зависає.
 
 `BotLocks` — `asyncio.Lock` на бота (ТЗ §6.4): команди життєвого циклу й цикл свічки (T5.2) одного бота не йдуть
 паралельно. Лок створюється синхронно, без `await` між перевіркою й записом.
@@ -180,15 +184,15 @@ RECONCILE_RETRY_CAP_MS: Final = 60_000
 TASK_RESTART_BASE_MS: Final = 1_000
 TASK_RESTART_CAP_MS: Final = 60_000
 TASK_HEALTHY_MS: Final = 60_000
-# Стартовий знімок правил інструментів (крок 11); далі — `refresh_if_due` циклу (T5.2).
+# Спроби стартового знімка правил інструментів (крок 11); далі — `refresh_if_due` тієї самої задачі режиму.
 INSTRUMENT_REFRESH_ATTEMPTS: Final = 3
 # Задачі акаунта під наглядом (`_spawn_supervised`): мертва хоч одна — торговий цикл не живий (T5.7).
 _SUPERVISED_TASKS: Final = ("stream", "reconcile", "time_stop", "bots")
 # Нескінченні задачі процесу: мертва — так само (перезапуску вони не мають). Назва задачі — цей код або `код:режим`.
-_PROCESS_LOOPS: Final = ("guard_clock", "market_data", "instrument_rejections")
+_PROCESS_LOOPS: Final = ("guard_clock", "instruments", "market_data", "instrument_rejections")
 _INSTRUMENT_RETRY_MS: Final = 5_000
-# Як часто задача даних ринку питає розклад (`refresh_if_due`, `run_if_due` самі вирішують, чи пора). Сам інтервал
-# backfill — `BACKFILL_INTERVAL_S`, свіжість інструментів — `INSTRUMENT_MAX_AGE_MS`.
+# Як часто задачі правил і даних ринку питають розклад (`refresh_if_due`, `run_if_due` самі вирішують, чи пора).
+# Інтервал backfill — `BACKFILL_INTERVAL_S`, свіжість інструментів — `INSTRUMENT_MAX_AGE_MS`.
 MARKET_DATA_TICK_MS: Final = 30_000
 # Перечитування правил після відмови біржі (T3.14, рішення 0081): як часто задача процесу питає журнал ордерів; пауза
 # режиму після збою (росте) і після успіху — відмова з іншої причини з кодом `10001` не має читати біржу щотіку.
@@ -482,6 +486,8 @@ class TradingRuntime:
         self._keys: dict[uuid.UUID, _KeyWatch] = {}
         self._public: dict[ExchangeMode, PublicAdapter] = {}
         self._process_tasks: dict[str, asyncio.Task[None]] = {}
+        # Правила хоча б одного режиму mainnet уже читали (вдало чи ні): можна качати свічки.
+        self._market_rules_tried = asyncio.Event()
         self._triggers: set[asyncio.Task[None]] = set()
         self._clock: ClockGuard | None = None
         self._bot_locks = BotLocks()
@@ -666,17 +672,17 @@ class TradingRuntime:
                 f"key_check:{account.account_id}", self._key_check(account.account_id), finite=True
             )
         if own:
-            # Крок 11: після кроку 1 (інакше `PAUSED` з єдиною причиною інструмента став би `RUNNING` повз звірку).
-            self._spawn_process_task("instruments", self._refresh_instruments(), finite=True)
-            # b2 §5 крок 5: далі за розкладом — інструменти, потім свічки й funding mainnet.
-            self._spawn_process_task("market_data", self._market_data(), finite=False)
-            # Окремо від `market_data`: прохід backfill триває хвилини, а вхід символу тим часом заблоковано (T3.14).
             # Задача на режим: запит до хоста під IP-баном не падає, а чекає щонайменше 10 хв, і Testnet не має тримати
-            # закритими входи Live (ТЗ §8.1). Смерть однієї — CRITICAL з її режимом, решта працює.
+            # правил, свічок і входів Live (ТЗ §8.1). Смерть однієї — CRITICAL з її режимом, решта працює.
             for mode in sorted({account.mode for account in own}):
+                # Крок 11: після кроку 1 (інакше `PAUSED` з єдиною причиною інструмента став би `RUNNING` повз звірку).
+                self._spawn_process_task(f"instruments:{mode.value}", self._instruments(mode), finite=False)
+                # Окремо від добового оновлення: воно чекає тік, а вхід символу тим часом заблоковано (T3.14).
                 self._spawn_process_task(
                     f"instrument_rejections:{mode.value}", self._instrument_rejections(mode), finite=False
                 )
+            # b2 §5 крок 5: свічки й funding mainnet — після першого читання правил.
+            self._spawn_process_task("market_data", self._market_data(), finite=False)
         for account in own:
             credentials, reason = credentials_for(self._settings, account.mode)
             if credentials is None:
@@ -1050,7 +1056,7 @@ class TradingRuntime:
         await runtime.stream.release_entries(hold)
 
     def _task_done(self, task: asyncio.Task[None], *, name: str, runtime: AccountRuntime | None, finite: bool) -> None:
-        """Смерть задачі процесу (`guard_clock`, перевірка ключа, знімок інструментів) або самого нагляду акаунта
+        """Смерть задачі процесу (`guard_clock`, перевірка ключа, правила, дані ринку) або самого нагляду акаунта
         (дефект): CRITICAL; для акаунта — незнімний блок входів до рестарту процесу і тригер звірки."""
         if self._stopping and task.cancelled():
             return
@@ -1063,7 +1069,9 @@ class TradingRuntime:
             account_id=None if runtime is None else str(runtime.account_id),
             cancelled=task.cancelled(),
             error_type=None if error is None else type(error).__name__,
-            hint="входи акаунта заблоковано до рестарту процесу; захист інших задач працює",
+            hint="ця частина процесу не працює до його рестарту; інші задачі працюють"
+            if runtime is None
+            else "входи акаунта заблоковано до рестарту процесу; захист інших задач працює",
         )
         if runtime is not None:
             reason = f"task_died:{name}"
@@ -1294,41 +1302,74 @@ class TradingRuntime:
                 reason="bot_task_died",
             )
 
-    async def _refresh_instruments(self) -> None:
-        """Крок 11: стартовий знімок правил по режиму — лише символи й паузи ботів своїх акаунтів."""
-        by_mode: dict[ExchangeMode, list[uuid.UUID]] = {}
-        for account in self._own.values():
-            by_mode.setdefault(account.mode, []).append(account.account_id)
-        for mode, account_ids in sorted(by_mode.items()):
-            for attempt in range(1, INSTRUMENT_REFRESH_ATTEMPTS + 1):
-                try:
-                    await self._refresh_mode(mode, account_ids)
-                    break
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001 — кеш оновить цикл (`refresh_if_due`, T5.2)
-                    _LOG.error(
-                        "startup_instruments_refresh_failed",
-                        mode=mode.value,
-                        attempt=attempt,
-                        error_type=type(exc).__name__,
-                    )
-                    if attempt < INSTRUMENT_REFRESH_ATTEMPTS:
-                        await self._sleep(_INSTRUMENT_RETRY_MS)
+    def _raise_if_stopping(self, exc: Exception) -> None:
+        """Зупинка застала задачу посеред роботи з БД, і прибирання без БД підмінило `CancelledError` своїм винятком:
+        повернути скасування. Інакше цикл пішов би на новий прохід, а зупинка чекала б його без кінця."""
+        if self._stopping:
+            raise asyncio.CancelledError from exc
+
+    async def _instruments(self, mode: ExchangeMode) -> None:
+        """Правила інструментів одного режиму: крок 11 (стартовий знімок), далі кожні `MARKET_DATA_TICK_MS` —
+        `refresh_if_due`. Збій — error і наступний тік: застарілі правила й так блокують входи (`entry_block`)."""
+        accounts = self._mode_accounts(mode)
+        try:
+            await self._startup_rules(mode, accounts)
+            await self._refresh_rules_if_due(mode, accounts)
+        finally:
+            # І після смерті задачі: свічки без нових правил кращі, ніж ряд, що мовчки перестав рости.
+            if stores_candles(mode):
+                self._market_rules_tried.set()
+        while True:
+            await self._sleep(MARKET_DATA_TICK_MS)
+            await self._refresh_rules_if_due(mode, accounts)
+
+    async def _startup_rules(self, mode: ExchangeMode, account_ids: list[uuid.UUID]) -> None:
+        """Стартовий знімок правил режиму — лише символи й паузи ботів своїх акаунтів."""
+        for attempt in range(1, INSTRUMENT_REFRESH_ATTEMPTS + 1):
+            try:
+                cache = await self._mode_cache(mode, account_ids)
+                if cache is not None:
+                    await cache.refresh(reason="startup")
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — далі кеш оновить `_refresh_rules_if_due`
+                self._raise_if_stopping(exc)
+                _LOG.error(
+                    "startup_instruments_refresh_failed",
+                    mode=mode.value,
+                    attempt=attempt,
+                    error_type=type(exc).__name__,
+                )
+                if attempt < INSTRUMENT_REFRESH_ATTEMPTS:
+                    await self._sleep(_INSTRUMENT_RETRY_MS)
+
+    async def _refresh_rules_if_due(self, mode: ExchangeMode, account_ids: list[uuid.UUID]) -> None:
+        """Один прохід розкладу правил режиму: символи ботів, а для режимів mainnet ще й `RESEARCH_SYMBOLS`."""
+        research = self._settings.research_symbols if stores_candles(mode) else ()
+        try:
+            cache = await self._mode_cache(mode, account_ids, extra=research)
+            if cache is not None:
+                await cache.refresh_if_due()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — повторить наступний тік; застарілі правила й так блокують входи
+            self._raise_if_stopping(exc)
+            _LOG.error("instruments_refresh_failed", mode=mode.value, error_type=type(exc).__name__)
 
     async def _market_data(self) -> None:
-        """Дані ринку за розкладом (b2 §5 крок 5): спершу стартовий знімок інструментів, далі кожні
-        `MARKET_DATA_TICK_MS` — `InstrumentCache.refresh_if_due` кожного режиму своїх акаунтів, потім
-        `MarketDataSync.run_if_due` лише для mainnet. Збій проходу — error і наступний тік (повтор `MarketDataSync`
-        після збою — його власний backoff); задача не вмирає від збою біржі чи БД."""
-        startup = self._process_tasks.get("instruments")
-        if startup is not None:
-            await asyncio.wait([startup])
+        """Свічки й funding mainnet за розкладом (b2 §5 крок 5): кожні `MARKET_DATA_TICK_MS` —
+        `MarketDataSync.run_if_due`. Перший прохід — після першого читання правил режиму mainnet (до нього період до
+        лістингу виглядав би діркою, доки її не закриє наступний прохід); Testnet не чекає. Збій проходу — error і
+        наступний тік (повтор `MarketDataSync` після збою — його власний backoff); задача не вмирає від збою біржі
+        чи БД."""
+        if any(stores_candles(account.mode) for account in self._own.values()):
+            await self._market_rules_tried.wait()
         sync: MarketDataSync | None = None
         synced: tuple[str, ...] = ()
         while True:
             try:
-                symbols = await self._refresh_instruments_if_due()
+                symbols = await self._market_symbols()
                 if not symbols:
                     sync, synced = None, ()
                 elif symbols != synced or sync is None:
@@ -1354,6 +1395,7 @@ class TradingRuntime:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — дані ринку повторить наступний тік; захист від них не залежить
+                self._raise_if_stopping(exc)
                 _LOG.error("market_data_pass_failed", error_type=type(exc).__name__)
             await self._sleep(MARKET_DATA_TICK_MS)
 
@@ -1362,7 +1404,7 @@ class TradingRuntime:
         `INSTRUMENT_REJECTION_TICK_MS` — `InstrumentCache.refresh_after_rejection`. Після збою —
         пауза, що росте до `INSTRUMENT_REJECTION_RETRY_CAP_MS`, після знімка — `INSTRUMENT_REJECTION_MIN_INTERVAL_MS`.
         Увесь цей час входи символу закриває `entry_block`; виходів і захисту ні блок, ні цей цикл не стосуються."""
-        accounts = [account.account_id for account in self._own.values() if account.mode is mode]
+        accounts = self._mode_accounts(mode)
         failures = 0
         next_at_mono_ms = 0
         while True:
@@ -1375,10 +1417,8 @@ class TradingRuntime:
                         next_at_mono_ms = monotonic_ms() + INSTRUMENT_REJECTION_MIN_INTERVAL_MS
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:  # повтор після паузи; входи символу лишаються закритими
-                    if self._stopping:
-                        # Прибирання знімка без БД підмінило скасування своїм винятком: зупинка, а не смерть задачі.
-                        raise asyncio.CancelledError from exc
+                except Exception as exc:  # noqa: BLE001 — повтор після паузи; входи символу лишаються закритими
+                    self._raise_if_stopping(exc)
                     failures += 1
                     pause_ms = _backoff_ms(
                         failures,
@@ -1396,50 +1436,24 @@ class TradingRuntime:
                     )
             await self._sleep(INSTRUMENT_REJECTION_TICK_MS)
 
-    async def _refresh_instruments_if_due(self) -> tuple[str, ...]:
-        """`refresh_if_due` кожного режиму своїх акаунтів (до backfill: долістинговий період інакше став би діркою).
-        Повертає символи mainnet для `MarketDataSync`: боти Demo/Live своїх акаунтів, потім `RESEARCH_SYMBOLS`."""
-        by_mode: dict[ExchangeMode, list[uuid.UUID]] = {}
-        for account in self._own.values():
-            by_mode.setdefault(account.mode, []).append(account.account_id)
-        async with self._sessions() as session:
-            rows = (
-                await session.execute(
-                    select(Bot.account_id, Bot.symbol).where(Bot.account_id.in_(list(self._own))).order_by(Bot.symbol)
-                )
-            ).all()
-        research = tuple(self._settings.research_symbols)
-        market: list[str] = []
-        for mode, account_ids in sorted(by_mode.items()):
-            symbols = sorted({row.symbol for row in rows if row.account_id in account_ids})
-            if stores_candles(mode):
-                market.extend(symbol for symbol in symbols if symbol not in market)
-                symbols = sorted({*symbols, *research})
-            if not symbols:
-                continue
-            cache = InstrumentCache(
-                self._sessions,
-                self._public_adapter(mode),
-                exchange=_EXCHANGE,
-                mode=mode.value,
-                symbols=symbols,
-                account_ids=account_ids,
-            )
-            try:
-                await cache.refresh_if_due()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 — backfill іде далі; застарілі правила й так блокують входи
-                _LOG.error("instruments_refresh_failed", mode=mode.value, error_type=type(exc).__name__)
-        market.extend(symbol for symbol in research if symbol not in market)
-        return tuple(market)
+    async def _market_symbols(self) -> tuple[str, ...]:
+        """Символи mainnet для `MarketDataSync`: боти Demo/Live своїх акаунтів, потім `RESEARCH_SYMBOLS`."""
+        accounts = [account.account_id for account in self._own.values() if stores_candles(account.mode)]
+        bots = await self._bot_symbols(accounts)
+        return tuple(dict.fromkeys((*bots, *self._settings.research_symbols)))
 
-    async def _mode_cache(self, mode: ExchangeMode, account_ids: list[uuid.UUID]) -> InstrumentCache | None:
-        """Кеш правил режиму для символів ботів цих акаунтів; `None` — ботів немає."""
+    def _mode_accounts(self, mode: ExchangeMode) -> list[uuid.UUID]:
+        return [account.account_id for account in self._own.values() if account.mode is mode]
+
+    async def _bot_symbols(self, account_ids: list[uuid.UUID]) -> list[str]:
         async with self._sessions() as session:
-            symbols = sorted(
-                set((await session.scalars(select(Bot.symbol).where(Bot.account_id.in_(account_ids)))).all())
-            )
+            return sorted(set((await session.scalars(select(Bot.symbol).where(Bot.account_id.in_(account_ids)))).all()))
+
+    async def _mode_cache(
+        self, mode: ExchangeMode, account_ids: list[uuid.UUID], *, extra: Iterable[str] = ()
+    ) -> InstrumentCache | None:
+        """Кеш правил режиму для символів ботів цих акаунтів і `extra`; `None` — символів немає."""
+        symbols = sorted({*await self._bot_symbols(account_ids), *extra})
         if not symbols:
             return None
         return InstrumentCache(
@@ -1450,11 +1464,6 @@ class TradingRuntime:
             symbols=symbols,
             account_ids=account_ids,
         )
-
-    async def _refresh_mode(self, mode: ExchangeMode, account_ids: list[uuid.UUID]) -> None:
-        cache = await self._mode_cache(mode, account_ids)
-        if cache is not None:
-            await cache.refresh(reason="startup")
 
     # --- зупинка ---
 

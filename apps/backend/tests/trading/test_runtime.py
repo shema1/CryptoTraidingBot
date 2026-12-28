@@ -29,6 +29,7 @@ from structlog.testing import capture_logs
 
 from app.core.clock import FakeClock
 from app.core.config import APP_DB_ROLE, Settings
+from app.data.backfill import MarketDataSync
 from app.exchange.bybit import PRIVATE_HOSTS, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
 from app.exchange.errors import ExchangeUnavailable
@@ -54,6 +55,7 @@ from app.trading.models import Order as OrderRow
 from app.trading.order_state import begin_submission
 from app.trading.runtime import (
     BOT_SCAN_MS,
+    INSTRUMENT_REFRESH_ATTEMPTS,
     INSTRUMENT_REJECTION_MIN_INTERVAL_MS,
     INSTRUMENT_REJECTION_RETRY_BASE_MS,
     INSTRUMENT_REJECTION_TICK_MS,
@@ -755,6 +757,7 @@ async def test_market_data_backfills_mainnet_bots_and_research_only(world: World
     with capture_logs() as logs:
         async with _running(runtime):
             await _until(lambda: _events(logs, "market_data_synced") >= 1, "прохід backfill")
+            await _until(_rules_read(logs, "testnet"), "правила Testnet — своїм хостом")
     synced = next(entry for entry in logs if entry["event"] == "market_data_synced")
     assert synced["symbols"] == ["BTC/USDT:USDT", RESEARCH]
     # Порожня БД — довга історія: її бере воркер (задача `backfill_candles`), а не торговий процес. Таблицю `jobs` тест
@@ -763,8 +766,8 @@ async def test_market_data_backfills_mainnet_bots_and_research_only(world: World
     testnet = world.publics[ExchangeMode.TESTNET]
     assert testnet.calls_to("fetch_candles") == []
     assert testnet.calls_to("fetch_funding_history") == []
-    events = [entry["event"] for entry in logs]
-    assert events.index("instruments_refreshed") < events.index("market_data_synced")
+    events = [(entry["event"], entry.get("mode")) for entry in logs]
+    assert events.index(("instruments_refreshed", "demo")) < events.index(("market_data_synced", None))
 
 
 async def test_a_failed_market_data_pass_does_not_kill_the_task(world: World) -> None:
@@ -784,7 +787,264 @@ async def test_a_failed_market_data_pass_does_not_kill_the_task(world: World) ->
             assert failed["error_type"] == "ExchangeUnavailable"
             task = runtime._process_tasks["market_data"]
             assert not task.done()
+            assert not runtime._process_tasks["instruments:demo"].done()
     assert _events(logs, "runtime_task_died") == 0
+
+
+async def test_a_failed_candle_pass_is_repeated_on_the_next_tick(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Збій самого проходу свічок (не під час зупинки) — `market_data_pass_failed` і наступний тік."""
+    await _own_account(world, "demo")
+    real = MarketDataSync.run_if_due
+    failures = [ConnectionError("db is gone")]
+
+    async def fails_once(sync: MarketDataSync) -> Any:
+        if failures:
+            raise failures.pop()
+        return await real(sync)
+
+    monkeypatch.setattr(MarketDataSync, "run_if_due", fails_once)
+    with capture_logs() as logs:
+        async with _running(world.runtime(_settings("demo"))):
+            await _until(lambda: _events(logs, "market_data_pass_failed") == 1, "збій проходу")
+            world.held_sleeps[MARKET_DATA_TICK_MS].set()
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "повтор")
+    failed = next(entry for entry in logs if entry["event"] == "market_data_pass_failed")
+    assert failed["error_type"] == "ConnectionError"
+    assert _events(logs, "runtime_task_died") == 0
+
+
+async def test_failed_startup_rules_are_repeated_and_then_left_to_the_schedule(world: World) -> None:
+    """Стартовий знімок не вдався за всі спроби: свічки йдуть, а правила перечитує розклад тієї самої задачі."""
+    await _own_account(world, "demo")
+    factory = world.public_factory
+
+    def failing(mode: ExchangeMode, lane: PublicRateLimiter) -> PublicAdapter:
+        adapter = factory(mode, lane)
+        world.publics[mode].fail_next("fetch_instruments", Fault.unavailable(), times=INSTRUMENT_REFRESH_ATTEMPTS)
+        return adapter
+
+    world.public_factory = failing  # type: ignore[method-assign]
+    with capture_logs() as logs:
+        async with _running(world.runtime(_settings("demo"))):
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "свічки після невдалих спроб")
+            world.clock.advance(25 * HOUR_MS)
+            world.held_sleeps[MARKET_DATA_TICK_MS].set()
+            await _until(_rules_read(logs, "demo"), "правила за розкладом")
+    failed = [entry for entry in logs if entry["event"] == "startup_instruments_refresh_failed"]
+    assert [(entry["mode"], entry["attempt"]) for entry in failed] == [
+        ("demo", attempt) for attempt in range(1, INSTRUMENT_REFRESH_ATTEMPTS + 1)
+    ]
+
+
+async def test_scheduled_rules_cover_research_symbols_only_on_mainnet(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Розклад правил Demo/Live стежить і за `RESEARCH_SYMBOLS` (їхні свічки качає процес); Testnet — лише за ботами."""
+    await _own_account(world, "demo")
+    await _own_account(world, "testnet", symbol="ETH/USDT:USDT")
+    asked: dict[str, tuple[str, ...]] = {}
+
+    async def spy(cache: InstrumentCache) -> None:
+        asked[cache._mode] = tuple(cache._symbols)
+
+    monkeypatch.setattr(InstrumentCache, "refresh_if_due", spy)
+    settings = _settings("demo", "testnet").model_copy(update={"research_symbols": (RESEARCH,)})
+    async with _running(world.runtime(settings)):
+        await _until(lambda: len(asked) == 2, "розклад обох режимів")
+    assert asked == {"demo": ("BTC/USDT:USDT", RESEARCH), "testnet": ("ETH/USDT:USDT",)}
+
+
+def _rules_read(logs: Sequence[Mapping[str, Any]], mode: str) -> Callable[[], bool]:
+    """Знімок правил режиму записано хоч раз."""
+    return lambda: any(entry["event"] == "instruments_refreshed" and entry["mode"] == mode for entry in logs)
+
+
+def _hang_rules(world: World, hung_mode: ExchangeMode, hung: asyncio.Event, *, from_start: bool = False) -> None:
+    """Хост режиму під баном: запит правил не падає, а висить. `from_start` — уже з першого запиту процесу."""
+
+    async def never(*, symbols: Collection[str] | None = None) -> Any:
+        hung.set()
+        await asyncio.Event().wait()
+
+    if not from_start:
+        world.publics[hung_mode].fetch_instruments = never  # type: ignore[method-assign]
+        return
+    factory = world.public_factory
+
+    def patched(mode: ExchangeMode, lane: PublicRateLimiter) -> PublicAdapter:
+        adapter = factory(mode, lane)
+        if mode is hung_mode:
+            world.publics[hung_mode].fetch_instruments = never  # type: ignore[method-assign]
+        return adapter
+
+    world.public_factory = patched  # type: ignore[method-assign]
+
+
+# Режим, чий хост висить, і режим, який має працювати далі: Testnet останній за порядком обходу, Demo — перший.
+_HUNG_MODES = [("testnet", "demo"), ("demo", "live")]
+
+
+@pytest.mark.parametrize(("stuck", "healthy"), _HUNG_MODES)
+async def test_a_mode_hung_at_startup_does_not_hold_candles_and_rules_of_another(
+    world: World, stuck: str, healthy: str
+) -> None:
+    """GEN-359, ТЗ §8.1: хост одного режиму висить уже на старті — правила іншого й свічки mainnet ідуть своїм ходом."""
+    await _own_account(world, stuck)
+    await _own_account(world, healthy)
+    hung = asyncio.Event()
+    _hang_rules(world, ExchangeMode(stuck), hung, from_start=True)
+    with capture_logs() as logs:
+        async with _running(world.runtime(_settings(stuck, healthy))):
+            await asyncio.wait_for(hung.wait(), WAIT_S)
+            await _until(_rules_read(logs, healthy), "правила здорового режиму")
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "свічки mainnet")
+            assert not _rules_read(logs, stuck)()
+
+
+@pytest.mark.parametrize(("stuck", "healthy"), _HUNG_MODES)
+async def test_a_mode_hung_on_the_daily_refresh_does_not_hold_another(world: World, stuck: str, healthy: str) -> None:
+    """GEN-359: добове оновлення одного режиму висить — наступне оновлення іншого й наступний прохід свічок ідуть."""
+    await _own_account(world, stuck)
+    await _own_account(world, healthy)
+    hung = asyncio.Event()
+    with capture_logs() as logs:
+        async with _running(world.runtime(_settings(stuck, healthy))):
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "перший прохід свічок")
+            await _until(_rules_read(logs, stuck), "стартові правила режиму, що зависне")
+            await _until(_rules_read(logs, healthy), "стартові правила здорового режиму")
+            _hang_rules(world, ExchangeMode(stuck), hung)
+            world.clock.advance(25 * HOUR_MS)
+            world.held_sleeps[MARKET_DATA_TICK_MS].set()
+            await asyncio.wait_for(hung.wait(), WAIT_S)
+            source = world.publics[ExchangeMode(healthy)]
+            for _day in range(2):
+                reads = len(source.calls_to("fetch_instruments"))
+                passes = _events(logs, "market_data_synced")
+                world.clock.advance(25 * HOUR_MS)
+                await _until(lambda n=reads: len(source.calls_to("fetch_instruments")) > n, "добові правила")  # type: ignore[misc]
+                await _until(lambda n=passes: _events(logs, "market_data_synced") > n, "прохід свічок")  # type: ignore[misc]
+
+
+async def test_a_dead_daily_rules_task_of_one_mode_is_reported_and_others_go_on(world: World) -> None:
+    """GEN-359: смерть задачі правил одного режиму — CRITICAL з режимом і причина liveness; інші задачі живі."""
+    await _own_account(world, "demo")
+    await _own_account(world, "testnet")
+    runtime = world.runtime(_settings("demo", "testnet"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(_rules_read(logs, "testnet"), "стартові правила Testnet")
+            assert "task_down:instruments" not in runtime.liveness_problems()
+            runtime._process_tasks["instruments:testnet"].cancel()
+            await _until(lambda: _events(logs, "runtime_task_died") == 1, "смерть задачі в лозі")
+            assert "task_down:instruments" in runtime.liveness_problems()
+            assert not runtime._process_tasks["instruments:demo"].done()
+            assert not runtime._process_tasks["market_data"].done()
+    [died] = [entry for entry in logs if entry["event"] == "runtime_task_died"]
+    assert (died["task"], died["log_level"]) == ("instruments:testnet", "critical")
+    assert "входи акаунта заблоковано" not in died["hint"], "задача процесу входів не блокує"
+
+
+async def test_candles_wait_for_mainnet_rules_but_not_for_a_dead_task(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GEN-359: свічки чекають перших правил саме mainnet (правил Testnet мало), але не мертвої задачі: інакше ряд
+    мовчки перестав би рости. Без очікування задача свічок спитала б символи ще до першого запиту правил."""
+    await _own_account(world, "demo")
+    await _own_account(world, "testnet")
+    hung = asyncio.Event()
+    _hang_rules(world, ExchangeMode.DEMO, hung, from_start=True)
+    passes: list[None] = []
+    real = TradingRuntime._market_symbols
+
+    async def counted(runtime: TradingRuntime) -> tuple[str, ...]:
+        passes.append(None)
+        return await real(runtime)
+
+    monkeypatch.setattr(TradingRuntime, "_market_symbols", counted)
+    runtime = world.runtime(_settings("demo", "testnet"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await asyncio.wait_for(hung.wait(), WAIT_S)
+            await _until(_rules_read(logs, "testnet"), "правила Testnet")
+            # Задача Testnet дійшла до паузи між проходами: подію, якби її ставив будь-який режим, уже поставлено.
+            await _until(lambda: MARKET_DATA_TICK_MS in world.sleeps, "пауза задачі Testnet")
+            await asyncio.sleep(0.05)
+            assert passes == [], "свічки — після перших правил mainnet"
+            runtime._process_tasks["instruments:demo"].cancel()
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "свічки без задачі правил")
+    assert _events(logs, "runtime_task_died") == 1
+
+
+@pytest.mark.parametrize("stage", ["startup", "scheduled"])
+async def test_shutdown_ends_when_the_connection_of_a_hung_read_is_lost(world: World, stage: str) -> None:
+    """GEN-359: з'єднання, що тримає advisory lock, обірвано, поки біржа мовчить. Зняття lock кидає помилку драйвера
+    замість `CancelledError`; зупинка однаково завершується і не будить власника."""
+    await _own_account(world, "demo")
+    hung = asyncio.Event()
+    if stage == "startup":
+        _hang_rules(world, ExchangeMode.DEMO, hung, from_start=True)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        task = asyncio.create_task(runtime.run())
+        await asyncio.wait_for(runtime.wait_assembled(), WAIT_S)
+        if stage == "scheduled":
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "перший прохід")
+            _hang_rules(world, ExchangeMode.DEMO, hung)
+            world.clock.advance(25 * HOUR_MS)
+        world.held_sleeps[MARKET_DATA_TICK_MS].set()
+        await asyncio.wait_for(hung.wait(), WAIT_S)
+        async with world.engine.connect() as conn:
+            killed = await conn.scalar(
+                text(
+                    "SELECT count(pg_terminate_backend(pid)) FROM pg_locks WHERE locktype = 'advisory' "
+                    "AND classid = :namespace "
+                    "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                ),
+                {"namespace": INSTRUMENT_LOCK_NAMESPACE},
+            )
+        assert killed == 1
+        await _stops(runtime, task)
+    assert _events(logs, "runtime_task_died") == 0, "звичайна зупинка — не тривога власнику"
+
+
+async def test_shutdown_ends_when_an_interrupted_candle_pass_cannot_clean_up(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GEN-359: те саме посеред проходу свічок (`market_data`)."""
+    await _own_account(world, "demo")
+    hung = asyncio.Event()
+
+    async def broken_cleanup(_sync: MarketDataSync) -> None:
+        first = not hung.is_set()
+        hung.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if first:  # лише перше скасування: інакше на зламаному коді задачу не добити й прогін тестів висів би
+                raise ConnectionError("db is gone") from None
+            raise
+
+    monkeypatch.setattr(MarketDataSync, "run_if_due", broken_cleanup)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        task = asyncio.create_task(runtime.run())
+        await asyncio.wait_for(runtime.wait_assembled(), WAIT_S)
+        await asyncio.wait_for(hung.wait(), WAIT_S)
+        world.held_sleeps[MARKET_DATA_TICK_MS].set()
+        await _stops(runtime, task)
+    assert _events(logs, "runtime_task_died") == 0
+
+
+async def _stops(runtime: TradingRuntime, task: asyncio.Task[None]) -> None:
+    """Скасування завершує `run()`. Якщо ні — задачі добиваються, щоб збій одного тесту не ламав наступні."""
+    task.cancel()
+    done, _pending = await asyncio.wait([task], timeout=WAIT_S)
+    alive = [name for name, item in runtime._process_tasks.items() if not item.done()]
+    if not done:
+        for item in runtime._process_tasks.values():
+            item.cancel()
+        await asyncio.wait([task], timeout=WAIT_S)
+    assert done == {task}, f"зупинка зависла: {alive}"
 
 
 async def _rejected_order(world: World, account: uuid.UUID, bot: uuid.UUID, *, mode: str = "demo") -> None:
@@ -866,6 +1126,7 @@ async def test_a_hung_read_of_one_mode_does_not_hold_the_rules_of_another(world:
     with capture_logs() as logs:
         async with _running(runtime):
             await _until(lambda: _events(logs, "market_data_synced") >= 1, "стартовий знімок і перший прохід")
+            await _until(_rules_read(logs, "testnet"), "стартові правила Testnet")
             world.clock.advance(1_000)
             world.publics[ExchangeMode.TESTNET].fetch_instruments = never  # type: ignore[method-assign]
             await _rejected_order(world, testnet, testnet_bot, mode="testnet")

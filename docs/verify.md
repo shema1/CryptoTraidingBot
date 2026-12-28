@@ -179,6 +179,18 @@ uv run python -m app          # у фоні
 | Одразу після знімка — `10001` і копія її події з `ts_ms` на 12 с пізніше | пункт `INSTRUMENT_RULES_REJECTED` є; наступний знімок — не раніше 30 с після попереднього, далі пункту немає |
 | `SIGTERM` | `backend_exit` з кодом 0, `runtime_task_died` немає |
 
+### Режими біржі не чекають один одного
+
+Передумова: акаунти `demo` і `testnet` (`allowed_host_id = vf`, `env_key_set = BYBIT_DEMO` / `BYBIT_TESTNET`), у кожному
+бот `STOPPED`; `BACKFILL_START_MS` — дві доби тому. Скрипт запуску поза репозиторієм підміняє
+`BybitAdapter.fetch_instruments` режиму `testnet` на вічне очікування (IP-бан хоста) і запускає `app` через `runpy`.
+
+| Дія | Очікувано |
+|---|---|
+| Старт без підміни | `instruments_refreshed` обох режимів і `market_data_synced` |
+| Старт із підміною | `instruments_refreshed` з `mode: demo` і `market_data_synced` за кілька секунд; для `testnet` правил немає |
+| `pg_terminate_backend` з'єднання, що тримає advisory lock знімка (`classid` = `_LOCK_NAMESPACE`), потім `SIGTERM` | `backend_exit` з кодом 0 за кілька секунд, `runtime_task_died` немає |
+
 ### Emergency Stop: ціна IOC з котирування
 
 Тимчасовий скрипт поза репозиторієм на своїй БД `ctb_verify_<n>`: протокол `EmergencyStop` з робочого коду, ордери й
