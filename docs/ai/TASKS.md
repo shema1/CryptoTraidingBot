@@ -31,6 +31,7 @@
 | 9в | T0.13 | Статус `[?]` і черга перевірок власника в картках | — | R0 | sonnet / medium | T0.12 |
 | 9г | T0.14 | Роль застосунку в БД без superuser | GEN-239 | R2 | opus / high | T0.4 |
 | 9д | T0.15 | Два нестабільні тести в `tests/trading/test_runtime.py` | GEN-338 | R1 | opus / high | T5.1 |
+| 9е | T0.16 | Тести торгового шару, чутливі до затримок | GEN-340 | R1 | sonnet / high | T0.15 |
 | 10 | T1.1 | Доменні типи, інтерфейс `ExchangeAdapter`, `FakeExchangeAdapter` | — | R3 | opus / xhigh | T0.3 |
 | 11 | T1.2 | Централізований rate limiter з пріоритетами | — | R2 | opus / xhigh | T1.1 |
 | 12 | T1.3 | Bybit: публічні дані та `fetch_time` | — | R2 | opus / high | T1.1, T1.2 |
@@ -166,6 +167,10 @@
 #### T0.15 · Два нестабільні тести в `tests/trading/test_runtime.py`
 - **Ризик:** R1 · **Модель:** Opus (`opus`, `high`) · **ТЗ:** —
 - **Картка:** [`docs/ai/tasks/T0.15.md`](tasks/T0.15.md)
+
+#### T0.16 · Тести торгового шару, чутливі до затримок
+- **Ризик:** R1 · **Модель:** Sonnet (`sonnet`, `high`) · **ТЗ:** —
+- **Картка:** [`docs/ai/tasks/T0.16.md`](tasks/T0.16.md)
 
 ### Етап 1. Дані
 

@@ -183,9 +183,12 @@ class World:
         self.key_calls.append(account_id)
         plan = self.key_plans.get(account_id, [])
         step: ApiKeyInfo | BaseException | str = plan.pop(0) if plan else _key_info()
+        connected = self._stream_connected if self.key_check_after_stream else None
 
         class _Source:
             async def fetch_api_key_info(self) -> ApiKeyInfo:
+                if connected is not None:
+                    await connected(account_id)
                 if step == "hang":
                     await asyncio.Event().wait()
                 if isinstance(step, BaseException):
@@ -194,6 +197,20 @@ class World:
                 return step
 
         yield _Source()
+
+    # Біржа відповідає на перевірку ключа лише після підключення приватного потоку акаунта. Стартова звірка чекає
+    # перевірки ключа, тож її перша спроба не впирається в `STREAM_NOT_CONNECTED`: повторів через повільне підключення
+    # немає, і тест рахує лише ті, які спричинив сам (T0.16).
+    key_check_after_stream: bool = False
+    # Останній зібраний `runtime()`.
+    trading: TradingRuntime | None = None
+
+    async def _stream_connected(self, account_id: uuid.UUID) -> None:
+        def connected() -> bool:
+            wired = None if self.trading is None else self.trading.accounts.get(account_id)
+            return wired is not None and wired.stream.connected_at_ms is not None
+
+        await _until(connected, "приватний потік підключено до перевірки ключа")
 
     # Сон рухає підмінний годинник (тести ескалації за `reconcile_escalation_s`).
     advance_clock: bool = False
@@ -231,7 +248,7 @@ class World:
         await asyncio.sleep(0.005)
 
     def runtime(self, settings: Settings) -> TradingRuntime:
-        return TradingRuntime(
+        self.trading = TradingRuntime(
             settings,
             sessions=self.sessions,
             limiter=self.limiter,
@@ -244,6 +261,7 @@ class World:
             sleep=self.sleep,
             jitter=lambda: 1.0,
         )
+        return self.trading
 
     async def status(self, bot_id: uuid.UUID) -> tuple[str, list[str]]:
         async with self.sessions() as session:
@@ -626,6 +644,7 @@ async def test_missing_trade_permission_does_not_stop_the_emergency_stop(world: 
 async def test_check_failed_key_is_retried_with_backoff_and_then_bots_run(world: World) -> None:
     account, bot = await _own_account(world, "demo")
     world.key_plans[account] = [ExchangeUnavailable("5xx"), ExchangeUnavailable("5xx")]
+    world.key_check_after_stream = True
     runtime = world.runtime(_settings("demo"))
     with capture_logs() as logs:
         async with _running(runtime):
@@ -830,6 +849,8 @@ async def test_a_restarted_reconcile_task_goes_straight_to_the_periodic(world: W
         async with _running(runtime):
             await _both_running(world, runtime, [(account, bot)])
             account_runtime = runtime.accounts[account]
+            # Бот стає `RUNNING` ще всередині стартової звірки: смерть до її кінця законно повторила б стартову.
+            await _until(lambda: account_runtime.startup_settled, "стартову позначено пройденою")
             first = account_runtime.tasks["reconcile"]
             first.cancel()
             await _until(lambda: account_runtime.tasks["reconcile"] is not first, "задачу звірок перезапущено")
@@ -845,6 +866,19 @@ async def test_released_hold_does_not_open_entries_without_a_confirmed_reconcile
     account, bot = await _own_account(world, "demo")
     runtime = world.runtime(_settings("demo"))
     with capture_logs() as logs:
+
+        def failed_after_release() -> bool:
+            # Прохід, що почався після зняття блоку з підключеним потоком, упав: входи тримає саме непідтверджена
+            # звірка. Числа невдач замало: тригери зливаються в один прохід, а падіння до зняття нічого не доводять.
+            released = started = False
+            for entry in logs:
+                released = released or entry["event"] == "entries_released"
+                if released and entry["event"] == "periodic_reconcile_started" and entry["stream_connected"]:
+                    started = True
+                elif started and entry["event"] == "periodic_reconcile_failed":
+                    return True
+            return False
+
         async with _running(runtime):
             await _both_running(world, runtime, [(account, bot)])
             dead = runtime.accounts[account]
@@ -854,7 +888,15 @@ async def test_released_hold_does_not_open_entries_without_a_confirmed_reconcile
             first.cancel()
             await _until(lambda: _events(logs, "runtime_task_restarted") == 1, "задачу перезапущено")
             await _until(lambda: not dead.stream.entries_held, "блок знято")
-            await _until(lambda: _events(logs, "periodic_reconcile_failed") >= 2, "звірки після зняття падають")
+            await _until(failed_after_release, "звірка після зняття впала")
+            # Впалий прохід сам скасовує підтвердження новим тригером, тож `entries_confirmed` нижче залежить від миті
+            # читання. Підтверджене покоління лише росте: покоління зняття не мало бути підтверджене взагалі.
+            (released_generation,) = [
+                entry["generation"]
+                for entry in logs
+                if entry["event"] == "reconcile_triggered" and entry["reason"].startswith("entries_released:")
+            ]
+            assert dead.stream.confirmed_generation < released_generation
             assert not dead.stream.entries_confirmed
             assert (await world.status(bot))[0] == "RECONCILING"
 
@@ -959,10 +1001,11 @@ async def test_a_backoff_ending_during_shutdown_does_not_restart_the_task(world:
 async def test_a_component_restart_pending_at_shutdown_is_cancelled(world: World) -> None:
     account, bot = await _own_account(world, "demo")
     runtime = world.runtime(_settings("demo"))
-    gate = world.held_sleeps[TASK_RESTART_BASE_MS] = asyncio.Event()
     with capture_logs() as logs:
         async with _running(runtime):
             await _both_running(world, runtime, [(account, bot)])
+            # Після старту: повтор стартової звірки спить стільки ж і завис би тут назавжди.
+            gate = world.held_sleeps[TASK_RESTART_BASE_MS] = asyncio.Event()
             dead = runtime.accounts[account]
             first = dead.emergency._task
             assert first is not None
@@ -979,10 +1022,11 @@ async def test_a_repeated_component_death_keeps_the_hold_and_grows_the_backoff(w
     """Повторна смерть, поки перезапуск чекає: старий перезапуск скасовано, блок не знято, пауза довша."""
     account, bot = await _own_account(world, "demo")
     runtime = world.runtime(_settings("demo"))
-    gate = world.held_sleeps[TASK_RESTART_BASE_MS] = asyncio.Event()
     with capture_logs() as logs:
         async with _running(runtime):
             await _both_running(world, runtime, [(account, bot)])
+            # Після старту: повтор стартової звірки спить стільки ж і завис би тут назавжди.
+            gate = world.held_sleeps[TASK_RESTART_BASE_MS] = asyncio.Event()
             dead = runtime.accounts[account]
             dead.protection.check_symbol("BTCUSDT", reason="test")
             state = dead.protection._symbols["BTCUSDT"]
@@ -1107,6 +1151,7 @@ async def test_blocked_entries_hand_the_account_to_the_periodic_reconcile(world:
     """Без `risk_config` монітор блокує входи: стартова звірка доходить до кінця без підтвердження. Повторювати її
     безглуздо — далі веде періодична (крок 2а, time-stop, розв'язання), боти лишаються `STARTING`."""
     account, bot = await _own_account(world, "demo", risk_config=False)
+    world.key_check_after_stream = True
     runtime = world.runtime(_settings("demo"))
     with capture_logs() as logs:
         async with _running(runtime):
@@ -1123,6 +1168,7 @@ async def test_blocked_entries_hand_the_account_to_the_periodic_reconcile(world:
 async def test_expected_reconcile_failure_is_retried(world: World) -> None:
     account, bot = await _own_account(world, "demo")
     world.prepare[account] = lambda exchange: setattr(exchange, "open_orders_error", ExchangeUnavailable("5xx"))
+    world.key_check_after_stream = True
     runtime = world.runtime(_settings("demo"))
     with capture_logs() as logs:
         async with _running(runtime):
@@ -1138,6 +1184,7 @@ async def test_expected_reconcile_failure_is_retried(world: World) -> None:
 async def test_unexpected_reconcile_failure_is_not_retried_and_the_periodic_runs(world: World) -> None:
     account, bot = await _own_account(world, "demo")
     world.prepare[account] = lambda exchange: setattr(exchange, "open_orders_error", RuntimeError("bug"))
+    world.key_check_after_stream = True
     runtime = world.runtime(_settings("demo"))
     with capture_logs() as logs:
         async with _running(runtime):
@@ -1160,6 +1207,7 @@ async def test_account_config_failure_retries_the_startup_reconcile(world: World
     """Крок 1 (конфігурація) — до кроків 3–8: акаунт не йде в періодичну, стартова повторюється."""
     account, bot = await _own_account(world, "demo")
     world.prepare[account] = lambda exchange: setattr(exchange, "config_error", ExchangeUnavailable("probe 5xx"))
+    world.key_check_after_stream = True
     runtime = world.runtime(_settings("demo"))
     with capture_logs() as logs:
         async with _running(runtime):

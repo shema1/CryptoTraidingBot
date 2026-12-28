@@ -1942,12 +1942,19 @@ async def test_a_cancel_while_the_entry_waits_for_the_bot_lock_is_not_sent(
     ref = await _create(world, _entry(world, signal))
     async with world.engine.connect() as holder:
         await holder.execute(select(Bot.id).where(Bot.id == world.bot).with_for_update(key_share=True))
+        holder_pid = await holder.scalar(text("SELECT pg_backend_pid()"))
         task = asyncio.create_task(_submit(world, ref))
         async with world.engine.connect() as observer:
-            for _ in range(500):  # чекаємо, поки старт входу стане в чергу на блокування (лише запити, без sleep)
-                waiting = (await observer.execute(text("SELECT count(*) FROM pg_locks WHERE NOT granted"))).scalar()
+            for _ in range(500):  # чекаємо, поки старт входу стане в чергу саме на блокування `holder`
+                # `pg_locks` — на весь кластер (паралельні воркери pytest мають власні БД), а фільтр за `database`, як у
+                # advisory-локів, тут не підходить: очікування рядка — це лок `transactionid`, де `database` NULL.
+                waiting = await observer.scalar(
+                    text("SELECT count(*) FROM pg_locks WHERE NOT granted AND :holder = ANY(pg_blocking_pids(pid))"),
+                    {"holder": holder_pid},
+                )
                 if waiting:
                     break
+                await asyncio.sleep(0.01)
             assert waiting
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
