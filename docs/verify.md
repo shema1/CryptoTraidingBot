@@ -115,6 +115,9 @@ uv run python -m app          # у фоні
 | У рядку моделі записано іншу теку, ніж `models/` копії, `dump`, `verify` | попередження `backup_models_elsewhere` з цією текою, коди не змінюються |
 | Копія з часом у майбутньому (маніфест і файли), `dump`, `verify`, `status` | її не видалено, `backup_from_future`; `verify` бере найновішу справжню; `status` — `from_future: 1` |
 | Теки `models/` немає, `dump` | код 21, `backup_models_failed`; дамп і маніфест на місці |
+| `dump`, а щойно експортовано знімок — `compress_chunk` старого чанка `candles` і INSERT у поточний та новий чанк; потім `verify` | INSERT не чекає, стиснення завершується після копії; обидва коди 0, кількість свічок — на момент знімка |
+| `dump` і посеред нього: `pg_terminate_backend` експортера (`application_name = 'ctb-backup'`) / `ALTER COLUMN … TYPE` іншої таблиці | код 21, `snapshot_failed` чи `pg_dump_failed` / `snapshot_changed`; маніфестів стільки ж, `.partial` немає |
+| `LOCK TABLE candles IN ACCESS EXCLUSIVE MODE` в іншій транзакції, `dump` | через 30 с код 21, `snapshot_failed`, `LockNotAvailableError` |
 | `python -m app` з `BACKUP_DIR` без копій, зачекати 15 хв | один warning `backup_stale` (`never`), API і торговий процес працюють далі |
 
 ### Команда: колонки, що поступаються потоку ордерів

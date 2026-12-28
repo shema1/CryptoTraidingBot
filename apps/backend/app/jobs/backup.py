@@ -99,10 +99,11 @@ MIN_FREE_AFTER_BYTES: Final = 5 * 1024**3
 DUMP_TIMEOUT_S: Final = 3600
 RESTORE_TIMEOUT_S: Final = 3600
 CONNECT_TIMEOUT_S: Final = 10
-# Скільки підрахунок рядків і `pg_dump` чекають блокування таблиці (напр. поки фонове стиснення TimescaleDB стискає
-# чанк), перш ніж копія вважається невдалою. Без межі дамп міг би висіти до `DUMP_TIMEOUT_S`.
-SNAPSHOT_LOCK_TIMEOUT_MS: Final = 300_000
-DUMP_LOCK_WAIT_TIMEOUT: Final = "300s"
+# Скільки з'єднання копії і `pg_dump` чекають блокування таблиці (стиснення, міграція), перш ніж копія вважається
+# невдалою. Коротко: міграція `candles`, що стала в чергу за блокуванням копії, весь цей час тримає за собою запис
+# поточних свічок.
+SNAPSHOT_LOCK_TIMEOUT_MS: Final = 30_000
+DUMP_LOCK_WAIT_TIMEOUT: Final = "30s"
 RESTORE_CHECK_SUFFIX: Final = "_restore_check"
 # З цієї ревізії Alembic (номери рівної довжини) дамп містить права ролі застосунку `ctb_app`.
 APP_ROLE_REVISION: Final = "0023"
@@ -604,57 +605,126 @@ OpenSnapshot = Callable[[Settings], contextlib.AbstractAsyncContextManager[Snaps
 
 @contextlib.asynccontextmanager
 async def open_snapshot(settings: Settings) -> AsyncIterator[SnapshotInfo]:
-    """Експортований знімок, з якого пише `pg_dump`, і все про нього для маніфесту.
+    """Експортований знімок, з якого пише `pg_dump`, і все про нього для маніфесту. Вихід без винятку означає, що дамп
+    відповідає знімку; інакше — `BackupError`, і маніфесту бути не може (T5.22, рішення 0080).
 
-    Два з'єднання. Перше лише експортує знімок (`pg_export_snapshot()` у REPEATABLE READ READ ONLY) і тримає його,
-    доки триває `pg_dump`; жодного блокування таблиць воно не бере. Друге імпортує той самий знімок, рахує рядки
-    й читає версії і **закривається до старту** `pg_dump`. Якби рахувало перше, його `AccessShareLock` на чанках
-    `candles` дожили б до кінця дампу: фонове стиснення TimescaleDB ставить у чергу `AccessExclusiveLock`, а
-    `LOCK TABLE` самого `pg_dump` стає за ним — цикл, який сервер не бачить (перевірено: дамп висів до тайм-ауту).
+    TRUNCATE і перезапис таблиці не підкоряються MVCC: старий знімок бачить таку таблицю порожньою. Саме так стиснення
+    TimescaleDB очищає чанк, тож копія мовчки губила тиждень свічок. Захист подвійний:
+
+    - Експортер до знімка бере `ROW SHARE` на hypertable зі стисненням (і їхні чанки) і тримає до кінця `pg_dump`.
+      Стиснення починає з `EXCLUSIVE` на чанку й чекає; запису (`ROW EXCLUSIVE`), новим чанкам і `ACCESS SHARE` самого
+      `pg_dump` ні блокування, ні стиснення в черзі не заважають. Чекає лише запис у той чанк, який стискається.
+    - Файли таблиць (`pg_class.relfilenode`), які бачить знімок, і файли після `pg_dump` мають збігатися: інша таблиця,
+      перезаписана тим часом (`ALTER COLUMN … TYPE`), дала б 0 рядків і в маніфесті, і в дампі, і `verify` нічого б не
+      помітив. Так само видно чанк, створений між блокуванням і знімком: `ROW SHARE` на ньому немає.
+
+    Три з'єднання. Експортер (`pg_export_snapshot()` у REPEATABLE READ READ ONLY) живе весь дамп. Якщо він обірвався,
+    блокування зникло, і копія невдала навіть за коду 0 від `pg_dump`. Спостерігач читає каталог поза транзакцією:
+    будь-який SELECT в експортері до `LOCK` зафіксував би знімок зарано. Третє рахує рядки й **закривається до старту**
+    `pg_dump`: доки воно тримає `ACCESS SHARE`, операція з `ACCESS EXCLUSIVE` (міграція) стає за ним, а `LOCK TABLE`
+    самого `pg_dump` — за нею. Цього кола сервер не бачить (перевірено в T5.9: дамп висів до тайм-ауту).
     """
-    exporter = await connect(settings, settings.postgres_db)
+    watcher = await connect(settings, settings.postgres_db, lock_timeout_ms=SNAPSHOT_LOCK_TIMEOUT_MS)
     try:
-        exported = exporter.transaction(isolation="repeatable_read", readonly=True)
-        await exported.start()
+        exporter = await connect(settings, settings.postgres_db, lock_timeout_ms=SNAPSHOT_LOCK_TIMEOUT_MS)
         try:
-            snapshot_id = str(await exporter.fetchval("SELECT pg_export_snapshot()"))
+            with _snapshot_errors():
+                if await watcher.fetchval(_TIMESCALEDB_VERSION_SQL) is None:
+                    raise BackupError("timescaledb_missing", EXIT_DUMP_FAILED)
+                compressed = [str(row[0]) for row in await watcher.fetch(_COMPRESSED_TABLES_SQL)]
+                exported = exporter.transaction(isolation="repeatable_read", readonly=True)
+                await exported.start()
+                if compressed:
+                    # Перша інструкція транзакції: LOCK знімка ще не бере. Імена — з каталогу, екрановані `quote_table`.
+                    await exporter.execute(f"LOCK TABLE {', '.join(map(quote_table, compressed))} IN ROW SHARE MODE")
+                snapshot_id = str(await exporter.fetchval("SELECT pg_export_snapshot()"))
             if _SNAPSHOT_ID_RE.fullmatch(snapshot_id) is None:
                 raise BackupError("snapshot_failed", EXIT_DUMP_FAILED, "невідомий формат id знімка")
-            info = await _describe_snapshot(settings, snapshot_id)
+            info, files = await _describe_snapshot(settings, snapshot_id)
             yield info
+            with _snapshot_errors():
+                _check_table_files(files, await _table_files(watcher))
+                # Останнім: відповідь у тій самій транзакції доводить, що блокування трималося весь час.
+                await exporter.fetchval("SELECT 1")
         finally:
-            await exported.rollback()
+            # Закриття з'єднання завершує й транзакцію: змін у ній немає.
+            await exporter.close()
     finally:
-        await exporter.close()
+        await watcher.close()
 
 
-async def _describe_snapshot(settings: Settings, snapshot_id: str) -> SnapshotInfo:
+@contextlib.contextmanager
+def _snapshot_errors() -> Iterator[None]:
+    """Напр. `lock_timeout` або обрив з'єднання: ця копія не вдалась, наступна спробує знову."""
+    try:
+        yield
+    except (asyncpg.PostgresError, asyncpg.InterfaceError, asyncpg.InternalClientError) as exc:
+        raise BackupError("snapshot_failed", EXIT_DUMP_FAILED, type(exc).__name__) from None
+
+
+_TIMESCALEDB_VERSION_SQL: Final = "SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'"
+
+# Hypertable, чиї чанки TimescaleDB стискає (фоновим завданням чи вручну).
+_COMPRESSED_TABLES_SQL: Final = """
+SELECT hypertable_schema || '.' || hypertable_name
+FROM timescaledb_information.hypertables WHERE compression_enabled ORDER BY 1
+"""
+
+# Таблиці, рядки яких іде в дамп, разом із чанками. Без таблиць самого розширення (`deptype = 'e'`): їх TimescaleDB
+# прибирає власними завданнями, а у звірку рядків вони не входять. Саме `relfilenode` з каталогу: він підкоряється
+# знімку транзакції, а `pg_relation_filenode()` завжди показує поточний файл.
+_TABLE_FILES_SQL: Final = r"""
+SELECT c.oid::bigint, n.nspname || '.' || c.relname, c.relfilenode::bigint
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'm')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.nspname NOT LIKE 'pg\_temp%' AND n.nspname NOT LIKE 'pg\_toast%'
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_depend d
+    WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'
+  )
+"""
+
+
+async def _table_files(conn: asyncpg.Connection) -> dict[int, tuple[str, int]]:
+    """`{oid: (таблиця, файл)}`. TRUNCATE, `ALTER … TYPE`, VACUUM FULL дають таблиці новий файл; звичайний запис,
+    VACUUM і autovacuum — ні."""
+    return {row[0]: (row[1], row[2]) for row in await conn.fetch(_TABLE_FILES_SQL)}
+
+
+def _check_table_files(before: Mapping[int, tuple[str, int]], after: Mapping[int, tuple[str, int]]) -> None:
+    """`before` — зі знімка. Таблиці й чанки, яких у ньому немає, — не зміна: у дамп вони не потрапляють."""
+    changed = sorted(name for oid, (name, file) in before.items() if oid not in after or after[oid][1] != file)
+    if changed:
+        raise BackupError(
+            "snapshot_changed", EXIT_DUMP_FAILED, f"перезаписано чи видалено: {', '.join(changed)}"[:1000]
+        )
+
+
+async def _describe_snapshot(settings: Settings, snapshot_id: str) -> tuple[SnapshotInfo, dict[int, tuple[str, int]]]:
+    """Опис знімка для маніфесту і файли таблиць, які він бачить."""
     conn = await connect(settings, settings.postgres_db, lock_timeout_ms=SNAPSHOT_LOCK_TIMEOUT_MS)
     try:
-        transaction = conn.transaction(isolation="repeatable_read", readonly=True)
-        await transaction.start()
-        try:
+        with _snapshot_errors():
+            transaction = conn.transaction(isolation="repeatable_read", readonly=True)
+            await transaction.start()
             # Перша інструкція транзакції; id перевірено регулярним виразом (параметром його не передати).
             await conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
-            timescaledb = await conn.fetchval("SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")
-            if timescaledb is None:
-                raise BackupError("timescaledb_missing", EXIT_DUMP_FAILED)
             has_alembic = await conn.fetchval("SELECT to_regclass('public.alembic_version') IS NOT NULL")
             revision = await conn.fetchval("SELECT version_num FROM alembic_version") if has_alembic else None
-            return SnapshotInfo(
+            info = SnapshotInfo(
                 snapshot_id=snapshot_id,
                 pg_version=str(await conn.fetchval("SHOW server_version")),
-                timescaledb_version=str(timescaledb),
+                timescaledb_version=str(await conn.fetchval(_TIMESCALEDB_VERSION_SQL)),
                 alembic_revision=None if revision is None else str(revision),
                 row_counts=await row_counts(conn),
                 database_size_bytes=int(await conn.fetchval("SELECT pg_database_size(current_database())")),
                 models=await fetch_model_rows(conn),
             )
-        except asyncpg.PostgresError as exc:
-            # Напр. `lock_timeout`: таблицю тримає довга операція — ця копія не вдалась, наступна спробує знову.
-            raise BackupError("snapshot_failed", EXIT_DUMP_FAILED, type(exc).__name__) from None
-        finally:
+            files = await _table_files(conn)
+            # Явно, а не закриттям: блокування таблиць мають зникнути до старту `pg_dump`.
             await transaction.rollback()
+            return info, files
     finally:
         await conn.close()
 
@@ -791,12 +861,13 @@ async def run_dump(
         manifest_path = target.path / f"{stem}.json"
         if dump_path.exists() or manifest_path.exists():
             raise BackupError("backup_name_taken", EXIT_DUMP_FAILED, stem)
-        async with (snapshot or open_snapshot)(settings) as info:
-            estimate = previous[0].manifest.size_bytes if previous else info.database_size_bytes
-            free = (disk_free or _disk_free)(target.path)
-            if free - estimate < MIN_FREE_AFTER_BYTES:
-                raise BackupError("backup_disk_full", EXIT_BACKUP_DIR, f"вільно {free} Б, потрібно ще {estimate} Б")
-            try:
+        try:
+            # Вихід зі знімка теж може відмовити: дамп із кодом 0, але вже не того, що описує маніфест.
+            async with (snapshot or open_snapshot)(settings) as info:
+                estimate = previous[0].manifest.size_bytes if previous else info.database_size_bytes
+                free = (disk_free or _disk_free)(target.path)
+                if free - estimate < MIN_FREE_AFTER_BYTES:
+                    raise BackupError("backup_disk_full", EXIT_BACKUP_DIR, f"вільно {free} Б, потрібно ще {estimate} Б")
                 fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "wb") as out:
                     await tools.dump(
@@ -804,9 +875,9 @@ async def run_dump(
                     )
                     out.flush()
                     os.fsync(out.fileno())
-            except BaseException:
-                _discard(partial)
-                raise
+        except BaseException:
+            _discard(partial)
+            raise
         size = partial.stat().st_size
         if size == 0:
             _discard(partial)
@@ -1100,7 +1171,7 @@ async def _restore_into(
     conn = await connect(settings, scratch)
     try:
         await conn.execute("CREATE EXTENSION IF NOT EXISTS timescaledb")
-        installed = await conn.fetchval("SELECT extversion FROM pg_extension WHERE extname = 'timescaledb'")
+        installed = await conn.fetchval(_TIMESCALEDB_VERSION_SQL)
         if installed != entry.manifest.timescaledb_version:
             raise BackupError(
                 "timescaledb_version_mismatch",
@@ -1113,11 +1184,12 @@ async def _restore_into(
     await tools.restore(database=scratch, user=settings.postgres_user, source=entry.dump_path)
     conn = await connect(settings, scratch)
     try:
-        await conn.execute("SELECT timescaledb_post_restore()")
-        # Фонові завдання (стиснення) у тимчасовій БД не потрібні і не мають рахуватись паралельно зі звіркою.
+        # Саме до `post_restore`, окремою закоміченою інструкцією: він дозволяє фонові воркери, а стиснення, що вже
+        # стартувало, `alter_job` не зупиняє. Підрахунок поруч зі стисненням зрідка бачить чанк порожнім (T5.22).
         await conn.execute(
             "SELECT alter_job(job_id, scheduled => false) FROM timescaledb_information.jobs WHERE job_id >= 1000"
         )
+        await conn.execute("SELECT timescaledb_post_restore()")
         await _check_app_role(conn, entry)
         return await row_counts(conn), await fetch_model_rows(conn)
     finally:

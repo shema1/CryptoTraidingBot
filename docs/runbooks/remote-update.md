@@ -49,12 +49,15 @@ python3 scripts/remote/update_plan.py
    (cd apps/backend && BACKUP_DIR=$HOME/ctb-backups BACKUP_ALLOW_SAME_DISK=true .venv/bin/python -m app.jobs.backup verify)
    ```
 
-3. **Зупинити служби:** `systemctl --user stop backend worker collector`.
+3. **Зупинити служби:** `systemctl --user stop backend worker collector`. Якщо розклад копій встановлено й попереду
+   міграції — ще й таймери: `systemctl --user stop backup-dump.timer backup-verify.timer`. Копія, що збіглася з міграцією,
+   відмовить (`snapshot_changed`, `snapshot_failed`) або затримає саму міграцію.
 4. **Новий код і залежності:** `git pull --ff-only`, далі `(cd apps/backend && uv sync --locked)`.
 5. **Перше оновлення до ролі `ctb_app`** (міграція `0023`) — кроки 4–6 і 8 розділу 8.1 `getting-started.md`. Пароль
    задає лише власник.
 6. **Міграції:** `(cd apps/backend && uv run alembic upgrade head)`.
-7. **Запуск:** `systemctl --user start backend worker collector`.
+7. **Запуск:** `systemctl --user start backend worker collector`; таймери, якщо зупиняли, —
+   `systemctl --user start backup-dump.timer backup-verify.timer`.
 8. **Перевірка:** `scripts/wsl/systemd_units.sh status` (усі `active`, лічильник перезапусків не росте), `db_role_ok` у
    лозі кожного процесу, новий коміт у `process_status`, немає нових записів у `logs/backend/errors.log`,
    `uv run python -m app.jobs.preflight --mode run` без `✗`.

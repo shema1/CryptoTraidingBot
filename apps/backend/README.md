@@ -241,9 +241,11 @@ T5.9, ТЗ §12.2; модуль — `app/jobs/backup.py` (опис — [`app/job
 
 - `dump` — `pg_dump --format=custom` у контейнері (`docker compose exec -T timescaledb`) зі знімка, експортованого
   `pg_export_snapshot()`; маніфест з точними кількостями рядків того самого знімка; архів `models/` поруч
-  (рішення [0071](../../docs/decisions/0071-backup-models-and-staleness.md)); ротація 7 щоденних + 4 тижневі.
+  (рішення [0071](../../docs/decisions/0071-backup-models-and-staleness.md)); ротація 7 щоденних + 4 тижневі. Стиснення
+  `candles` чекає кінця копії, а таблиця, перезаписана тим часом, — невдала копія
+  (рішення [0080](../../docs/decisions/0080-backup-vs-compression.md)).
 - `verify [--file ШЛЯХ]` — sha256 дампу й архіву, версія TimescaleDB, відновлення в `<POSTGRES_DB>_restore_check`
-  (`timescaledb_pre_restore` → `pg_restore --exit-on-error` → `timescaledb_post_restore`), звірка кількостей рядків
+  (`timescaledb_pre_restore` → `pg_restore --exit-on-error` → вимкнення фонових завдань → `timescaledb_post_restore`), звірка кількостей рядків
   кожної таблиці, прав ролі `ctb_app` і файлів моделей `APPROVED`; тимчасова БД видаляється завжди.
 - `status` — копії, вік найновішої повної (архів `models/` з файлами кожної моделі `APPROVED`), місце на диску.
 - Невдалі `dump`/`verify`, дамп без `models/`, збій ротації, брак файлів моделі `APPROVED`, зменшення свічок чи ордерів і вдалий
