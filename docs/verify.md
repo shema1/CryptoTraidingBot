@@ -191,6 +191,17 @@ uv run python -m app          # у фоні
 | Старт із підміною | `instruments_refreshed` з `mode: demo` і `market_data_synced` за кілька секунд; для `testnet` правил немає |
 | `pg_terminate_backend` з'єднання, що тримає advisory lock знімка (`classid` = `_LOCK_NAMESPACE`), потім `SIGTERM` | `backend_exit` з кодом 0 за кілька секунд, `runtime_task_died` немає |
 
+### Зупинка посеред перевірки ключа
+
+Передумова — та сама, що в попередньому сценарії. Скрипт запуску поза репозиторієм підміняє
+`app.exchange.accounts.credentials_for` (вигаданий ключ) і `app.trading.runtime.bybit_source_factory` (джерело без
+мережі): приватних запитів до Bybit немає.
+
+| Дія | Очікувано |
+|---|---|
+| Джерело висить, його закриття кидає виняток; `SIGTERM` | `backend_exit` з кодом 0 за кілька секунд; по одній перевірці на акаунт, `key_check_retry_scheduled` немає |
+| Перша перевірка падає, друга вдала | `key_check_retry_scheduled`, далі `startup_key_check_done` з `retrying: false` |
+
 ### Emergency Stop: ціна IOC з котирування
 
 Тимчасовий скрипт поза репозиторієм на своїй БД `ctb_verify_<n>`: протокол `EmergencyStop` з робочого коду, ордери й

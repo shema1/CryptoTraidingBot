@@ -80,8 +80,9 @@ warning `live_account_without_heartbeat` на кожному старті; зб�
 **Зупинка** (скасування `run()`): перезапуски, що чекають → звірки → виконавець time-stop → пошук і задачі ботів →
 перевірка ключів, правила й дані ринку → `guard_clock` → потоки → задачі тригерів звірки → PPM → Emergency Stop →
 адаптери. Під час зупинки смерть задач не обробляється (хуки й нагляд бачать `_stopping`). Статуси ботів не
-пишуться: наступний старт процесу почне з кроку 1. Якщо БД зникла посеред проходу задачі правил чи даних ринку,
-прибирання підміняє `CancelledError` своїм винятком; `_raise_if_stopping` повертає скасування, і зупинка не зависає.
+пишуться: наступний старт процесу почне з кроку 1. Якщо посеред проходу зникла БД чи не закрився адаптер, прибирання
+підміняє `CancelledError` своїм винятком; `_raise_if_stopping` у циклах правил, даних ринку, перевірки ключа й пошуку
+ботів повертає скасування, і зупинка не зависає.
 
 `BotLocks` — `asyncio.Lock` на бота (ТЗ §6.4): команди життєвого циклу й цикл свічки (T5.2) одного бота не йдуть
 паралельно. Лок створюється синхронно, без `await` між перевіркою й записом.
@@ -1106,10 +1107,14 @@ class TradingRuntime:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — fail-closed: без результату допуску немає; повтор
+                self._raise_if_stopping(exc)
                 _LOG.critical("startup_key_check_failed", account_id=str(account_id), error_type=type(exc).__name__)
             retrying = statuses is None or any(
                 status.key_check_result == KeyCheckResult.CHECK_FAILED for status in statuses
             )
+            if retrying and self._stopping:
+                # Збій закриття адаптера підмінив скасування ще всередині перевірки й став `CHECK_FAILED`: без повтору.
+                raise asyncio.CancelledError
             self._keys[account_id].finished(retrying=retrying)
             if statuses is not None:
                 _LOG.info(
@@ -1192,16 +1197,7 @@ class TradingRuntime:
         не запускати, а повторити запис `ERROR` (`dead_bots`). Збій проходу — error і наступний."""
         while True:
             try:
-                async with self._sessions() as session:
-                    bot_ids = list(
-                        (
-                            await session.scalars(
-                                select(Bot.id)
-                                .where(Bot.account_id == runtime.account_id, Bot.status.in_(ACTIVE_BOT_STATUSES))
-                                .order_by(Bot.symbol)
-                            )
-                        ).all()
-                    )
+                bot_ids = await self._active_bots(runtime.account_id)
                 runtime.dead_bots &= set(bot_ids)
                 for bot_id in bot_ids:
                     if bot_id in runtime.dead_bots:
@@ -1213,8 +1209,14 @@ class TradingRuntime:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 — пошук повторить наступний прохід; захист від нього не залежить
+                self._raise_if_stopping(exc)
                 _LOG.error("bot_scan_failed", account_id=str(runtime.account_id), error_type=type(exc).__name__)
             await self._sleep(BOT_SCAN_MS)
+
+    async def _active_bots(self, account_id: uuid.UUID) -> list[uuid.UUID]:
+        async with self._sessions() as session:
+            query = select(Bot.id).where(Bot.account_id == account_id, Bot.status.in_(ACTIVE_BOT_STATUSES))
+            return list((await session.scalars(query.order_by(Bot.symbol))).all())
 
     def _spawn_bot(self, runtime: AccountRuntime, bot_id: uuid.UUID) -> None:
         """Задача циклу бота з об'єктами **цього** акаунта (адаптер, gate, потік) і публічним адаптером режиму бота

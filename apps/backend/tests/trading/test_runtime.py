@@ -30,6 +30,7 @@ from structlog.testing import capture_logs
 from app.core.clock import FakeClock
 from app.core.config import APP_DB_ROLE, Settings
 from app.data.backfill import MarketDataSync
+from app.exchange.accounts import run_startup_key_checks
 from app.exchange.bybit import PRIVATE_HOSTS, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
 from app.exchange.errors import ExchangeUnavailable
@@ -1032,6 +1033,109 @@ async def test_shutdown_ends_when_an_interrupted_candle_pass_cannot_clean_up(
         await asyncio.wait_for(hung.wait(), WAIT_S)
         world.held_sleeps[MARKET_DATA_TICK_MS].set()
         await _stops(runtime, task)
+    assert _events(logs, "runtime_task_died") == 0
+
+
+async def test_shutdown_ends_when_the_interrupted_key_check_cannot_close_its_source(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GEN-359: зупинка застала перевірку ключа, а закриття адаптера впало й підмінило скасування. `CHECK_FAILED`
+    такого раунду — не привід для паузи й нового запиту до біржі: процес зупиняється."""
+    account, _bot = await _own_account(world, "demo")
+    hung = asyncio.Event()
+
+    @asynccontextmanager
+    async def broken_close(_id: uuid.UUID, _mode: ExchangeMode, _keys: BybitCredentials) -> AsyncIterator[Any]:
+        world.key_calls.append(_id)
+
+        class _Source:
+            async def fetch_api_key_info(self) -> ApiKeyInfo:
+                hung.set()
+                await asyncio.Event().wait()
+                raise AssertionError("недосяжно")
+
+        try:
+            yield _Source()
+        finally:
+            if len(world.key_calls) == 1:
+                raise ConnectionError("session close failed")
+
+    monkeypatch.setattr(world, "key_sources", broken_close)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        task = asyncio.create_task(runtime.run())
+        await asyncio.wait_for(runtime.wait_assembled(), WAIT_S)
+        await asyncio.wait_for(hung.wait(), WAIT_S)
+        await _stops(runtime, task)
+    assert world.key_calls == [account], "нової перевірки після початку зупинки немає"
+    assert _events(logs, "runtime_task_died") == 0
+    assert _events(logs, "key_check_retry_scheduled") == 0
+
+
+@pytest.mark.parametrize("place", ["key_check", "bots"])
+async def test_shutdown_ends_when_the_database_error_replaces_the_cancellation(
+    world: World, monkeypatch: pytest.MonkeyPatch, place: str
+) -> None:
+    """GEN-359: перевірка ключа й пошук ботів — ті самі правила зупинки, що в задач правил і свічок."""
+    await _own_account(world, "demo")
+    hung = asyncio.Event()
+
+    async def broken_cleanup(*_args: Any, **_kwargs: Any) -> Any:
+        first = not hung.is_set()
+        hung.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            if first:  # лише перше скасування: інакше на зламаному коді задачу не добити
+                raise ConnectionError("db is gone") from None
+            raise
+
+    if place == "key_check":
+        monkeypatch.setattr("app.trading.runtime.run_startup_key_checks", broken_cleanup)
+    else:
+        monkeypatch.setattr(TradingRuntime, "_active_bots", broken_cleanup)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        task = asyncio.create_task(runtime.run())
+        await asyncio.wait_for(runtime.wait_assembled(), WAIT_S)
+        await asyncio.wait_for(hung.wait(), WAIT_S)
+        world.held_sleeps[BOT_SCAN_MS].set()
+        await _stops(runtime, task)
+    assert _events(logs, "runtime_task_died") == 0
+    assert _events(logs, "startup_key_check_failed") == 0
+    assert _events(logs, "bot_scan_failed") == 0
+
+
+@pytest.mark.parametrize("place", ["key_check", "bots"])
+async def test_a_database_error_outside_shutdown_is_retried(
+    world: World, monkeypatch: pytest.MonkeyPatch, place: str
+) -> None:
+    """Поза зупинкою збій БД у перевірці ключа чи пошуку ботів — error і повтор, а не смерть задачі."""
+    _account, bot = await _own_account(world, "demo")
+    failures = [ConnectionError("db is gone")]
+    real_check, real_bots = run_startup_key_checks, TradingRuntime._active_bots
+
+    async def check(*args: Any, **kwargs: Any) -> Any:
+        if failures:
+            raise failures.pop()
+        return await real_check(*args, **kwargs)
+
+    async def bots(runtime: TradingRuntime, account_id: uuid.UUID) -> list[uuid.UUID]:
+        if failures:
+            raise failures.pop()
+        return await real_bots(runtime, account_id)
+
+    if place == "key_check":
+        monkeypatch.setattr("app.trading.runtime.run_startup_key_checks", check)
+    else:
+        monkeypatch.setattr(TradingRuntime, "_active_bots", bots)
+    failed = {"key_check": "startup_key_check_failed", "bots": "bot_scan_failed"}[place]
+    world.held_sleeps[BOT_SCAN_MS].set()
+    with capture_logs() as logs:
+        async with _running(world.runtime(_settings("demo"))):
+            await _until(lambda: _events(logs, "startup_key_check_done") == 1, "ключ перевірено")
+            await _until(lambda: [context.bot_id for context in world.bot_contexts] == [bot], "задачу бота запущено")
+    assert _events(logs, failed) == 1
     assert _events(logs, "runtime_task_died") == 0
 
 
