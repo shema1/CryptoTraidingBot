@@ -59,6 +59,7 @@ from tests.db.factories import fill_values, order_values, position_values, signa
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL
 from tests.funding_interval import funding_interval
 from tests.risk.gate_world import COLUMNS, HOST, PRICE, World, build_world, gate_engine, instrument_upsert
+from tests.rules_rejected import rejected_exit, restored_rules
 
 __all__ = ["gate_engine", "migrated_db", "owner_db", "test_db_lock", "test_db_url"]
 
@@ -663,6 +664,34 @@ async def test_refusals_before_the_gate_expire_the_signal(harness: Harness, case
     assert signal.status == "EXPIRED_UNEXECUTED"
     assert await harness.journal() == [("SIGNAL", "ENTER", None), ("SIGNAL", "EXPIRED_UNEXECUTED", expected)]
     assert harness.calls == []
+
+
+@pytest.mark.asyncio
+async def test_rules_the_exchange_rejected_expire_the_signal_without_an_order(harness: Harness) -> None:
+    """T3.14: доки правила не перечитано після відмови біржі, сигнал згасає без входу, а бот не на паузі."""
+    world = harness.world
+    async with restored_rules(world.engine, world.mode):
+        await rejected_exit(world.sessions, world.fake, account=world.account, bot=world.bot, mode=world.mode)
+        harness.calls.clear()
+        await harness.loop().on_candle(_candle())
+        [signal] = await harness.signals()
+        assert signal.status == "EXPIRED_UNEXECUTED"
+        assert await harness.journal() == [
+            ("SIGNAL", "ENTER", None),
+            ("SIGNAL", "EXPIRED_UNEXECUTED", "INSTRUMENT_BLOCKED"),
+        ]
+        assert harness.calls == []
+        assert await harness.entries() == []
+    async with world.sessions() as session:
+        details = await session.scalar(
+            select(DecisionLog.details).where(
+                DecisionLog.bot_id == world.bot, DecisionLog.reason_code == "INSTRUMENT_BLOCKED"
+            )
+        )
+        status = await session.scalar(select(Bot.status).where(Bot.id == world.bot))
+    assert details is not None
+    assert details["block"] == "INSTRUMENT_RULES_REJECTED"
+    assert status == "RUNNING"
 
 
 @pytest.mark.asyncio

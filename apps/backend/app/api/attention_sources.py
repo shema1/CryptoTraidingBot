@@ -63,7 +63,7 @@ from app.core.heartbeat import HEARTBEAT_ESCALATION_MS, QUIET_PROBLEMS
 from app.data.time_sync import ClockBlockReason
 from app.exchange.accounts import TEST_ACCOUNT_MODES, TradingBlock
 from app.exchange.bybit import ExchangeMode
-from app.exchange.instruments import InstrumentEntryBlock, entry_block
+from app.exchange.instruments import InstrumentEntryBlock, entry_block, rules_rejected_at_ms
 from app.exchange.key_check import KeyCheckResult
 from app.exchange.models import EXCHANGES, ExchangeAccount, Instrument
 from app.exchange.types import Timeframe
@@ -642,6 +642,13 @@ async def read_entry_blocks(scope: Scope) -> list[Found]:
                 status=None if row is None else row.status,
                 updated_at_ms=None if row is None else row.updated_at_ms,
                 funding_interval_min=None if row is None else row.funding_interval_min,
+                rejected_at_ms=await rules_rejected_at_ms(
+                    session,
+                    account_id=bot.account_id,
+                    mode=bot.mode,
+                    symbol=bot.symbol,
+                    since_ms=None if row is None else row.updated_at_ms,
+                ),
                 now_ms_value=now,
             )
             if block is None or (block is InstrumentEntryBlock.NOT_TRADABLE and str(block) in bot.pause_reasons):

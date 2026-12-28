@@ -24,6 +24,8 @@ from app.core.config import Settings
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import PRIVATE_HOSTS, BybitAdapter, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
+from app.exchange.errors import ExchangeOutcomeUnknown, RequestRejected
+from app.exchange.instruments import INSTRUMENT_REFRESH_REJECTION_CODES
 from app.exchange.rate_limit import BybitHost, ProcessRole, RateLimitConfig, RateLimiter, RequestPriority
 from app.exchange.types import (
     FillUpdate,
@@ -42,8 +44,10 @@ from app.exchange.types import (
 from tests.exchange.contract import (
     ContractMarket,
     ExchangeAdapterContract,
+    _cancel_quietly,
     _ceil_to_step,
     _close_own_long_quietly,
+    _far_limit_buy,
     _floor_to_step,
     _instrument,
     _last_close,
@@ -109,6 +113,38 @@ def contract_market() -> ContractMarket:
 @pytest.mark.testnet
 class TestBybitTestnetContract(ExchangeAdapterContract):
     """Contract-набір на Bybit Testnet."""
+
+
+@pytest.mark.testnet
+@pytest.mark.asyncio
+@pytest.mark.parametrize("broken", ["price", "qty"])
+async def test_an_order_off_the_instrument_step_is_rejected_with_a_refresh_code(
+    adapter: ExchangeAdapter, contract_market: ContractMarket, broken: str
+) -> None:
+    """`TODO(verify-bybit)` T3.14: ціна не за `tickSize` і кількість не за `qtyStep` дають код, після якого правила
+    інструмента перечитуються. Той самий далекий LIMIT за правилами біржа приймає, тож відмова — саме через крок."""
+    symbol = contract_market.symbol
+    instrument = await _instrument(adapter, symbol)
+    valid = await _far_limit_buy(adapter, contract_market)
+    assert valid.price is not None
+    try:
+        await adapter.place_order(valid, priority=RequestPriority.RECONCILE)
+    finally:
+        await _cancel_quietly(adapter, symbol, valid.client_order_id)
+    update = (
+        {"price": valid.price + instrument.tick_size / 2}
+        if broken == "price"
+        else {"qty": valid.qty + instrument.qty_step / 2}
+    )
+    off_step = valid.model_copy(update={**update, "client_order_id": new_client_order_id(contract_market.host_id)})
+    try:
+        with pytest.raises((RequestRejected, ExchangeOutcomeUnknown)) as caught:
+            await adapter.place_order(off_step, priority=RequestPriority.RECONCILE)
+    finally:
+        await _cancel_quietly(adapter, symbol, off_step.client_order_id)
+    error = caught.value
+    assert isinstance(error, RequestRejected | ExchangeOutcomeUnknown)
+    assert error.code in INSTRUMENT_REFRESH_REJECTION_CODES
 
 
 # SL біля mark: тригер за `MarkPrice` (адаптер завжди передає `slTriggerBy`). Testnet 2026-11-19 (T3.7): SL на 0,05%

@@ -83,7 +83,7 @@ from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
 from app.exchange.bybit import ExchangeMode
 from app.exchange.errors import ExchangeError
-from app.exchange.instruments import InstrumentEntryBlock, entry_block
+from app.exchange.instruments import InstrumentEntryBlock, entry_block, rules_rejected_at_ms
 from app.exchange.models import Instrument as InstrumentRow
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import PositionSide, Timeframe
@@ -798,6 +798,13 @@ class BotLoop:
                 status=None if row is None else row.status,
                 updated_at_ms=None if row is None else row.updated_at_ms,
                 funding_interval_min=None if row is None else row.funding_interval_min,
+                rejected_at_ms=await rules_rejected_at_ms(
+                    session,
+                    account_id=self._account_id,
+                    mode=self._mode,
+                    symbol=self._symbol,
+                    since_ms=None if row is None else row.updated_at_ms,
+                ),
                 now_ms_value=current,
             )
             if block is InstrumentEntryBlock.FUNDING_INTERVAL and row is not None:

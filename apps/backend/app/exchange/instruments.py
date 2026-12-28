@@ -2,7 +2,12 @@
 
 Знімок `fetch_instruments` пишеться в `instruments` (PK `exchange, mode, symbol`). Оновлення — при старті
 (`refresh`), коли рядки старші за `INSTRUMENT_MAX_AGE_MS` (24 год, `refresh_if_due`) і після відхилення
-ордера кодом із `INSTRUMENT_REFRESH_REJECTION_CODES` (`refresh_after_rejection`). Мережа — поза транзакцією.
+ордера кодом із `INSTRUMENT_REFRESH_REJECTION_CODES` (`refresh_after_rejection`, T3.14, рішення 0081). Мережа — поза
+транзакцією. `updated_at_ms` — **початок** читання біржі: відмова, що сталася під час читання, новіша за правила.
+
+Відмову беруть із журналу ордерів (`rules_rejected_at_ms`), а не з пам'яті процесу: вона переживає рестарт, а вхід
+символу заблоковано (`InstrumentEntryBlock.REJECTED`), доки правила не перечитано після неї. Перечитується повний
+знімок: порожня точкова відповідь означала б `Absent` і паузу бота до доби, а порожній повний знімок кеш не чіпає.
 
 Один `(exchange, mode)` оновлюється по черзі (`pg_advisory_lock`, сесійний, не транзакційний): знімок, який
 почав читати біржу раніше, не може закомітитися після новішого і повернути бота в `RUNNING`.
@@ -32,7 +37,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Literal, Protocol
 
-from sqlalchemy import select, text, update
+from sqlalchemy import ColumnElement, and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -43,6 +48,7 @@ from app.exchange.models import EXCHANGES
 from app.exchange.models import Instrument as StoredInstrument
 from app.exchange.types import Instrument, is_supported_funding_interval
 from app.trading.instrument_status import PauseChange, apply_instrument_pauses, log_instrument_pauses
+from app.trading.models import EXCHANGE_CODE_KEY, Order, OrderEvent
 
 _LOG = get_logger("app.exchange")
 _SYMBOL: Final = re.compile(SYMBOL_RE)
@@ -60,9 +66,13 @@ INSTRUMENT_MAX_AGE_MS: Final = 24 * 60 * 60 * 1000
 
 # Коди Bybit v5, після яких правила інструмента треба перечитати (документація v5/error, context7 2026-10-30).
 # Фільтр ціни, кількості або номіналу — повторення зі старим кешем відхилиться знову. `30228` — делістинг:
-# нових позицій немає, статус уже не Trading. `10001` сюди не входить: це будь-яка помилка параметра.
+# нових позицій немає, статус уже не Trading. `10001` — будь-яка помилка параметра, але окремого коду для хибного кроку
+# ціни чи кількості документація не має (T3.14, рішення 0081); зайве читання коштує одного публічного запиту.
+# TODO(verify-bybit): який саме код повертає біржа на ціну не за `tickSize` і кількість не за `qtyStep`
+# (тест `test_an_order_off_the_instrument_step_is_rejected_with_a_refresh_code`, `-m testnet`).
 INSTRUMENT_REFRESH_REJECTION_CODES: Final[frozenset[str]] = frozenset(
     {
+        "10001",  # request parameter error
         "110003",  # order price exceeds the allowable range
         "110017",  # orderQty will be truncated to zero
         "110094",  # order notional below the lower limit
@@ -96,6 +106,7 @@ class InstrumentEntryBlock(StrEnum):
     NOT_TRADABLE = "INSTRUMENT_NOT_TRADING"
     STALE = "INSTRUMENT_RULES_STALE"
     MISSING = "INSTRUMENT_UNKNOWN"
+    REJECTED = "INSTRUMENT_RULES_REJECTED"
     FUNDING_INTERVAL = "INSTRUMENT_FUNDING_INTERVAL"
 
 
@@ -133,15 +144,55 @@ def is_instrument_refresh_rejection(code: str) -> bool:
     return code in INSTRUMENT_REFRESH_REJECTION_CODES
 
 
+def _rule_rejection() -> ColumnElement[bool]:
+    """Подія ордера (`OrderEvent` + `Order`), у якій біржа відповіла кодом із `INSTRUMENT_REFRESH_REJECTION_CODES`:
+    відмова або невизначений результат, чий код збережено в події."""
+    codes = sorted(INSTRUMENT_REFRESH_REJECTION_CODES)
+    return or_(
+        and_(OrderEvent.to_state == "REJECTED", Order.reject_code.in_(codes)),
+        and_(
+            OrderEvent.to_state == "SUBMISSION_UNKNOWN",
+            OrderEvent.payload[EXCHANGE_CODE_KEY].astext.in_(codes),
+        ),
+    )
+
+
+async def rules_rejected_at_ms(
+    session: AsyncSession, *, account_id: uuid.UUID, mode: str, symbol: str, since_ms: int | None
+) -> int | None:
+    """Остання відмова біржі через правила `symbol` на ордер цього акаунта, не раніша за `since_ms` (мітка правил у
+    кеші). `None` — такої немає або немає самого рядка правил (`since_ms=None`: вхід і так закриває `MISSING`)."""
+    if since_ms is None:
+        return None
+    found: int | None = await session.scalar(
+        select(func.max(OrderEvent.ts_ms))
+        .join(Order, Order.id == OrderEvent.order_id)
+        .where(
+            Order.account_id == account_id,
+            Order.mode == mode,
+            Order.symbol == symbol,
+            OrderEvent.ts_ms >= since_ms,
+            _rule_rejection(),
+        )
+    )
+    return found
+
+
 def entry_block(
-    *, status: str | None, updated_at_ms: int | None, funding_interval_min: int | None, now_ms_value: int
+    *,
+    status: str | None,
+    updated_at_ms: int | None,
+    funding_interval_min: int | None,
+    rejected_at_ms: int | None,
+    now_ms_value: int,
 ) -> InstrumentEntryBlock | None:
     """Блок нового входу за рядком кешу. `None` — правила свіжі, інструмент торгується, funding — кожні 8 год.
 
     Перша причина з переліку: немає рядка — `MISSING`; не `Trading` — `NOT_TRADABLE` (навіть якщо рядок свіжий);
-    старший за добу або з міткою з майбутнього (годинник відкотився) — `STALE`; інтервал funding не 480 хв або
-    невідомий (`None`) — `FUNDING_INTERVAL` (T2.31): витрати й фічі пораховано за 8 год. Режим і вид входу правило не
-    змінюють.
+    старший за добу або з міткою з майбутнього (годинник відкотився) — `STALE`; біржа відхилила ордер через правила не
+    раніше, ніж їх почали читати (`rejected_at_ms` — `rules_rejected_at_ms`), — `REJECTED` (T3.14); інтервал funding не
+    480 хв або невідомий (`None`) — `FUNDING_INTERVAL` (T2.31): витрати й фічі пораховано за 8 год. Режим і вид входу
+    правило не змінюють.
     """
     _require_ms("now_ms", now_ms_value)
     if (status is None) != (updated_at_ms is None):
@@ -152,6 +203,8 @@ def entry_block(
         return InstrumentEntryBlock.NOT_TRADABLE
     if updated_at_ms > now_ms_value or now_ms_value - updated_at_ms >= INSTRUMENT_MAX_AGE_MS:
         return InstrumentEntryBlock.STALE
+    if rejected_at_ms is not None and rejected_at_ms >= updated_at_ms:
+        return InstrumentEntryBlock.REJECTED
     if not is_supported_funding_interval(funding_interval_min):
         return InstrumentEntryBlock.FUNDING_INTERVAL
     return None
@@ -282,6 +335,8 @@ class InstrumentCache:
         requested: tuple[str, ...] | None,
         apply_pauses: bool,
     ) -> InstrumentSyncResult:
+        # Мітка правил — до читання: відмова, що сталася, поки відповідь ішла, має просити ще одне (T3.14).
+        read_at_ms = now_ms()
         fetched = await self._source.fetch_instruments(symbols=requested)
         found = _unique(fetched)
         if requested is None and not found:
@@ -296,7 +351,7 @@ class InstrumentCache:
                 mode=self._mode,
                 found=found,
                 requested=requested,
-                now_ms_value=current,
+                now_ms_value=read_at_ms,
             )
             tradable = {item.symbol: is_tradable(item.status) for item in found}
             for symbol in absent:
@@ -360,13 +415,39 @@ class InstrumentCache:
             return None
         return await self.refresh(reason="scheduled")
 
-    async def refresh_after_rejection(self, *, code: str, symbol: str) -> InstrumentSyncResult | None:
-        """Перечитати один символ, якщо `code` — відхилення через фільтр або делістинг. Інакше `None`."""
-        if not is_instrument_refresh_rejection(code):
+    async def refresh_after_rejection(self) -> InstrumentSyncResult | None:
+        """Повний знімок, якщо біржа відхилила через правила ордер символу з `symbols` (акаунти `account_ids`) не
+        раніше, ніж ці правила почали читати. Інакше `None`."""
+        query = (
+            select(Order.symbol, func.max(OrderEvent.ts_ms).label("rejected_at_ms"))
+            .join(OrderEvent, OrderEvent.order_id == Order.id)
+            .join(
+                StoredInstrument,
+                and_(StoredInstrument.mode == Order.mode, StoredInstrument.symbol == Order.symbol),
+            )
+            .where(
+                StoredInstrument.exchange == self._exchange,
+                Order.mode == self._mode,
+                Order.symbol.in_(self._symbols),
+                OrderEvent.ts_ms >= StoredInstrument.updated_at_ms,
+                _rule_rejection(),
+            )
+            .group_by(Order.symbol)
+            .order_by(Order.symbol)
+        )
+        if self._account_ids is not None:
+            query = query.where(Order.account_id.in_(self._account_ids))
+        async with self._sessions() as session:
+            rejected = (await session.execute(query)).all()
+        if not rejected:
             return None
-        if type(symbol) is not str or _SYMBOL.fullmatch(symbol) is None:
-            raise ValueError(f"symbol не в канонічному форматі CCXT: {symbol}")
-        return await self.refresh(reason="filter_rejection", symbols=(symbol,))
+        _LOG.warning(
+            "instrument_rules_rejected",
+            exchange=self._exchange,
+            mode=self._mode,
+            rejected_at_ms={row.symbol: row.rejected_at_ms for row in rejected},
+        )
+        return await self.refresh(reason="filter_rejection")
 
 
 def _requested(symbols: Collection[str] | None) -> tuple[str, ...] | None:

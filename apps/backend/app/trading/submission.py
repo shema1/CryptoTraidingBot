@@ -86,14 +86,20 @@ from app.core.clock import CLOCK_DRIFT_LIMIT_MS, monotonic_ms, now_ms
 from app.core.config import RECV_WINDOW_MAX_MS, RECV_WINDOW_MIN_MS, Settings
 from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
-from app.exchange.errors import ExchangeError, OrderNotActive, RequestRejected, is_definite_rejection
+from app.exchange.errors import (
+    ExchangeError,
+    ExchangeOutcomeUnknown,
+    OrderNotActive,
+    RequestRejected,
+    is_definite_rejection,
+)
 from app.exchange.rate_limit import RequestPriority
 from app.exchange.types import Order as ExchangeOrder
 from app.exchange.types import OrderType, PlaceOrderRequest, Position, PositionSide, Side, TimeInForce
 from app.risk.models import SystemState
 from app.risk.permit import EntryPermit
 from app.trading.bot_status import mark_error
-from app.trading.models import ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, OrderEvent, Signal
+from app.trading.models import EXCHANGE_CODE_KEY, ORDER_TERMINAL_STATES, Bot, DecisionLog, Order, OrderEvent, Signal
 from app.trading.models import Position as DbPosition
 from app.trading.order_state import (
     NewOrder,
@@ -501,7 +507,11 @@ async def _submit_once(
             reduce_only=row.reduce_only,
             error_type=type(exc).__name__,
         )
-        not_sent = isinstance(exc, _EntryNotSent)
+        # Діагностика й runbook: запит гарантовано не пішов, розв'язання — лише формальність графа (§7.2 п. 1).
+        payload: dict[str, Any] | None = {"sent": False} if isinstance(exc, _EntryNotSent) else None
+        if isinstance(exc, ExchangeOutcomeUnknown) and exc.code is not None:
+            # За цим кодом правила інструмента перечитуються й тоді, коли стан ордера ще невідомий (T3.14).
+            payload = {EXCHANGE_CODE_KEY: exc.code}
         unknown_reason = exc.reason if isinstance(exc, _EntryNotSent) else type(exc).__name__
         await _record(
             sessions,
@@ -511,8 +521,7 @@ async def _submit_once(
                 submitting,
                 "SUBMISSION_UNKNOWN",
                 reason=unknown_reason,
-                # Діагностика й runbook: запит гарантовано не пішов, розв'язання — лише формальність графа (§7.2 п. 1).
-                payload={"sent": False} if not_sent else None,
+                payload=payload,
             ),
         )
         await _trigger_reconcile(reconcile, row)

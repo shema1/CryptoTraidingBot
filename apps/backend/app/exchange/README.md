@@ -59,7 +59,7 @@
 | `PriceRole`, `round_price`, `floor_to_step`, `ceil_to_step` | `rounding.py` | ціна кратна `tickSize`; напрям — той, що не збільшує ризик (нижче) |
 | `round_entry_qty`, `EntryQty`, `QtyRejectReason` | `rounding.py` | кількість вниз до `qtyStep`; `qty = 0` і причина — не входити, лот не піднімається |
 | `InstrumentCache`, `entry_block`, `candle_scan_start_ms` | `instruments.py` | знімок правил, блок входу за рядком, початок сітки свічок від лістингу |
-| `TRADING_STATUS`, `ABSENT_STATUS`, `INSTRUMENT_MAX_AGE_MS`, `INSTRUMENT_REFRESH_REJECTION_CODES` | `instruments.py` | торгується лише `Trading`; зниклий символ — `Absent`; 24 год; коди відхилення, після яких кеш перечитується |
+| `TRADING_STATUS`, `ABSENT_STATUS`, `INSTRUMENT_MAX_AGE_MS`, `INSTRUMENT_REFRESH_REJECTION_CODES`, `rules_rejected_at_ms` | `instruments.py` | торгується лише `Trading`; зниклий символ — `Absent`; 24 год; коди відхилення, після яких кеш перечитується; остання така відмова акаунта за символом (для `entry_block`) |
 | `is_tradable`, `is_instrument_refresh_rejection`, `RefreshReason`, `InstrumentSyncResult`, `EmptyInstrumentSnapshot` | `instruments.py` | чи статус торговий; чи код вимагає оновлення; результат знімка; порожній повний знімок кеш не стирає |
 
 Назви `Candle`/`Order`/`Fill`/`Position`/`Instrument` у `types.py` збігаються з ORM-моделями інших модулів: це факти
@@ -91,7 +91,7 @@
 
 ```
 ExchangeError
-├── ExchangeOutcomeUnknown        результат невідомий: запит міг виконатися
+├── ExchangeOutcomeUnknown(code)  результат невідомий: запит міг виконатися
 │   ├── ExchangeTimeout
 │   ├── ExchangeUnavailable       5xx, обрив з'єднання
 │   │   ├── PrivateStreamLost     приватний WS втрачено
@@ -298,7 +298,7 @@ testnet — `api-testnet.bybit.com` (`set_sandbox_mode`), demo — `api-demo.byb
 | `retCode` | Операція | Результат |
 | --- | --- | --- |
 | `10001` | будь-яка | `RequestRejected` (`place` — `OrderRejected`) |
-| `10027`, `10029`, `110003`, `110017`, `110020`, `110094` | `place` | `OrderRejected` |
+| `10027`, `10029`, `30208`, `30209`, `110003`, `110017`, `110020`, `110094` | `place` | `OrderRejected` |
 | `110004`, `110007`, `110012` | `place` | `InsufficientMargin` |
 | `110072` | `place` | `DuplicateClientOrderId` (ордер з цим id уже є — не відмова) |
 | `110001`, `110008`, `110010` | `cancel` | `OrderNotActive` |
@@ -598,8 +598,8 @@ mainnet). Приватні (T3.2) — теж через `call`, у групі с
 lock-а комітиться до мережі, а з'єднання лишається відкритим на час читання — інакше пул закрив би його і відпустив
 lock раніше за запис. Знімок, що почав читання раніше, не комітиться після новішого і не повертає бота в `RUNNING`. Лог паузи пишеться після
 коміту. `reason`: `startup`, `scheduled` (`refresh_if_due`, коли будь-який відстежуваний символ відсутній, старший за
-рівно 24 год або з міткою з майбутнього), `filter_rejection` (`refresh_after_rejection` лише для кодів
-`110003`, `110017`, `110094`, `30208`, `30209`, `30228`; `10001` кеш не чіпає). Повний знімок (`symbols=None`),
+рівно 24 год або з міткою з майбутнього), `filter_rejection` (`refresh_after_rejection`, нижче). `updated_at_ms` —
+початок читання біржі, а не запису. Повний знімок (`symbols=None`),
 у якому немає жодного інструмента, кидає `EmptyInstrumentSnapshot` і нічого не пише. Символ, якого в повному
 знімку вже немає, лишається в таблиці зі статусом `Absent` (крок, час лістингу зберігаються) і не торгується.
 Частковий знімок позначає `Absent` лише запитані символи, у яких уже є рядок.
@@ -612,10 +612,20 @@ lock раніше за запис. Знімок, що почав читання 
 `instrument_not_trading` / `instrument_trading_resumed`. У Telegram — WARNING (`app/notify/`).
 
 `entry_block` для нового входу: немає рядка — `INSTRUMENT_UNKNOWN`; не `Trading` — `INSTRUMENT_NOT_TRADING`;
-`Trading` старший за 24 год або з майбутньою міткою — `INSTRUMENT_RULES_STALE`; свіжий рядок, у якого
+`Trading` старший за 24 год або з майбутньою міткою — `INSTRUMENT_RULES_STALE`; біржа відхилила ордер цього акаунта
+через правила не раніше, ніж їх почали читати, — `INSTRUMENT_RULES_REJECTED` (T3.14, рішення 0081); свіжий рядок, у якого
 `funding_interval_min` не `SUPPORTED_FUNDING_INTERVAL_MIN` (480 хв) або порожній, — `INSTRUMENT_FUNDING_INTERVAL`
-(T2.31, рішення 0073). Порядок кодів саме такий, правило однакове для Demo, Testnet і Live. Застарілість та інтервал
+(T2.31, рішення 0073). Порядок кодів саме такий, правило однакове для Demo, Testnet і Live. Застарілість, відмова та інтервал
 вхід блокують, але паузу не ставлять (таких причин у ТЗ §6.1 немає). Захист і закриття цей код не читають.
+
+**Відмова біржі через правила (T3.14, рішення 0081).** Коди — `INSTRUMENT_REFRESH_REJECTION_CODES`: `10001`, `110003`,
+`110017`, `110094`, `30208`, `30209`, `30228`. Окремого коду для хибного кроку документація Bybit не має, тому в переліку
+є загальний `10001` (`TODO(verify-bybit)`). Відмову беруть із журналу ордерів: подія `REJECTED` з таким `reject_code` або
+`SUBMISSION_UNKNOWN` з таким `payload.exchange_code` (`rules_rejected_at_ms`), тож вона переживає рестарт.
+`refresh_after_rejection()` читає **повний** знімок, якщо відмова не раніша за `updated_at_ms` рядка; викликає її задача
+`instrument_rejections:<режим>` торгового процесу кожні 3 с. Після збою — пауза, що росте від 5 с до 5 хв
+(`instrument_rejection_refresh_failed`), після знімка — щонайменше 30 с. Лог відмови — `instrument_rules_rejected`.
+Кількість виходу за новим `qtyStep` не перераховується (GEN-358), SL за новим `tickSize` — GEN-343.
 
 **Інтервал funding (T2.31).** Бектест, фіча funding і модель витрат рахують виплату раз на 8 год, тож інший інтервал
 робить оцінку угоди хибною. Кеш відстає до 24 год, а Bybit змінює інтервал без попередження, тому `RiskGate` звіряє ще й
@@ -637,7 +647,7 @@ Backfill бере найраніший `launch_time_ms` серед режимі�
 немає рядка — лишається `BACKFILL_START_MS`. Funding цей зсув не чіпає.
 
 > Стартовий `refresh` у торговому процесі — T5.1 (є: після переведення ботів у `STARTING`, лише свої акаунти; звірка не
-> виходить у `RUNNING`, поки стоїть `INSTRUMENT_NOT_TRADING`). `refresh_if_due` за розкладом — задача `market_data` торгового процесу, до backfill (T5.2 3/5, `app/trading/runtime.py`). Заплановано: T3.2 — після відхилення ордера викликати `refresh_after_rejection`; `entry_block` перед входом уже
+> виходить у `RUNNING`, поки стоїть `INSTRUMENT_NOT_TRADING`). `refresh_if_due` за розкладом — задача `market_data` торгового процесу, до backfill (T5.2 3/5, `app/trading/runtime.py`). `refresh_after_rejection` — задача `instrument_rejections` (T3.14); `entry_block` перед входом уже
 > читають `RiskGate` (T4.1) і цикл бота (T5.2); T3.2/T4.4 — виставляти і звіряти `PositionSize.leverage`
 > (`app/risk/sizing.py`): воно може бути нижче за менше з конфігу та `max_leverage` кешу, бо відстань
 > до ліквідації має лишитись не меншою за `min_liq_distance_sl_multiple` відстаней до стопа.
@@ -782,6 +792,7 @@ kline і кожне зламане поле, підписка й відмова,
 | T1.3 | `[x]` | `bybit.py`: `fetch_time`, свічки, інструменти, funding; `category=linear`; група `MARKET` |
 | T1.7 | `[x]` | кеш `instruments`, округлення qty/ціни, пауза `INSTRUMENT_NOT_TRADING`, початок скану свічок від `launchTime` |
 | T2.31 | `[x]` | інтервал funding у кеші й тікері, код `INSTRUMENT_FUNDING_INTERVAL` (рішення 0073). Захист і закриття за зіпсованого інтервалу — `tests/chaos/test_funding_interval_exits.py` |
+| T3.14 | `[x]` | перечитування правил після відмови біржі (`refresh_after_rejection`, `rules_rejected_at_ms`), код `INSTRUMENT_RULES_REJECTED`, `30208`/`30209` на `place` — відмова, `ExchangeOutcomeUnknown.code` (рішення 0081) |
 | T2.26 | `[~]` | `trade_archive.py`: публічний архів угод через чергу mainnet; `BybitAdapter.open_trade_archive_day` |
 | T1.10 | `[x]` | `liquidations.py`: публічний WS `allLiquidation`, розбір кадру; добовий прогін колектора — за рішенням 0058 |
 | T3.2 | `[x]` | приватний REST (ключі, підпис, хости режимів), мапінг кодів, читання, запис, `verify_account_config`; contract-набір пройдено на Testnet |

@@ -22,7 +22,7 @@ from typing import Any, cast
 import pytest
 import pytest_asyncio
 from pydantic import SecretStr
-from sqlalchemy import pool, select, text, update
+from sqlalchemy import insert, pool, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from structlog.testing import capture_logs
@@ -33,6 +33,8 @@ from app.exchange.bybit import PRIVATE_HOSTS, ExchangeMode
 from app.exchange.bybit_private import BybitCredentials
 from app.exchange.errors import ExchangeUnavailable
 from app.exchange.fake import FakeExchangeAdapter, Fault
+from app.exchange.instruments import _LOCK_NAMESPACE as INSTRUMENT_LOCK_NAMESPACE
+from app.exchange.instruments import InstrumentCache
 from app.exchange.key_check import ApiKeyInfo
 from app.exchange.models import ExchangeAccount
 from app.exchange.rate_limit import AccountRateLimiter, ProcessRole, PublicRateLimiter, RateLimiter, RequestPriority
@@ -47,11 +49,14 @@ from app.trading.bot_control import BotControlRefused, start_bot
 from app.trading.bot_loop import BotContext
 from app.trading.instrument_status import INSTRUMENT_NOT_TRADING
 from app.trading.liveness import BOT_START_LIMIT_MS
-from app.trading.models import Bot, Position
+from app.trading.models import Bot, OrderEvent, Position
 from app.trading.models import Order as OrderRow
 from app.trading.order_state import begin_submission
 from app.trading.runtime import (
     BOT_SCAN_MS,
+    INSTRUMENT_REJECTION_MIN_INTERVAL_MS,
+    INSTRUMENT_REJECTION_RETRY_BASE_MS,
+    INSTRUMENT_REJECTION_TICK_MS,
     KEY_CHECK_RETRY_BASE_MS,
     MARKET_DATA_TICK_MS,
     RECONCILE_RETRY_BASE_MS,
@@ -63,7 +68,7 @@ from app.trading.runtime import (
 )
 from app.trading.time_stop import TIME_STOP_EXIT_REASON
 from tests.db.dbutil import make_engine, owner_begin
-from tests.db.factories import HOUR_MS, make_account, make_bot, make_model
+from tests.db.factories import HOUR_MS, make_account, make_bot, make_model, make_order
 from tests.exchange.factories import SYMBOL, make_fake, market
 from tests.protection.world import World as EntryWorld
 from tests.protection.world import created_order
@@ -222,7 +227,11 @@ class World:
     # без кінця, і зупинка процесу заставала б його посеред запиту до БД.
     # Так само пошук ботів акаунта: перший прохід одразу, далі — коли тест відпустить паузу.
     held_sleeps: dict[int, asyncio.Event] = field(
-        default_factory=lambda: {MARKET_DATA_TICK_MS: asyncio.Event(), BOT_SCAN_MS: asyncio.Event()}
+        default_factory=lambda: {
+            MARKET_DATA_TICK_MS: asyncio.Event(),
+            BOT_SCAN_MS: asyncio.Event(),
+            INSTRUMENT_REJECTION_TICK_MS: asyncio.Event(),
+        }
     )
     # Задачі ботів (`bot_runner`): контексти запусків і сценарій задачі на бота (за замовчуванням — чекає зупинки).
     bot_contexts: list[BotContext] = field(default_factory=list)
@@ -776,6 +785,149 @@ async def test_a_failed_market_data_pass_does_not_kill_the_task(world: World) ->
             task = runtime._process_tasks["market_data"]
             assert not task.done()
     assert _events(logs, "runtime_task_died") == 0
+
+
+async def _rejected_order(world: World, account: uuid.UUID, bot: uuid.UUID, *, mode: str = "demo") -> None:
+    """Вихід, який біржа відхилила через правила `SYMBOL` зараз."""
+    async with world.engine.begin() as conn:
+        order_id = await make_order(
+            conn, account, mode, bot, origin="BOT", reduce_only=True, state="REJECTED", reject_code="10001"
+        )
+        await conn.execute(
+            insert(OrderEvent).values(
+                order_id=order_id,
+                from_state="SUBMITTING",
+                to_state="REJECTED",
+                source="REST",
+                ts_ms=world.clock.now_ms(),
+            )
+        )
+
+
+async def test_rules_are_read_again_after_a_rejection_with_a_growing_pause(world: World) -> None:
+    """T3.14: відмова біржі перечитує правила одразу; збій — пауза, що росте; успіх — не частіше мінімуму."""
+    account, bot = await _own_account(world, "demo")
+    runtime = world.runtime(_settings("demo"))
+    tick = world.held_sleeps[INSTRUMENT_REJECTION_TICK_MS]
+
+    def reads() -> int:
+        return len(world.publics[ExchangeMode.DEMO].calls_to("fetch_instruments"))
+
+    async def ticks(count: int = 3) -> None:
+        """Дочекатися кількох проходів задачі (паузу відпущено, годинник стоїть)."""
+        seen = world.sleeps.count(INSTRUMENT_REJECTION_TICK_MS)
+        await _until(lambda: world.sleeps.count(INSTRUMENT_REJECTION_TICK_MS) >= seen + count, "проходи задачі")
+
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "стартовий знімок і перший прохід")
+            tick.set()
+            await ticks()
+            started = reads()
+            world.clock.advance(1_000)
+            world.publics[ExchangeMode.DEMO].fail_next("fetch_instruments", Fault.unavailable(), times=2)
+            await _rejected_order(world, account, bot)
+
+            await _until(lambda: _events(logs, "instrument_rejection_refresh_failed") == 1, "перший збій")
+            await ticks()
+            assert reads() == started + 1  # пауза триває: годинник стоїть
+            world.clock.advance(INSTRUMENT_REJECTION_RETRY_BASE_MS)
+            await _until(lambda: _events(logs, "instrument_rejection_refresh_failed") == 2, "другий збій")
+            pauses = [e["retry_in_ms"] for e in logs if e["event"] == "instrument_rejection_refresh_failed"]
+            assert pauses[1] > pauses[0]
+
+            world.clock.advance(2 * INSTRUMENT_REJECTION_RETRY_BASE_MS)
+            await _until(lambda: reads() == started + 3, "правила перечитано")
+            await ticks()
+            # Нова відмова одразу після знімка чекає мінімального інтервалу.
+            await _rejected_order(world, account, bot)
+            await ticks()
+            assert reads() == started + 3
+            world.clock.advance(INSTRUMENT_REJECTION_MIN_INTERVAL_MS)
+            await _until(lambda: reads() == started + 4, "знімок після інтервалу")
+            await ticks()
+            assert reads() == started + 4
+            assert not runtime._process_tasks["instrument_rejections:demo"].done()
+    assert _events(logs, "runtime_task_died") == 0
+
+
+async def test_a_hung_read_of_one_mode_does_not_hold_the_rules_of_another(world: World) -> None:
+    """Рев'ю T3.14: хост Testnet під баном тримає запит без кінця — правила Demo перечитуються як завжди (ТЗ §8.1),
+    а зупинка процесу посеред такого читання не зависає і звільняє advisory lock."""
+    demo, demo_bot = await _own_account(world, "demo")
+    testnet, testnet_bot = await _own_account(world, "testnet")
+    runtime = world.runtime(_settings("demo", "testnet"))
+    hung = asyncio.Event()
+
+    async def never(*, symbols: Collection[str] | None = None) -> Any:
+        hung.set()
+        await asyncio.Event().wait()
+
+    with capture_logs() as logs:
+        async with _running(runtime):
+            await _until(lambda: _events(logs, "market_data_synced") >= 1, "стартовий знімок і перший прохід")
+            world.clock.advance(1_000)
+            world.publics[ExchangeMode.TESTNET].fetch_instruments = never  # type: ignore[method-assign]
+            await _rejected_order(world, testnet, testnet_bot, mode="testnet")
+            world.held_sleeps[INSTRUMENT_REJECTION_TICK_MS].set()
+            await asyncio.wait_for(hung.wait(), WAIT_S)
+            started = len(world.publics[ExchangeMode.DEMO].calls_to("fetch_instruments"))
+            await _rejected_order(world, demo, demo_bot)
+            await _until(
+                lambda: len(world.publics[ExchangeMode.DEMO].calls_to("fetch_instruments")) == started + 1,
+                "правила Demo перечитано, поки Testnet висить",
+            )
+    async with world.engine.connect() as conn:
+        held = await conn.scalar(
+            text(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND classid = :namespace "
+                "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+            ),
+            {"namespace": INSTRUMENT_LOCK_NAMESPACE},
+        )
+    assert held == 0
+
+
+async def test_a_dead_rules_task_of_one_mode_is_reported_and_others_go_on(world: World) -> None:
+    """Рев'ю T3.14: скасування циклу одного режиму не зникає мовчки, а циклу іншого режиму не зупиняє."""
+    await _own_account(world, "demo")
+    await _own_account(world, "testnet")
+    runtime = world.runtime(_settings("demo", "testnet"))
+    with capture_logs() as logs:
+        async with _running(runtime):
+            runtime._process_tasks["instrument_rejections:testnet"].cancel()
+            await _until(lambda: _events(logs, "runtime_task_died") == 1, "смерть задачі в лозі")
+            assert "task_down:instrument_rejections" in runtime.liveness_problems()
+            assert not runtime._process_tasks["instrument_rejections:demo"].done()
+    [died] = [entry for entry in logs if entry["event"] == "runtime_task_died"]
+    assert (died["task"], died["log_level"]) == ("instrument_rejections:testnet", "critical")
+
+
+async def test_shutdown_ends_when_the_interrupted_read_cannot_clean_up(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Рев'ю T3.14: БД зникла, поки читання висить, — прибирання підміняє скасування винятком, зупинка не зависає."""
+    await _own_account(world, "demo")
+    hung = asyncio.Event()
+
+    async def broken_cleanup(_cache: InstrumentCache) -> None:
+        hung.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise ConnectionError("db is gone") from None
+
+    monkeypatch.setattr(InstrumentCache, "refresh_after_rejection", broken_cleanup)
+    runtime = world.runtime(_settings("demo"))
+    with capture_logs() as logs:
+        task = asyncio.create_task(runtime.run())
+        await asyncio.wait_for(runtime.wait_assembled(), WAIT_S)
+        await asyncio.wait_for(hung.wait(), WAIT_S)
+        world.held_sleeps[INSTRUMENT_REJECTION_TICK_MS].set()
+        task.cancel()
+        done, _pending = await asyncio.wait([task], timeout=WAIT_S)
+    assert done == {task}
+    assert _events(logs, "runtime_task_died") == 0, "звичайна зупинка — не тривога власнику"
 
 
 # --- задачі акаунта ---

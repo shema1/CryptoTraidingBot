@@ -68,6 +68,7 @@ from app.exchange.errors import (
     DuplicateClientOrderId,
     ExchangeAuthError,
     ExchangeError,
+    ExchangeOutcomeUnknown,
     ExchangeTimeout,
     ExchangeUnavailable,
     InsufficientMargin,
@@ -162,6 +163,7 @@ class FaultKind(StrEnum):
     REJECTED = "REJECTED"  # → OrderRejected (place_order) / RequestRejected (інші методи)
     INSUFFICIENT_MARGIN = "INSUFFICIENT_MARGIN"  # → InsufficientMargin
     AUTH = "AUTH"  # → ExchangeAuthError
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"  # код поза переліком відмов → ExchangeOutcomeUnknown(code)
     CONFIG = "CONFIG"  # → AdapterConfigError (напр. позиція в hedge mode)
 
 
@@ -216,6 +218,10 @@ class Fault:
     @classmethod
     def auth_error(cls) -> Fault:
         return cls(FaultKind.AUTH)
+
+    @classmethod
+    def outcome_unknown(cls, *, code: str) -> Fault:
+        return cls(FaultKind.OUTCOME_UNKNOWN, code=code)
 
     @classmethod
     def config_error(cls) -> Fault:
@@ -1101,6 +1107,8 @@ class FakeExchangeAdapter:
             return InsufficientMargin(fault.code, fault.reason)
         if fault.kind is FaultKind.AUTH:
             return ExchangeAuthError(f"injected auth error: {method}")
+        if fault.kind is FaultKind.OUTCOME_UNKNOWN:
+            return ExchangeOutcomeUnknown(f"injected unknown outcome: {method}", code=fault.code)
         if fault.kind is FaultKind.CONFIG:
             return AdapterConfigError(f"injected unsupported configuration: {method}")
         if method == "place_order":

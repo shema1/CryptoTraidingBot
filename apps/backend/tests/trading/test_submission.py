@@ -36,7 +36,7 @@ from app.exchange.types import (
 from app.exchange.types import Order as ExchangeOrder
 from app.risk.models import EmergencyRun, SystemState
 from app.risk.permit import EntryPermit
-from app.trading.models import Bot, DecisionLog, Order, OrderEvent, Position, Signal
+from app.trading.models import EXCHANGE_CODE_KEY, Bot, DecisionLog, Order, OrderEvent, Position, Signal
 from app.trading.order_state import (
     NewOrder,
     OrderConflict,
@@ -269,6 +269,33 @@ async def test_request_is_built_from_the_recorded_intent(world: World) -> None:
 
 
 # --- Пряма відповідь біржі ---
+
+
+@pytest.mark.parametrize("code", ["10001", "30208", "30209"])
+async def test_an_entry_rejected_over_the_rules_is_never_sent_again(world: World, code: str) -> None:
+    """T3.14: правила перечитає інша задача, а цей вхід закрито — новий можливий лише з новим сигналом."""
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    world.fake.fail_next("place_order", Fault.rejected(code=code, reason="rules"))
+    result = await _submit(world, ref)
+    assert result.outcome is SubmitOutcome.REJECTED
+    assert (await _order(world, ref.id)).reject_code == code
+    assert await _signal_status(world, signal) == "EXPIRED_UNEXECUTED"
+    assert len(await _bot_orders(world)) == _places(world) == 1
+
+
+async def test_the_code_of_an_unknown_outcome_is_kept_in_the_event(world: World) -> None:
+    """`30228` лишається невизначеним (`SUBMISSION_UNKNOWN`), але його код потрібен, щоб перечитати правила."""
+    signal = await _signal(world)
+    ref = await _create(world, _entry(world, signal))
+    world.fake.fail_next("place_order", Fault.outcome_unknown(code="30228"))
+    await _submit(world, ref)
+    assert _places(world) == 1
+    async with world.sessions() as session:
+        payload = await session.scalar(
+            select(OrderEvent.payload).where(OrderEvent.order_id == ref.id, OrderEvent.to_state == "SUBMISSION_UNKNOWN")
+        )
+    assert payload == {EXCHANGE_CODE_KEY: "30228"}
 
 
 async def test_acknowledged_order_becomes_open_with_the_exchange_id(world: World) -> None:

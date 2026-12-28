@@ -49,6 +49,7 @@ from tests.db.dbutil import owner_begin
 from tests.db.factories import make_account, make_bot, make_order, position_values
 from tests.exchange.factories import FAKE_NOW_MS, SYMBOL
 from tests.risk.gate_world import World, build_world, force_bot, gate_engine, insert_model, instrument_upsert
+from tests.rules_rejected import rejected_exit, restored_rules
 
 __all__ = ["gate_engine"]
 
@@ -281,6 +282,15 @@ async def test_parity_funding_interval(stand: Stand, minutes: int | None) -> Non
     finally:
         async with world.engine.begin() as conn:
             await conn.execute(instrument_upsert("demo", status="Trading", updated_at_ms=FAKE_NOW_MS))
+
+
+async def test_parity_rejected_rules(stand: Stand, fake_clock: FakeClock) -> None:
+    """T3.14: біржа відхилила ордер через правила — вхід чекає нового читання, і це видно на «Огляді»."""
+    world = stand.world
+    async with restored_rules(world.engine):
+        await rejected_exit(world.sessions, world.fake, account=world.account, bot=world.bot, host_id=HOST)
+        assert await _rejection(world) is RiskReason.RISK_INSTRUMENT
+        assert await stand.codes() == [("entry_blocks", "INSTRUMENT_RULES_REJECTED")]
 
 
 async def test_parity_open_gap(stand: Stand) -> None:

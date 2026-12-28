@@ -62,6 +62,7 @@ async def _entries_are_blocked(world: World) -> bool:
         status=row.status,
         updated_at_ms=row.updated_at_ms,
         funding_interval_min=row.funding_interval_min,
+        rejected_at_ms=None,
         now_ms_value=row.updated_at_ms,
     )
     ticker = await world.fake.fetch_ticker(priority=RequestPriority.DATA, symbol=SYMBOL)

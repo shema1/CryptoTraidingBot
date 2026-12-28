@@ -65,6 +65,8 @@ _BY_OPERATION: dict[Operation, dict[str, type[ExchangeError] | None]] = {
         "10001": OrderRejected,
         "10027": OrderRejected,
         "10029": OrderRejected,
+        "30208": OrderRejected,
+        "30209": OrderRejected,
         "110003": OrderRejected,
         "110017": OrderRejected,
         "110020": OrderRejected,
@@ -85,7 +87,9 @@ _BY_OPERATION: dict[Operation, dict[str, type[ExchangeError] | None]] = {
     "margin": {"10001": RequestRejected, "110073": RequestRejected, "3400045": RequestRejected},
 }
 
-_ALL_CODES = sorted({*_COMMON, *(code for table in _BY_OPERATION.values() for code in table), "99999", "34040"})
+_ALL_CODES = sorted(
+    {*_COMMON, *(code for table in _BY_OPERATION.values() for code in table), "99999", "34040", "30228"}
+)
 
 
 def _expected(op: Operation, code: str) -> type[ExchangeError] | None:
@@ -117,6 +121,15 @@ def test_rejection_keeps_the_exchange_code_and_message() -> None:
     assert type(error) is OrderRejected
     assert error.code == "110094"
     assert error.reason == "Order does not meet minimum order value 5USDT"
+
+
+@pytest.mark.parametrize("code", ["30228", "99999"])
+def test_unknown_outcome_keeps_the_exchange_code(code: str) -> None:
+    """Код невизначеної відповіді не губиться: `30228` (делістинг) має перечитати правила (T3.14)."""
+    error = error_for("place", code, "No new positions during delisting")
+    assert type(error) is ExchangeOutcomeUnknown
+    assert error.code == code
+    assert ExchangeOutcomeUnknown("bybit HTTP 502").code is None
 
 
 def test_duplicate_client_order_id_carries_the_id_and_without_it_is_unknown() -> None:

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import uuid
 from decimal import Decimal
-from typing import Any
+from typing import Any, Final
 
 from sqlalchemy import (
     CheckConstraint,
@@ -466,6 +466,10 @@ class Order(Base):
     created_at_ms: Mapped[CreatedMs]
     updated_at_ms: Mapped[CreatedMs]
     submitted_at_ms: Mapped[int | None]
+
+
+# Ключ `order_events.payload` переходу в `SUBMISSION_UNKNOWN`: код відповіді біржі поза переліком відмов (T3.14).
+EXCHANGE_CODE_KEY: Final = "exchange_code"
 
 
 class OrderEvent(Base):

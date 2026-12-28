@@ -5,7 +5,7 @@
 
 ```
 ExchangeError
-├── ExchangeOutcomeUnknown        результат невідомий: запит міг виконатися
+├── ExchangeOutcomeUnknown(code)  результат невідомий: запит міг виконатися
 │   ├── ExchangeTimeout
 │   ├── ExchangeUnavailable       5xx, обрив з'єднання
 │   │   ├── PrivateStreamLost     приватний WS втрачено (ping/pong, `ws_stale_s`, обрив)
@@ -45,7 +45,17 @@ class ExchangeError(Exception):
 
 
 class ExchangeOutcomeUnknown(ExchangeError):
-    """Результат запиту невідомий: біржа могла його виконати. Для `place_order` → `SUBMISSION_UNKNOWN`."""
+    """Результат запиту невідомий: біржа могла його виконати. Для `place_order` → `SUBMISSION_UNKNOWN`.
+
+    `code` — код відповіді біржі поза переліком відмов; `None` — відповіді з кодом не було (таймаут, обрив, 5xx).
+    """
+
+    code: str | None = None
+
+    def __init__(self, message: str = "", *, code: str | None = None) -> None:
+        super().__init__(message)
+        if code is not None:
+            self.code = code
 
 
 class ExchangeTimeout(ExchangeOutcomeUnknown):

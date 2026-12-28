@@ -23,6 +23,7 @@ from app.exchange.errors import (
     DuplicateClientOrderId,
     ExchangeAuthError,
     ExchangeError,
+    ExchangeOutcomeUnknown,
     ExchangeTimeout,
     ExchangeUnavailable,
     InsufficientMargin,
@@ -149,6 +150,7 @@ PLACE_FAULTS: list[tuple[Fault, type[ExchangeError]]] = [
     (Fault.rejected(code="110007", reason="ab not enough"), OrderRejected),
     (Fault.insufficient_margin(), InsufficientMargin),
     (Fault.auth_error(), ExchangeAuthError),
+    (Fault.outcome_unknown(code="30228"), ExchangeOutcomeUnknown),
 ]
 
 

@@ -166,6 +166,19 @@ uv run python -m app          # у фоні
 | BTC у `demo` 240, потім 480 з ETH 240 | відмова з «кожні 240 хв»; потім дані є, для ETH — warning `research_funding_interval_unsupported` |
 | `funding_interval_min = 0` | відмова CHECK `ck_instruments_funding_interval_min_positive` |
 
+### Правила інструмента після відмови біржі
+
+Передумова: акаунт `demo` (`allowed_host_id = vf`, `env_key_set = BYBIT_DEMO`) і бот `PAUSED` (`MANUAL`) з механічною
+моделлю; ключа немає, бекенд читає правила публічним GET. Відмову записує скрипт поза репозиторієм: `rejected_exit` з
+`tests/rules_rejected.py` (`host_id="vf"`, ордер іде у `FakeExchangeAdapter`). Пункти — `GET /system/attention`.
+
+| Дія | Очікувано |
+|---|---|
+| Відмова `110007` | нового `instruments_refreshed` немає, пункту `INSTRUMENT_RULES_REJECTED` немає |
+| Відмова `30208` | за кілька секунд `instrument_rules_rejected` і один `instruments_refreshed` (`filter_rejection`), `updated_at_ms` новіший за відмову |
+| Одразу після знімка — `10001` і копія її події з `ts_ms` на 12 с пізніше | пункт `INSTRUMENT_RULES_REJECTED` є; наступний знімок — не раніше 30 с після попереднього, далі пункту немає |
+| `SIGTERM` | `backend_exit` з кодом 0, `runtime_task_died` немає |
+
 ### Emergency Stop: ціна IOC з котирування
 
 Тимчасовий скрипт поза репозиторієм на своїй БД `ctb_verify_<n>`: протокол `EmergencyStop` з робочого коду, ордери й

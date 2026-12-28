@@ -477,7 +477,9 @@ open_time_ms)`, а `exchange` завжди `"bybit"` (`app/data/backfill.py`). D
   у `DATA_GAP`, доки символ не додано в колектор.
 - **Крок 5** — задача процесу `market_data` (`runtime.py`): кожні 30 с `InstrumentCache.refresh_if_due` кожного
   режиму своїх акаунтів, потім `MarketDataSync.run_if_due` лише для mainnet (символи ботів Demo/Live плюс
-  `RESEARCH_SYMBOLS`). Збій проходу — error і наступний тік.
+  `RESEARCH_SYMBOLS`). Збій проходу — error і наступний тік. Задача `instrument_rejections:<режим>` (T3.14, рішення
+  0081), своя на кожен режим, кожні 3 с шукає в журналі ордерів відмову біржі через правила й перечитує їх; входи
+  символу до того закриті. Хост Testnet під баном не тримає правил Live.
 - **Крок 6.** `restore()`: Demo/Live — хвіст простою з REST у `candles` від останньої свічки БД (не раніше початку
   вікна), далі вікно з БД; Testnet — вікно з REST (дві сторінки). Повертає `open_time_ms` останньої свічки буфера
   для `CandleFeed(after_open_ms=)`.

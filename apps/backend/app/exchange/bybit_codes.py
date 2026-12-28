@@ -103,6 +103,8 @@ _REJECTIONS: Final[Mapping[Operation, Mapping[str, type[RequestRejected]]]] = Ma
                 "10001": OrderRejected,  # помилка параметрів
                 "10027": OrderRejected,  # торгівлю заборонено
                 "10029": OrderRejected,  # символ не в білому списку ключа
+                "30208": OrderRejected,  # «Failed to submit order(s)»: ціна вища за найвищу дозволену (T3.14)
+                "30209": OrderRejected,  # «Failed to submit order(s)»: ціна нижча за найнижчу дозволену (T3.14)
                 "110003": OrderRejected,  # ціна поза дозволеним діапазоном
                 "110017": OrderRejected,  # reduceOnly без позиції; ордер не створено (Testnet 2026-11-19, T3.7)
                 "110020": OrderRejected,  # понад 500 активних ордерів
@@ -153,7 +155,8 @@ def error_for(op: Operation, code: str, message: str, *, client_order_id: str | 
         return ExchangeUnavailable(f"bybit {code}: {message}")
     # Зокрема 10002 (recvWindow): на Testnet 2026-11-19 шлюз відхиляв запит до matching engine (ордер не створено,
     # T3.7), але один експеримент не доводить «завжди» — лишається невизначеністю (рішення 0028 п. 11).
-    return ExchangeOutcomeUnknown(f"bybit retCode {code}: {message}")
+    # Код іде у винятку: `30228` (делістинг) — привід перечитати правила інструмента (T3.14).
+    return ExchangeOutcomeUnknown(f"bybit retCode {code}: {message}", code=code)
 
 
 # --- Статуси ордера, типи виконань, режим маржі ---

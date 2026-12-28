@@ -37,9 +37,20 @@ def test_only_trading_status_is_tradable(status: str, tradable: bool) -> None:
 
 
 def _block(
-    status: str | None, updated_at_ms: int | None, now: int, *, interval: int | None = 480
+    status: str | None,
+    updated_at_ms: int | None,
+    now: int,
+    *,
+    interval: int | None = 480,
+    rejected: int | None = None,
 ) -> InstrumentEntryBlock | None:
-    return entry_block(status=status, updated_at_ms=updated_at_ms, funding_interval_min=interval, now_ms_value=now)
+    return entry_block(
+        status=status,
+        updated_at_ms=updated_at_ms,
+        funding_interval_min=interval,
+        rejected_at_ms=rejected,
+        now_ms_value=now,
+    )
 
 
 def test_entry_block_fails_closed() -> None:
@@ -71,7 +82,29 @@ def test_only_an_eight_hour_funding_interval_lets_an_entry_through(interval: int
 def test_entry_block_has_no_default_for_the_funding_interval() -> None:
     """Викликач, який не передав інтервал, — помилка, а не мовчазний дозвіл."""
     with pytest.raises(TypeError, match="funding_interval_min"):
-        entry_block(status="Trading", updated_at_ms=1, now_ms_value=1)  # type: ignore[call-arg]
+        entry_block(status="Trading", updated_at_ms=1, rejected_at_ms=None, now_ms_value=1)  # type: ignore[call-arg]
+
+
+def test_rules_the_exchange_rejected_after_reading_block_an_entry() -> None:
+    """T3.14: відмова не раніше за початок читання правил — правила під сумнівом; раніша — вже враховані."""
+    now = 10 * INSTRUMENT_MAX_AGE_MS
+    read_at = now - 1_000
+    assert str(InstrumentEntryBlock.REJECTED) == "INSTRUMENT_RULES_REJECTED"
+    assert _block("Trading", read_at, now, rejected=read_at - 1) is None
+    assert _block("Trading", read_at, now, rejected=read_at) is InstrumentEntryBlock.REJECTED
+    assert _block("Trading", read_at, now, rejected=read_at + 1) is InstrumentEntryBlock.REJECTED
+    # Пріоритет: немає рядка → не торгується → застаріло → відмова → інтервал.
+    assert _block(None, None, now) is InstrumentEntryBlock.MISSING
+    assert _block("Closed", read_at, now, rejected=now) is InstrumentEntryBlock.NOT_TRADABLE
+    assert _block("Trading", 0, now, rejected=now) is InstrumentEntryBlock.STALE
+    assert _block("Trading", read_at, now, rejected=now, interval=60) is InstrumentEntryBlock.REJECTED
+
+
+def test_entry_block_has_no_default_for_the_rejection() -> None:
+    with pytest.raises(TypeError, match="rejected_at_ms"):
+        entry_block(  # type: ignore[call-arg]
+            status="Trading", updated_at_ms=1, funding_interval_min=480, now_ms_value=1
+        )
 
 
 @pytest.mark.parametrize(
@@ -103,10 +136,11 @@ def test_candle_scan_starts_at_the_first_bar_on_or_after_listing() -> None:
 
 
 def test_filter_rejection_codes_are_an_allowlist() -> None:
-    assert is_instrument_refresh_rejection("110003") is True
-    assert is_instrument_refresh_rejection("110094") is True
-    assert is_instrument_refresh_rejection("30228") is True
-    assert is_instrument_refresh_rejection("10001") is False
-    assert "10001" not in INSTRUMENT_REFRESH_REJECTION_CODES
+    # `10001` — загальна помилка параметра, але окремого коду для хибного кроку документація Bybit не має: без нього
+    # саме зміна кроку ціни чи кількості лишалася б непоміченою (T3.14, рішення 0081).
+    expected = {"10001", "110003", "110017", "110094", "30208", "30209", "30228"}
+    assert expected == INSTRUMENT_REFRESH_REJECTION_CODES
+    assert all(is_instrument_refresh_rejection(code) for code in expected)
+    assert is_instrument_refresh_rejection("110007") is False
     with pytest.raises(TypeError):
         is_instrument_refresh_rejection(110003)  # type: ignore[arg-type]

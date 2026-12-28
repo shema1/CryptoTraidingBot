@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 from sqlalchemy.sql.dml import Update
@@ -32,9 +32,9 @@ from app.exchange.models import ExchangeAccount
 from app.exchange.models import Instrument as StoredInstrument
 from app.exchange.types import Instrument
 from app.trading.instrument_status import INSTRUMENT_NOT_TRADING, InstrumentPauseConflict
-from app.trading.models import Bot
+from app.trading.models import EXCHANGE_CODE_KEY, Bot, OrderEvent
 from tests.db.dbutil import make_engine, owner_begin
-from tests.db.factories import make_account, make_bot
+from tests.db.factories import make_account, make_bot, make_order
 from tests.exchange.factories import LAUNCH_MS, SYMBOL
 
 pytestmark = pytest.mark.integration
@@ -304,6 +304,7 @@ async def _entry_block(conn: AsyncConnection, now_ms_value: int) -> InstrumentEn
         status=row.status,
         updated_at_ms=row.updated_at_ms,
         funding_interval_min=row.funding_interval_min,
+        rejected_at_ms=None,
         now_ms_value=now_ms_value,
     )
 
@@ -358,19 +359,139 @@ async def test_duplicate_symbols_that_disagree_only_on_the_interval_are_stored_a
         await _cache(conn, _Source([[_rules(), _rules(tick="0.5")]])).refresh(reason="startup")
 
 
+async def _event(
+    conn: AsyncConnection,
+    account: uuid.UUID,
+    *,
+    ts_ms: int,
+    code: str,
+    state: str = "REJECTED",
+    symbol: str = SYMBOL,
+    mode: str = "demo",
+) -> None:
+    """Відправлений вихід, на який біржа відповіла `code`: відмовою або невизначеністю (код — у події)."""
+    bot = await make_bot(conn, account, mode, status="STOPPED", symbol=symbol)
+    values: dict[str, Any] = {"symbol": symbol, "reduce_only": True, "origin": "BOT", "state": state}
+    if state == "REJECTED":
+        values["reject_code"] = code
+    order_id = await make_order(conn, account, mode, bot, **values)
+    payload = {EXCHANGE_CODE_KEY: code} if state == "SUBMISSION_UNKNOWN" else None
+    await conn.execute(
+        insert(OrderEvent).values(
+            order_id=order_id, from_state="SUBMITTING", to_state=state, source="REST", payload=payload, ts_ms=ts_ms
+        )
+    )
+
+
 @pytest.mark.asyncio
-async def test_filter_rejection_refreshes_one_symbol_and_other_codes_do_not(conn: AsyncConnection) -> None:
+@pytest.mark.parametrize(
+    ("code", "state", "refreshes"),
+    [
+        *[(code, "REJECTED", True) for code in ("10001", "110003", "110017", "110094", "30208", "30209")],
+        ("30228", "SUBMISSION_UNKNOWN", True),
+        ("110007", "REJECTED", False),
+        ("NOT_SENT", "REJECTED", False),
+        ("99999", "SUBMISSION_UNKNOWN", False),
+    ],
+)
+async def test_a_rule_rejection_asks_for_one_full_snapshot(
+    conn: AsyncConnection, fake_clock: FakeClock, code: str, state: str, refreshes: bool
+) -> None:
+    account = await make_account(conn)
     source = _Source([[_rules()], [_rules(tick="0.2")]])
     cache = _cache(conn, source)
     await cache.refresh(reason="startup")
+    assert await cache.refresh_after_rejection() is None
 
-    assert await cache.refresh_after_rejection(code="10001", symbol=SYMBOL) is None
-    assert source.calls == [None]
+    fake_clock.advance(10)
+    await _event(conn, account, ts_ms=fake_clock.now_ms(), code=code, state=state)
+    fake_clock.advance(10)
+    result = await cache.refresh_after_rejection()
+    assert (result is not None) is refreshes
+    if result is not None:
+        assert result.reason == "filter_rejection"
+        # Повний знімок, а не один символ: порожня точкова відповідь поставила б бота на паузу до доби.
+        assert source.calls == [None, None]
+        assert (await _stored(conn))[1] == Decimal("0.2")
+    # Та сама відмова вдруге знімка не просить.
+    calls = len(source.calls)
+    assert await cache.refresh_after_rejection() is None
+    assert len(source.calls) == calls
 
-    refreshed = await cache.refresh_after_rejection(code="110003", symbol=SYMBOL)
-    assert refreshed is not None
-    assert source.calls[-1] == (SYMBOL,)
+
+@pytest.mark.asyncio
+async def test_a_rejection_during_the_read_asks_for_another_snapshot(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    """Мітка правил — початок читання: біржа могла змінити правила, поки відповідь ішла до бота."""
+    account = await make_account(conn)
+    started_ms = fake_clock.now_ms()
+
+    class _Slow(_Source):
+        async def fetch_instruments(self, *, symbols: Collection[str] | None = None) -> list[Instrument]:
+            found = await super().fetch_instruments(symbols=symbols)
+            fake_clock.advance(500)
+            if len(self.calls) == 1:
+                await _event(conn, account, ts_ms=fake_clock.now_ms(), code="10001")
+            fake_clock.advance(500)
+            return found
+
+    source = _Slow([[_rules()], [_rules(tick="0.2")]])
+    cache = _cache(conn, source)
+    await cache.refresh(reason="startup")
+    stamp = await conn.scalar(select(StoredInstrument.updated_at_ms).where(StoredInstrument.symbol == SYMBOL))
+    assert stamp == started_ms
+    assert await cache.refresh_after_rejection() is not None
     assert (await _stored(conn))[1] == Decimal("0.2")
+    assert await cache.refresh_after_rejection() is None
+
+
+@pytest.mark.asyncio
+async def test_a_failed_or_empty_reading_keeps_the_rejection_pending(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    account = await make_account(conn)
+    bot = await make_bot(conn, account)
+    source = _Source([[_rules()], []])
+    cache = _cache(conn, source)
+    await cache.refresh(reason="startup")
+    fake_clock.advance(10)
+    await _event(conn, account, ts_ms=fake_clock.now_ms(), code="10001")
+    fake_clock.advance(10)
+    with pytest.raises(ExchangeTimeout):
+        await _cache(conn, _Down()).refresh_after_rejection()
+    with pytest.raises(EmptyInstrumentSnapshot):
+        await cache.refresh_after_rejection()
+    assert (await _bot_state(conn, bot))[0] == "RUNNING"
+    source.batches.append([_rules(tick="0.2")])
+    assert await cache.refresh_after_rejection() is not None
+
+
+@pytest.mark.asyncio
+async def test_rejections_of_other_symbols_modes_and_accounts_are_not_ours(
+    conn: AsyncConnection, fake_clock: FakeClock
+) -> None:
+    own, foreign = await make_account(conn), await make_account(conn, host_id="zz")
+    testnet = await make_account(conn, "testnet")
+    source = _Source([[_rules(), _rules(symbol="ETH/USDT:USDT")], [_rules()]])
+    cache = InstrumentCache(
+        _sessions(conn),
+        source,
+        exchange="bybit",
+        mode="demo",
+        symbols=(SYMBOL,),
+        account_ids=(own, testnet),
+    )
+    await cache.refresh(reason="startup")
+    fake_clock.advance(10)
+    now = fake_clock.now_ms()
+    await _event(conn, own, ts_ms=now, code="10001", symbol="ETH/USDT:USDT")
+    await _event(conn, foreign, ts_ms=now, code="10001")
+    await _event(conn, testnet, ts_ms=now, code="10001", mode="testnet")
+    fake_clock.advance(10)
+    assert await cache.refresh_after_rejection() is None
+    await _event(conn, own, ts_ms=now, code="10001")
+    assert await cache.refresh_after_rejection() is not None
 
 
 def _racing_sessions(conn: AsyncConnection, *, bot_id: uuid.UUID, races: int) -> async_sessionmaker[AsyncSession]:

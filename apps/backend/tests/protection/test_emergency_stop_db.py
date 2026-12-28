@@ -18,7 +18,7 @@ from typing import Any, cast
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.engine import URL
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -54,6 +54,7 @@ from tests.db.dbutil import make_engine
 from tests.db.factories import make_account, make_bot, make_model
 from tests.exchange.factories import INSTRUMENT, OTHER_INSTRUMENT, OTHER_SYMBOL, SYMBOL, make_fake
 from tests.permits import permit_for
+from tests.rules_rejected import restored_rules, rules_cache
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -464,6 +465,41 @@ async def test_market_close_rejected_max_attempts_times_escalates_to_limit_ioc(
     assert await env.fake.fetch_positions(priority=RequestPriority.PROTECTION) == []
     # Після вичерпання market-спроб верифікація чекає паузою перед наступною спробою.
     assert any(ms >= 400 for ms in env.sleeps if ms != 500)
+
+
+async def test_ioc_rejected_over_the_price_step_is_sent_again_by_the_new_rules(
+    engine: AsyncEngine, fake_clock: FakeClock
+) -> None:
+    """T3.14: біржа збільшила крок ціни, IOC за старим кроком відхилено. Правила перечитано — новий ордер за новим."""
+    env = await _env(engine, fake_clock)
+    await _manual_position(env.fake)
+    env.fake.set_quote(SYMBOL, bid=D("59990"), ask=D("60010"))
+    env.fake.update_instrument(INSTRUMENT.model_copy(update={"tick_size": D("5")}))
+    cache = rules_cache(env.sessions, env.fake, env.account)
+
+    async def reread(_ms: int) -> None:
+        # Задача процесу (`runtime._instrument_rejections`) робить те саме між спробами закриття.
+        await cache.refresh_after_rejection()
+
+    try:
+        async with restored_rules(engine):
+            await request_emergency_stop(env.sessions, account_id=env.account, trigger="UI", reason="test")
+            env.fake.fail_next("place_order", Fault.rejected(), times=POLICY.max_attempts)
+            env.fake.fail_next("place_order", Fault.rejected(code="10001", reason="price step"))
+            env.on_sleep = reread
+            final = await env.protocol().run_active()
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(
+                update(InstrumentRow).where(InstrumentRow.symbol == SYMBOL).values(tick_size=INSTRUMENT.tick_size)
+            )
+
+    assert final is not None
+    assert final.status == "COMPLETED"
+    limits = [c for c in _closes(env.fake) if c.order_type is OrderType.LIMIT]
+    # bid × (1 − 1%) = 59390.1: старий крок 0.1, новий 5 — вниз до 59390.
+    assert [c.price for c in limits] == [D("59390.1"), D("59390")]
+    assert len({c.client_order_id for c in limits}) == 2
 
 
 async def test_short_position_ioc_price_is_ask_plus_slippage_rounded_up(

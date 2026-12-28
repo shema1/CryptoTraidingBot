@@ -64,7 +64,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.clock import now_ms
 from app.core.logging import get_logger
 from app.exchange.adapter import ExchangeAdapter
-from app.exchange.instruments import InstrumentEntryBlock, entry_block
+from app.exchange.instruments import InstrumentEntryBlock, entry_block, rules_rejected_at_ms
 from app.exchange.models import ExchangeAccount
 from app.exchange.models import Instrument as InstrumentRow
 from app.exchange.rate_limit import RequestPriority
@@ -832,6 +832,13 @@ class RiskGate:
             status=None if row is None else row.status,
             updated_at_ms=None if row is None else row.updated_at_ms,
             funding_interval_min=None if row is None else row.funding_interval_min,
+            rejected_at_ms=await rules_rejected_at_ms(
+                session,
+                account_id=self._account_id,
+                mode=mode,
+                symbol=symbol,
+                since_ms=None if row is None else row.updated_at_ms,
+            ),
             now_ms_value=now,
         )
         if row is None or (block is not None and block is not InstrumentEntryBlock.FUNDING_INTERVAL):
